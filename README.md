@@ -1,5 +1,7 @@
 # banz-f1-engine
 
+[![CI](https://github.com/LiquidLava1990/banz-f1-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/LiquidLava1990/banz-f1-engine/actions/workflows/ci.yml)
+
 **Full-Stack, Clean-Room LLM Inference Engine for Intel Gaudi 2.**
 
 Zero PyTorch. Zero vLLM. Zero SynapseAI `synLaunch` at runtime or bake time. Dual-Licensed under **GNU AGPL-3.0-or-later** AND **Commercial License** ([LICENSE](./LICENSE) + [COMMERCIAL_LICENSE.md](./COMMERCIAL_LICENSE.md)).
@@ -98,6 +100,7 @@ python3 tools/banz_pack.py --model /data/models/My-Model --spec models/my_model.
 - [QUICKSTART.md](./QUICKSTART.md) - Fresh Gaudi 2 machine setup, build, `banz_forge.py` packing, server launch, and `curl` tests
 - [BENCHMARKS.md](./BENCHMARKS.md) - Full verified silicon benchmark report vs Gaudi 2 hardware ceilings
 - [ARCHITECTURE.md](./ARCHITECTURE.md) - Full-stack system design from Rust HTTP/SSE server down to Gaudi 2 QMAN/MME/TPC/RoCE hardware
+- [CHANGELOG.md](./CHANGELOG.md) - Versioned release history (`v1.0.0`)
 - [COMMERCIAL_LICENSE.md](./COMMERCIAL_LICENSE.md) - Commercial dual-licensing terms
 
 ---

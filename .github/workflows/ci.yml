@@ -1,0 +1,91 @@
+name: CPU CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cpp-compiler-ctest:
+    name: C++20 Compiler, CTest & Runners (Ubuntu 24.04)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install build toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++
+
+      - name: Configure CMake (Release / Ninja)
+        run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+
+      - name: Build compiler library and test targets
+        run: cmake --build build -j "$(nproc)"
+
+      - name: Run all 12 CPU CTest suites
+        run: ctest --test-dir build --output-on-failure -V
+
+      - name: Compile standalone C++20 model runners
+        run: |
+          mkdir -p build/bin
+          for runner in banz_unified_runner banz_glm53_runner banz_qwen4_runner; do
+            echo "Building ${runner}..."
+            g++ -std=c++20 -O3 -march=native \
+              -Iengine/include -Itools \
+              "tools/${runner}.cpp" \
+              -Lbuild '-Wl,-rpath,$ORIGIN/..' \
+              -lbanz_f1 -ldl -lpthread -lrt \
+              -o "build/bin/${runner}"
+          done
+          ls -lh build/bin/
+
+      - name: Verify offline MME descriptor catalog
+        run: ./build/banz_dump_mme --list
+
+  rust-server-tests:
+    name: Rust OpenAI/Anthropic Server Tests (Ubuntu 24.04)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: server
+
+      - name: Run Cargo workspace tests
+        run: cargo test --workspace --manifest-path server/Cargo.toml
+
+  python-forge-and-synth-lab:
+    name: Python Forge & Synthetic Model Lab (Ubuntu 24.04)
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install test dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install pytest numpy
+
+      - name: Run banz_forge self-test
+        run: python3 tools/banz_forge.py --self-test
+
+      - name: Run Synthetic Model Lab pytest suite
+        run: pytest tools/test_banz_synth_model_lab.py -v
