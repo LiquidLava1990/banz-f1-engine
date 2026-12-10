@@ -1,12 +1,25 @@
-# banz-f1-engine
+# Banz F1 Engine
 
 [![CI](https://github.com/LiquidLava1990/banz-f1-engine/actions/workflows/ci.yml/badge.svg)](https://github.com/LiquidLava1990/banz-f1-engine/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/LiquidLava1990/banz-f1-engine?display_name=tag)](https://github.com/LiquidLava1990/banz-f1-engine/releases/tag/v1.0.0)
+[![License: AGPL-3.0 + Commercial](https://img.shields.io/badge/License-AGPL--3.0%20%2B%20Commercial-blue.svg)](./COMMERCIAL_LICENSE.md)
+[![Hardware: Intel Gaudi 2](https://img.shields.io/badge/Hardware-Intel%20Gaudi%202-0071C5.svg)](#verified-intel-gaudi-2-silicon-benchmarks)
 
-**Full-Stack, Clean-Room LLM Inference Engine for Intel Gaudi 2.**
+**Bare-metal LLM inference engine for Intel Gaudi 2. Zero PyTorch. Zero vLLM. Zero SynapseAI.**
 
-Zero PyTorch. Zero vLLM. Zero SynapseAI `synLaunch` at runtime or bake time. Dual-Licensed under **GNU AGPL-3.0-or-later** AND **Commercial License** ([LICENSE](./LICENSE) + [COMMERCIAL_LICENSE.md](./COMMERCIAL_LICENSE.md)).
+Banz F1 replaces the entire Python/PyTorch/SynapseAI serving stack with a vertically integrated C++20 compiler, 82 LUT-free Gaudi 2 TPC-C kernels, direct 900 Gbps/card RoCEv2 collectives, speculative decoding (DFlash2 / MTP), and a Rust OpenAI & Anthropic HTTP/SSE server. It turns Intel Gaudi 2 cards into low-latency, high-concurrency inference machines at **324+ tok/s solo** and **367-372 tok/s batched** on real silicon.
 
-`banz-f1-engine` bundles our standalone custom Gaudi 2 graph compiler (`banz-gaudi-compiler`), 82 LUT-free TPC-C kernels, spec-driven and champion C++20 model runners, a production Rust OpenAI & Anthropic HTTP/SSE server with radix prefix caching and host-RAM KV offload, `banz_forge.py` one-command model packing, a prefix-sticky DP4 router, and a read-only VUART hardware health monitor.
+> Looking only for the standalone graph compiler, native MME descriptor codegen, TPC-C kernels, and RoCEv2 collective runtime? See **[banz-gaudi-compiler](https://github.com/LiquidLava1990/banz-gaudi-compiler)**.
+
+### Why Banz F1 vs Traditional Gaudi 2 Stacks
+
+| Dimension | PyTorch + vLLM + SynapseAI | **Banz F1 Engine (Bare-Metal)** |
+| :--- | :--- | :--- |
+| **Runtime Dependencies** | PyTorch, Python GIL, `libSynapse.so` | **Zero PyTorch, zero vLLM, zero `synLaunch`** |
+| **Host Dispatch Overhead** | `5-15 ms/step` + graph-cache stalls | **`< 0.05 ms/step`** (`736 -> 1` outer barrier) |
+| **Multi-Card Collectives** | HCCL / host-synchronized hops | **Direct RoCEv2** (`900 Gbps/card`, `compute1` ARC doorbell, fixed-order FP32) |
+| **HTTP Control Plane** | Python asyncio / uvicorn | **Rust (Axum/Tokio)** OpenAI & Anthropic SSE + 48 GiB radix/hugepage prefix cache |
+| **Onboarding New Models** | Custom Python/C++ model forks | **Declarative JSON ModelSpecs** + `banz_forge.py` one-command packer |
 
 ---
 
