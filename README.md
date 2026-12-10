@@ -15,21 +15,21 @@ Measured directly on Intel Gaudi 2 hardware (`96 GiB HBM2E/card`, `2.45 TB/s` pe
 | Workload / Model | Topology | Benchmark Metric | Verified Silicon Result |
 | :--- | :--- | :--- | :--- |
 | **Qwen4-35B-A3B (FP8)** | 1-Card (TP1/DP4) | Solo Decode (DFlash2 spec) | **324.4 tok/s** |
-| **Qwen4-35B-A3B (FP8)** | 1-Card (TP1/DP4) | `B=16, T=1.0` Batched Decode | **366.8 agg_wall / 558.8 agg_dec tok/s** (`3.13x` / `+213%` via 24-TPC Top-64) |
+| **Qwen4-35B-A3B (FP8)** | 1-Card (TP1/DP4) | `B=16, T=1.0` Batched Decode | **366.8 agg_wall / 558.8 agg_dec tok/s** (`3.13x` wall / `+213%` vs host sampling via 24-TPC Top-64) |
 | **Qwen4-35B-A3B (FP8)** | 1-Card (TP1/DP4) | 16K Warm Prefix Restore | **47.6 ms** (2 MiB hugepages) |
-| **Qwen4-35B-A3B (FP8)** | 1-Card (TP1/DP4) | 64K Long-Context Prefill & Decode | **24.6s** repeat prefill (`0` OOMs) / **161.4 tok/s** 64K decode |
-| **Qwen4-35B-A3B (FP8)** | 1-Card (TP1/DP4) | Hot HBM KV & Host Cache | **2.10M hot HBM KV/card + 48 GiB Host RAM cache** |
-| **GLM-5.3-Flash (FP8)** | 4-Card (TP4) | Solo Decode (DFlash2 spec) | **128.8 tok/s** (`T=1.0` **139.6 tok/s** live HTTP) |
+| **Qwen4-35B-A3B (FP8)** | 1-Card (TP1/DP4) | 64K Long-Context Prefill & Decode | **24.6s** (Card 6, `156.6 tok/s`) / **25.9s** (Card 4, **161.4 tok/s** dec), `0` OOMs |
+| **Qwen4-35B-A3B (FP8)** | 1-Card (TP1/DP4) | Hot HBM KV & Host Cache | **2.10M hot HBM KV/card + 48 GiB Host RAM prefix cache** (`32+16 GiB`) |
+| **GLM-5.3-Flash (FP8)** | 4-Card (TP4) | Solo Decode (DFlash2 spec) | **128.8 tok/s** `T=0` / **93.4 tok/s** controlled `T=1.0` (`+19.5%`; `139.6 tok/s` single-prompt HTTP burst) |
 | **GLM-5.3-Flash (FP8)** | 4-Card (TP4) | Concurrent `C=8` | **329.7 tok/s** (`2.14x`) |
 | **GLM-5.3-Flash (FP8)** | 4-Card (TP4) | Concurrent `C=12, T=0` | **372.2 tok/s** (`1.93x`) |
-| **GLM-5.3-Flash (FP8)** | 4-Card (TP4) | Concurrent `C=12, T=1.0` | **210.3 tok/s** (`1.51x`) |
-| **GLM-5.3-Flash (FP8)** | 4-Card (TP4) | `compute1` ARC LBW RoCEv2 Doorbell | **+3.15% at `C=12`** (`100%` bit-exact, `4,864/4,864` tok, `8.5-17.8 us`) |
-| **GLM-5.3-Flash (FP8)** | 4-Card (TP4) | KV & Context Capacity | **2.10M hot HBM KV + 256K/req ctx + 48 GiB RAM cache** (`4.35 GiB` free HBM) |
+| **GLM-5.3-Flash (FP8)** | 4-Card (TP4) | Concurrent `C=12, T=1.0` | **210.3 tok/s** (`1.51x`, Top-64 `top_p=0.85`) |
+| **GLM-5.3-Flash (FP8)** | 4-Card (TP4) | `compute1` ARC LBW RoCEv2 Doorbell | **+3.15% at `C=12`** (`100%` bit-exact, `4,864/4,864` tok; `12-17.8 us` 1-link / `32.3 us` 4-card 3-link mesh) |
+| **GLM-5.3-Flash (FP8)** | 4-Card (TP4) | KV & Context Capacity | **2.10M hot HBM KV + 256K/req ctx + 48 GiB RAM prefix cache** (`4.35 GiB` cold / `3.92 GiB` warm free HBM) |
 | **Native MME Compiler** | Gaudi 2 MME | 182-dword HW Descriptors | **16/16 shapes `100%` bit-exact** vs `.bzf1` on real silicon (`0%` overhead, zero `libSynapse.so`) |
-| **On-Card Wave MME MoE** | Gaudi 2 MME | FP8 Pointer-Swap + `NULL_DESC 0x83FF` + `RMW BF16 ADD` | **2.20 TB/s** (**89.6%** of 2.45 TB/s peak HBM, `0` custom ARC firmware) |
+| **On-Card Wave MME MoE** | Gaudi 2 MME | FP8 Pointer-Swap + `NULL_DESC 0x83FF` + `RMW BF16 ADD` | **2.20 TB/s** pure MME microbench (**89.6%** peak HBM; `1.89 TB/s` w/ patcher; opt-in `off` in live runners) |
 | **TPC-C Kernel Hygiene** | 24 TPC Cores | LUT-Free ELFs & 0-ULP MXFP4->SRAM | **82/82 ELFs** (`0` spills, `0` LUT ops, `rodata=0`), **100% 0-ULP MXFP4->SRAM** (`0/8.4M` weights, `0/32K` scales) |
 | **PreparedChain Dispatch** | Direct-SCAL | Host Step Overhead | **< 0.05 ms/step** (`736 -> 1` outer barrier vs `5-15 ms/step`) |
-| **Model Coverage** | Spec-Driven Unified Runner | Frontier Architecture Specs | **12/12 frontier models validated** |
+| **Model Coverage** | Spec-Driven Unified Runner | Frontier Architecture Specs | **8 shipped JSON specs + 10 synthetic presets** (`12/12` unified runner models validated) |
 
 See [BENCHMARKS.md](./BENCHMARKS.md) for the complete roofline breakdown and hardware methodology.
 
@@ -40,8 +40,8 @@ See [BENCHMARKS.md](./BENCHMARKS.md) for the complete roofline breakdown and har
 1. **Custom Gaudi 2 Graph Compiler (`engine/`):**
    - Direct-SCAL QMAN/SOB/MON/FENCE `PreparedChain` compiler (`736 -> 1` barrier collapse, `< 0.05 ms/step` host dispatch).
    - Clean-Room Native 182-dword MME Descriptor Compiler (`16/16` shapes `100%` bit-exact vs `.bzf1` on real silicon, `0%` overhead, zero `libSynapse.so`).
-   - Direct RoCEv2 Scale-Up Collective Engine (`900 Gbps/card`, deterministic fixed-order FP32 reduce, `compute1` ARC LBW doorbell `+3.15%` at `C=12` with `100%` bit-exact `4,864/4,864` tok and `8.5-17.8 us` latency).
-   - On-Card Wave MME FP8 Pointer-Swap (`BASE_ADDR_B` + `NULL_DESC 0x83FF` + `RMW BF16 ADD`, `2.20 TB/s = 89.6%` peak HBM, `0` custom ARC firmware).
+   - Direct RoCEv2 Scale-Up Collective Engine (`900 Gbps/card`, deterministic fixed-order FP32 reduce, `compute1` ARC LBW doorbell `+3.15%` at `C=12` with `100%` bit-exact `4,864/4,864` tok; `12-17.8 us` 1-link / `32.3 us` 4-card 3-link mesh).
+   - On-Card Wave MME FP8 Pointer-Swap (`BASE_ADDR_B` + `NULL_DESC 0x83FF` + `RMW BF16 ADD`, `2.20 TB/s = 89.6%` peak HBM pure MME microbench, `1.89 TB/s` w/ 24-TPC patcher, `0` custom ARC firmware; opt-in `off` in live runners).
    - 48 MiB SRAM Arena, 5-EDMA Double-Buffered Prefetch Ring, and 2 MiB HugePage Pinned DMA Pool.
 
 2. **82 LUT-Free Gaudi 2 TPC-C Kernels (`kernels/` + `tpc_kernels/`):**
@@ -60,7 +60,7 @@ See [BENCHMARKS.md](./BENCHMARKS.md) for the complete roofline breakdown and har
 
 5. **Model Onboarding, Routing & Hardware Observability (`tools/`):**
    - **`banz_forge.py`:** Zero-dependency CLI that inspects any HuggingFace checkpoint, generates a validated `ModelSpec` JSON, plans MME shapes, selects architecture-driven speed levers, and packs `.bnzw` shards.
-   - **`banz_synth_model_lab.py`:** Zero-download synthetic frontier lab validating 12+ model architectures offline.
+   - **`banz_synth_model_lab.py`:** Zero-download synthetic frontier lab validating 10 synthetic frontier presets (6 families + 4 sibling variants) alongside 8 shipped `models/*.json` specs.
    - **`banz_dp4_router.py`:** Prefix-sticky DP4 HTTP/SSE router for scaling single-card runners across 4+ Gaudi 2 cards with session/prefix affinity.
    - **`banz_vuart_watch.py`:** Read-only VUART hardware health monitor for non-intrusive card observability.
 
@@ -84,11 +84,11 @@ python3 tools/banz_forge.py inspect /data/models/My-Model --out models/my_model.
 python3 tools/banz_pack.py --model /data/models/My-Model --spec models/my_model.json \
   --tp 1 --pack --out /data/packs/my_model_tp1 --jobs 8
 
-# 4. Launch the OpenAI/Anthropic server with host RAM KV cache
+# 4. Launch the OpenAI/Anthropic server with 32 GiB radix prefix cache (+ optional --host-kv-gib swap offload)
 ./server/target/release/banz-f1-server \
   --listen 0.0.0.0:8000 \
   --model-spec models/my_model.json \
-  --host-kv-gib 48
+  --radix-prefix-max-mib 32768
 ```
 
 ---

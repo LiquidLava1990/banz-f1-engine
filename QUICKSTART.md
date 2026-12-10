@@ -127,8 +127,9 @@ export HABANA_VISIBLE_MODULES="0"   # or "0,1,2,3" for TP4
   --listen 0.0.0.0:8000 \
   --model-spec models/qwen4_35b_a3b.json \
   --runner-cmd "$PWD/build/bin/banz_qwen4_runner --pack /data/packs/qwen4_tp1 --tpc-dir $PWD/build/tpc_elfs --serve" \
-  --host-kv-gib 48 \
+  --radix-prefix-max-mib 32768 \
   --api-key "replace-with-your-secret-key"
+# Optional: add --host-kv-gib <N> to enable tiered host RAM KV swap offload (defaults to 0 / off).
 ```
 
 ### Option B: Scale Across 4 Cards with Prefix-Sticky DP4 Routing
@@ -192,9 +193,10 @@ curl -sS -H "Authorization: Bearer replace-with-your-secret-key" http://127.0.0.
 
 ## 6. Offline Synthetic Frontier Lab (Zero Model Downloads)
 
-Verify all 12+ frontier model architecture pipelines without downloading gigabytes of weights:
+Verify all 10 zero-download synthetic frontier model presets (6 families + 4 sibling variants) and `banz_forge.py` without downloading gigabytes of weights:
 
 ```bash
 python3 tools/banz_forge.py --self-test
-python3 tools/banz_synth_model_lab.py --self-test
+python3 tools/banz_synth_model_lab.py run --families all --root /tmp/banz_synth_lab
+pytest tools/test_banz_synth_model_lab.py
 ```

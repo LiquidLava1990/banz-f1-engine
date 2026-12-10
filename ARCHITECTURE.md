@@ -37,7 +37,7 @@ Clients (OpenAI SDK / Anthropic SDK / Agent Harnesses)
          - Native 182-dword MME Descriptor Compiler (16/16 bit-exact, zero libSynapse.so)
          - On-Card Wave MME FP8 Pointer-Swap (BASE_ADDR_B + NULL_DESC 0x83FF + RMW BF16 ADD)
          - 82 LUT-Free Gaudi 2 TPC-C Kernels (meta4=0x00, rodata=0, 0 spills)
-         - Direct RoCEv2 Scale-Up Collectives (900 Gbps/card, 8.5-17.8 us ARC LBW doorbell)
+         - Direct RoCEv2 Scale-Up Collectives (900 Gbps/card, compute1 ARC LBW doorbell)
          - 48 MiB SRAM Arena + 5-EDMA Double-Buffered Prefetch + 2 MiB HugePage DMA Pool
 ```
 
@@ -65,8 +65,8 @@ The control plane is implemented in Rust (edition 2024) for predictable tail lat
 
 Built directly on top of `banz-gaudi-compiler`:
 - **Zero `synLaunch`:** All MME, TPC, EDMA, and RoCE operations are compiled into device-resident ARC ECB `PreparedChain` streams with **1 outer completion barrier** per step (`< 0.05 ms/step` host dispatch).
-- **On-Card Sparse MoE Execution:** Instead of host round-trips, `banz_topk64_bf16` routes experts on TPC, `banz_patch_mme_ecb` rewrites MME `BASE_ADDR_B` and `NULL_DESC 0x83FF` entries in device memory, and MME executes active FP8 experts with hardware `RMW BF16 ADD` at up to **2.20 TB/s** HBM bandwidth.
-- **Deterministic Multi-Card RoCEv2:** `direct_roce_nic.cpp` drives Gaudi 2's 21 internal 100 Gbps NICs directly over shared `core_fd` PMMU virtual addresses, ringing doorbells from the ARC LBW bus (`8.5-17.8 us`) and reducing rank shards in fixed FP32 order for deterministic multi-card outputs.
+- **On-Card Sparse MoE & Top-64 Sampling:** MoE router TPC kernels select experts on-card and `banz_patch_mme_ecb` rewrites MME `BASE_ADDR_B` and `NULL_DESC 0x83FF` entries directly in device memory for hardware `RMW BF16 ADD` (reaching **2.20 TB/s** in pure MME microbenchmarks; opt-in `off` in live runners where 1-barrier `PCHAIN` `prmoe_f8mac` + `moe_mme_min_tokens=48` leads). Separately, `banz_topk64_bf16` performs 24-TPC Top-64 vocabulary sampling (`150K+` logits -> top-64) on-device to accelerate batched `T>0` decode by **3.13x** at `B=16`.
+- **Deterministic Multi-Card RoCEv2:** `direct_roce_nic.cpp` drives Gaudi 2's 21 internal 100 Gbps NICs directly over shared `core_fd` PMMU virtual addresses, ringing doorbells from the `compute1` ARC LBW bus (`12-17.8 us` 1-link / `32.3 us` 4-card 3-link mesh; `+3.15%` at live TP4 `C=12`) and reducing rank shards in fixed FP32 order for deterministic multi-card outputs.
 
 ---
 
