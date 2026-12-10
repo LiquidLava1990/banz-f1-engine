@@ -56,6 +56,16 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      - name: Install C++ build toolchain for libbanz_f1
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++
+
+      - name: Build libbanz_f1 shared library
+        run: |
+          cmake -S . -B build/linux-x86_64 -G Ninja -DCMAKE_BUILD_TYPE=Release -DBANZ_BUILD_TESTS=OFF
+          cmake --build build/linux-x86_64 --target banz_f1 -j "$(nproc)"
+
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
 

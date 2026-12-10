@@ -135,10 +135,11 @@ static void test_scal_packets_and_mme_cache() {
 
     ge::MmeDescriptorCache cache;
     cache.insert(tmpl);
-    const std::string tmp_path = "/workspace/build/linux-x86_64/mme_test.bzf1";
+    const std::string tmp_path = "mme_test.bzf1";
     REQUIRE(cache.save_binary(tmp_path));
     ge::MmeDescriptorCache loaded;
     REQUIRE(loaded.load_binary(tmp_path));
+    std::remove(tmp_path.c_str());
     auto hit = loaded.lookup(tmpl.key);
     REQUIRE(hit.has_value() && hit->dwords[0] == 0xCAFEBABEu);
 
