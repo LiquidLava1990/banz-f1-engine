@@ -1,0 +1,42 @@
+[workspace]
+members = [
+    ".",
+    "crates/resin-core",
+    "crates/resin-http",
+    "crates/resin-recipe",
+]
+resolver = "3"
+
+[workspace.dependencies]
+prometheus-client = { version = "=0.25.1", features = ["prometheus_protobuf", "protobuf-protox"] }
+prost = "0.14"
+rkyv = { version = "0.8.18", default-features = false, features = ["std", "bytecheck", "unaligned", "little_endian", "pointer_width_32"] }
+serde = { version = "1", features = ["derive"] }
+
+[package]
+name = "banz-f1-server"
+version = "0.1.0"
+edition = "2024"
+license = "AGPL-3.0-or-later"
+
+[lib]
+name = "banz_f1_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "banz-f1-server"
+path = "src/main.rs"
+
+[dependencies]
+axum = { version = "0.8", features = ["json", "tokio", "http1"] }
+prometheus-client.workspace = true
+resin-core = { path = "crates/resin-core" }
+resin-http = { path = "crates/resin-http" }
+resin-recipe = { path = "crates/resin-recipe" }
+serde.workspace = true
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tower = { version = "0.5", features = ["util"] }

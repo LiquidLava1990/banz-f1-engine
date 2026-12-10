@@ -1,0 +1,89 @@
+# SPDX-License-Identifier: Apache-2.0
+# Banz F1 Server — cargo-deny policy (closes Opus Track C P1-31 / P1-T3-5).
+#
+# Minimum required toolchain: `cargo-deny >= 0.16` (pinned in CI).
+# `[licenses] version = 2` is set explicitly so older `cargo-deny` 0.14/0.15
+# toolchains cannot fall back to v1 rules where `copyleft` defaults to "warn"
+# and lets GPL/AGPL crates pass.
+#
+# Status note: `cargo-deny` is NOT currently installed on the local Windows host
+# or the Gaudi Linux host. Run the gate once installed / in CI:
+#   cargo deny --offline check licenses bans sources
+#
+# Enforces strict clean-room permissive license hygiene across all workspace
+# crates (`banz-f1-server`, `resin-core`, `resin-http`, `resin-recipe`),
+# build-dependencies (always checked by cargo-deny), dev-dependencies
+# (`exclude-dev = false`), and transitive dependencies in `server/Cargo.lock`.
+
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-pc-windows-msvc",
+]
+all-features = false
+no-default-features = false
+exclude-dev = false
+
+[advisories]
+version = 2
+ignore = []
+
+[licenses]
+# Explicit v2 strict allowlist schema (required for cargo-deny 0.14/0.15 safety;
+# accepted by cargo-deny >= 0.16). ANY SPDX identifier NOT listed in `allow` is
+# automatically DENIED. All copyleft and source-available licenses are
+# EXPLICITLY FORBIDDEN, including:
+#   - GPL-*   (GPL-2.0-only, GPL-2.0-or-later, GPL-3.0-only, GPL-3.0-or-later)
+#   - AGPL-*  (AGPL-3.0-only, AGPL-3.0-or-later)
+#   - LGPL-*  (LGPL-2.1-only, LGPL-2.1-or-later, LGPL-3.0-only, LGPL-3.0-or-later)
+#   - MPL-2.0, SSPL-1.0, BUSL-1.1, CC-BY-SA-*
+version = 2
+confidence-threshold = 0.90
+unused-allowed-license = "warn"
+
+allow = [
+    # Primary workspace and ecosystem permissive licenses.
+    "Apache-2.0",
+    "MIT",
+
+    # unicode-ident (required via `(MIT OR Apache-2.0) AND Unicode-3.0`).
+    "Unicode-3.0",
+
+    # zlib-rs (pure `Zlib`), foldhash 0.1/0.2 (pure `Zlib`); also dual-licensed
+    # alternative on bytemuck, tinyvec, miniz_oxide, zune-core, zune-jpeg,
+    # macro_rules_attribute.
+    "Zlib",
+
+    # matchit (`MIT AND BSD-3-Clause`); also dual-licensed alongside Apache-2.0
+    # for `pxfm` (`BSD-3-Clause OR Apache-2.0`) and `moxcms` (`BSD-3-Clause OR Apache-2.0`).
+    "BSD-3-Clause",
+]
+
+# Notes on multi-licensed transitive crates verified in `server/Cargo.lock`
+# (all satisfied via `Apache-2.0` or `MIT` branches without widening `allow`):
+#   - adler2:                      0BSD OR MIT OR Apache-2.0
+#   - ryu:                         Apache-2.0 OR BSL-1.0
+#   - zerocopy / zerocopy-derive:  BSD-2-Clause OR Apache-2.0 OR MIT
+#   - aho-corasick / memchr /
+#     byteorder-lite:              Unlicense OR MIT
+#   - linux-raw-sys / rustix /
+#     wasi / wasip2 / wit-bindgen: Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT
+#   - r-efi (non-Linux UEFI cfg):  MIT OR Apache-2.0 OR LGPL-2.1-or-later
+#                                  (LGPL branch is NOT permitted; MIT/Apache-2.0 satisfies OR)
+
+[licenses.private]
+ignore = false
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+highlight = "all"
+workspace-default-features = "allow"
+external-default-features = "allow"
+deny = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

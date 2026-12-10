@@ -1,0 +1,147 @@
+{
+  "schema_version": 1,
+  "model_id": "diffusion-gemma",
+  "family": "block_diffusion_gemma_sliding_global",
+  "hf_reference": {
+    "model_type": "gemma3_block_diffusion",
+    "architectures": ["GemmaBlockDiffusionForMaskedLM"],
+    "quantization": "bf16_or_fp8_e4m3_dense",
+    "multimodal_vision": false
+  },
+  "architecture": {
+    "hidden_size": 3840,
+    "num_hidden_layers": 42,
+    "vocab_size": 262144,
+    "max_position_embeddings": 131072,
+    "tie_word_embeddings": true,
+    "eos_token_ids": [1, 106],
+    "pad_token_id": 0
+  },
+  "primitives": {
+    "norm": "GemmaRMSNorm",
+    "token_mixer": ["Attention(Sliding)", "Attention(BlockDiffusion)"],
+    "ffn": ["FFN(Dense)"],
+    "engram": "None",
+    "residual": "Residual(Std)",
+    "decode_loop": "DecodeLoop(BlockDiffusion)"
+  },
+  "dimensions": {
+    "norm": {
+      "type": "GemmaRMSNorm",
+      "eps": 1e-06,
+      "placement": "pre_and_post",
+      "qk_norm": true,
+      "qk_norm_type": "per_head"
+    },
+    "attention": {
+      "kind": "BlockDiffusion",
+      "num_attention_heads": 16,
+      "num_key_value_heads": 4,
+      "head_dim": 256,
+      "attention_bias": false,
+      "attention_output_gate": false,
+      "sliding_window_size": 1024,
+      "rope": {
+        "enabled": true,
+        "theta": 1000000.0,
+        "rotary_dim": 256,
+        "partial_rotary_factor": 1.0,
+        "interleaved": false
+      },
+      "sparse_indexer": {
+        "enabled": false
+      },
+      "block_diffusion_mask": {
+        "intra_block_bidirectional": true,
+        "inter_block_causal": true,
+        "block_size": 32
+      }
+    },
+    "recurrent": {
+      "enabled": false
+    },
+    "ffn": {
+      "dense_intermediate_size": 15360,
+      "activation": "gelu_pytorch_tanh",
+      "moe": {
+        "enabled": false
+      }
+    },
+    "residual": {
+      "kind": "Std",
+      "hc_mult": 1,
+      "hc_sinkhorn_iters": 0
+    },
+    "engram_host_prefetch": {
+      "enabled": false
+    }
+  },
+  "layer_schedule": {
+    "attention_layers": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41],
+    "sliding_attention_layers": [0, 1, 2, 3, 4, 6, 7, 8, 9, 10, 12, 13, 14, 15, 16, 18, 19, 20, 21, 22, 24, 25, 26, 27, 28, 30, 31, 32, 33, 34, 36, 37, 38, 39, 40],
+    "sparse_attention_layers": [],
+    "recurrent_layers": [],
+    "ffn_dense_layers": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41],
+    "ffn_moe_layers": [],
+    "engram_layers": []
+  },
+  "sharding": {
+    "supported_tp": [1, 2, 4],
+    "default_tp": 2,
+    "ep_mode": "none",
+    "fast_ar_shm_max_bytes_per_rank": 524288,
+    "rules": {
+      "column_parallel": ["q_proj", "k_proj", "v_proj", "gate_proj", "up_proj", "lm_head"],
+      "row_parallel": ["o_proj", "down_proj"],
+      "replicated": ["embed_tokens", "layernorm", "norm", "q_norm", "k_norm"],
+      "host_ram_only": []
+    }
+  },
+  "context_regimes": {
+    "short": {
+      "max_tokens": 4096,
+      "prefill_mode": "block_causal_sram_mme",
+      "kv_dtype": "int4_symmetric_group32"
+    },
+    "medium": {
+      "max_tokens": 32768,
+      "prefill_tile_rows": 512,
+      "prefill_mode": "block_causal_rolling_sram",
+      "kv_dtype": "int4_symmetric_group32"
+    },
+    "long": {
+      "max_tokens": 131072,
+      "prefill_mode": "cp_macro_chunk_block_causal",
+      "kv_dtype": "int4_symmetric_group32",
+      "cp_degrees": [1, 2, 4]
+    }
+  },
+  "kv_cache": {
+    "dtype": "int4_symmetric_group32",
+    "block_tokens": 128,
+    "tp8_lane_or_ownership": true,
+    "host_ram_preempt_by_swap": true,
+    "block_causal_commit": true
+  },
+  "prefix_cache": {
+    "joint_kv_and_recurrent": false,
+    "prompt_end_only": true,
+    "end_of_gen_tail_fuse": true,
+    "one_row_per_session_supersede": true
+  },
+  "decode_loop": {
+    "kind": "BlockDiffusion",
+    "async_depth": 2,
+    "block_diffusion": {
+      "block_size": 32,
+      "mask_token_id": 262143,
+      "max_denoise_steps_per_block": 16,
+      "confidence_threshold": 0.90,
+      "remask_threshold": 0.35,
+      "min_unmask_per_step": 1,
+      "schedule": "cosine_confidence",
+      "unmask_kernel": "diffusion_unmask_step",
+      "commit_kv_on_block_converge": true
+    }
+  }
+}

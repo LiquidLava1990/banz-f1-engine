@@ -1,0 +1,174 @@
+banz-f1-engine
+Copyright (c) 2026 LiquidLava1990 / Banz F1 Project Contributors
+
+This product is dual-licensed under the GNU Affero General Public License v3.0
+or later (AGPL-3.0-or-later; see LICENSE) and a Commercial License
+(see COMMERCIAL_LICENSE.md).
+
+Third-party permissive components listed below retain their original
+Apache-2.0 / MIT / open license terms and copyright notices.
+
+================================================================================
+Vendored and Modified Apache-2.0 Derivatives
+================================================================================
+
+This repository includes modified derivatives of the following crates from
+Resin (https://github.com/ekzhang/resin), originally licensed under the Apache
+License, Version 2.0:
+
+  - server/crates/resin-core   (Modified for Banz F1 Engine)
+  - server/crates/resin-http   (Modified for Banz F1 Engine)
+  - server/crates/resin-recipe (Modified for Banz F1 Engine)
+
+Summary of modifications per Apache License 2.0 Section 4(b):
+  - Adapted workspace crate manifests and re-exports to build offline inside the
+    Banz F1 Engine Rust control-plane workspace (`server/`).
+  - Updated `server/crates/resin-core/src/lib.rs` and supporting modules to
+    integrate with Banz F1 Engine's Gaudi 2 scheduling and HTTP worker paths.
+  - Retained unmodified license notices inside `server/crates/resin-recipe/licenses/`.
+
+The following third-party notices from upstream Resin's NOTICE file apply to
+the vendored crates above and are retained pursuant to Apache License 2.0
+Section 4(d):
+
+--------------------------------------------------------------------------------
+Resin (upstream NOTICE excerpts relevant to crates/resin-{core,http,recipe})
+--------------------------------------------------------------------------------
+
+The native conversation formats in server/crates/resin-recipe follow the
+checkpoint chat templates for thinkingmachines/Inkling-2-Small (revision
+2ad1157016e1aac77b6ff1b770e7c05229403134), Qwen/Qwen3.5,
+RadixArk/Qwen3.8-27B-NVFP4, nvidia/Gemma-4-31B-IT-NVFP4, and
+LiquidAI/LFM2.5-230M.
+The LFM2.5 template notice is retained at
+server/crates/resin-recipe/licenses/lfm2-OpenLicense.txt (Liquid AI LFM Open
+License).
+
+The GPT-OSS tool-schema formatting in
+server/crates/resin-recipe/src/gpt_oss/schema.rs is adapted from OpenAI Harmony:
+
+  Copyright 2025 OpenAI
+  https://github.com/openai/harmony
+
+OpenAI Harmony is licensed under the Apache License, Version 2.0.
+
+The DeepSeek conversation format and tools prompt in server/crates/resin-recipe
+retain portions adapted from encoding/encoding_dsv4.py in DeepSeek-V4-Flash-0731
+and DeepSeek-V4-Pro-0813, Copyright (c) 2023 DeepSeek, MIT License.
+The supported V4.1 format follows encoding/encoding.py in
+DeepSeek-V4.1-Flash-1017, revision 1bae0e1088993b9b82de08f59de5be5a34e42170,
+under the same copyright and MIT License.
+The image preprocessing in server/crates/resin-recipe/src/deepseek/media.rs
+follows inference/image_processor.py from that same V4.1 checkpoint revision,
+under the same copyright and MIT License.
+The MIT notice is retained at
+server/crates/resin-recipe/licenses/deepseek-MIT.txt.
+
+The image/video geometry and normalization in
+server/crates/resin-recipe/src/{gemma,inkling2,qwen}/media.rs follow Hugging Face
+Transformers' model processors:
+
+  Copyright The HuggingFace Team
+  https://github.com/huggingface/transformers
+
+Hugging Face Transformers is licensed under the Apache License, Version 2.0.
+The Inkling2 image patch layout, normalization and transparency compositing
+follow image_processing_inkling2.py at Transformers revision
+3a134bc37f7c22c801b618e289b0255425f22647.
+
+The native GLM-5.3-Flash conversation format and tools instructions in
+server/crates/resin-recipe/src/glm follow chat_template.jinja from
+nvidia/GLM-5.3-Flash-NVFP4, revision
+da920bb0b9f4a06727223a349e55468e38352348, based on zai-org/GLM-5.3-Flash:
+
+  Copyright (c) 2026 Z.AI Co., Ltd
+
+Licensed under the MIT License. The notice is retained at
+server/crates/resin-recipe/licenses/glm-MIT.txt.
+
+GLM image preprocessing in server/crates/resin-recipe/src/glm/media.rs is
+adapted from Hugging Face Transformers, revision
+50e35cc0ca18ec19b80653690de553e6decf74f5,
+src/transformers/models/glm5_next/image_processing_glm5_next.py:
+
+  Copyright 2026 The HuggingFace Team
+  https://github.com/huggingface/transformers/tree/50e35cc0ca18ec19b80653690de553e6decf74f5
+
+Licensed under the Apache License, Version 2.0.
+
+Model weights are not distributed with Banz F1 Engine. Users who download
+model checkpoints are responsible for each checkpoint's separate license terms.
+
+--------------------------------------------------------------------------------
+GaudiRT & FlashInfer-Gaudi Apache-2.0 TPC-C Kernel Attributions (Section 4(b))
+--------------------------------------------------------------------------------
+
+The following Intel Gaudi 2 TPC-C kernels and shared math headers under
+`kernels/src/` and `kernels/common/` are harvested from or modified derivatives
+of GaudiRT (https://github.com/tracycam/GaudiRT), licensed under the Apache
+License, Version 2.0 (see `kernels/MANIFEST.md` for per-file provenance).
+
+Upstream GaudiRT NOTICE (preserved verbatim per Apache-2.0 Section 4(d)):
+
+  GaudiRT
+  Copyright 2026 GaudiRT contributors
+
+  Licensed under the Apache License, Version 2.0.
+  Existing third-party copyright and attribution notices are preserved.
+  See THIRD_PARTY_NOTICES.md for component attribution and scope.
+
+  Intel, Habana, and Gaudi names identify compatible hardware or external SDK
+  dependencies and do not imply affiliation, sponsorship, or endorsement.
+
+Harvested / modified files:
+
+  - kernels/common/tpc_math_safe.h
+  - kernels/src/gdn_recurrent_common.h, kernels/src/gdn_recurrent_body.h
+  - kernels/src/norm_math.h              (Modified for Banz F1: pure-VPU rsqrt)
+  - kernels/src/apply_vocab_bitmask.c
+  - kernels/src/argmax_finish_i32.c
+  - kernels/src/attn_online_finalize_bf16.c (Modified for Banz F1)
+  - kernels/src/indexer_score_bf16.c
+  - kernels/src/kda_recurrent.c          (Modified for Banz F1: <64 KiB I-cache trim)
+  - kernels/src/gdn_recurrent.c          (Wrapper around gdn_recurrent_body.h)
+  - kernels/src/mhc_collapse_bf16.c
+  - kernels/src/mhc_ms_bf16.c              (Modified for Banz F1: pure-VPU reduction, 0 SFU LUTs)
+  - kernels/src/mhc_sinkhorn_f32.c
+  - kernels/src/rms_norm_bf16.c          (Modified for Banz F1: pure-VPU rsqrt)
+  - kernels/src/rope_tail_bf16.c
+  - kernels/src/residual_add_rms_norm_bf16.c (Adapted for Banz F1 Engine)
+
+--------------------------------------------------------------------------------
+Gaudium MIT License Attribution (`kernels/src/dspine2_ops_bf16.c`)
+--------------------------------------------------------------------------------
+
+The algorithm and serial-table decomposition in `kernels/src/dspine2_ops_bf16.c`
+are clean-room rewritten from MIT-licensed Gaudium (`ds_bridge_gaudi2.c`,
+`ds_tail_gaudi2.c`, `ds_gwalk_gaudi2.c`), retaining the upstream MIT notice:
+
+  MIT License
+
+  Copyright (c) 2026 Joseph Stackhouse
+
+  Permission is hereby granted, free of charge, to any person obtaining a copy
+  of this software and associated documentation files (the "Software"), to deal
+  in the Software without restriction, including without limitation the rights
+  to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+  copies of the Software, and to permit persons to whom the Software is
+  furnished to do so, subject to the following conditions:
+
+  The above copyright notice and this permission notice shall be included in all
+  copies or substantial portions of the Software.
+
+  THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+  IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+  FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+  AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+  LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+  OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+  SOFTWARE.
+
+All remaining TPC-C kernels, C++20 Direct-SCAL engine sources, Python tools,
+and Rust `banz-f1-server` sources are original clean-room Apache-2.0 code
+written for Banz F1 Engine against Intel's Apache-2.0/MIT headers (`HCL` /
+`SynapseAI_Core`).

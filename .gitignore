@@ -1,0 +1,32 @@
+# Build artifacts
+build/
+target/
+*.o
+*.so
+*.so.*
+*.a
+*.d
+*.pyc
+__pycache__/
+.pytest_cache/
+
+# Packed model weights, MME caches, and scratch outputs
+*.bnzw
+*.bzf1
+*.safetensors
+*.bin
+bench_results/
+scratch/
+
+# Local secrets and environment files
+.env
+.env.*
+*.secret
+*.pem
+*.key
+
+# Editor and OS files
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

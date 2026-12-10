@@ -1,0 +1,485 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://banz-f1.local/schemas/model-spec.v1.schema.json",
+  "title": "Banz F1 Declarative Composable Model Specification (v1)",
+  "description": "Orthogonal primitive composition schema for adding Autoregressive, Hybrid Recurrent/Attention, MoE, Host-RAM Engram, and Block-Diffusion LLM families to Banz F1 on Intel Gaudi 2.",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "model_id",
+    "family",
+    "architecture",
+    "dimensions",
+    "primitives",
+    "layer_schedule",
+    "sharding",
+    "context_regimes",
+    "kv_cache",
+    "decode_loop"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "integer",
+      "const": 1
+    },
+    "model_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "family": {
+      "type": "string",
+      "description": "Short descriptive model family tag (e.g. hybrid_kda_mla_dsa_mhc_moe, mla_dsa_mhc_engram_moe, hybrid_gdn_gqa_engram_moe, block_diffusion_gemma, sparse_gqa_moe)."
+    },
+    "hf_reference": {
+      "type": "object",
+      "properties": {
+        "model_type": { "type": "string" },
+        "architectures": { "type": "array", "items": { "type": "string" } },
+        "checkpoint_hint": { "type": "string" },
+        "quantization": { "type": "string" },
+        "multimodal_vision": { "type": "boolean" }
+      }
+    },
+    "architecture": {
+      "type": "object",
+      "required": ["hidden_size", "num_hidden_layers", "vocab_size", "max_position_embeddings"],
+      "properties": {
+        "hidden_size": { "type": "integer", "minimum": 128 },
+        "num_hidden_layers": { "type": "integer", "minimum": 1 },
+        "vocab_size": { "type": "integer", "minimum": 256 },
+        "max_position_embeddings": { "type": "integer", "minimum": 512 },
+        "tie_word_embeddings": { "type": "boolean", "default": false },
+        "bos_token_id": { "type": ["integer", "null"] },
+        "chat_prefix_token_ids": { "type": "array", "items": { "type": "integer" } },
+        "eos_token_ids": { "type": "array", "items": { "type": "integer" } },
+        "pad_token_id": { "type": "integer" },
+        "final_logit_softcap": { "type": "number", "minimum": 0 }
+      }
+    },
+    "dimensions": {
+      "type": "object",
+      "description": "Primitive-specific dimension tables referenced by layer_schedule.",
+      "properties": {
+        "norm": {
+          "type": "object",
+          "required": ["type", "eps"],
+          "properties": {
+            "type": { "type": "string", "enum": ["RMSNorm", "GemmaRMSNorm", "LayerNorm"] },
+            "eps": { "type": "number", "exclusiveMinimum": 0 },
+            "placement": { "type": "string", "enum": ["pre", "pre_and_post"], "default": "pre" },
+            "qk_norm": { "type": "boolean", "default": false },
+            "qk_norm_type": { "type": "string", "enum": ["none", "per_head", "per_dim"], "default": "none" }
+          }
+        },
+        "attention": {
+          "type": "object",
+          "required": ["kind", "num_attention_heads", "num_key_value_heads"],
+          "properties": {
+            "kind": { "type": "string", "enum": ["Causal", "Sliding", "MLA", "DSA", "MLA_DSA", "BlockDiffusion", "SparseGQA"] },
+            "num_attention_heads": { "type": "integer", "minimum": 1 },
+            "num_key_value_heads": { "type": "integer", "minimum": 1 },
+            "head_dim": { "type": "integer", "minimum": 0 },
+            "q_lora_rank": { "type": "integer", "minimum": 0 },
+            "kv_lora_rank": { "type": "integer", "minimum": 0 },
+            "qk_nope_head_dim": { "type": "integer", "minimum": 0 },
+            "qk_rope_head_dim": { "type": "integer", "minimum": 0 },
+            "v_head_dim": { "type": "integer", "minimum": 0 },
+            "mla_use_nope": { "type": "boolean", "default": false },
+            "attention_bias": { "type": "boolean", "default": false },
+            "attention_output_gate": { "type": "boolean", "default": false },
+            "sliding_window_size": { "type": "integer", "minimum": 0 },
+            "attn_logit_softcap": { "type": "number", "minimum": 0 },
+            "rope": {
+              "type": "object",
+              "properties": {
+                "enabled": { "type": "boolean", "default": true },
+                "theta": { "type": "number" },
+                "rotary_dim": { "type": "integer", "minimum": 0 },
+                "partial_rotary_factor": { "type": "number", "minimum": 0, "maximum": 1 },
+                "interleaved": { "type": "boolean", "default": false }
+              }
+            },
+            "sparse_indexer": {
+              "type": "object",
+              "properties": {
+                "enabled": { "type": "boolean", "default": false },
+                "kind": { "type": "string", "enum": ["dsa_lightning", "block_max_pool"] },
+                "num_heads": { "type": "integer", "minimum": 1 },
+                "head_dim": { "type": "integer", "minimum": 16 },
+                "topk_tokens": { "type": "integer", "minimum": 0 },
+                "topk_blocks": { "type": "integer", "minimum": 0 },
+                "block_size": { "type": "integer", "minimum": 1 },
+                "kpool": { "type": "integer", "minimum": 1 },
+                "kpool_compress": { "type": "boolean", "default": false },
+                "kpool_mode": { "type": "string", "enum": ["max", "mean", "learned_softmax"] },
+                "kpool_always_select_tail": { "type": "boolean", "default": false },
+                "k_norm_type": { "type": "string", "enum": ["none", "rmsnorm", "layernorm"] },
+                "k_norm_eps": { "type": "number", "exclusiveMinimum": 0 },
+                "hadamard_dim": { "type": "integer", "minimum": 1 },
+                "index_share_for_mtp_iteration": { "type": "boolean", "default": false },
+                "local_blocks": { "type": "integer", "minimum": 0 },
+                "init_blocks": { "type": "integer", "minimum": 0 },
+                "score_type": { "type": "string", "enum": ["relu_dot", "max", "mean"] }
+              }
+            },
+            "block_diffusion_mask": {
+              "type": "object",
+              "properties": {
+                "intra_block_bidirectional": { "type": "boolean", "default": true },
+                "inter_block_causal": { "type": "boolean", "default": true },
+                "block_size": { "type": "integer", "minimum": 1 }
+              }
+            }
+          }
+        },
+        "recurrent": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean", "default": false },
+            "kind": { "type": "string", "enum": ["KDA", "GDN", "Mamba", "Lightning"] },
+            "num_heads": { "type": "integer", "minimum": 1 },
+            "head_dim": { "type": "integer", "minimum": 16 },
+            "short_conv_kernel_size": { "type": "integer", "minimum": 1 },
+            "separate_qkv_conv": { "type": "boolean", "default": false },
+            "f_lora_rank": { "type": "integer", "minimum": 1 },
+            "g_lora_rank": { "type": "integer", "minimum": 1 },
+            "output_gate_activation": { "type": "string", "enum": ["sigmoid", "silu"] },
+            "qk_l2norm_eps": { "type": "number", "exclusiveMinimum": 0 },
+            "gate_lower_bound": { "type": "number" },
+            "state_dtype": { "type": "string", "enum": ["FP32", "BF16"], "default": "FP32" },
+            "cow_state_slots_formula": { "type": "string", "default": "1 + max_draft_k" },
+            "slope_schedule": { "type": "string", "enum": ["alibi", "custom", "exponential"] },
+            "slopes": { "type": "array", "items": { "type": "number", "minimum": 0 } }
+          }
+        },
+        "ffn": {
+          "type": "object",
+          "required": ["dense_intermediate_size", "activation"],
+          "properties": {
+            "dense_intermediate_size": { "type": "integer", "minimum": 128 },
+            "activation": { "type": "string", "enum": ["silu", "swiglu", "swigluoai", "gelu_pytorch_tanh", "geglu"] },
+            "swiglu_alpha": { "type": "number" },
+            "swiglu_limit": { "type": "number" },
+            "moe": {
+              "type": "object",
+              "properties": {
+                "enabled": { "type": "boolean", "default": false },
+                "n_routed_experts": { "type": "integer", "minimum": 1 },
+                "n_shared_experts": { "type": "integer", "minimum": 0 },
+                "num_experts_per_tok": { "type": "integer", "minimum": 1 },
+                "prefill_num_experts_per_tok": { "type": "integer", "minimum": 1 },
+                "decode_num_experts_per_tok": { "type": "integer", "minimum": 1 },
+                "moe_intermediate_size": { "type": "integer", "minimum": 64 },
+                "moe_latent_size": { "type": "integer", "minimum": 1 },
+                "shared_intermediate_size": { "type": "integer", "minimum": 0 },
+                "scoring_func": { "type": "string", "enum": ["sigmoid", "softmax"] },
+                "norm_topk_prob": { "type": "boolean", "default": true },
+                "use_routing_bias": { "type": "boolean", "default": false },
+                "routed_scaling_factor": { "type": "number", "default": 1.0 },
+                "topk_method": { "type": "string" },
+                "n_group": { "type": "integer", "minimum": 1 },
+                "topk_group": { "type": "integer", "minimum": 1 },
+                "router_dtype": { "type": "string", "enum": ["FP32", "BF16"], "default": "FP32" },
+                "expert_weight_dtype": { "type": "string", "enum": ["BF16", "F8_E4M3", "F8_E4M3FNUZ", "FP4_E2M1"] },
+                "low_row_streaming_max": { "type": "integer", "default": 8 },
+                "sram_mme_min_rows": { "type": "integer", "default": 12 },
+                "forbid_extra_weight_copies_r2": { "type": "boolean", "const": true }
+              }
+            }
+          }
+        },
+        "residual": {
+          "type": "object",
+          "required": ["kind"],
+          "properties": {
+            "kind": { "type": "string", "enum": ["Std", "mHC"] },
+            "hc_mult": { "type": "integer", "minimum": 1, "default": 1 },
+            "hc_sinkhorn_iters": { "type": "integer", "minimum": 0, "default": 0 },
+            "hc_eps": { "type": "number" },
+            "rms_eps": { "type": "number", "exclusiveMinimum": 0 },
+            "post_mult": { "type": "number", "exclusiveMinimum": 0 },
+            "contract": { "type": "string", "enum": ["mean", "sum", "learned"] },
+            "h_res_transpose": { "type": "boolean", "default": false }
+          }
+        },
+        "engram_host_prefetch": {
+          "type": "object",
+          "properties": {
+            "enabled": { "type": "boolean", "default": false },
+            "layers": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+            "max_ngram": { "type": "integer", "minimum": 2 },
+            "num_heads": { "type": "integer", "minimum": 1 },
+            "head_dim": { "type": "integer", "minimum": 16 },
+            "hash_cols": { "type": "integer", "minimum": 1 },
+            "storage_dtype": { "type": "string", "enum": ["BF16", "F8_E4M3", "F8_E4M3_E8M0"] },
+            "packed_row_bytes": { "type": "integer", "minimum": 16 },
+            "host_table_file": { "type": "string", "default": "engram_host_table.bin" },
+            "host_tensor_patterns": { "type": "array", "items": { "type": "string" } },
+            "prefetch_overlap_layers": { "type": "integer", "minimum": 1, "default": 1 },
+            "pdma_stream": { "type": "string", "enum": ["direct_scal_pdma_h2d"], "default": "direct_scal_pdma_h2d" },
+            "fuse_kernel": { "type": "string", "default": "engram_gate_fuse_bf16" }
+          }
+        }
+      }
+    },
+    "primitives": {
+      "type": "object",
+      "description": "Explicit declaration of the orthogonal Banz F1 primitives composed by this model.",
+      "required": ["norm", "token_mixer", "ffn", "residual", "decode_loop"],
+      "properties": {
+        "norm": { "type": "string", "enum": ["RMSNorm", "GemmaRMSNorm", "LayerNorm"] },
+        "token_mixer": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "enum": [
+              "Attention(Causal)",
+              "Attention(Sliding)",
+              "Attention(MLA)",
+              "Attention(DSA)",
+              "Attention(BlockDiffusion)",
+              "Recurrent(KDA)",
+              "Recurrent(GDN)",
+              "Recurrent(Mamba)",
+              "Recurrent(Lightning)"
+            ]
+          }
+        },
+        "ffn": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "enum": ["FFN(Dense)", "FFN(MoE)"] }
+        },
+        "engram": { "type": "string", "enum": ["None", "EngramHostPrefetch"] },
+        "residual": { "type": "string", "enum": ["Residual(Std)", "Residual(mHC)"] },
+        "decode_loop": { "type": "string", "enum": ["DecodeLoop(Autoregressive)", "DecodeLoop(Speculative)", "DecodeLoop(BlockDiffusion)"] }
+      }
+    },
+    "layer_schedule": {
+      "type": "object",
+      "required": ["attention_layers", "ffn_dense_layers"],
+      "properties": {
+        "attention_layers": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+        "sliding_attention_layers": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+        "sparse_attention_layers": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+        "recurrent_layers": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+        "ffn_dense_layers": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+        "ffn_moe_layers": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+        "engram_layers": { "type": "array", "items": { "type": "integer", "minimum": 0 } }
+      }
+    },
+    "sharding": {
+      "type": "object",
+      "required": ["supported_tp", "default_tp", "rules"],
+      "properties": {
+        "supported_tp": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "integer", "enum": [1, 2, 4, 8] }
+        },
+        "default_tp": { "type": "integer", "enum": [1, 2, 4, 8] },
+        "ep_mode": { "type": "string", "enum": ["none", "tp_sharded_experts", "ep_local_experts"], "default": "none" },
+        "fast_ar_shm_max_bytes_per_rank": { "type": "integer", "default": 524288 },
+        "topology": {
+          "type": "object",
+          "required": ["ranks", "ring_order", "ep_a2a_groups", "roce_pairs"],
+          "properties": {
+            "ranks": { "type": "integer", "enum": [1, 2, 4, 8] },
+            "hbm_total_gib": { "type": "integer", "minimum": 96 },
+            "ring_order": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+            "ep_a2a_groups": { "type": "object" },
+            "roce_pairs": {
+              "type": "array",
+              "items": { "type": "array", "items": { "type": "integer", "minimum": 0 } }
+            },
+            "intra_socket_groups": {
+              "type": "array",
+              "items": { "type": "array", "items": { "type": "integer", "minimum": 0 } }
+            },
+            "inter_socket_bridges": {
+              "type": "array",
+              "items": { "type": "array", "items": { "type": "integer", "minimum": 0 } }
+            }
+          }
+        },
+        "rules": {
+          "type": "object",
+          "required": ["column_parallel", "row_parallel", "replicated"],
+          "properties": {
+            "column_parallel": { "type": "array", "items": { "type": "string" } },
+            "row_parallel": { "type": "array", "items": { "type": "string" } },
+            "replicated": { "type": "array", "items": { "type": "string" } },
+            "host_ram_only": { "type": "array", "items": { "type": "string" } },
+            "tensor_dtype_notes": {
+              "type": "object",
+              "additionalProperties": { "type": "array", "items": { "type": "string" } }
+            },
+            "optional_text_only_excludes": { "type": "array", "items": { "type": "string" } }
+          }
+        }
+      }
+    },
+    "context_regimes": {
+      "type": "object",
+      "required": ["short", "medium", "long"],
+      "properties": {
+        "short": {
+          "type": "object",
+          "required": ["max_tokens", "prefill_mode"],
+          "properties": {
+            "max_tokens": { "type": "integer", "minimum": 256 },
+            "prefill_mode": { "type": "string" },
+            "kv_dtype": { "type": "string" }
+          }
+        },
+        "medium": {
+          "type": "object",
+          "required": ["max_tokens", "prefill_mode"],
+          "properties": {
+            "max_tokens": { "type": "integer", "minimum": 2048 },
+            "prefill_tile_rows": { "type": "integer", "minimum": 64 },
+            "prefill_mode": { "type": "string" },
+            "kv_dtype": { "type": "string" }
+          }
+        },
+        "long": {
+          "type": "object",
+          "required": ["max_tokens", "prefill_mode"],
+          "properties": {
+            "max_tokens": { "type": "integer", "minimum": 8192 },
+            "prefill_mode": { "type": "string" },
+            "kv_dtype": { "type": "string" },
+            "cp_degrees": { "type": "array", "items": { "type": "integer", "enum": [1, 2, 4, 8] } }
+          }
+        }
+      }
+    },
+    "kv_cache": {
+      "type": "object",
+      "required": ["dtype", "block_tokens", "tp8_lane_or_ownership", "host_ram_preempt_by_swap"],
+      "properties": {
+        "dtype": { "type": "string", "enum": ["int4_symmetric_group32", "int4_symmetric_group256", "turboquant_fwht", "pure3bit", "fp8_e4m3", "bf16"] },
+        "block_tokens": { "type": "integer", "const": 128 },
+        "tp8_lane_or_ownership": { "type": "boolean", "const": true },
+        "host_ram_preempt_by_swap": { "type": "boolean", "default": true },
+        "block_causal_commit": { "type": "boolean", "default": false }
+      }
+    },
+    "prefix_cache": {
+      "type": "object",
+      "properties": {
+        "joint_kv_and_recurrent": { "type": "boolean" },
+        "prompt_end_only": { "type": "boolean", "default": true },
+        "end_of_gen_tail_fuse": { "type": "boolean", "default": true },
+        "one_row_per_session_supersede": { "type": "boolean", "default": true }
+      }
+    },
+    "decode_loop": {
+      "type": "object",
+      "required": ["kind"],
+      "properties": {
+        "kind": { "type": "string", "enum": ["Autoregressive", "Speculative", "BlockDiffusion"] },
+        "async_depth": { "type": "integer", "minimum": 1, "maximum": 2, "default": 2 },
+        "speculation": {
+          "type": "object",
+          "properties": {
+            "native_mtp_layers": { "type": "integer", "minimum": 0 },
+            "max_draft_k": { "type": "integer", "minimum": 0 },
+            "supported_drafters": { "type": "array", "items": { "type": "string" } },
+            "drafter_block_sizes": { "type": "object", "additionalProperties": { "type": "integer", "minimum": 1 } },
+            "cow_state_slots_formula": { "type": "string", "default": "1 + max_draft_k" },
+            "draft_vocab_size": { "type": "integer", "minimum": 0 },
+            "adaptive_k_targets": { "type": "object", "additionalProperties": { "type": "integer" } }
+          }
+        },
+        "block_diffusion": {
+          "type": "object",
+          "required": ["block_size", "mask_token_id", "max_denoise_steps_per_block", "confidence_threshold"],
+          "properties": {
+            "block_size": { "type": "integer", "minimum": 4, "maximum": 128 },
+            "mask_token_id": { "type": "integer", "minimum": 0 },
+            "max_denoise_steps_per_block": { "type": "integer", "minimum": 1 },
+            "confidence_threshold": { "type": "number", "minimum": 0, "maximum": 1 },
+            "remask_threshold": { "type": "number", "minimum": 0, "maximum": 1 },
+            "min_unmask_per_step": { "type": "integer", "minimum": 1, "default": 1 },
+            "schedule": { "type": "string", "enum": ["confidence_threshold", "cosine_confidence", "entropy_adaptive"] },
+            "unmask_kernel": { "type": "string", "default": "diffusion_unmask_step" },
+            "commit_kv_on_block_converge": { "type": "boolean", "default": true }
+          }
+        }
+      }
+    },
+    "levers": {
+      "type": "object",
+      "description": "Optional declarative per-model overrides for the canonical 64-lever Intel Gaudi 2 speed lever registry (see SPEED_LEVERS.md). Shipped specs should use only safe levers passing strict_production(); dynamic_edma_wd_ctxt is hardware-fault-gated (always false) and enforce_4bit_kv_policy cannot be disabled by a model spec.",
+      "additionalProperties": false,
+      "properties": {
+        "async_cached_ccb": { "type": "boolean", "default": true },
+        "warm_tpc_icache": { "type": "boolean", "default": true },
+        "barrier_collapse": { "type": "boolean", "default": true },
+        "b2b_no_fence": { "type": "boolean", "default": true },
+        "ecb_cmd_sfg": { "type": "boolean", "default": true },
+        "high_priority_stream": { "type": "boolean", "default": true },
+        "raw_fence_spin": { "type": "boolean", "default": true },
+        "depth2_enqueue_ahead": { "type": "boolean", "default": true },
+        "two_lane_directwave": { "type": "boolean", "default": false },
+        "chained_step_ecb": { "type": "boolean", "default": false },
+        "tpc_two_boxes": { "type": "boolean", "default": false },
+        "resident_hot_swap": { "type": "boolean", "default": true },
+        "tdp_600w_lock": { "type": "boolean", "default": true },
+        "lean_numa1_pin": { "type": "boolean", "default": true },
+        "prmoe_swz_f8": { "type": "boolean", "default": true },
+        "prmoe_expert_dedup": { "type": "boolean", "default": false },
+        "prmoe_fp8_act": { "type": "boolean", "default": true },
+        "fused_hc_post_norm": { "type": "boolean", "default": true },
+        "fused_hc_pre_mix": { "type": "boolean", "default": true },
+        "gdn_diag_inv16": { "type": "boolean", "default": true },
+        "kda_prefill_causal": { "type": "boolean", "default": true },
+        "ple_host_pdma_overlap": { "type": "boolean", "default": true },
+        "ocp_fp8_div2": { "type": "boolean", "default": true },
+        "dense_fp8_143": { "type": "boolean", "default": true },
+        "lm_head_fp8_143": { "type": "boolean", "default": true },
+        "mme_rmw_bf16_add": { "type": "boolean", "default": true },
+        "mme_dual_out_03ff": { "type": "boolean", "default": true },
+        "sram_lm_head_shortlist": { "type": "string", "enum": ["off", "16k", "32k"], "default": "off" },
+        "sub4_weight_unpack": { "type": "string", "enum": ["off", "int4", "mxfp4", "nvfp4"], "default": "off" },
+        "sram_arena_persist": { "type": "boolean", "default": true },
+        "sram_hot_expert_pin": { "type": "boolean", "default": false },
+        "static_qman_5edma": { "type": "boolean", "default": true },
+        "dynamic_edma_wd_ctxt": { "type": "boolean", "const": false, "default": false },
+        "drafter_mode": { "type": "string", "enum": ["off", "mtp", "dflash2", "dspine2", "dfly2", "prompt_lookup"], "default": "off" },
+        "dflash2_early_tap_overlap": { "type": "boolean", "default": false },
+        "adaptive_curve_k": { "type": "boolean", "default": true },
+        "ple_conv_spec_rollback": { "type": "boolean", "default": true },
+        "kv_mode": { "type": "string", "enum": ["int4", "fwht_int4", "pure3bit"], "default": "int4" },
+        "enforce_4bit_kv_policy": { "type": "boolean", "const": true, "default": true },
+        "cascade_prefix_attn": { "type": "boolean", "default": false },
+        "prefix_prefill_skip": { "type": "boolean", "default": false },
+        "fast_ar_shm": { "type": "boolean", "default": true },
+        "pdma_tx_bf16_add": { "type": "boolean", "default": true },
+        "split_half_mme_ar": { "type": "boolean", "default": false },
+        "direct_scaleup_nic": { "type": "boolean", "default": false },
+        "skip_load_crc": { "type": "boolean", "default": false },
+        "parallel_load_crc": { "type": "boolean", "default": true },
+        "load_odirect": { "type": "boolean", "default": true },
+        "pdma_4mib_double_buf": { "type": "boolean", "default": true },
+        "nanoflow_mixed_step": { "type": "boolean", "default": true },
+        "thinking_always_on": { "type": "boolean", "default": false },
+        "preserve_thinking": { "type": "boolean", "default": true },
+        "reasoning_effort": { "type": "string", "enum": ["high", "xhigh", "max", "low"], "default": "high" },
+        "mme_grouped_moe_prefill": { "type": "boolean", "default": true },
+        "mme_grouped_moe_decode": { "type": "boolean", "default": true },
+        "mme_longctx_attn": { "type": "boolean", "default": true },
+        "splitkv_int4_inline": { "type": "boolean", "default": true },
+        "qo_side_fwht": { "type": "boolean", "default": true },
+        "batched_dsa_indexer_mme": { "type": "boolean", "default": true },
+        "decode_compact_elfs": { "type": "boolean", "default": true },
+        "inner_layer_fusion": { "type": "boolean", "default": true },
+        "expert_parallel_moe": { "type": "string", "enum": ["off", "ep2", "ep4", "ep8"], "default": "off" },
+        "batched_drafter_oncard": { "type": "boolean", "default": true },
+        "hugepages_dma": { "type": "boolean", "default": false }
+      }
+    }
+  }
+}
