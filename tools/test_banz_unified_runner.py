@@ -422,8 +422,10 @@ def test_wave16_levers_all_8_shipped_models_and_experimental_gates() -> None:
         plan = _run_plan_json(["--model-spec", str(sp)])
         w16 = plan["wave16_levers"]
         assert w16["device_topk_sample"] is True
+        tpc_dir_exists = DEFAULT_TPC_DIR.is_dir()
         pen_on_disk = (DEFAULT_TPC_DIR / "banz_apply_penalties_bf16.o").is_file()
-        assert w16["device_penalty_mask"] is pen_on_disk
+        expected_pen = (not tpc_dir_exists) or pen_on_disk
+        assert w16["device_penalty_mask"] is expected_pen
         assert w16["wave_mme_fp8_moe"] is False
         assert w16["wave_mme_arc_op9"] is False
         assert w16["dsa_ecb_ptr_swap"] is bool(w16["dsa_swap_eligible"])

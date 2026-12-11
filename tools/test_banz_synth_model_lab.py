@@ -39,7 +39,6 @@ FORBIDDEN_NET_MODULES = frozenset({
 WAVE11_OWNED_FILES: tuple[Path, ...] = (
     REPO_ROOT / "models" / "schema.json",
     TOOLS_DIR / "banz_forge.py",
-    TOOLS_DIR / "test_banz_forge_auto_levers.py",
     TOOLS_DIR / "banz_synth_model_lab.py",
     TOOLS_DIR / "test_banz_synth_model_lab.py",
     *(TOOLS_DIR / "synth_presets" / f"{pid}.json" for pid in lab.PRESET_ORDER),
