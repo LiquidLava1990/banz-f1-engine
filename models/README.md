@@ -40,7 +40,7 @@ Adding a new LLM architecture to Banz F1 **never requires writing a new C++ engi
   - `column_parallel`: sharded evenly along `axis 0` (output features: `q_proj`, `k_proj`, `v_proj`, `q_b_proj`, `gate_proj`, `up_proj`, `w13`, `lm_head`).
   - `row_parallel`: sharded evenly along `axis -1` (input features: `o_proj`, `down_proj`, `w2`), followed by Direct RoCEv2 AllReduce (`900 Gbps/card` across 21 internal 100 Gbps NICs, deterministic fixed-order FP32 reduce, `compute1` ARC LBW doorbell, zero HCCL; with `FastArShmArena` hugepage SHM fallback for non-RDMA debug).
   - `replicated`: small parameters (norms, biases, routers, mHC tables, embeddings when small) replicated verbatim on every rank.
-  - `host_ram_only`: Engram N-gram lookup tables packed into `engram_host_table.bin` instead of `rank{r}.bnzw` — **0 bytes of HBM** consumed!
+  - `host_ram_only`: Engram N-gram lookup tables packed into `engram_host_table.bin` instead of `rank{r}.bnzw` - **0 bytes of HBM** consumed!
 
 ## 4. Context Regimes & Day-1 KV Contracts
 
