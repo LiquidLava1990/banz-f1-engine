@@ -1,43 +1,45 @@
 # banz-f1-engine Full-Stack Architecture
 
-`banz-f1-engine` is a vertically integrated, clean-room inference stack built specifically for Intel Gaudi 2 hardware, eliminating PyTorch, vLLM, and SynapseAI runtime overhead from HTTP ingress all the way down to hardware QMAN/MME/TPC/RoCE command queues.
+`banz-f1-engine` is a vertically integrated, clean-room inference stack built specifically for Intel Gaudi 2 hardware, eliminating PyTorch, vLLM, and SynapseAI runtime overhead from HTTP ingress down to hardware QMAN/MME/ARC/TPC/RoCE command queues.
 
 ---
 
 ## 1. End-to-End System Topology
 
 ```
-Clients (OpenAI SDK / Anthropic SDK / Agent Harnesses)
+Clients (OpenAI SDK / Anthropic SDK / Coding & Agent Harnesses)
   |
   +--> [Optional] Sticky DP4 Router (tools/banz_dp4_router.py)
-  |      - Prefix-hash session affinity across 4x TP1 workers
+  |      - Prefix-hash session affinity across multi-card TP1 replicas
   |      - Constant-time Bearer / x-api-key auth & health probing
   |
   +--> Rust HTTP/SSE Control Plane (server/ - banz-f1-server)
   |      - Axum + Tokio async server (/v1/chat/completions, /v1/messages, /metrics)
-  |      - Chat templates & tool parsers (resin-recipe: Qwen, GLM, DeepSeek, Gemma, GPT-OSS)
-  |      - Radix Prefix Cache (radix_prefix.rs) + Paged KV Manager (resin-core)
-  |      - Tiered Host RAM KV Offload (--host-kv-gib, host_kv_offload.rs)
-  |      - Continuous Batching / NanoFlow Scheduler (nanoflow_scheduler.rs, concurrency_turbo.rs)
-  |      - Grammar / JSON Vocab Bitmasking (vocab_bitmask.rs) & Stop Holdback
-  |      - Supervisor & Watchdog (supervisor.rs)
+  |      - Chat templates & tool parsers (Qwen, GLM, DeepSeek, Gemma, GPT-OSS)
+  |      - Radix Prefix Cache (server/src/radix_prefix.rs) + Paged KV Manager
+  |      - Tiered Host RAM KV Offload (--host-kv-gib, server/src/host_kv_offload.rs)
+  |      - Continuous Batching / NanoFlow Scheduler (server/src/nanoflow_scheduler.rs)
+  |      - Grammar / JSON Vocab Bitmasking & Stop Holdback
+  |      - Supervisor & Watchdog (server/src/supervisor.rs)
+  |      - Verified: 475/475 Cargo workspace tests, 0 clippy warnings (-D warnings)
   |
-  +--> NDJSON / stdio IPC Bridge (runner_bridge.rs)
-  |      - Zero-dependency framed request/token/prefix-cache control protocol
+  +--> NDJSON / stdio IPC Bridge (server/src/runner_bridge.rs)
+  |      - Framed request/token/prefix-cache control protocol
   |      - Process isolation between HTTP control plane and accelerator memory
   |
   +--> C++20 Gaudi 2 Model Runners (tools/)
-  |      - banz_unified_runner.cpp (JSON ModelSpec-driven execution)
-  |      - banz_glm53_runner.cpp (TP4 KDA/MLA/DSA/mHC + DFlash2 / MTP)
-  |      - banz_qwen4_runner.cpp & banz_qwen4_tp_runner.cpp (TP1/DP4/TP2 GDN + DFlash2)
-  |      - Speculative Decode (DFlash2 / Async MTP), Per-Slot Spec Controller, .bnzw mmap loader
+  |      - tools/banz_unified_runner.cpp (JSON ModelSpec-driven execution, 85-ELF + fw_v1.2a opt-in)
+  |      - tools/banz_qwen4_runner.cpp & tools/banz_qwen4_tp_runner.cpp (GDN + DFlash2 K=8/12 + CoW penalties)
+  |      - tools/banz_glm53_runner.cpp (TP4 KDA/MLA/DSA/mHC + dsa_ecb_ptr_swap + opt-in wave_mme_arc_op9)
+  |      - .bnzw mmap weight loader (engine/src/bnzw_loader.cpp)
   |
   +--> Direct-SCAL Graph Compiler & Runtime (engine/ + kernels/ + tpc_kernels/)
-         - PreparedChain QMAN/SOB/MON/FENCE compiler (736 -> 1 barrier, <0.05 ms/step)
-         - Native 182-dword MME Descriptor Compiler (16/16 bit-exact, zero libSynapse.so)
-         - On-Card Wave MME FP8 Pointer-Swap (BASE_ADDR_B + NULL_DESC 0x83FF + RMW BF16 ADD)
-         - 82 LUT-Free Gaudi 2 TPC-C Kernels (meta4=0x00, rodata=0, 0 spills)
-         - Direct RoCEv2 Scale-Up Collectives (900 Gbps/card, compute1 ARC LBW doorbell)
+         - Single-CCB PreparedChain compiler (256 B CCB, outer_bar=1, fences=0, ChainOpKind::kWaveMmeOp9)
+         - Native 182-dword MME Descriptor Compiler (16/16 embedded golden shapes, zero libSynapse.so)
+         - Zero-Firmware Wave MME (2,248.7 GB/s = 91.8% HBM roof) + volatile ~11 KB custom MME ARC fw_v1.2a ABI v4
+         - 85 LUT-Free Gaudi 2 TPC-C Kernels (meta4=0x00, rodata=0, 0 spills, .text < 64 KiB)
+         - On-Card CoW Penalty Masking (banz_apply_penalties_bf16.c) + 24-TPC Top-64 Sampling (banz_topk64_bf16.c)
+         - Direct RoCEv2 Scale-Up Collectives (900 Gbps/card, deterministic FP32 reduce, compute1 ARC doorbell)
          - 48 MiB SRAM Arena + 5-EDMA Double-Buffered Prefetch + 2 MiB HugePage DMA Pool
 ```
 
@@ -45,32 +47,37 @@ Clients (OpenAI SDK / Anthropic SDK / Agent Harnesses)
 
 ## 2. Control Plane: Rust Server (`server/`)
 
-The control plane is implemented in Rust (edition 2024) for predictable tail latency, memory safety, and zero GIL contention:
+The control plane is implemented in Rust (edition 2024) for predictable tail latency, memory safety, and zero GIL contention (`475/475` workspace tests, `0` warnings under `cargo clippy --workspace --all-targets -- -D warnings`):
 
 - **Protocol Compatibility:** Serves native OpenAI (`/v1/chat/completions`, `/v1/completions`, `/v1/models`) and Anthropic (`/v1/messages`) SSE streaming APIs, including tool calling, thinking/reasoning blocks, usage accounting, and Prometheus `/metrics`.
-- **Radix Prefix Cache & Host KV Offload (`radix_prefix.rs`, `host_kv_offload.rs`):** Maintains a prefix tree of tokenized prompt blocks mapped to HBM KV pages and an optional `--host-kv-gib` host RAM tier backed by 2 MiB HugePage pinned DMA buffers. Warm 16K prefix restores complete in **47.6 ms**.
-- **Speculative & Continuous Batching Coordination:** Supports DFlash2 draft/verify loops, per-slot adaptive speculation depth (`banz_perslot_spec_ctrl.hpp`), prompt-lookup drafting (`prompt_lookup.rs`), and block-diffusion decoding (`diffusion_loop.rs`).
+- **Radix Prefix Cache & Host KV Offload (`server/src/radix_prefix.rs`, `server/src/host_kv_offload.rs`):** Maintains a prefix tree of tokenized prompt blocks mapped to HBM KV pages and an optional `--host-kv-gib` host RAM tier backed by 2 MiB HugePage pinned DMA buffers.
+- **Speculative & Continuous Batching Coordination:** Supports DFlash2 draft/verify loops (`K=8`, `K=12`, and opt-in `auto 8<->12`), per-slot adaptive speculation depth (`tools/banz_perslot_spec_ctrl.hpp`), prompt-lookup drafting (`server/src/prompt_lookup.rs`), and block-diffusion decoding.
 
 ---
 
-## 3. Runner Layer & `.bnzw` Weight Format
+## 3. Runner Layer, `.bnzw` Weight Format & Fidelity Verification
 
-- **`.bnzw` v2 Packed Weights (`tools/banz_pack.py` + `engine/src/bnzw_loader.cpp`):** Converts HuggingFace safetensors into pre-sharded, 256-byte-aligned, FP8/INT4/MXFP4/BF16 device-ready binary shards with embedded CRC/alignment headers. Supports direct mmap loading straight into Gaudi 2 HBM.
+- **`.bnzw` v2 Packed Weights (`tools/banz_pack.py` + `engine/src/bnzw_loader.cpp`):** Converts HuggingFace safetensors into pre-sharded, 256-byte-aligned FP8/INT4/MXFP4/BF16 device-ready binary shards with embedded checksums and direct HBM loading.
 - **ModelSpec JSON Contract (`models/schema.json` + `models/*.json`):** Declaratively composes 12 architectural primitives (Attention, GQA, MLA, DSA, GDN, KDA, Lightning Attention, Dense FFN, Sparse MoE, mHC, Causal Conv1D, Engram) plus validated speed-lever profiles.
-- **`banz_forge.py` One-Command Onboarding:** Reads any HuggingFace `config.json` + safetensors index, runs numerical oracle checks (`+1` GemmaRMSNorm detection, FP8 `exp==15` clamping scan, weight-fusion opportunities), emits a `ModelSpec`, plans MME buckets, and generates the optimal architecture-driven lever configuration.
+- **`tools/banz_forge.py` Onboarding (85-ELF Catalog):** Inspects HuggingFace `config.json` + safetensors, runs numerical oracle diagnostics (`+1` GemmaRMSNorm, FP8 `exp==15` clamping, fusable weights), emits a validated `ModelSpec`, plans MME shapes, and wires all 85 LUT-free ELFs plus opt-in `wave_mme_arc_op9` (`fw_v1.2a` ABI v4).
+- **`tools/banz_fidelity_eval.py` Honest FP8 Verification:** Runs AST-sandboxed Python code synthesis checks, exact math checks, JSON schema validation, tool-call verification, and 4K/16K/32K/64K NIAH retrieval against live endpoints (`20/20` Qwen4, `8/8` Suite A + `6/6` verbatim 32K/64K NIAH GLM-5.3).
 
 ---
 
 ## 4. Direct-SCAL Accelerator Execution Layer
 
 Built directly on top of `banz-gaudi-compiler`:
-- **Zero `synLaunch`:** All MME, TPC, EDMA, and RoCE operations are compiled into device-resident ARC ECB `PreparedChain` streams with **1 outer completion barrier** per step (`< 0.05 ms/step` host dispatch).
-- **On-Card Sparse MoE & Top-64 Sampling:** MoE router TPC kernels select experts on-card and `banz_patch_mme_ecb` rewrites MME `BASE_ADDR_B` and `NULL_DESC 0x83FF` entries directly in device memory for hardware `RMW BF16 ADD` (reaching **2.20 TB/s** in pure MME microbenchmarks; opt-in `off` in live runners where 1-barrier `PCHAIN` `prmoe_f8mac` + `moe_mme_min_tokens=48` leads). Separately, `banz_topk64_bf16` performs 24-TPC Top-64 vocabulary sampling (`150K+` logits -> top-64) on-device to accelerate batched `T>0` decode by **3.13x** at `B=16`.
-- **Deterministic Multi-Card RoCEv2:** `direct_roce_nic.cpp` drives Gaudi 2's 21 internal 100 Gbps NICs directly over shared `core_fd` PMMU virtual addresses, ringing doorbells from the `compute1` ARC LBW bus (`12-17.8 us` 1-link / `32.3 us` 4-card 3-link mesh; `+3.15%` at live TP4 `C=12`) and reducing rank shards in fixed FP32 order for deterministic multi-card outputs.
+- **Single-CCB `PreparedChain`:** Compiles entire decode and prefill steps into a single `256 B` CCB (`outer_bar=1`, `fences=0`, `< 0.05 ms/step` host dispatch) supporting `ChainOpKind::kWaveMmeOp9`.
+- **On-Card Sparse MoE (Zero-Firmware Wave MME & Opt-In Custom MME ARC `fw_v1.2a`):**
+  - Zero-firmware Wave MME reaches **`2,248.7 GB/s` (`91.8%` HBM roof)** on 42-layer GLM shapes via `tpc_kernels/banz_patch_mme_ecb.c`.
+  - Opt-in `wave_mme_arc_op9=on` pairs volatile `~11 KB` custom MME Engine ARC ABI v4 (`fw_v1.2a`) with 2 fused LUT-free TPC MoE ELFs (`tpc_kernels/banz_moe_gu_scale_swiglu_f8_bf16.c`, `tpc_kernels/banz_moe_dn_scale_scatter_bf16.c`, `-84` ops/step) and Gaudi 2's 48 MiB SRAM, accelerating GLM-5.3 TP4 by **`+46.6%` at `C=12`** and **`+45.4%` at `C=8`** with `0` extra weight HBM.
+- **On-Card CoW Penalty Masking (`tpc_kernels/banz_apply_penalties_bf16.c` + `tools/banz_device_penalty.hpp`):** Applies repetition, frequency, and presence penalties across the full vocabulary directly on Gaudi 2's 24 TPC cores before `banz_topk64_bf16`, yielding **`2.85x` wall speedup (`98.6-99.1%` recovery)** on Qwen4 `B=16` and **`+14.3% to +17.7%`** on GLM-5.3 TP4 with bit-exact host fallback for histories `> 8,192` tokens.
+- **Cold Prefill ECB Pointer Swap (`tools/banz_dsa_cow_ecb_swap.hpp`):** Default `dsa_ecb_ptr_swap=on` boosts GLM-5.3 cold unseen prefill by **`+13.4%`** at 16.4-16.7K (`1,193-1,213 tok/s`), **`+13.0%`** at 32.2K (`919 tok/s`), and **`+10.1%`** at 63.4K (`4/4` bit-exact).
+- **Deterministic Multi-Card RoCEv2:** `engine/src/direct_roce_nic.cpp` drives Gaudi 2's 21 internal 100 Gbps NICs over shared `core_fd` PMMU addresses with `compute1` ARC LBW doorbells and fixed-order FP32 reductions.
 
 ---
 
 ## 5. Hardware Safety & Observability
 
+- **Environment-Driven Module Isolation (`engine/src/hw_direct_scal.cpp`):** `DirectScalCard::is_module_allowed` enforces `BANZ_ALLOWED_MODULES` and optional `BANZ_DENIED_MODULES` (plus RoCE peer masks) so multi-tenant 8-card Gaudi 2 hosts stay isolated without hardcoded card IDs.
 - **Read-Only VUART Health Monitor (`tools/banz_vuart_watch.py`):** Passively monitors card health/thermal telemetry without interfering with active compute streams.
-- **Module Allowlist Isolation:** `DirectScalCard::is_module_allowed` and RoCE NIC peer masks strictly restrict execution to the explicitly configured `HABANA_VISIBLE_MODULES` set, preventing accidental interference with other workloads on shared 8-card nodes.

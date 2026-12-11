@@ -347,7 +347,7 @@
     "pchain_dep_waits": true,
     "mme_prefill_flash_sm1p": false,
     "barrier_collapse": true,
-    "b2b_no_fence": true,
+    "b2b_no_fence": false,
     "raw_fence_spin": true,
     "depth2_enqueue": true
   }

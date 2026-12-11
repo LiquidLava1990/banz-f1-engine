@@ -41,6 +41,7 @@ import banz_forge as bf  # noqa: E402
 import banz_pack as bp  # noqa: E402
 
 PRESETS_DIR = TOOLS_DIR / "synth_presets"
+_PATH_SPLIT_RE = re.compile(r"[\\/]+")
 DEFAULT_KERNELS_DIR = REPO_ROOT / "kernels" / "src"
 DEFAULT_ABI_PATH = TOOLS_DIR / "kernel_abi.json"
 DEFAULT_SEQ_LEN = 8
@@ -89,7 +90,7 @@ def assert_r47_root(root: Path, *, posix_override: Optional[bool] = None) -> Pat
     raw = str(root).strip()
     if not raw:
         raise ValueError("Refusing empty --root path; supply a subdirectory under the R47 Temporary folder.")
-    raw_parts = [p for p in re.split(r"[\\/]+", raw) if p]
+    raw_parts = [p for p in _PATH_SPLIT_RE.split(raw) if p]
     if ".." in raw_parts:
         raise ValueError(f"Refusing --root with parent traversal ('..'): {root}")
     is_posix = (os.name != "nt") if posix_override is None else posix_override

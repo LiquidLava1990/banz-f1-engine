@@ -903,8 +903,8 @@ int main(int argc, char** argv) {
     bool gate1 = false, gate1b = false, gate1c = false, gate2 = false, gate3 = false;
     uint32_t module_id = 4u;
     std::string modules_csv = "4,5,6,7";
-    std::string tpc_dir = "/workspace/build/tpc_elfs";
-    std::string mme_cache = "/workspace/build/mme_cache.bzf1";
+    std::string tpc_dir = "build/tpc_elfs";
+    std::string mme_cache = "build/mme_cache.bzf1";
 
     for (int i = 1; i < argc; ++i) {
         std::string a = argv[i];

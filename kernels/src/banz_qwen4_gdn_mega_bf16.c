@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Banz F1 Engine: Clean-Room Qwen4 5-in-1 GDN Layer TPC Megakernel
-// (`kernels/src/banz_qwen4_gdn_mega_bf16.c` - Fable Phase 3 #16).
+// (`kernels/src/banz_qwen4_gdn_mega_bf16.c` -).
 //
 // Fuses ALL 5 consecutive TPC-only ops inside each of Qwen4's 30 GDN layers (between
 // `{gdn_qkvz, gdn_ab}` MME and `gdn_out` MME) into a SINGLE Direct-SCAL TPC launch with

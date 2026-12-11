@@ -6,7 +6,7 @@
 // auto-signal + shadow-preload + re-entrant tail SOB reset).
 // Dynamic/patchable barriers (e.g. kv_int4_quant) and EDMA stay as boundaries.
 //
-// Fable Wave 2 #12 (`rotate_single_box_tpc`, default true):
+// (`rotate_single_box_tpc`, default true):
 //   Rotates the start TPC engine across independent single-box ops inside the
 //   same staged barrier using `ge::assign_chain_tpc_engines` (wrapping modulo
 //   the card's active TPC count, e.g. 23 on binned cards / 24 on full cards).
@@ -15,7 +15,7 @@
 //   engines wait on the pre-barrier `group_entry_sob` snapshot (neither skipping
 //   the prior barrier wait nor serializing behind same-group siblings).
 //
-// Fable Wave 2 #11 (`enable_dependency_waits`, opt-in default false):
+// (`enable_dependency_waits`, opt-in default false):
 //   Replaces blanket `prev_mask` waits with conservative exact VA-range hazard
 //   waits (RAW/WAR/WAW; MME operand directions and dense hardware descriptor bounds
 //   `validElements/loopStride/roiSize/spatialStrides/startOffset/aguIn/aguOut` are
@@ -26,7 +26,7 @@
 //   within a single PreparedChain segment must not alias the same physical HBM/SRAM
 //   pages (dual-mapped PMMU aliases cannot be detected from virtual addresses alone).
 //   Every candidate schedule is verified at compile time by an exact 26-engine
-//   vector-clock happens-before + Gaudi 2 shared-SOB non-spoofing + Opus S5 P1-1
+//   vector-clock happens-before + Gaudi 2 shared-SOB non-spoofing + S5 P1-1
 //   tail-reset verifier; any unverified schedule fails closed to the baseline schedule.
 //
 // Opt-in `enable_epoch_snapshot` (default false -> 100% backward compatible):
@@ -120,7 +120,7 @@ struct AdapterStats {
     uint32_t epoch_patched_waits = 0u, elided_self_waits = 0u;
     uint64_t chain_hbm_bytes = 0ULL;
     double   build_ms = 0.0;
-    // Fable Wave 2 #11 / #12 / E3 stats (appended with 0 defaults for source compatibility).
+    // stats (appended with 0 defaults for source compatibility).
     uint32_t rotated_single_box_ops = 0u;
     uint32_t baseline_op_waits      = 0u;
     uint32_t emitted_op_waits       = 0u;
@@ -148,9 +148,9 @@ struct CompileConfig {
     uint32_t max_mme_sigs_per_seg = kSafeMaxSobSignalsPerSeg;
     uint32_t min_barriers_to_chain = 2u, max_chained_barriers = 0u; // 0 = full step
     ge::ChainBuildOptions chain_opts{};
-    // Fable Wave 2 #12 (default true): rotate single-box TPC ops across idle engines inside a barrier.
+    // (default true): rotate single-box TPC ops across idle engines inside a barrier.
     bool     rotate_single_box_tpc   = true;
-    // Fable Wave 2 #11 (opt-in default false): dependency-based waits verified by HB+spoof checker.
+    // (opt-in default false): dependency-based waits verified by HB+spoof checker.
     bool     enable_dependency_waits = false;
     // Optional dummy scratch VA ignored during VA-range hazard extraction (e.g. runner `s_dummy` in unused slots).
     uint64_t ignore_dummy_va         = 0ULL;
@@ -1002,7 +1002,7 @@ inline uint32_t apply_mme_epoch_patches(ge::DirectScalCard& card,
 } // namespace detail
 
 // Exact 26-engine vector-clock happens-before + Gaudi 2 shared-SOB non-spoofing +
-// Opus S5 P1-1 tail-reset verifier.
+// S5 P1-1 tail-reset verifier.
 // Soundness theorem: because every `MON_ARM(slot, S)` targets `Before(slot, S)` consisting
 // strictly of ops with index < waiter, program order is a strict topological order (deadlock-free).
 // By strong induction on the chronologically earliest premature `MON_ARM` firing in any
@@ -1266,7 +1266,7 @@ inline VerifyResult verify_chain_schedule(const std::vector<ge::ChainOpSpec>& op
         }
     }
 
-    // Opus S5 P1-1 tail SOB reset safety: every engine executing ANY MON_ARM must happen-before reset.
+    // S5 P1-1 tail SOB reset safety: every engine executing ANY MON_ARM must happen-before reset.
     const bool any_sob_used =
         std::any_of(res.final_sob.begin(), res.final_sob.end(), [](uint16_t v) { return v > 0u; });
     if (in_chain_sob_reset && any_sob_used) {
@@ -1657,7 +1657,7 @@ public:
             std::stable_sort(bl.mme_l.begin(), bl.mme_l.end(), by_act);
             std::stable_sort(bl.tpc_l.begin(), bl.tpc_l.end(), by_act);
 
-            // Fable Wave 2 #12: deterministically assign TPC start engines within barrier `bi`
+            // deterministically assign TPC start engines within barrier `bi`
             // after descending active-engine sort so multi-box ops occupy [0..k-1] and trailing
             // single-box ops fan out cleanly onto idle TPCs [k, k+1, ... (mod eff_n_tpc)].
             uint32_t grp_cursor = 0u;
@@ -1858,7 +1858,7 @@ public:
             return base;
         }
 
-        // ---- Fable Wave 2 #11: Conservative VA-range dependency-based wait schedule ----
+        // ---- Conservative VA-range dependency-based wait schedule ----
         PlannedSegment dep{};
         dep.rotated_single_box = base.rotated_single_box;
         dep.baseline_op_waits  = base.baseline_op_waits;
@@ -2089,7 +2089,7 @@ public:
         }
         auto can_drop_signal = [&](size_t q) -> bool {
             const auto& op = dep.ops[q];
-            if (op.wait_before != ge::ChainBarrierMode::kNone) return false; // Opus S5 P1-1 requires signal
+            if (op.wait_before != ge::ChainBarrierMode::kNone) return false; // S5 P1-1 requires signal
             const bool is_mme = (op.engine_group == ge::kScalGroupMme);
             if ((is_mme && q == last_mme_op) || (!is_mme && q == last_tpc_op)) return false;
             const uint32_t need_mask = op_masks[q];
@@ -2107,7 +2107,7 @@ public:
             }
             return (need_mask & ~covered) == 0u;
         };
-        // Iterate backwards (Opus 5.5 P2-7) so `can_drop_signal(q)` sees final `signal_after`
+        // Iterate backwards so `can_drop_signal(q)` sees final `signal_after`
         // state of all later ops `j > q` in one pass (avoids wasted repair iterations).
         for (size_t q = N; q-- > 0u; ) {
             if (can_drop_signal(q)) {
@@ -2257,7 +2257,7 @@ public:
             }
 
             // Ensure `chain_sync_` is initialized BEFORE planning segment 0 so `chain_num_tpc()` /
-            // `chain_num_mme()` return the exact SCAL `numEngines` used by `prepare_chain` (Opus 5.5 P1-1).
+            // `chain_num_mme` return the exact SCAL `numEngines` used by `prepare_chain`.
             if (!card.init_chain_sync(err_msg)) { free_bundle(card, out_bundle); return false; }
             const uint32_t eff_n_tpc = card.chain_num_tpc();
             const uint32_t eff_n_mme = card.chain_num_mme();

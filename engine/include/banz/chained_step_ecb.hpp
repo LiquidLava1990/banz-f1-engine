@@ -611,7 +611,7 @@ struct DualStreamDagNode {
     ::ge::VirtSobIds      wait_vsob_ids{};
     std::vector<uint32_t> deps;
     bool                  explicit_sync_barrier = false;
-    // Opus Delta Re-Vet N-2: optional producer signal ordinal/slot (0 = auto-compute 1-based ordinal).
+    // elta Re-Vet N-2: optional producer signal ordinal/slot (0 = auto-compute 1-based ordinal).
     uint32_t              prod_signal_ordinal   = 0u;
     uint16_t              prod_sob_slot_idx     = 0u;
     uint16_t              prod_sob_threshold    = 0u;
@@ -642,7 +642,7 @@ struct DualStreamDagReport {
     const std::vector<DualStreamDagNode>& nodes);
 
 // ============================================================================
-// 6b. Dual-Stream MME+TPC Monotonic Shared-SO-Set SOB Fix (Wave-12 Item #5)
+// 6b. Dual-Stream MME+TPC Monotonic Shared-SO-Set SOB Fix
 //
 // Root cause of earlier dual-stream silicon timeouts on Gaudi 2:
 //   1. `tpc_wd_ctxt_t` and `mme_wd_ctxt_t` carry NO producer-side SOB slot/parity
@@ -935,7 +935,7 @@ private:
             return rpt;
         }
 
-        // [W12-Audit P1-6] Verify EVERY `op.deps` edge is satisfied by an explicit wait
+        // Verify EVERY `op.deps` edge is satisfied by an explicit wait
         // >= producer threshold (same or newer slot) on the producer's engine group (unless
         // an explicit epoch drain barrier already synchronized the producer's earlier epoch).
         for (const uint32_t dep_id : op.deps) {
@@ -1002,7 +1002,7 @@ private:
             return rpt;
         }
         auto& pc = dispatch_cur[static_cast<size_t>(g)];
-        // [W12-Audit P1-6] Fail closed on virtual SOB slot rollover without explicit ALLOC_BARRIER
+        // Fail closed on virtual SOB slot rollover without explicit ALLOC_BARRIER
         // (`epoch_drain_barrier == true`, which resets the SO set cleanly above).
         if (static_cast<uint32_t>(pc.thresh) + inc > pc.max_thr) {
             rpt.error = "Virtual SOB slot rollover without explicit ALLOC_BARRIER (epoch_drain_barrier) at op " +
@@ -1232,7 +1232,7 @@ struct ChainedOpRecord {
     std::vector<uint32_t> deps;
     bool                  explicit_sync_barrier = false;
     bool                  dual_output_mme       = false;
-    // Opus Delta Re-Vet N-2: cumulative producer signal ordinal within (engine_group, lane_parity).
+    // elta Re-Vet N-2: cumulative producer signal ordinal within (engine_group, lane_parity).
     uint32_t              prod_signal_ordinal   = 0u;
     uint16_t              prod_sob_slot_idx     = 0u;
     uint16_t              prod_sob_threshold    = 0u;

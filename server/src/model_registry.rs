@@ -2033,7 +2033,7 @@ mod tests {
         assert_eq!(eng.table_rows, 10_000_224);
         assert_eq!(eng.element_bytes, 1);
         assert_eq!(eng.storage_dtype, "F8_E4M3");
-        assert_eq!(eng.weight_scale, Some(0.005126953125));
+        assert_eq!(eng.weight_scale, Some(21.0_f32 / 4096.0));
         assert_eq!(eng.hash_cols, Some(16));
         assert_eq!(eng.split_ngram_parts, Some(128));
         assert_eq!(eng.rows_per_shard, Some(1_250_028));

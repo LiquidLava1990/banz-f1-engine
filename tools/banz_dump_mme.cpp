@@ -660,7 +660,7 @@ void log_fp8_block_scale_notice(const std::vector<TargetShape>& shapes) {
 } // namespace
 
 int main(int argc, char** argv) {
-    std::string out_path = "/workspace/build/mme_cache.bzf1";
+    std::string out_path = "build/mme_cache.bzf1";
     std::string shapes_json_path;
     int tp_filter = 0;
     bool list_only = false;

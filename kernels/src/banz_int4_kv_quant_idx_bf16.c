@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Banz F1 Engine: Clean-Room Gaudi 2 TPC-C Index-Addressed BF16 -> Symmetric INT4 Packed KV Write Kernel.
 //
-// Fable Wave 2 sibling of `banz_int4_kv_quant_bf16.c` (original left untouched for backward compatibility).
+// sibling of `banz_int4_kv_quant_bf16.c` (original left untouched for backward compatibility).
 // Reads destination row indices from an INT32 `dst_pos` tensor and writes directly into the full KV arena
 // (`out_packed`, `out_scales`), allowing callers (e.g. `banz_qwen4_runner.cpp`) to pre-register a single
 // static TPC descriptor via `get_or_prep_tpc` once without descriptor patching or splitting the chain.

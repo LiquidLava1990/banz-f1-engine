@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <string>
@@ -630,7 +631,7 @@ static void test_emitted_ops_256k_stock_and_fast_f8(const ge::MmeDescriptorCache
         verify_unpack_stage(vtm.stage2_suffix.segments[0], 16u,
                             "Stage 2 kv_token_major_h2 exact 4D strides, byte addrs, !kFlagFlatScales, 0 fast_f8");
 
-        // Opus 3A P2-1: BF16 g256 D=256 (`sc_per_tok == 1`, 8 B scale rows) SUCCEEDS;
+        // BF16 g256 D=256 (`sc_per_tok == 1`, 8 B scale rows) SUCCEEDS;
         // g128 / g64 / D=512 (`sc_per_tok != 1`, 16 B scale rows) MUST fail closed!
         mma::LongCtxConfig tmbf256 = tmcfg;
         tmbf256.use_fp8_mme = false;
@@ -679,7 +680,7 @@ static void test_emitted_ops_256k_stock_and_fast_f8(const ge::MmeDescriptorCache
                   err.find("d_head == 256") != std::string::npos,
               "kv_token_major_h2 fails closed for d_head == 512 (Opus 3A P2-1)");
 
-        // Also verify Opus 3A P2-2: null `owner_scal` with non-zero `owner_instance_id` fails closed!
+        // Also verify null `owner_scal` with non-zero `owner_instance_id` fails closed!
         {
             ge::DirectScalCard closed_card;
             ge::PreparedLaunch unowned{};
@@ -698,7 +699,7 @@ static void test_emitted_ops_256k_stock_and_fast_f8(const ge::MmeDescriptorCache
                       uerr.find("null owner_scal") != std::string::npos,
                   "validate_and_select_prepared_chunks rejects null owner_scal when owner_instance_id != 0 (3A P2-2)");
 
-            // Opus P2-d: PrefillFlashTemplateCache::clear(card, free_quarantined) API contract
+            // PrefillFlashTemplateCache::clear(card, free_quarantined) API contract
             // (default true for teardown, false for reload_tpc_elfs).
             banz_mme_flash::PrefillFlashTemplateCache ftc(16ULL << 20);
             ftc.clear(closed_card, /*free_quarantined=*/false);
@@ -1304,13 +1305,15 @@ static void test_ecb_budget_and_policy_compliance() {
 static bool try_load_bzf1(ge::MmeDescriptorCache& cache, const char* filename) {
     const std::string fname(filename);
     std::vector<std::string> candidates;
+    if (const char* env_root = std::getenv("BANZ_REPO_ROOT"); env_root && env_root[0] != '\0') {
+        candidates.push_back(std::string(env_root) + "/build/mme_caches/" + fname);
+    }
 #ifdef BANZ_REPO_ROOT
     candidates.push_back(std::string(BANZ_REPO_ROOT) + "/build/mme_caches/" + fname);
 #endif
-    candidates.push_back("/workspace/build/mme_caches/" + fname);
-    candidates.push_back("/workspace/build/mme_caches/" + fname);
     candidates.push_back("build/mme_caches/" + fname);
     candidates.push_back("../build/mme_caches/" + fname);
+    candidates.push_back("../../build/mme_caches/" + fname);
     for (const auto& p : candidates) {
         if (cache.load_binary(p) && cache.size() > 2000u) return true;
     }

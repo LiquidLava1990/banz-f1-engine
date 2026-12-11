@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Banz F1 Engine: Clean-Room Gaudi 2 TPC-C Index-Addressed Symmetric INT4 -> BF16 KV Dequant Kernel.
 //
-// Fable Phase 3 companion to `banz_int4_kv_quant_idx_bf16.c` (original `banz_int4_kv_dequant_bf16.c`
+// companion to `banz_int4_kv_quant_idx_bf16.c` (original `banz_int4_kv_dequant_bf16.c`
 // left untouched for backward compatibility).
 // Reads row indices from an INT32 `dst_pos` tensor (`s_positions` or precomputed flat rows) and
 // dequantizes ONLY those `T` rows from the full INT4 KV arena (`in_packed`, `in_scales`) directly

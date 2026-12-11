@@ -3,13 +3,13 @@
 //
 // Standalone Phase-3 Helper Header for Qwen4-35B-A3B (`tools/banz_qwen4_p3_drafter_fp8kv.hpp`):
 //   1. Policy Lock Gate (`enforce_4bit_kv_policy`, permanent <= 4.0 bits/elem KV ceiling).
-//   2. Fable #18 Single-Chain DFlash2 Drafter Planner (`3.53 ms -> ~1.53 ms` target):
+//   2. Single-Chain DFlash2 Drafter Planner (`3.53 ms -> ~1.53 ms` target):
 //        - Position-invariant & token-invariant `PreparedChain` cache keyer (`Df2SingleChainKey`).
 //        - Coalesced H2D upload slab (replaces 5 serial `h2d()` PDMA doorbells with 1 + static init).
 //        - Balanced 21-TPC 3-way column-split Top-K shard planner feeding `dflash2_selector_bf16`.
 //        - Cached `commit_verify_rollback` (`a in 1..8`) front-fold descriptor spec (`-0.133 ms`).
 //        - Exact op/barrier/weight/latency budget model matching live `[PCHAIN] tag=df2_draft`.
-//   3. Fable #19 Long-Context 128K/256K Card-5 MME Attention Planner (`4.60 -> 120-220+ t/s`):
+//   3. Long-Context 128K/256K Card-5 MME Attention Planner (`4.60 -> 120-220+ t/s`):
 //        - Shared-prefix `M = rows * q_per_kv` (`M=64` for `T=8`) + tiny causal suffix split for
 //          TP1 `h_kv=2` (cuts KV reads 8x: `11.07 -> 1.38 GB/step`, ECB 5.55x: `183.8 -> 33.1 MiB`).
 //        - Exact `h_kv=2` Q head-group remap & FP32/FP64 online-softmax 2-way LSE merge.
@@ -63,9 +63,10 @@ inline constexpr uint32_t kQ4IndexerBudget        = 2048u;
 
 inline constexpr uint32_t kDf2Layers              = 5u;
 inline constexpr uint32_t kDf2BlockSize           = 8u;
+inline constexpr uint32_t kDf2MaxBlockSize        = 16u;
 inline constexpr uint32_t kDf2DraftK              = 7u;
 inline constexpr int32_t  kDf2MaskTokenId         = 248077;
-inline constexpr uint32_t kDf2RingBlocks          = 18u; // 18 * 128 = 2304 >= 2048 + 8 + 128
+inline constexpr uint32_t kDf2RingBlocks          = 18u; // 18 * 128 = 2304 >= 2048 + 16 + 128
 inline constexpr uint32_t kDf2RingBlockTokens     = 128u;
 inline constexpr uint32_t kDf2RingCap             = kDf2RingBlocks * kDf2RingBlockTokens;
 inline constexpr uint32_t kDf2SwaWindow           = 2048u;
@@ -286,7 +287,7 @@ inline KvPolicyGateResult evaluate_kv_shadow_policy(
 }
 
 // ============================================================================
-// 2. Fable #18: Single-Chain DFlash2 Drafter Helpers (`3.53 ms -> ~1.53 ms`)
+// 2. Single-Chain DFlash2 Drafter Helpers (`3.53 ms -> ~1.53 ms`)
 // ============================================================================
 
 // Position-invariant and token-invariant cache key for the single-doorbell DFlash2
@@ -382,17 +383,19 @@ inline constexpr uint32_t df2_ring_slot_in_block(uint32_t pos) noexcept {
 inline bool validate_df2_draft_positions(uint32_t batch,
                                          const int32_t* cur_pos_b,
                                          uint32_t df2_max_pos,
-                                         std::string* err = nullptr) noexcept {
-    if (batch == 0u || !cur_pos_b) {
-        if (err) *err = "empty batch or null cur_pos_b";
+                                         std::string* err = nullptr,
+                                         uint32_t block_size = kDf2BlockSize) noexcept {
+    if (batch == 0u || !cur_pos_b || block_size == 0u || block_size > kDf2MaxBlockSize) {
+        if (err) *err = "empty batch, null cur_pos_b, or invalid block_size";
         return false;
     }
     for (uint32_t b = 0u; b < batch; ++b) {
         if (cur_pos_b[b] < 0 ||
-            static_cast<uint64_t>(cur_pos_b[b]) + kDf2BlockSize >= df2_max_pos) {
+            static_cast<uint64_t>(cur_pos_b[b]) + block_size >= df2_max_pos) {
             if (err) {
                 *err = "DFlash2 C3 OOB cur_pos[" + std::to_string(b) + "]=" +
-                       std::to_string(cur_pos_b[b]) + " max_pos=" + std::to_string(df2_max_pos);
+                       std::to_string(cur_pos_b[b]) + " blk=" + std::to_string(block_size) +
+                       " max_pos=" + std::to_string(df2_max_pos);
             }
             return false;
         }
@@ -402,13 +405,14 @@ inline bool validate_df2_draft_positions(uint32_t batch,
 
 // Coalesced DFlash2 H2D upload slab (replaces 5 blocking `h2d()` calls in `df2_draft_block`!).
 //   - Dynamic slab (uploaded ONCE per cycle via 1 PDMA doorbell):
-//       [bonus_ids: INT32[B]] [cur_pos: INT32[B]] (optional [attn_meta: INT32[4, B*8]])
-//   - Static slab (uploaded ONLY when `(B, active_vocab, compact_topk)` changes):
-//       [blk_seq: INT32[B*8]] [tk_lim: INT32[M_lm]]
+//       [bonus_ids: INT32[B]] [cur_pos: INT32[B]] (optional [attn_meta: INT32[4, B*blk]])
+//   - Static slab (uploaded ONLY when `(B, active_vocab, compact_topk, block_size)` changes):
+//       [blk_seq: INT32[B*blk]] [tk_lim: INT32[M_lm]]
 struct Df2HostUploadSlabLayout {
     uint32_t batch              = 0u;
-    uint32_t m_rows             = 0u; // B * 8
-    uint32_t m_lm               = 0u; // compact ? 7 : B * 8
+    uint32_t block_size         = kDf2BlockSize;
+    uint32_t m_rows             = 0u; // B * block_size
+    uint32_t m_lm               = 0u; // (compact && B==1 && blk==8) ? 7 : B * block_size
     bool     device_builds_meta = false;
 
     uint64_t dyn_off_bonus      = 0ULL;
@@ -423,11 +427,14 @@ struct Df2HostUploadSlabLayout {
     static Df2HostUploadSlabLayout compute(uint32_t B,
                                            bool compact_topk,
                                            bool dev_builds_meta = false,
-                                           uint64_t align = 16ULL) noexcept {
+                                           uint64_t align = 16ULL,
+                                           uint32_t blk = kDf2BlockSize) noexcept {
         Df2HostUploadSlabLayout l{};
+        const uint32_t eff_blk = (blk >= 2u && blk <= kDf2MaxBlockSize) ? blk : kDf2BlockSize;
         l.batch = B;
-        l.m_rows = B * kDf2BlockSize;
-        l.m_lm = (compact_topk && B == 1u) ? kDf2DraftK : l.m_rows;
+        l.block_size = eff_blk;
+        l.m_rows = B * eff_blk;
+        l.m_lm = (compact_topk && B == 1u && eff_blk == kDf2BlockSize) ? kDf2DraftK : l.m_rows;
         l.device_builds_meta = dev_builds_meta;
 
         uint64_t cur = 0ULL;
@@ -455,16 +462,21 @@ struct Df2HostUploadSlabLayout {
 struct Df2StaticSlabState {
     uint32_t batch        = 0u;
     uint32_t active_vocab = 0u;
+    uint32_t block_size   = kDf2BlockSize;
     bool     compact_topk = false;
     bool     valid        = false;
 
-    bool needs_upload(uint32_t B, uint32_t vocab, bool compact) const noexcept {
-        return !valid || batch != B || active_vocab != vocab || compact_topk != compact;
+    bool needs_upload(uint32_t B, uint32_t vocab, bool compact,
+                      uint32_t blk = kDf2BlockSize) const noexcept {
+        return !valid || batch != B || active_vocab != vocab ||
+               compact_topk != compact || block_size != blk;
     }
-    void mark_uploaded(uint32_t B, uint32_t vocab, bool compact) noexcept {
+    void mark_uploaded(uint32_t B, uint32_t vocab, bool compact,
+                       uint32_t blk = kDf2BlockSize) noexcept {
         batch = B;
         active_vocab = vocab;
         compact_topk = compact;
+        block_size = blk;
         valid = true;
     }
     void invalidate() noexcept { valid = false; }
@@ -476,7 +488,9 @@ inline bool pack_df2_dynamic_slab(const Df2HostUploadSlabLayout& lay,
                                   uint32_t df2_max_pos,
                                   std::vector<uint8_t>& out_buf,
                                   std::string* err = nullptr) {
-    if (!anchor_ids || !validate_df2_draft_positions(lay.batch, cur_pos_b, df2_max_pos, err)) {
+    const uint32_t eff_blk = (lay.block_size >= 2u && lay.block_size <= kDf2MaxBlockSize)
+                                 ? lay.block_size : kDf2BlockSize;
+    if (!anchor_ids || !validate_df2_draft_positions(lay.batch, cur_pos_b, df2_max_pos, err, eff_blk)) {
         if (!anchor_ids && err) *err = "null anchor_ids";
         return false;
     }
@@ -486,9 +500,9 @@ inline bool pack_df2_dynamic_slab(const Df2HostUploadSlabLayout& lay,
     if (!lay.device_builds_meta) {
         auto* mp = reinterpret_cast<int32_t*>(out_buf.data() + lay.dyn_off_meta);
         for (uint32_t b = 0u; b < lay.batch; ++b) {
-            const int32_t kv_len = cur_pos_b[b] + static_cast<int32_t>(kDf2BlockSize);
-            for (uint32_t r = 0u; r < kDf2BlockSize; ++r) {
-                const size_t idx = (size_t(b) * kDf2BlockSize + r) * 4u;
+            const int32_t kv_len = cur_pos_b[b] + static_cast<int32_t>(eff_blk);
+            for (uint32_t r = 0u; r < eff_blk; ++r) {
+                const size_t idx = (size_t(b) * eff_blk + r) * 4u;
                 mp[idx + 0u] = kv_len;
                 mp[idx + 1u] = cur_pos_b[b] + static_cast<int32_t>(r);
                 mp[idx + 2u] = 0;
@@ -502,11 +516,13 @@ inline bool pack_df2_dynamic_slab(const Df2HostUploadSlabLayout& lay,
 inline void pack_df2_static_slab(const Df2HostUploadSlabLayout& lay,
                                  uint32_t active_vocab,
                                  std::vector<uint8_t>& out_buf) {
+    const uint32_t eff_blk = (lay.block_size >= 2u && lay.block_size <= kDf2MaxBlockSize)
+                                 ? lay.block_size : kDf2BlockSize;
     out_buf.assign(static_cast<size_t>(lay.stat_total_bytes), 0u);
     auto* seqp = reinterpret_cast<int32_t*>(out_buf.data() + lay.stat_off_blk_seq);
     for (uint32_t b = 0u; b < lay.batch; ++b) {
-        for (uint32_t r = 0u; r < kDf2BlockSize; ++r) {
-            seqp[size_t(b) * kDf2BlockSize + r] = static_cast<int32_t>(b);
+        for (uint32_t r = 0u; r < eff_blk; ++r) {
+            seqp[size_t(b) * eff_blk + r] = static_cast<int32_t>(b);
         }
     }
     auto* limp = reinterpret_cast<int32_t*>(out_buf.data() + lay.stat_off_tk_lim);
@@ -588,19 +604,24 @@ inline Df2RollbackFoldSpec make_df2_rollback_fold_spec(uint32_t slot_idx,
                                                        uint32_t max_batch,
                                                        uint32_t prev_seq_pos,
                                                        uint32_t accept_cnt,
-                                                       uint32_t block_size = kDf2BlockSize) noexcept {
+                                                       uint32_t block_size = kDf2BlockSize,
+                                                       uint32_t cow_slots_per_seq = kDf2BlockSize,
+                                                       uint32_t conv_cow_base = UINT32_MAX) noexcept {
     Df2RollbackFoldSpec s{};
-    if (slot_idx >= max_batch || block_size == 0u || block_size > kDf2BlockSize ||
+    if (slot_idx >= max_batch || block_size == 0u || block_size > kDf2MaxBlockSize ||
+        cow_slots_per_seq == 0u || cow_slots_per_seq > kDf2MaxBlockSize ||
+        block_size > cow_slots_per_seq ||
         accept_cnt == 0u || accept_cnt > block_size) {
         return s;
     }
+    const uint32_t base_slot = (conv_cow_base != UINT32_MAX) ? conv_cow_base : (slot_idx * cow_slots_per_seq);
     s.valid = true;
     s.slot_idx = slot_idx;
     s.accept_cnt = accept_cnt;
     s.block_size = block_size;
     s.ple_has_hist = (prev_seq_pos > 0u) ? 1u : 0u;
     s.tpc_ops = kQ4NumGdnLayers + 1u;
-    s.gdn_src_off = uint64_t(slot_idx * kDf2BlockSize + (accept_cnt - 1u)) * s.gdn_slot_bytes;
+    s.gdn_src_off = uint64_t(base_slot + (accept_cnt - 1u)) * s.gdn_slot_bytes;
     s.gdn_dst_off = uint64_t(slot_idx) * s.gdn_slot_bytes;
     s.ple_state_off = uint64_t(slot_idx) * 9ULL * kQ4Hidden4 * 2ULL;
     s.ple_srfs = {1u, s.ple_has_hist, block_size, accept_cnt};
@@ -799,7 +820,7 @@ inline std::vector<Df2StageGroup> build_df2_stage_schedule(const Df2SingleChainK
 }
 
 // ============================================================================
-// 3. Fable #19: 256K Shared-Prefix M=64 (h_kv=2) & Zero-Thrash SCAL Planner
+// 3. 256K Shared-Prefix M=64 (h_kv=2) & Zero-Thrash SCAL Planner
 // ============================================================================
 
 // Splits a single-sequence causal speculative verify block (`rows = T in 1..8` at `seq_pos`)

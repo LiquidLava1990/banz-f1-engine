@@ -1223,13 +1223,15 @@ def run_self_test() -> int:
         val = G2_FP8_LUT[b]
         got = int(f32_to_g2_fp8_143_rhne(np.array([val], dtype=np.float32))[0])
         if (b & 0x7F) == 0:
-            assert (got & 0x7F) == 0
-        else:
-            assert got == b, f"fp8 roundtrip mismatch byte {b:#x} val={val} got={got:#x}"
+            if (got & 0x7F) != 0:
+                raise ValueError(f"fp8 zero roundtrip mismatch byte {b:#x} got={got:#x}")
+        elif got != b:
+            raise ValueError(f"fp8 roundtrip mismatch byte {b:#x} val={val} got={got:#x}")
     # 2. Every single one of the 64 OCP FP6_E3M2 values is 100% BIT-EXACT in Gaudi 2 fp8_143!
     q6_as_f8 = f32_to_g2_fp8_143_rhne(FP6_E3M2_LUT)
     rt = G2_FP8_LUT[q6_as_f8]
-    assert np.array_equal(rt, FP6_E3M2_LUT), "FP6_E3M2 not bit-exact in Gaudi 2 fp8_143!"
+    if not np.array_equal(rt, FP6_E3M2_LUT):
+        raise ValueError("FP6_E3M2 not bit-exact in Gaudi 2 fp8_143!")
     # 3. FWHT exact orthogonality across block sizes & sign modes.
     rng = np.random.default_rng(0)
     x = rng.standard_normal((8, 512), dtype=np.float32)
@@ -1240,13 +1242,15 @@ def run_self_test() -> int:
             xr = fwht_last_axis(x, bh, sm)
             wr = fwht_last_axis(w, bh, sm)
             rel = float(np.linalg.norm(y_ref - xr @ wr.T) / np.linalg.norm(y_ref))
-            assert rel < 1e-5, f"FWHT orthogonality failed bh={bh} sm={sm} rel={rel}"
+            if rel >= 1e-5:
+                raise ValueError(f"FWHT orthogonality failed bh={bh} sm={sm} rel={rel}")
     # 4. Synthetic K-block outlier weight (32x jump in one K-block) is flattened by FWHT!
     wo = rng.standard_normal((128, 1024), dtype=np.float32)
     wo[:, :128] *= 32.0
     sp0 = block128_scale_spread(wo)["max_over_med_max"]
     sp1 = block128_scale_spread(fwht_last_axis(wo, 1024, "knuth"))["max_over_med_max"]
-    assert sp0 > 20.0 and sp1 < 2.0, f"FWHT failed to flatten outlier: {sp0} -> {sp1}"
+    if not (sp0 > 20.0 and sp1 < 2.0):
+        raise ValueError(f"FWHT failed to flatten outlier: {sp0} -> {sp1}")
     print(f"[PASS] banz_fwht_fp8_audit self-test OK (outlier spread {sp0:.2f}x -> {sp1:.2f}x)")
     return 0
 

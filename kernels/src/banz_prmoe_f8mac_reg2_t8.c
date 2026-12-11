@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Banz F1 Engine: Clean-Room L1-Hot Register-Only 2-Token Expert-Reuse FP8 MoE GEMV
-// (`kernels/src/banz_prmoe_f8mac_reg2_t8.c` - Fable Wave 4 Max-Speed).
+// (`kernels/src/banz_prmoe_f8mac_reg2_t8.c` - Max-Speed).
 //
 // Zero-VLM-weight-cache MoE GEMV for BOTH Qwen4 & GLM-5.3 speculative verify / batched decode.
 // Leaves BOTH `banz_prmoe_f8mac_fast.c` and `banz_prmoe_f8mac_dedup_t8.c` untouched!

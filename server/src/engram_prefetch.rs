@@ -1312,7 +1312,7 @@ mod tests {
 
         assert_eq!(ple.hash_cols(), 16); // orders [2, 3] * 8 heads
         assert_eq!(ple.storage_dtype, PleStorageDtype::F8E4M3);
-        assert!((ple.weight_scale_f32 - 0.005126953125).abs() < 1e-12);
+        assert!((ple.weight_scale_f32 - (21.0_f32 / 4096.0)).abs() < 1e-12);
         assert_eq!(ple.split_ngram_parts, Some(128));
         assert_eq!(ple.rows_per_shard, Some(1_250_028));
         assert_eq!(ple.pad_token_id, 248_044);
@@ -1363,6 +1363,6 @@ mod tests {
         let r_zero = ple_ckpt.plan_step_global_rows(&[0, 0], &[77]).unwrap();
         assert_eq!(r_missing[0].len(), 16);
         assert_ne!(r_missing[0], r_zero[0]);
-        assert!((ple_ckpt.scale_dequant_f32(2.0) - 0.01025390625).abs() < 1e-12);
+        assert!((ple_ckpt.scale_dequant_f32(2.0) - (21.0_f32 / 2048.0)).abs() < 1e-12);
     }
 }

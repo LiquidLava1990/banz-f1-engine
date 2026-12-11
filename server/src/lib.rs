@@ -166,7 +166,7 @@ pub fn compute_rolling_block_hashes(tokens: &[u32]) -> Vec<PrefixDigest128> {
         sip_arx_mix(&mut s2, &mut s3, tag ^ 0x517C_C1B7_2722_0A95);
 
         // Pack pairs of u32 tokens into u64 words for fast, order-sensitive avalanche mixing.
-        for pair in block.chunks_exact(2) {
+        for pair in block.as_chunks::<2>().0 {
             let word = u64::from(pair[0]) | (u64::from(pair[1]) << 32);
             sip_arx_mix(&mut s0, &mut s1, word);
             sip_arx_mix(&mut s2, &mut s3, word.rotate_left(29) ^ 0xD6E8_FEB8_6659_FD93);
@@ -880,7 +880,7 @@ mod tests {
         for s in 0..NUM_SESSIONS {
             let sid = (s + 1) as u64;
             let raw_toks = 8_192 + s * 512 + (s * 19 + 7) % 127;
-            let h = (sid << 32) | 0;
+            let h = sid << 32;
             assert!(
                 cache
                     .insert_snapshot(sid, h, raw_toks, next_block_id, next_block_id, false)

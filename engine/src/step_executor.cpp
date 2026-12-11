@@ -1815,7 +1815,7 @@ bool StepExecutor::validate_live_readiness(const StepExecTrace& plan,
             out_errors.push_back(lever_err);
         }
     }
-    // Opus A R2 / P1-6: refuse EDMA SRAM ping-pong on live hardware until 2-engine gate passes.
+    // refuse EDMA SRAM ping-pong on live hardware until 2-engine gate passes.
     if (config_.enable_sram_ping_pong && !::ge::kEdmaPingPongSiliconValidated) {
         out_errors.push_back(
             "enable_sram_ping_pong=true refused on live path: ge::kEdmaPingPongSiliconValidated is false");
@@ -1942,7 +1942,7 @@ StepExecTrace StepExecutor::execute_live_step(const StepRequest& req,
         return trace;
     }
 
-    // Ensure DirectScalCard polls our attached AbortCoordinator at `expected_abort_epoch` (Opus A P0-4).
+    // Ensure DirectScalCard polls our attached AbortCoordinator at `expected_abort_epoch`.
     if (abort_coord_ != nullptr) {
         card_->set_abort(abort_coord_, req.expected_abort_epoch);
     }
@@ -2109,7 +2109,7 @@ StepExecTrace StepExecutor::execute_live_step(const StepRequest& req,
                 const ::ge::TpcKernelSlot* slot = tpc_registry_.find(op.tpc_kernel_name);
                 ::ge::TpcLaunchParams params{};
                 params.kernel_text_hbm_va = slot->hbm_va;
-                params.small_vlm          = slot->image.small_vlm; // Opus A P1-11: honor `.tpc_metadata[4]`
+                params.small_vlm          = slot->image.small_vlm; // honor `.tpc_metadata[4]`
                 params.code_hash          = (slot->code_hash != 0ull) ? slot->code_hash : slot->fnv1a_hash;
                 params.grid_size[0]       = op.tpc_grid_x;
                 params.box_size[0]        = 1u;
@@ -2178,7 +2178,7 @@ StepExecTrace StepExecutor::execute_live_step(const StepRequest& req,
                     }
                 }
                 const uint64_t w_va = resolve_weight_va(op, bufs);
-                // Opus A P1-4: never silently fall back to act_out_va with RMW ADD enabled!
+                // never silently fall back to act_out_va with RMW ADD enabled!
                 if (op.rmw_fused && bufs.residual_va == 0ull) {
                     trace.ok = false;
                     trace.errors.push_back("rmw_fused MME op missing residual_va: " + op.op_name);

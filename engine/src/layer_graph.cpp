@@ -1342,8 +1342,8 @@ bool LayerGraph::compile(const ModelGraphSpec& spec,
         return false;
     }
 
-    // Initialize SramArena with live queried `opts.sram_size_bytes` (Opus A P0-2)
-    // & optional 5-EDMA 2x18 MiB ping-pong banks (default OFF per Opus A R2).
+    // Initialize SramArena with live queried `opts.sram_size_bytes`
+    // & optional 5-EDMA 2x18 MiB ping-pong banks (default OFF per).
     const uint64_t sram_total = (opts.sram_size_bytes != 0ull) ? opts.sram_size_bytes : kSramTotalBytes;
     if (sram_total <= kSramReservedBottom) {
         rep.errors.push_back("sram_size_bytes (" + std::to_string(sram_total) +

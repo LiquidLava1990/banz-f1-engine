@@ -187,7 +187,7 @@ struct TurboTuneParams {
     bool     l0cd_streaming_weights      = true;                   // L0 cache bypass on streaming weights/KV
     bool     b2b_exec_with_no_fence      = true;                   // AllocBarrierV2::b2b_exec_with_no_fence
     bool     enable_mme_rmw_residual     = true;                   // MME RMW 0x03F0340Du BF16 ADD fusion
-    bool     enable_edma_sram_ping_pong  = kEdmaPingPongSiliconValidated; // Off until 2-engine EDMA silicon gate passes (Opus A R2)
+    bool     enable_edma_sram_ping_pong  = kEdmaPingPongSiliconValidated; // Off until 2-engine EDMA silicon gate passes
     bool     enable_split_half_ar        = true;                   // Split-Half MME + FastArShm overlap
     bool     enable_engram_lead_prefetch = true;                   // pdma_tx0 prefetch during L-1
     bool     split_kv_enabled            = false;                  // P0-6: true => emit_unnormalized=1 + attn_online_finalize_bf16

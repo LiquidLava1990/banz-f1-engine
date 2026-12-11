@@ -87,7 +87,7 @@ public:
     //     segment on explicit creator reset only), initializes, and release-publishes `magic`.
     //   - Attacher (`create_and_reset == false`): opens strictly with `O_RDWR` and retries up
     //     to `attach_timeout_ms` until `magic` & `version` are release-published. Attachers
-    //     NEVER `O_CREAT`, `memset`, or reset an existing region (Opus A P1-10).
+    //     NEVER `O_CREAT`, `memset`, or reset an existing region.
     // On non-POSIX platforms, falls back cleanly to an in-process region.
     bool init_shm(const std::string& shm_name,
                   bool create_and_reset,
@@ -166,7 +166,7 @@ NumaPinResult pin_thread_to_numa_node(int numa_node,
                                       uint32_t role_offset = 0u);
 
 // Binds `[ptr, ptr + len)` to `numa_node` via Linux `SYS_mbind` (`MPOL_BIND`).
-// IMPORTANT (Opus A P1-10): Call BEFORE `hlthunk_host_memory_map()` and BEFORE first page
+// IMPORTANT: Call BEFORE `hlthunk_host_memory_map` and BEFORE first page
 // touch, because DMA-pinned pages cannot be migrated by `MPOL_MF_MOVE`.
 // Falls back gracefully as a no-op with `applied = false` if permissions/seccomp/platform
 // restrict `mbind`.

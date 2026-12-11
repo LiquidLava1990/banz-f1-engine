@@ -50,7 +50,7 @@
 //                                  bit4=L0_CACHE (always active; -DSKV_NO_L0CS)
 //   SRF 6 (group_size):      int   0 (auto) or 256 (only g256 supported in slim ELF)
 //
-// Gaudi 2 Silicon & Opus Audit Guarantees:
+// Gaudi 2 Silicon & Guarantees:
 //   - `.text` < 24,576 B; `.rodata == 0 B`; `.tpc_metadata[4] == 0x00`.
 //   - Static VLM = 12.5 KiB (4 Q + 8 O + 0.5 KV i8) + 96 B static SLM (`small_vlm = 0`).
 //   - ZERO SFU LUTs; ZERO `SW_L0CS` on loads or stores; ZERO `SW_LANE_*`; ZERO spills.
@@ -59,7 +59,7 @@
 //   - Compile-time constant loop strides only.
 //
 // Compile:
-//   /opt/habanalabs/bin/tpc-clang -march=gaudi2 -O2 -Wall -Wextra -Werror -I/workspace/kernels/src -I/workspace/kernels/common -c banz_decode_slim_splitkv_bf16.c
+//   /opt/habanalabs/bin/tpc-clang -march=gaudi2 -O2 -Wall -Wextra -Werror -Ikernels/src -Ikernels/common -c kernels/src/banz_decode_slim_splitkv_bf16.c
 
 #if !defined(BANZ_HOST_VALIDATOR)
 

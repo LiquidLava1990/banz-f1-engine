@@ -62,7 +62,7 @@
 //   SRF 5 (weight_offset):   float 0.0f GLM-5.3 standard, 1.0f Qwen4/Gemma (gamma + 1.0f)
 //
 // Compile:
-//   /opt/habanalabs/bin/tpc-clang -march=gaudi2 -O2 -Wall -Wextra -Werror -I/workspace/kernels/src -I/workspace/kernels/common -c banz_megafused_norm_rope_f8.c
+//   /opt/habanalabs/bin/tpc-clang -march=gaudi2 -O2 -Wall -Wextra -Werror -Ikernels/src -Ikernels/common -c kernels/src/banz_megafused_norm_rope_f8.c
 
 #if !defined(BANZ_HOST_VALIDATOR)
 

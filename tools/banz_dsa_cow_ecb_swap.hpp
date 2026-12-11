@@ -379,24 +379,32 @@ inline void store_le32(uint8_t* p, uint32_t v) noexcept {
     return static_cast<uint32_t>(bytes);
 }
 
-// Returns true if `reg` is a verified Gaudi 2 TPC tensor `base_addr_low` (0xB5DC + t*0x50)
-// or MME tensor `baseAddr{Cout1,Cout0,A,B}_lo` (0xB008/0xB010/0xB018/0xB020).
-[[nodiscard]] inline bool is_base_addr_lo_reg(uint16_t reg, bool& out_is_mme) noexcept {
-    if (reg == kMmeBaseCout1LoReg || reg == kMmeBaseCout0LoReg ||
-        reg == kMmeBaseALoReg     || reg == kMmeBaseBLoReg) {
-        out_is_mme = true;
-        return true;
-    }
+// Maps a verified Gaudi 2 TPC tensor `base_addr_low` (0xB5DC + t*0x50, slots 0..15) or
+// MME tensor `baseAddr{Cout1,Cout0,A,B}_lo` (0xB008/0xB010/0xB018/0xB020, slots 16..19)
+// to a compact fixed slot index in [0..19], or -1 for any other register.
+[[nodiscard]] inline int base_addr_lo_slot(uint16_t reg, bool& out_is_mme) noexcept {
+    if (reg == kMmeBaseCout1LoReg) { out_is_mme = true; return 16; }
+    if (reg == kMmeBaseCout0LoReg) { out_is_mme = true; return 17; }
+    if (reg == kMmeBaseALoReg)     { out_is_mme = true; return 18; }
+    if (reg == kMmeBaseBLoReg)     { out_is_mme = true; return 19; }
     if (reg >= kTpcTensorBaseReg0) {
         const uint32_t diff = static_cast<uint32_t>(reg - kTpcTensorBaseReg0);
-        if ((diff % kTpcTensorRegStride) == 0u &&
-            (diff / kTpcTensorRegStride) < kTpcMaxTensors) {
-            out_is_mme = false;
-            return true;
+        if ((diff % kTpcTensorRegStride) == 0u) {
+            const uint32_t slot = diff / kTpcTensorRegStride;
+            if (slot < kTpcMaxTensors) {
+                out_is_mme = false;
+                return static_cast<int>(slot);
+            }
         }
     }
     out_is_mme = false;
-    return false;
+    return -1;
+}
+
+// Returns true if `reg` is a verified Gaudi 2 TPC tensor `base_addr_low` (0xB5DC + t*0x50)
+// or MME tensor `baseAddr{Cout1,Cout0,A,B}_lo` (0xB008/0xB010/0xB018/0xB020).
+[[nodiscard]] inline bool is_base_addr_lo_reg(uint16_t reg, bool& out_is_mme) noexcept {
+    return base_addr_lo_slot(reg, out_is_mme) >= 0;
 }
 
 } // namespace detail
@@ -500,8 +508,8 @@ inline void append_qman_fence(std::vector<uint8_t>& buf,
         uint32_t lo_val  = 0u;
         uint32_t lo_off  = 0u;
     };
-    // Track last seen `lo` write per base register so split WREG_32 pairs match cleanly.
-    std::unordered_map<uint16_t, PendingLo> pending_lo;
+    // Stack-allocated pending `lo` table (16 TPC tensors + 4 MME bases = 20 slots; zero heap churn).
+    std::array<PendingLo, 20u> pending_lo{};
 
     auto try_match_pair = [&](uint16_t lo_reg,
                               uint32_t lo_off,
@@ -558,15 +566,20 @@ inline void append_qman_fence(std::vector<uint8_t>& buf,
 
         if (op == 0x01u) { // PACKET_WREG_32
             bool is_mme = false;
-            if (detail::is_base_addr_lo_reg(reg, is_mme)) {
-                pending_lo[reg] = PendingLo{true, is_mme, w0, static_cast<uint32_t>(pos)};
+            const int slot = detail::base_addr_lo_slot(reg, is_mme);
+            if (slot >= 0) {
+                pending_lo[static_cast<size_t>(slot)] = PendingLo{true, is_mme, w0, static_cast<uint32_t>(pos)};
             } else if (reg >= 4u) {
                 const uint16_t lo_reg = static_cast<uint16_t>(reg - 4u);
-                auto it = pending_lo.find(lo_reg);
-                if (it != pending_lo.end() && it->second.valid) {
-                    try_match_pair(lo_reg, it->second.lo_off, static_cast<uint32_t>(pos),
-                                   it->second.lo_val, w0, it->second.is_mme);
-                    it->second.valid = false;
+                bool lo_is_mme = false;
+                const int lo_slot = detail::base_addr_lo_slot(lo_reg, lo_is_mme);
+                if (lo_slot >= 0) {
+                    auto& pl = pending_lo[static_cast<size_t>(lo_slot)];
+                    if (pl.valid) {
+                        try_match_pair(lo_reg, pl.lo_off, static_cast<uint32_t>(pos),
+                                       pl.lo_val, w0, pl.is_mme);
+                        pl.valid = false;
+                    }
                 }
             }
         } else if (op == 0x02u) { // PACKET_WREG_BULK
@@ -581,30 +594,32 @@ inline void append_qman_fence(std::vector<uint8_t>& buf,
                 // `WREG_BULK(tbase+4, hi, padding, config, ...)` TPC tensor pattern!).
                 if (r32 >= 4u) {
                     const uint16_t prev_lo_reg = static_cast<uint16_t>(r32 - 4u);
-                    auto it = pending_lo.find(prev_lo_reg);
-                    if (it != pending_lo.end() && it->second.valid) {
-                        try_match_pair(prev_lo_reg, it->second.lo_off, off_j,
-                                       it->second.lo_val, val_j, it->second.is_mme);
-                        it->second.valid = false;
-                        continue;
+                    bool prev_is_mme = false;
+                    const int prev_slot = detail::base_addr_lo_slot(prev_lo_reg, prev_is_mme);
+                    if (prev_slot >= 0) {
+                        auto& pl = pending_lo[static_cast<size_t>(prev_slot)];
+                        if (pl.valid) {
+                            try_match_pair(prev_lo_reg, pl.lo_off, off_j,
+                                           pl.lo_val, val_j, pl.is_mme);
+                            pl.valid = false;
+                            continue;
+                        }
                     }
                 }
 
                 const uint16_t r_lo = static_cast<uint16_t>(r32);
                 bool is_mme = false;
-                if (detail::is_base_addr_lo_reg(r_lo, is_mme)) {
+                const int lo_slot = detail::base_addr_lo_slot(r_lo, is_mme);
+                if (lo_slot >= 0) {
                     if (j + 1u < ndw && r32 <= 0xFFFBu) {
                         const uint32_t off_hi = off_j + 4u;
                         const uint32_t v_hi   = detail::load_le32(ecb_bytes + off_hi);
                         try_match_pair(r_lo, off_j, off_hi, val_j, v_hi, is_mme);
-                        auto it = pending_lo.find(r_lo);
-                        if (it != pending_lo.end()) {
-                            it->second.valid = false;
-                        }
+                        pending_lo[static_cast<size_t>(lo_slot)].valid = false;
                         ++j; // Consumed (lo, hi) pair inside this WREG_BULK
                     } else {
                         // WREG_BULK ends on a `lo` register: save for next packet's `hi`!
-                        pending_lo[r_lo] = PendingLo{true, is_mme, val_j, off_j};
+                        pending_lo[static_cast<size_t>(lo_slot)] = PendingLo{true, is_mme, val_j, off_j};
                     }
                 }
             }
@@ -637,10 +652,172 @@ struct EcbSwapApplyResult {
     std::string error;
 };
 
+// Coalesced 8-byte aligned dirty byte range inside a Static ECB image for minimal H2D uploads.
+struct DirtyByteSpan {
+    uint32_t offset = 0u;
+    uint32_t bytes  = 0u;
+};
+
+// Computes sorted, non-overlapping, 8-byte aligned dirty spans covering EVERY patched `(lo, hi)`
+// dword in `plan`, coalescing gaps `<= gap_threshold_bytes` and collapsing to a single tight
+// bounding span if more than `max_spans` spans remain (bounding PDMA round-trip overhead).
+[[nodiscard]] inline std::vector<DirtyByteSpan> compute_ecb_dirty_spans(
+    const OnCardEcbSwapPlan& plan,
+    uint32_t gap_threshold_bytes = (256u << 10),
+    size_t max_spans = 8u) {
+    std::vector<DirtyByteSpan> out;
+    if (!plan.valid || plan.entries.empty() || plan.ecb_total_bytes == 0u ||
+        plan.ecb_total_bytes > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+        return out;
+    }
+    const uint32_t ecb_lim = static_cast<uint32_t>(plan.ecb_total_bytes);
+    std::vector<std::pair<uint32_t, uint32_t>> raw;
+    raw.reserve(plan.entries.size() * 2u);
+    auto push_dw = [&](uint32_t off) {
+        if ((off & 3u) != 0u || off > ecb_lim || ecb_lim - off < 4u) return;
+        const uint32_t s = off & ~7u;
+        uint32_t e = (off + 4u + 7u) & ~7u;
+        if (e > ecb_lim) e = ecb_lim;
+        if (e > s) raw.emplace_back(s, e);
+    };
+    for (const auto& e : plan.entries) {
+        push_dw(e.ecb_byte_offset_lo);
+        push_dw(e.ecb_byte_offset_hi);
+    }
+    if (raw.empty()) return out;
+    std::sort(raw.begin(), raw.end());
+    std::vector<std::pair<uint32_t, uint32_t>> merged;
+    merged.reserve(std::min<size_t>(raw.size(), max_spans + 2u));
+    merged.push_back(raw[0]);
+    for (size_t i = 1u; i < raw.size(); ++i) {
+        auto& cur = merged.back();
+        if (raw[i].first <= cur.second ||
+            (raw[i].first - cur.second) <= gap_threshold_bytes) {
+            if (raw[i].second > cur.second) cur.second = raw[i].second;
+        } else {
+            merged.push_back(raw[i]);
+        }
+    }
+    if (max_spans > 0u && merged.size() > max_spans) {
+        const uint32_t s = merged.front().first;
+        const uint32_t e = merged.back().second;
+        out.push_back(DirtyByteSpan{s, e - s});
+        return out;
+    }
+    out.reserve(merged.size());
+    for (const auto& m : merged) {
+        out.push_back(DirtyByteSpan{m.first, m.second - m.first});
+    }
+    return out;
+}
+
+namespace detail {
+
+[[nodiscard]] inline uint64_t swap_binding_key(uint32_t layer_id,
+                                               EcbPointerSwapKind kind,
+                                               uint16_t logical_id) noexcept {
+    return (static_cast<uint64_t>(layer_id) << 32u) |
+           (static_cast<uint64_t>(kind) << 16u) |
+           static_cast<uint64_t>(logical_id);
+}
+
+[[nodiscard]] inline bool lookup_swap_binding_small(
+    const std::vector<PointerSwapBinding>& bindings,
+    uint32_t layer_id,
+    EcbPointerSwapKind kind,
+    uint16_t logical_id,
+    uint64_t& out_base_va) noexcept {
+    for (size_t i = bindings.size(); i-- > 0u; ) {
+        const auto& b = bindings[i];
+        if (b.layer_id == layer_id && b.kind == kind && b.logical_id == logical_id) {
+            out_base_va = b.new_base_va;
+            return true;
+        }
+    }
+    if (layer_id != kWildcardLayerId) {
+        for (size_t i = bindings.size(); i-- > 0u; ) {
+            const auto& b = bindings[i];
+            if (b.layer_id == kWildcardLayerId && b.kind == kind && b.logical_id == logical_id) {
+                out_base_va = b.new_base_va;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+} // namespace detail
+
+// Pure read-only Pass-1 validator for `apply_oncard_ecb_swap_plan`: verifies plan validity,
+// ECB bounds, alignment, and 64-bit VA wraparound across ALL entries without mutating any bytes
+// or heap-allocating on small binding lists (<= 8 bindings).
+[[nodiscard]] inline EcbSwapApplyResult validate_oncard_ecb_swap_plan(
+    size_t ecb_len,
+    const OnCardEcbSwapPlan& plan,
+    const std::vector<PointerSwapBinding>& bindings) {
+    EcbSwapApplyResult res{};
+    auto fail = [&](std::string msg) -> EcbSwapApplyResult {
+        res.ok = false;
+        res.error = std::move(msg);
+        return res;
+    };
+
+    if (!plan.valid || ecb_len != plan.ecb_total_bytes ||
+        ecb_len > static_cast<size_t>(std::numeric_limits<uint32_t>::max())) {
+        return fail("invalid plan or mismatched ECB buffer length");
+    }
+
+    const bool use_map = (bindings.size() > 8u);
+    std::unordered_map<uint64_t, uint64_t> bind_map;
+    if (use_map) bind_map.reserve(bindings.size() * 2u + 1u);
+    for (const auto& b : bindings) {
+        if (b.new_base_va == 0ULL) {
+            return fail("PointerSwapBinding has zero new_base_va");
+        }
+        if ((b.new_base_va & 0x7Fu) != 0ULL) {
+            return fail("PointerSwapBinding new_base_va must be 128B aligned");
+        }
+        if (use_map) {
+            bind_map[detail::swap_binding_key(b.layer_id, b.kind, b.logical_id)] = b.new_base_va;
+        }
+    }
+
+    for (const auto& e : plan.entries) {
+        if ((e.ecb_byte_offset_lo & 3u) != 0u || (e.ecb_byte_offset_hi & 3u) != 0u ||
+            static_cast<size_t>(e.ecb_byte_offset_lo) + 4u > ecb_len ||
+            static_cast<size_t>(e.ecb_byte_offset_hi) + 4u > ecb_len) {
+            return fail("patch entry byte offset out of ECB bounds or unaligned");
+        }
+        uint64_t base_va = 0ULL;
+        bool matched = false;
+        if (!use_map) {
+            matched = detail::lookup_swap_binding_small(bindings, e.layer_id, e.kind, e.logical_id, base_va);
+        } else {
+            auto it = bind_map.find(detail::swap_binding_key(e.layer_id, e.kind, e.logical_id));
+            if (it == bind_map.end() && e.layer_id != kWildcardLayerId) {
+                it = bind_map.find(detail::swap_binding_key(kWildcardLayerId, e.kind, e.logical_id));
+            }
+            if (it != bind_map.end()) {
+                base_va = it->second;
+                matched = true;
+            }
+        }
+        if (!matched) continue;
+        if (e.delta_from_base > std::numeric_limits<uint64_t>::max() - base_va) {
+            return fail("64-bit VA wraparound when adding delta_from_base");
+        }
+        ++res.patched_entries;
+    }
+
+    res.ok                   = true;
+    res.merge_mla_seg_intact = plan.merge_mla_seg_intact;
+    return res;
+}
+
 // CPU mirror of the on-card TPC ECB pointer-swap patcher:
 // Two-pass atomic application: Pass 1 validates ALL entry offsets and 64-bit VA wraparound
 // before Pass 2 writes a single byte into `ecb_bytes`, guaranteeing zero partial mutation and
-// preserving `merge_mla_seg` with zero per-layer host flushes.
+// preserving `merge_mla_seg` with zero per-layer host flushes (zero heap churn for <= 8 bindings).
 [[nodiscard]] inline EcbSwapApplyResult apply_oncard_ecb_swap_plan(
     uint8_t* ecb_bytes,
     size_t ecb_len,
@@ -658,15 +835,9 @@ struct EcbSwapApplyResult {
         return fail("invalid plan or mismatched ECB buffer length");
     }
 
-    auto make_key = [](uint32_t layer_id, EcbPointerSwapKind kind, uint16_t logical_id) noexcept -> uint64_t {
-        return (static_cast<uint64_t>(layer_id) << 32u) |
-               (static_cast<uint64_t>(kind) << 16u) |
-               static_cast<uint64_t>(logical_id);
-    };
-
-    // Build lookup map: (layer_id, kind, logical_id) -> new_base_va.
+    const bool use_map = (bindings.size() > 8u);
     std::unordered_map<uint64_t, uint64_t> bind_map;
-    bind_map.reserve(bindings.size() * 2u + 1u);
+    if (use_map) bind_map.reserve(bindings.size() * 2u + 1u);
     for (const auto& b : bindings) {
         if (b.new_base_va == 0ULL) {
             return fail("PointerSwapBinding has zero new_base_va");
@@ -674,46 +845,47 @@ struct EcbSwapApplyResult {
         if ((b.new_base_va & 0x7Fu) != 0ULL) {
             return fail("PointerSwapBinding new_base_va must be 128B aligned");
         }
-        bind_map[make_key(b.layer_id, b.kind, b.logical_id)] = b.new_base_va;
+        if (use_map) {
+            bind_map[detail::swap_binding_key(b.layer_id, b.kind, b.logical_id)] = b.new_base_va;
+        }
     }
 
-    // Pass 1: Pre-validate ALL offsets and 64-bit address wraparound before mutating ecb_bytes!
-    struct PlannedWrite {
-        uint32_t off_lo;
-        uint32_t off_hi;
-        uint64_t eff_va;
+    auto resolve_base = [&](const OnCardEcbPatchEntry& e, uint64_t& base_va) noexcept -> bool {
+        if (!use_map) {
+            return detail::lookup_swap_binding_small(bindings, e.layer_id, e.kind, e.logical_id, base_va);
+        }
+        auto it = bind_map.find(detail::swap_binding_key(e.layer_id, e.kind, e.logical_id));
+        if (it == bind_map.end() && e.layer_id != kWildcardLayerId) {
+            it = bind_map.find(detail::swap_binding_key(kWildcardLayerId, e.kind, e.logical_id));
+        }
+        if (it == bind_map.end()) return false;
+        base_va = it->second;
+        return true;
     };
-    std::vector<PlannedWrite> writes;
-    writes.reserve(plan.entries.size());
 
+    // Pass 1: Pre-validate ALL offsets and 64-bit address wraparound before mutating ecb_bytes!
     for (const auto& e : plan.entries) {
         if ((e.ecb_byte_offset_lo & 3u) != 0u || (e.ecb_byte_offset_hi & 3u) != 0u ||
             static_cast<size_t>(e.ecb_byte_offset_lo) + 4u > ecb_len ||
             static_cast<size_t>(e.ecb_byte_offset_hi) + 4u > ecb_len) {
             return fail("patch entry byte offset out of ECB bounds or unaligned");
         }
-        auto it = bind_map.find(make_key(e.layer_id, e.kind, e.logical_id));
-        if (it == bind_map.end() && e.layer_id != kWildcardLayerId) {
-            it = bind_map.find(make_key(kWildcardLayerId, e.kind, e.logical_id));
-        }
-        if (it == bind_map.end()) continue;
-
-        if (e.delta_from_base > std::numeric_limits<uint64_t>::max() - it->second) {
+        uint64_t base_va = 0ULL;
+        if (!resolve_base(e, base_va)) continue;
+        if (e.delta_from_base > std::numeric_limits<uint64_t>::max() - base_va) {
             return fail("64-bit VA wraparound when adding delta_from_base");
         }
-        writes.push_back(PlannedWrite{
-            e.ecb_byte_offset_lo,
-            e.ecb_byte_offset_hi,
-            it->second + e.delta_from_base
-        });
     }
 
     // Pass 2: Apply all validated writes atomically (no error exit possible).
-    for (const auto& w : writes) {
-        detail::store_le32(ecb_bytes + w.off_lo,
-                           static_cast<uint32_t>(w.eff_va & 0xFFFFFFFFULL));
-        detail::store_le32(ecb_bytes + w.off_hi,
-                           static_cast<uint32_t>(w.eff_va >> 32u));
+    for (const auto& e : plan.entries) {
+        uint64_t base_va = 0ULL;
+        if (!resolve_base(e, base_va)) continue;
+        const uint64_t eff_va = base_va + e.delta_from_base;
+        detail::store_le32(ecb_bytes + e.ecb_byte_offset_lo,
+                           static_cast<uint32_t>(eff_va & 0xFFFFFFFFULL));
+        detail::store_le32(ecb_bytes + e.ecb_byte_offset_hi,
+                           static_cast<uint32_t>(eff_va >> 32u));
         ++res.patched_entries;
     }
 

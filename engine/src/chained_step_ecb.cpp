@@ -252,7 +252,7 @@ constexpr bool extract_vsob_wait(uint8_t bitmap,
     return false;
 }
 
-// Opus Delta Re-Vet N-2: Require cross-engine wait threshold >= producer's cumulative ordinal
+// elta Re-Vet N-2: Require cross-engine wait threshold >= producer's cumulative ordinal
 // (accounting for hardware virtual-SOB slot rollover when threshold exceeds per-slot bit width).
 constexpr bool vsob_wait_satisfies_ordinal(uint8_t bitmap,
                                            const ::ge::VirtSobIds& ids,
@@ -2414,7 +2414,7 @@ bool ChainedStepBuilder::finalize(ChainedStepImage& out_image,
         return false;
     }
 
-    // P0-1 + Gate D2 (Opus W7 P1-1): Enforce virtual-SOB waits AND dual-output MME validity!
+    // P0-1 + Gate D2: Enforce virtual-SOB waits AND dual-output MME validity!
     uint64_t tpc_family_ops = 0ull;
     for (const StagedOp& op : staged_) {
         if (op.kind == ChainOpKind::TPC || op.kind == ChainOpKind::MTP_VERIFY) {
@@ -3272,7 +3272,7 @@ bool verify_ecb_image_integrity(const ChainedStepImage& image, std::string* out_
                         rec_eff_slot[i], rec_eff_thresh[i]);
     }
     for (const ChainedOpRecord& rec : image.op_records) {
-        // Gate D2 (Opus W7 P1-1): Re-validate every dual-output MME op inside the binary HBM image.
+        // Gate D2: Re-validate every dual-output MME op inside the binary HBM image.
         if (rec.kind == ChainOpKind::MME || rec.dual_output_mme) {
             if (rec.kind != ChainOpKind::MME) {
                 if (out_error) *out_error = "Non-MME ChainedOpRecord has dual_output_mme flag set";

@@ -556,7 +556,7 @@ pub struct RunnerTokenEvent {
     pub stats: Option<RunnerEventStats>,
 }
 
-/// Bounded per-generation ring of runner-announced LRU `checkpoint_evicted` IDs (`Fable G6`, `P2-7`)
+/// Bounded per-generation ring of runner-announced LRU `checkpoint_evicted` IDs (`P2-7`)
 /// used to suppress both stale `evict_slot` commands and concurrent in-flight re-insertions.
 const RECENT_RUNNER_EVICTIONS_CAP: usize = 2048;
 
@@ -930,7 +930,7 @@ struct SharedState {
     has_free_hbm_report: AtomicBool,
     checkpoint_evicted_cb: Mutex<Option<CheckpointEvictedCallback>>,
     /// Generation-fenced O(1) ring of `(generation, checkpoint_id)` already dropped by the runner's
-    /// internal LRU (`Fable G6`, `P2-7`), avoiding doomed `evict_slot` commands and phantom re-inserts.
+    /// internal LRU (`P2-7`), avoiding doomed `evict_slot` commands and phantom re-inserts.
     recent_runner_evictions: Mutex<EvictionRing>,
 }
 
@@ -1441,7 +1441,7 @@ impl RunnerBridge {
 
     /// Registers a non-blocking callback invoked whenever the runner proactively drops a prefix
     /// checkpoint via `{"event":"checkpoint_evicted","checkpoint_id":N}` (or `"checkpoint_ids":[...]`).
-    /// Must never block or perform I/O because it runs on the stdout reader thread (`Fable G6`).
+    /// Must never block or perform I/O because it runs on the stdout reader thread.
     pub fn set_checkpoint_evicted_callback(&self, cb: CheckpointEvictedCallback) {
         if let Ok(mut g) = self.shared.checkpoint_evicted_cb.lock() {
             *g = Some(cb);
@@ -1900,19 +1900,19 @@ impl RunnerBridge {
                 let exited = arc
                     .lock()
                     .ok()
-                    .and_then(|mut g| match g.as_mut() {
+                    .map(|mut g| match g.as_mut() {
                         Some(ch) => match ch.try_wait() {
                             Ok(Some(_)) => {
                                 *g = None;
-                                Some(true)
+                                true
                             }
-                            Ok(None) => Some(false),
+                            Ok(None) => false,
                             Err(_) => {
                                 *g = None;
-                                Some(true)
+                                true
                             }
                         },
-                        None => Some(true),
+                        None => true,
                     })
                     .unwrap_or(true);
                 if exited {
@@ -2174,11 +2174,11 @@ fn handle_stdout_line_for_gen(shared: &Arc<SharedState>, line: &str, child_gen: 
                 return;
             }
             "checkpoint_evicted" => {
-                // Fable Wave 1 G6 (Opus audit P2-2 + P2-3): Proactive runner notification when
+                // Proactive runner notification when
                 // internal LRU drops one or more checkpoints. Strictly requires `checkpoint_id`
                 // and/or `checkpoint_ids` (no bare `id` fallback that could clash with req_id),
                 // processes BOTH fields if present in the same frame, and stays distinct from
-                // solicited `slot_evicted` ACKs (Opus #42b P2-4).
+                // solicited `slot_evicted` ACKs.
                 let mut single_seen = 0u64;
                 if let Some(ck_id) = val.get("checkpoint_id").and_then(Value::as_u64)
                     && ck_id != 0
@@ -4580,7 +4580,7 @@ for raw in sys.stdin:
 
     #[tokio::test]
     async fn watchdog_catches_hung_compute_even_when_ping_pong_thread_stays_alive() {
-        // Adversarial Opus #33 P1-1 test: dedicated reader thread keeps answering pings with pong
+        // Adversarial test: dedicated reader thread keeps answering pings with pong
         // while the compute thread hangs in prefill (seed=1) or mid-decode (seed=2), PLUS tests
         // that runner id==0 error lines immediately fail in-flight requests cleanly!
         let script = r#"
@@ -4726,7 +4726,7 @@ for raw in sys.stdin:
 
     #[tokio::test]
     async fn stalled_consumer_is_dropped_without_blocking_sibling_or_killing_runner() {
-        // Adversarial Opus #33 P0-1 test: Request A stops reading its channel while the runner
+        // Adversarial test: Request A stops reading its channel while the runner
         // blasts 64 events into it. The shared stdout reader must drop/cancel ONLY Request A
         // via non-blocking try_send while sibling Request B completes cleanly with zero kills!
         let script = r#"
@@ -5965,7 +5965,7 @@ for raw in sys.stdin:
 
     #[tokio::test]
     async fn p2_38c_1_cancel_after_buffered_done_in_terminal_rx_and_rx_auto_evicts_checkpoint() {
-        // Verifies Opus Audit #38c P2-38c-1 + Bug #8 static-runner bitmask downgrade:
+        // Verifies Bug #8 static-runner bitmask downgrade:
         // 1) `req 1` fills `rx` (cap=4) so terminal `done` (checkpoint_id=801) lands in `terminal_rx`.
         //    Calling `s1.cancel()` before reading `done` MUST drain `terminal_rx` and evict `801`.
         // 2) `req 2` buffers `done` (checkpoint_id=802) directly inside `rx`.

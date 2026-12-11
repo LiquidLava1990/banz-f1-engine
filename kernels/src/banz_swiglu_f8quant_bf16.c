@@ -35,7 +35,7 @@
 //   - Pure-VPU 6-step butterfly add/max reductions + `tpc_math_safe.h` Cody-Waite
 //     sigmoid, refined rsqrt, and 3-step Newton-Raphson reciprocal (ZERO SFU LUTs!).
 //
-// Opus Gate & Hardware Safety Guarantees:
+// & Hardware Safety Guarantees:
 //   - `.text` strictly < 65,536 B; `.rodata == 0 B`; `.tpc_metadata[4] == 0x00`.
 //   - Zero SFU LUTs (no `lookup_*`, no `calc_fp_special`).
 //   - Zero `SW_L0CS` on stores.

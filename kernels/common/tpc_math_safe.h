@@ -143,7 +143,7 @@ static inline float64 tpc_sigmoid_f32_safe(float64 x) {
 // reaches max_rel <= 8.86e-8 (0 / 65,536 FP32 and BF16 bit diffs vs
 // `tpc_sigmoid_f32_safe`, exact 1.0f at +Inf, exact 0.5f at +/-0, exact 0.0f
 // at -Inf), and eliminates box-size M=1 vs M>=2 rounding divergence (P6-29 /
-// Opus Audit #39 P1-2) while filling the 4-cycle VPU pipeline.
+// ) while filling the 4-cycle VPU pipeline.
 #define TPC_SIGMOID_F32_QUAD(x0, x1, x2, x3, o0, o1, o2, o3) do { \
   const float64 _sx0 = (x0), _sx1 = (x1), _sx2 = (x2), _sx3 = (x3); \
   const uint64 _ab0 = (uint64)_sx0 & 0x7fffffffu; \

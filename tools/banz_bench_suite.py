@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Banz F1 Engine: Unified Concurrency x Context x Prompt Benchmark & Quality Suite.
+"""Run unified concurrency x context x prompt benchmarks for Banz F1 Engine.
 
 Sweeps repeatable matrices across:
   - Models: Qwen4-35B-A3B, GLM-5.3-Flash (or any OpenAI / runner target)
@@ -28,6 +28,7 @@ import json
 import math
 import os
 import re
+import shlex
 import statistics
 import subprocess
 import sys
@@ -41,6 +42,16 @@ from typing import Any
 
 PRACTICAL_MAX_CONTEXT = 524_288  # 512K locked owner policy
 NODE_A_MODULES = {4, 5, 6, 7}
+
+_DEC_OUT_RE = re.compile(r"decode[^0-9]*([0-9]+\.[0-9]+)\s*ms/tok[^0-9]*([0-9]+\.[0-9]+)\s*tok/s", re.I)
+_PRE_OUT_RE = re.compile(r"prefill[^0-9]*([0-9]+\.[0-9]+)\s*ms[^0-9]*([0-9]+\.[0-9]+)\s*tok/s", re.I)
+_COS_OUT_RE = re.compile(r"logits[^0-9]*cos[=:\s]+([0-9]+\.[0-9]+)", re.I)
+
+
+def _require(cond: object, msg: object = "invariant check failed") -> None:
+    """Enforce a runtime invariant unconditionally (never stripped by python -O)."""
+    if not cond:
+        raise ValueError(str(msg))
 
 # Lean NUMA-1 physical-core defaults (2 phys/card TP1, 3-4 phys/card TP2/TP4),
 # keeping >= 20-28 physical NUMA-1 cores free for CPU tests & host apps and NEVER touching NUMA 0.
@@ -112,7 +123,12 @@ PRESETS: dict[str, dict[str, Any]] = {
 }
 
 PROMPT_TEMPLATES: dict[str, str] = {
-    "raw_factual": "The capital of France is",
+    "raw_factual": (
+        "Explain step by step how paged KV-cache block tables prevent external memory "
+        "fragmentation during concurrent batched decode, and compute the exact HBM bytes "
+        "required for 8 sequences at 32,768 tokens with 4 KV heads, head_dim=128, 40 layers, "
+        "and 4-bit quantized KV storage (ignoring scale overhead)."
+    ),
     "python_code": (
         "Write a clean, well-typed Python 3.12 LRU cache class with O(1) get and put "
         "operations using a doubly linked list and dictionary, plus unit tests."
@@ -168,7 +184,7 @@ class CellSpec:
 @dataclass
 class CellResult:
     cell: CellSpec
-    status: str  # PASS | FAIL | SKIP
+    status: str  # PASS | FAIL | PLANNED
     ttft_ms_p50: float = 0.0
     ttft_ms_p95: float = 0.0
     itl_ms_p50: float = 0.0
@@ -445,10 +461,17 @@ def run_http_cell(cell: CellSpec, base_url: str, api_key: str, timeout_s: float)
                 closed += 1 if r["closed_think"] else 0
                 if idx == 0:
                     sample = r["sample"]
-    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, json.JSONDecodeError) as exc:
         return CellResult(cell=cell, status="FAIL", error=str(exc))
 
     wall_s = max(1e-6, time.perf_counter() - t_wall0)
+    if tot_toks <= 0:
+        return CellResult(
+            cell=cell,
+            status="FAIL",
+            wall_s=wall_s,
+            error="HTTP server returned zero generated tokens.",
+        )
     mean_ttft_s = (statistics.mean(ttfts) / 1000.0) if ttfts else 0.0
     decode_s = max(1e-6, wall_s - mean_ttft_s)
     total_tps = tot_toks / decode_s
@@ -498,9 +521,9 @@ def parse_runner_stdout(stdout: str, cell: CellSpec, wall_s: float) -> CellResul
                 sample_output=str(d.get("sample_output", ""))[:180],
                 error=str(d.get("error", "")),
             )
-    m_dec = re.search(r"decode[^0-9]*([0-9]+\.[0-9]+)\s*ms/tok[^0-9]*([0-9]+\.[0-9]+)\s*tok/s", stdout, re.I)
-    m_pre = re.search(r"prefill[^0-9]*([0-9]+\.[0-9]+)\s*ms[^0-9]*([0-9]+\.[0-9]+)\s*tok/s", stdout, re.I)
-    m_cos = re.search(r"logits[^0-9]*cos[=:\s]+([0-9]+\.[0-9]+)", stdout, re.I)
+    m_dec = _DEC_OUT_RE.search(stdout)
+    m_pre = _PRE_OUT_RE.search(stdout)
+    m_cos = _COS_OUT_RE.search(stdout)
     if not m_dec:
         return CellResult(cell=cell, status="FAIL", wall_s=wall_s, error="Could not parse decode tok/s from runner output.")
     itl = float(m_dec.group(1))
@@ -520,43 +543,6 @@ def parse_runner_stdout(stdout: str, cell: CellSpec, wall_s: float) -> CellResul
     )
 
 
-def run_synthetic_cell(cell: CellSpec) -> CellResult:
-    """Deterministic offline roofline-model cell strictly for --self-test validation."""
-    base_ms = 11.8 if "qwen" in cell.model.lower() else 18.5
-    tp_div = {"tp1": 1.0, "dp4": 1.0, "tp2": 1.75, "tp4": 2.9, "tp8": 4.4}.get(cell.topology, 1.0)
-    c = cell.concurrency
-    batch_ms = (base_ms / tp_div) * (1.0 + 0.16 * max(0, c - 1)) + 0.000012 * cell.context_tokens
-    tau = 4.24 if cell.drafter == "dflash2" else (6.5 if cell.drafter == "dspine2" else (2.1 if cell.drafter == "mtp" else 1.0))
-    if c > 8:
-        tau = max(1.0, tau * 0.55)
-    eff_ms_per_step = batch_ms + (0.9 if cell.drafter in ("dflash2", "dspine2") else 0.0)
-    per_user = (1000.0 / eff_ms_per_step) * tau
-    replicas = 4 if cell.topology == "dp4" else 1
-    total = per_user * c * replicas
-    return CellResult(
-        cell=cell,
-        status="PASS",
-        ttft_ms_p50=round(22.0 + 0.045 * cell.context_tokens * c / tp_div, 2),
-        ttft_ms_p95=round(25.0 + 0.049 * cell.context_tokens * c / tp_div, 2),
-        itl_ms_p50=round(1000.0 / per_user, 2),
-        itl_ms_p95=round(1060.0 / per_user, 2),
-        itl_ms_p99=round(1120.0 / per_user, 2),
-        prefill_tok_s=round(14000.0 * tp_div * replicas, 1),
-        decode_tok_s_per_user=round(per_user, 2),
-        decode_tok_s_total=round(total, 2),
-        mean_accept_len=round(tau, 3),
-        prefix_hit_pct=92.5 if cell.workload == "shared_prefix_cascade" else 0.0,
-        generated_tokens=cell.max_new_tokens * c,
-        prompt_tokens=cell.context_tokens * c,
-        wall_s=0.001,
-        hbm_used_mib=37040 if "qwen" in cell.model.lower() else 79800,
-        cosine_vs_ref=0.9959,
-        ecc_delta_uncorr=0,
-        thinking_closed_count=c,
-        sample_output="<think>synthetic verified</think>Paris",
-    )
-
-
 def render_markdown(report: SuiteReport) -> str:
     lines = [
         f"# Banz F1 Benchmark Suite Report: {report.label}",
@@ -570,6 +556,12 @@ def render_markdown(report: SuiteReport) -> str:
     ]
     for r in report.results:
         c = r.cell
+        if r.status == "PLANNED":
+            lines.append(
+                f"| {c.model} | {c.topology} | {c.concurrency} | {c.context_tokens} | {c.workload} | "
+                f"{c.effort} | {c.drafter} | PLANNED | n/a | n/a | n/a | n/a | n/a | n/a | n/a |"
+            )
+            continue
         cos_s = f"{r.cosine_vs_ref:.4f}" if r.cosine_vs_ref is not None else "n/a"
         lines.append(
             f"| {c.model} | {c.topology} | {c.concurrency} | {c.context_tokens} | {c.workload} | "
@@ -585,14 +577,30 @@ def render_html_chart(report: SuiteReport) -> str:
     max_tps = max((r.decode_tok_s_total for r in rows if r.status == "PASS"), default=1.0)
     max_tps = max(max_tps, 1.0)
     bar_html: list[str] = []
-    # Put FAIL/SKIP items first per visual reporting rule.
-    ordered = sorted(rows, key=lambda r: (0 if r.status != "PASS" else 1, -r.decode_tok_s_total))
+    # Put FAIL items first, then PLANNED, then PASS descending.
+    def _sort_key(r: CellResult) -> tuple[int, float]:
+        if r.status == "FAIL":
+            return (0, 0.0)
+        if r.status != "PASS":
+            return (1, 0.0)
+        return (2, -r.decode_tok_s_total)
+
+    ordered = sorted(rows, key=_sort_key)
     for r in ordered:
         c = r.cell
         label = html.escape(f"{c.topology.upper()} C{c.concurrency} {c.context_tokens//1024}K {c.effort} ({c.workload.replace('_',' ')})")
-        pct = min(100.0, max(2.0, (r.decode_tok_s_total / max_tps) * 100.0)) if r.status == "PASS" else 4.0
-        color = "var(--error)" if r.status != "PASS" else ("var(--success)" if c.drafter != "none" else "var(--chart-1)")
-        val = html.escape(f"{r.decode_tok_s_total:.1f} tok/s ({r.decode_tok_s_per_user:.1f}/u)" if r.status == "PASS" else r.status)
+        if r.status == "PASS":
+            pct = min(100.0, max(2.0, (r.decode_tok_s_total / max_tps) * 100.0))
+            color = "var(--success)" if c.drafter != "none" else "var(--chart-1)"
+            val = html.escape(f"{r.decode_tok_s_total:.1f} tok/s ({r.decode_tok_s_per_user:.1f}/u)")
+        elif r.status == "PLANNED":
+            pct = 2.0
+            color = "var(--muted-foreground,#888)"
+            val = "PLANNED"
+        else:
+            pct = 4.0
+            color = "var(--error)"
+            val = html.escape(r.status)
         bar_html.append(
             f'<div class="row"><span class="lbl" title="{label}">{label}</span>'
             f'<div class="track"><div class="fill" style="width:{pct:.1f}%;background:{color}"></div></div>'
@@ -712,25 +720,26 @@ def run_self_test(tmp_dir: str) -> int:
     root = Path(tmp_dir)
     root.mkdir(parents=True, exist_ok=True)
     # 1. Node B safety guard must refuse modules 0..3 by default.
+    blocked_node_b = False
     try:
         validate_modules([0, 1, 2, 3], allow_tp8_maintenance=False)
-        raise AssertionError("validate_modules failed to block Node B!")
     except PermissionError:
-        pass
-    assert validate_modules([4, 5, 6, 7], allow_tp8_maintenance=False) == [4, 5, 6, 7]
-    assert validate_modules([0, 4], allow_tp8_maintenance=True) == [0, 4]
+        blocked_node_b = True
+    _require(blocked_node_b, "validate_modules failed to block Node B!")
+    _require(validate_modules([4, 5, 6, 7], allow_tp8_maintenance=False) == [4, 5, 6, 7], "Node A modules mismatch")
+    _require(validate_modules([0, 4], allow_tp8_maintenance=True) == [0, 4], "TP8 maintenance override mismatch")
 
     # 2. Chat template & effort normalization check (Qwen4 high/xhigh vs GLM high/max with xhigh->max).
     q_high = format_chat_prompt("qwen4-35b-a3b", "hi", "high")
-    assert "Reasoning effort is set to high." in q_high and q_high.endswith("<think>")
+    _require("Reasoning effort is set to high." in q_high and q_high.endswith("<think>"), "qwen4 high template")
     q_max = format_chat_prompt("qwen4-35b-a3b", "hi", "max")
-    assert "Reasoning effort is set to xhigh." in q_max
+    _require("Reasoning effort is set to xhigh." in q_max, "qwen4 max->xhigh template")
     q_off = format_chat_prompt("qwen4-35b-a3b", "hi", "off")
-    assert q_off.endswith("<think></think>")
+    _require(q_off.endswith("<think></think>"), "qwen4 off template")
     g_high = format_chat_prompt("glm-5.3-flash", "hi", "high")
-    assert "Reasoning Effort: High" in g_high and g_high.endswith("<think>")
+    _require("Reasoning Effort: High" in g_high and g_high.endswith("<think>"), "glm high template")
     g_xhigh = format_chat_prompt("glm-5.3-flash", "hi", "xhigh")
-    assert "Reasoning Effort: Max" in g_xhigh and g_xhigh.endswith("<think>")
+    _require("Reasoning Effort: Max" in g_xhigh and g_xhigh.endswith("<think>"), "glm xhigh->max template")
 
     # 2b. Fast c8_256k_agent stress preset check (both Qwen4 and GLM effort normalization).
     ns_stress_g = argparse.Namespace(
@@ -739,10 +748,10 @@ def run_self_test(tmp_dir: str) -> int:
         kv_mode="fwht_int4", clear_thinking=False,
     )
     sc_g = expand_matrix(ns_stress_g)
-    assert len(sc_g) == 4 and {c.effort for c in sc_g} == {"high", "max"}
-    assert all(c.concurrency == 8 and c.context_tokens == 262144 and c.max_new_tokens == 64 for c in sc_g)
+    _require(len(sc_g) == 4 and {c.effort for c in sc_g} == {"high", "max"}, "c8_256k_agent efforts")
+    _require(all(c.concurrency == 8 and c.context_tokens == 262144 and c.max_new_tokens == 64 for c in sc_g), "c8_256k_agent cells")
     heavy_p = build_prompt_for_context("agent_heavy_256k", 2048, 3)
-    assert "[tool:read_file" in heavy_p and "[lane 3 tool:run_pytest]" in heavy_p
+    _require("[tool:read_file" in heavy_p and "[lane 3 tool:run_pytest]" in heavy_p, "heavy agent prompt")
 
     # 3. 512K context cap check.
     ns_bad = argparse.Namespace(
@@ -750,51 +759,60 @@ def run_self_test(tmp_dir: str) -> int:
         contexts="1048576", workloads="raw_factual", efforts="high",
         max_new=16, drafter="none", kv_mode="int4", clear_thinking=False,
     )
+    rejected_over_cap = False
     try:
         expand_matrix(ns_bad)
-        raise AssertionError("expand_matrix allowed >512K context!")
     except ValueError:
-        pass
+        rejected_over_cap = True
+    _require(rejected_over_cap, "expand_matrix allowed >512K context!")
 
-    # 4. Synthetic matrix + JSON/MD/HTML + A/B compare check.
-    for tag, drafter in [("base", "none"), ("dflash2", "dflash2")]:
-        ns = argparse.Namespace(
-            preset="quick", model="qwen4-35b-a3b", topology="tp1", concurrencies="1,4",
-            contexts="1024,4096", workloads="python_code,math_reasoning", efforts="high,xhigh",
-            max_new=64, drafter=drafter, kv_mode="int4", clear_thinking=False,
-        )
-        cells = expand_matrix(ns)
-        assert len(cells) == 16
-        rep = SuiteReport(
-            created_et=now_eastern_str(),
-            label=f"selftest-{tag}",
-            backend="synthetic",
-            modules=[4],
-            cpuset=DEFAULT_NUMA1_CPUSET["tp1"],
-            results=[run_synthetic_cell(c) for c in cells],
-        )
-        (root / f"{tag}.json").write_text(json.dumps(asdict(rep), indent=2), encoding="utf-8")
-        md = render_markdown(rep)
-        ht = render_html_chart(rep)
-        assert "\u2014" not in md and "\u2013" not in md
-        assert "\u2014" not in ht and "\u2013" not in ht
-        (root / f"{tag}.md").write_text(md, encoding="utf-8")
-        (root / f"{tag}.html").write_text(ht, encoding="utf-8")
+    # 4. Plan-only matrix + JSON/MD/HTML rendering check (status=PLANNED, zero fabricated numbers).
+    ns = argparse.Namespace(
+        preset="quick", model="qwen4-35b-a3b", topology="tp1", concurrencies="1,4",
+        contexts="1024,4096", workloads="python_code,math_reasoning", efforts="high,xhigh",
+        max_new=64, drafter="none", kv_mode="int4", clear_thinking=False,
+    )
+    cells = expand_matrix(ns)
+    _require(len(cells) == 16, "quick matrix size")
+    plan_rep = SuiteReport(
+        created_et=now_eastern_str(),
+        label="selftest-plan",
+        backend="plan_only",
+        modules=[4],
+        cpuset=DEFAULT_NUMA1_CPUSET["tp1"],
+        results=[CellResult(cell=c, status="PLANNED", mean_accept_len=0.0) for c in cells],
+    )
+    _require(all(r.status == "PLANNED" and r.decode_tok_s_total == 0.0 and r.cosine_vs_ref is None for r in plan_rep.results), "planned zero fabricated")
+    (root / "plan.json").write_text(json.dumps(asdict(plan_rep), indent=2), encoding="utf-8")
+    md = render_markdown(plan_rep)
+    ht = render_html_chart(plan_rep)
+    _require("PLANNED" in md and "PASS" not in md, "planned markdown")
+    _require("\u2014" not in md and "\u2013" not in md, "no dashes in md")
+    _require("\u2014" not in ht and "\u2013" not in ht, "no dashes in html")
+    (root / "plan.md").write_text(md, encoding="utf-8")
+    (root / "plan.html").write_text(ht, encoding="utf-8")
 
-    diff_md, regs = compare_reports(root / "base.json", root / "dflash2.json")
-    assert regs == 0 and "x**" in diff_md
-    (root / "compare.md").write_text(diff_md, encoding="utf-8")
-
-    # 5. Runner parser check (JSON line & regex).
+    # 5. Runner stdout parser check (JSON line & regex) + A/B compare on parsed fixtures.
     c0 = CellSpec("qwen4", "tp1", 4, 4096, "python_code", "xhigh", 128, "dflash2", "int4")
     p_json = parse_runner_stdout(
-        'log\nBANZ_BENCH_JSON {"ok":true,"prefill_ms":25.0,"ms_per_tok":4.9,"tok_s_total":203.3,"tok_s_per_user":50.8,"mean_accept_len":4.24,"cosine_vs_ref":0.9959}\n',
+        'log\nBANZ_BENCH_JSON {"ok":true,"prefill_ms":25.0,"ms_per_tok":4.9,"tok_s_total":203.3,"tok_s_per_user":50.8,"mean_accept_len":4.24,"cosine_vs_ref":0.9942}\n',
         c0,
         1.2,
     )
-    assert p_json.status == "PASS" and abs(p_json.decode_tok_s_total - 203.3) < 0.01
-    p_rx = parse_runner_stdout("prefill: 252.90 ms (367.73 tok/s)\ndecode: 12.10 ms/tok (82.64 tok/s)\nlogits cos=0.9959\n", c0, 0.5)
-    assert p_rx.status == "PASS" and abs(p_rx.decode_tok_s_total - 82.64) < 0.01
+    _require(p_json.status == "PASS" and abs(p_json.decode_tok_s_total - 203.3) < 0.01, "json stdout parse")
+    p_rx = parse_runner_stdout("prefill: 252.90 ms (367.73 tok/s)\ndecode: 12.10 ms/tok (82.64 tok/s)\nlogits cos=0.9940\n", c0, 0.5)
+    _require(p_rx.status == "PASS" and abs(p_rx.decode_tok_s_total - 82.64) < 0.01, "regex stdout parse")
+    base_rep = SuiteReport(created_et=now_eastern_str(), label="parse-base", backend="runner", modules=[4], results=[p_rx])
+    cand_rep = SuiteReport(created_et=now_eastern_str(), label="parse-cand", backend="runner", modules=[4], results=[p_json])
+    (root / "base.json").write_text(json.dumps(asdict(base_rep), indent=2), encoding="utf-8")
+    (root / "cand.json").write_text(json.dumps(asdict(cand_rep), indent=2), encoding="utf-8")
+    diff_md, regs = compare_reports(root / "base.json", root / "cand.json")
+    _require(regs == 0 and "x**" in diff_md, "compare reports")
+    (root / "compare.md").write_text(diff_md, encoding="utf-8")
+
+    # 6. Live HTTP backend MUST fail closed when server is unreachable.
+    fail_res = run_http_cell(cells[0], "http://127.0.0.1:1", "", 1.0)
+    _require(fail_res.status == "FAIL" and bool(fail_res.error), "http fail closed")
 
     print(f"BANZ_BENCH_SUITE_SELFTEST_PASS cells=16 dir={root}")
     return 0
@@ -808,7 +826,7 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--modules", default="4", help="Comma-separated Gaudi module IDs (default 4; Node A is 4,5,6,7)")
     ap.add_argument("--allow-tp8-maintenance", action="store_true", help="Explicitly unlock modules 0..3 (Node B)")
     ap.add_argument("--cpuset", default="", help="Override NUMA-1 cpuset (default lean per-topology pin)")
-    ap.add_argument("--backend", choices=["http", "runner", "synthetic"], default="http")
+    ap.add_argument("--backend", choices=["http", "runner"], default="http")
     ap.add_argument("--url", default="http://127.0.0.1:8000")
     ap.add_argument("--api-key", default=os.environ.get("OPENAI_API_KEY", ""))
     ap.add_argument("--runner-cmd", default="", help="Command template supporting {concurrency} {context} {effort} {max_new} {workload} {modules}")
@@ -826,7 +844,14 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--label", default="")
     ap.add_argument("--out-dir", default="")
     ap.add_argument("--compare", nargs=2, metavar=("BASE_JSON", "CAND_JSON"))
-    ap.add_argument("--list-plan", action="store_true")
+    ap.add_argument(
+        "--plan-only",
+        "--dry-run",
+        "--list-plan",
+        dest="plan_only",
+        action="store_true",
+        help="Print planned benchmark matrix cells (status=PLANNED, zero fake metrics) and exit.",
+    )
     ap.add_argument("--self-test", nargs="?", const="__auto__", default=None)
     args = ap.parse_args(argv)
 
@@ -845,18 +870,34 @@ def main(argv: list[str]) -> int:
     cpuset = args.cpuset or DEFAULT_NUMA1_CPUSET[args.topology]
     cells = expand_matrix(args)
 
-    if args.list_plan:
+    if args.plan_only:
+        planned = [CellResult(cell=c, status="PLANNED", mean_accept_len=0.0) for c in cells]
         for i, c in enumerate(cells, 1):
-            print(f"{i:3d}. {c.cell_key} max_new={c.max_new_tokens}")
-        print(f"TOTAL_CELLS={len(cells)} modules={modules} cpuset={cpuset}")
+            print(f"[PLANNED] {i:3d}. {c.cell_key} max_new={c.max_new_tokens}")
+        print(f"TOTAL_CELLS={len(cells)} status=PLANNED modules={modules} cpuset={cpuset}")
+        if args.out_dir:
+            report = SuiteReport(
+                created_et=now_eastern_str(),
+                label=args.label or f"{args.model}-{args.topology}-{args.drafter}-plan",
+                backend="plan_only",
+                modules=modules,
+                cpuset=cpuset,
+                levers=args.levers,
+                artifact_sha256=file_sha256(args.artifact_path),
+                results=planned,
+            )
+            od = Path(args.out_dir)
+            od.mkdir(parents=True, exist_ok=True)
+            (od / "results.json").write_text(json.dumps(asdict(report), indent=2), encoding="utf-8")
+            (od / "summary.md").write_text(render_markdown(report), encoding="utf-8")
+            (od / "report.html").write_text(render_html_chart(report), encoding="utf-8")
+            print(f"PLAN_SAVED dir={od}")
         return 0
 
     ecc_pre, _ = query_hl_smi_ecc()
     results: list[CellResult] = []
     for c in cells:
-        if args.backend == "synthetic":
-            res = run_synthetic_cell(c)
-        elif args.backend == "http":
+        if args.backend == "http":
             res = run_http_cell(c, args.url, args.api_key, args.timeout)
         else:
             if not args.runner_cmd:
@@ -874,8 +915,9 @@ def main(argv: list[str]) -> int:
             )
             env = dict(os.environ)
             env["BANZ_ALLOWED_MODULES"] = ",".join(str(m) for m in modules)
+            cmd_argv = shlex.split(cmd)
             t0 = time.perf_counter()
-            proc = subprocess.run(cmd, shell=True, env=env, capture_output=True, text=True, timeout=args.timeout)
+            proc = subprocess.run(cmd_argv, shell=False, env=env, capture_output=True, text=True, timeout=args.timeout)
             wall_s = time.perf_counter() - t0
             if proc.returncode != 0:
                 res = CellResult(cell=c, status="FAIL", wall_s=wall_s, error=(proc.stderr or proc.stdout)[-400:])

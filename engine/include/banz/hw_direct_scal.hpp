@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <functional>
 #include <optional>
 #include <string>
 #include <thread>
@@ -57,7 +58,7 @@ struct TpcLaunchParams {
 };
 
 // Persistent load-time built ECB + Static QMAN launch image living in HBM (`hbm_shared`).
-// Enables ZERO per-step PDMA staging copies (`stage_us == 0.0`, Opus A P0-1).
+// Enables ZERO per-step PDMA staging copies (`stage_us == 0.0`).
 // Tracks `kernel_epoch` & `code_hash` so hot-swapped kernels fail closed against stale ECBs!
 struct PreparedLaunch {
     void*    hbm_scal_buf            = nullptr; // Allocated from `hbm_shared` (or `host_shared` fallback)
@@ -96,38 +97,98 @@ enum class ChainBarrierMode : uint8_t {
 inline constexpr uint8_t kChainOpExplicitTpcStart = 1u << 0; // Pin TPC box 0 to exact `tpc_start_engine` (`< n_tpc`; out-of-range rejected fail-closed)
 inline constexpr uint8_t kChainOpSameGroupAsPrev  = 1u << 1; // Explicit independent sibling in preceding barrier group (wait on group-entry SOB snapshot, preserve rotation cursor)
 
+// Distinguishes standard TPC/MME ops from Custom MME ARC `op9` dynamic MoE waves inside `PreparedChain`.
+enum class ChainOpKind : uint8_t {
+    kNormal     = 0u, // Standard TPC or MME op selected by `engine_group`
+    kWaveMmeOp9 = 1u, // Dynamic MoE MME wave via Custom ARC `ECB_CMD_BANZ_MOE_EXEC` (op9)
+};
+
+// Gaudi 2 Custom MME ARC `op9` Static ECB constants (ABI v2 `fw_v1` silicon-verified; ABI v3 `fw_v1.1` extended bounds).
+inline constexpr uint32_t kEcbCmdBanzMoeExec          = 9u;
+inline constexpr uint32_t kBanzMoeW0YieldBit          = 1u << 4;
+inline constexpr uint32_t kBanzMoeW0SwtcBit           = 1u << 5;
+inline constexpr uint32_t kBanzMoeW0InterEbBit        = 1u << 6;
+inline constexpr uint32_t kBanzMoeW0WaitSobBit        = 1u << 7;
+inline constexpr uint32_t kBanzArcCoreAddrMinGlobal   = 0x40000000u;
+inline constexpr uint32_t kBanzArcCoreAddrMaxGlobal   = 0x7FFFFFFFu;
+inline constexpr uint32_t kBanzArcMaxSlots            = 256u;
+inline constexpr uint32_t kBanzArcMaxSobDcore         = 3u;
+inline constexpr uint32_t kBanzArcMaxSobIdV2          = 1023u;
+inline constexpr uint32_t kBanzArcMaxSobIdV3          = 8191u;
+inline constexpr uint32_t kBanzArcMaxSobTarget        = 32767u;
+inline constexpr uint32_t kBanzArcMaxSobHalfRingStep  = 0x4000u; // Strict upper bound on (target - arc_waited) for 15-bit half-ring predicate
+inline constexpr uint32_t kBanzArcCtrlBlockBytesV2    = 0x40u; // 64 B (`fw_v1`)
+inline constexpr uint32_t kBanzArcCtrlBlockBytesV3    = 0x50u; // 80 B (`fw_v1.1` + b_min_va/b_max_va)
+inline constexpr uint32_t kBanzArcCtrlBlockBytesV4    = 0x60u; // 96 B (`fw_v1.2` + b_base_va/expert_stride)
+inline constexpr uint32_t kBanzMmeRmwBf16AddUserData  = 0x03F0340Du;
+
+struct WaveMmeOp9SlotBuf {
+    uint64_t addr_a       = 0ULL;
+    uint64_t addr_c       = 0ULL;
+    uint64_t addr_cout1   = 0ULL;
+    bool     rmw_bf16_add = false;
+};
+
+// Decoupled callback invoked by `compile_chain_images` / `prepare_chain` to stamp the exact
+// compile-time constant `sm=1` (`dcore`) TPC SOB target (15-bit wrap-safe) into the caller's
+// `BanzMoeCtrlBlock` in `WaveOp9CtrlArena` without coupling `engine/` to any model runner.
+using WaveOp9SobPatchFn = std::function<bool(uint8_t sob_dcore,
+                                             uint16_t sob_id,
+                                             uint16_t sob_target,
+                                             bool wait_sob)>;
+
+struct WaveMmeOp9ChainSpec {
+    const MmeDescriptorTemplate* mme_tmpl = nullptr;
+    std::vector<WaveMmeOp9SlotBuf> slot_bufs;
+    uint64_t fallback_b_va                = 0ULL; // If 0, skips 0xB020/0xB024 in STATIC_DESC_V2
+    uint32_t ctrl_core_addr               = 0u;   // 8B-aligned ARC core_address in [0x40000000..0x7FFFFFFF]
+    std::vector<uint32_t> act_ctrl_core_addrs;    // Optional per-activation ctrl_core_addrs (multi-activation shapes)
+    uint8_t  wave_epoch                   = 0u;   // 0 for ABI v2 (`fw_v1`); 8-bit epoch for ABI v3 (`fw_v1.1`)
+    uint8_t  abi_version                  = 3u;   // 2 = `fw_v1` (sob_id<=1023, epoch==0), 3 = `fw_v1.1` (sob_id<=8191), 4 = `fw_v1.2` (96B burst+stride)
+    bool     inter_eb_all_slots           = false;// If true, sets INTER_EB on slots 0..U-2 (default: RMW boundaries only)
+    WaveOp9SobPatchFn patch_ctrl_sob{};           // Optional callback stamped with exact (dcore, sob_id, target, wait_sob)
+};
+
 struct ChainOpSpec {
     uint8_t          engine_group     = kScalGroupTpc; // kScalGroupTpc or kScalGroupMme
     ChainBarrierMode wait_before      = ChainBarrierMode::kWaitAll;
     bool             signal_after     = true;          // Increment group's hardware SOB on completion (false ops are invisible to later kWait* unless promoted under in_chain_sob_reset=true)
     uint8_t          tpc_start_engine = 0u;            // Start TPC engine index when `(flags & kChainOpExplicitTpcStart) != 0`
-    uint8_t          flags            = 0u;            // Bitmask of `kChainOp*` (uses existing padding before `tpc`, zero sizeof change)
+    uint8_t          flags            = 0u;            // Bitmask of `kChainOp*` (uses existing padding before `tpc`)
+    ChainOpKind      kind             = ChainOpKind::kNormal; // kNormal or kWaveMmeOp9 (uses existing padding before `tpc`)
 
-    // TPC fields (used when engine_group == kScalGroupTpc):
+    // TPC fields (used when kind == kNormal && engine_group == kScalGroupTpc):
     TpcLaunchParams  tpc{};
 
-    // MME fields (used when engine_group == kScalGroupMme):
+    // MME fields (used when kind == kNormal && engine_group == kScalGroupMme):
     const MmeDescriptorTemplate* mme_tmpl = nullptr;
     uint64_t mme_addr_a     = 0ULL;
     uint64_t mme_addr_b     = 0ULL;
     uint64_t mme_addr_c     = 0ULL;
     uint64_t mme_addr_cout1 = 0ULL;
+
+    // Custom MME ARC op9 dynamic MoE wave spec (non-owning; used when kind == ChainOpKind::kWaveMmeOp9):
+    const WaveMmeOp9ChainSpec* wave_op9 = nullptr;
 };
 
 namespace detail {
-struct ChainOpSpecLegacyLayoutProbe {
+struct ChainOpSpecLayoutProbe {
     uint8_t                      engine_group;
     ChainBarrierMode             wait_before;
     bool                         signal_after;
+    uint8_t                      tpc_start_engine;
+    uint8_t                      flags;
+    ChainOpKind                  kind;
     TpcLaunchParams              tpc;
     const MmeDescriptorTemplate* mme_tmpl;
     uint64_t                     mme_addr_a;
     uint64_t                     mme_addr_b;
     uint64_t                     mme_addr_c;
     uint64_t                     mme_addr_cout1;
+    const WaveMmeOp9ChainSpec*   wave_op9;
 };
-static_assert(sizeof(ChainOpSpec) == sizeof(ChainOpSpecLegacyLayoutProbe),
-              "ChainOpSpec tpc_start_engine/flags must fit inside existing alignment padding");
+static_assert(sizeof(ChainOpSpec) == sizeof(ChainOpSpecLayoutProbe),
+              "ChainOpSpec layout must match ChainOpSpecLayoutProbe (tpc_start_engine/flags/kind in padding; wave_op9 appended)");
 } // namespace detail
 
 struct ChainBuildOptions {
@@ -136,7 +197,7 @@ struct ChainBuildOptions {
     bool omit_mme_qman_delay    = true;  // Skip redundant 16B CP_FENCE2 self-fence inside chained MME ops (verified bit-exact -12 ns/op on Card 4; set false to retain)
     bool in_chain_sob_reset     = true;  // Auto-zero touched SOBs inside chain tail (re-entrant safe)
     bool initial_cold_icache    = true;  // Invalidate TPC I-cache (0x0F) on each TPC's first op & ISA switch
-    // Fable Wave 2 #12 (opt-in default false so direct callers relying on `kNone` local-engine
+    // (opt-in default false so direct callers relying on `kNone` local-engine
     // NOP EB=1 ordering on TPC 0, e.g. `step_executor.cpp`, never lose serialization!).
     // When true, auto-rotates single-box TPC ops explicitly tagged with `kChainOpSameGroupAsPrev`
     // (without `kChainOpExplicitTpcStart`) across idle TPC engines within the same barrier group.
@@ -144,7 +205,7 @@ struct ChainBuildOptions {
     bool rotate_single_box_tpc  = false;
 };
 
-// Deterministic TPC engine assignment result for a single `ChainOpSpec` (Fable Wave 2 #12).
+// Deterministic TPC engine assignment result for a single `ChainOpSpec`.
 // Shared verbatim between `DirectScalCard::prepare_chain`, `banz_pchain_adapter.hpp`, and CTests.
 struct TpcChainBoxAssignment {
     uint32_t total_boxes    = 0u;    // Saturated at `n_tpc + 1` when > n_tpc
@@ -193,7 +254,8 @@ struct PreparedChain {
     uint32_t op_count           = 0u;
     uint32_t tpc_op_count       = 0u;
     uint32_t mme_op_count       = 0u;
-    uint32_t barrier_count      = 0u; // Direct QMAN SOB+MON+FENCE waits inside chain
+    uint32_t wave_op9_count     = 0u; // Number of ChainOpKind::kWaveMmeOp9 ops compiled into MME Static ECB
+    uint32_t barrier_count      = 0u; // Direct QMAN SOB+MON+FENCE waits + op9 hardware SOB waits inside chain
     bool     in_chain_sob_reset = true;
     std::vector<uint16_t> used_sobs;
 
@@ -201,6 +263,96 @@ struct PreparedChain {
     bool has_mme() const noexcept { return mme_exec_dev_va != 0ULL && mme_image_bytes != 0u; }
     bool valid()   const noexcept { return op_count > 0u && (has_tpc() || has_mme()); }
 };
+
+// Pure-CPU hardware Sync Manager topology descriptor matching `DirectScalCard::ChainSyncState`.
+// Powers both `DirectScalCard::prepare_chain` and standalone CPU compilation/unit tests.
+struct ChainSyncConfig {
+    static constexpr uint32_t kNumTpcSobs = 4u;
+    static constexpr uint32_t kNumMmeSobs = 2u;
+    uint32_t sm_index                 = 1u; // Gaudi 2 SM1 (`dcore = 1`)
+    uint64_t sm_base_addr             = 0x1000007FFC300000ULL;
+    uint32_t num_tpc                  = 24u;
+    uint32_t num_mme                  = 2u;
+    uint32_t tpc_sink_sob_lbw         = 0xFC107FC0u;
+    uint16_t tpc_sobs[kNumTpcSobs]    = {2554u, 2555u, 2556u, 2557u};
+    uint16_t mme_sobs[kNumMmeSobs]    = {2558u, 2559u};
+    uint16_t mon_tpc[24]              = {
+        358u, 359u, 360u, 361u, 362u, 363u, 364u, 365u,
+        366u, 367u, 368u, 369u, 370u, 371u, 372u, 373u,
+        374u, 375u, 376u, 377u, 378u, 379u, 380u, 381u
+    };
+    uint16_t mon_mme[2]               = {382u, 383u};
+};
+
+// Compile-time SOB binding stamped for one `ChainOpKind::kWaveMmeOp9` op inside `PreparedChain`.
+struct WaveOp9CompiledBinding {
+    size_t   op_index       = 0u;
+    uint32_t ctrl_core_addr = 0u;
+    uint8_t  sob_dcore      = 0u;
+    uint16_t sob_id         = 0u;
+    uint16_t sob_target     = 0u;
+    bool     wait_sob       = false;
+    uint8_t  wave_epoch     = 0u;
+    uint8_t  abi_version    = 3u;
+    uint32_t num_slots      = 0u;
+};
+
+// Pure-CPU compiled Static+Dynamic ECB images & metadata produced by `compile_chain_images()`.
+struct CompiledChainImages {
+    std::vector<uint8_t> tpc_img;
+    uint16_t tpc_stat_chunks    = 0u;
+    uint16_t tpc_eng_off_chunks = 0u;
+    bool     tpc_single_static  = true;
+
+    std::vector<uint8_t> mme_img;
+    uint16_t mme_stat_chunks    = 0u;
+    uint16_t mme_eng_off_chunks = 0u;
+    bool     mme_single_static  = true;
+
+    uint32_t op_count           = 0u;
+    uint32_t tpc_op_count       = 0u;
+    uint32_t mme_op_count       = 0u;
+    uint32_t wave_op9_count     = 0u;
+    uint32_t barrier_count      = 0u;
+    uint32_t tpc_sob_rollovers  = 0u;
+    bool     in_chain_sob_reset = true;
+    std::vector<uint16_t> used_sobs;
+    std::vector<WaveOp9CompiledBinding> wave_op9_bindings;
+};
+
+// Byte-level pre-flight verifier for any `PreparedChain` MME Static ECB image containing `op9`
+// (`ECB_CMD_BANZ_MOE_EXEC`) commands. Proves:
+//   - Dynamic ECB chunk 0 is `NOP(yield=0, switch_cq=1)` with valid 256B LIST_SIZE,
+//   - Zero Static ECB commands straddle 256B chunk boundaries,
+//   - Every `op9` has `SWTC=0, YIELD=0` (no mid-chain SWTC per), valid 8B-aligned
+//     `ctrl_core_addr` in `[0x40000000..0x7FFFFFFF]`, exact `cpu_index == e`, and is immediately
+//     preceded by a `STATIC_DESC_V2` with ZERO writes to `0xB004` (`MME_CTRL_LO_CMD`),
+//   - QMAN `SWTC=1` appears ONLY on the very last QMAN packet of each MME engine!
+bool verify_chain_mme_op9_ecb_image(const std::vector<uint8_t>& mme_img,
+                                    uint16_t mme_stat_chunks,
+                                    uint16_t mme_eng_off_chunks,
+                                    uint32_t num_mme,
+                                    uint32_t expected_op9_cmds_per_eng,
+                                    uint8_t min_abi_version,
+                                    std::string* err_msg = nullptr);
+
+// Pure-CPU `PreparedChain` compiler supporting interleaved normal TPC ops, normal MME ops,
+// and `ChainOpKind::kWaveMmeOp9` dynamic MoE waves inside ONE unbroken single-barrier chain.
+bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
+                          const ChainSyncConfig& sync_cfg,
+                          const ChainBuildOptions& opts,
+                          CompiledChainImages& out,
+                          std::string* err_msg = nullptr);
+
+// Builds the single outer-barrier (`outer_bar == 1`, `fences == 0`, `256 B`) Compute Scheduler CCB
+// for a `PreparedChain` (`ALLOC_BARRIER_V2` -> `UPDATE_RECIPE_BASE_V2` + `DISPATCH_ECB_V3` for TPC
+// and/or MME -> `DISPATCH_BARRIER` -> `pad_to_256`).
+bool build_prepared_chain_single_ccb(const PreparedChain& ch,
+                                     uint8_t cg_index,
+                                     uint16_t barrier_target_all,
+                                     uint32_t cmd_align,
+                                     CommandStreamBuilder& out_ccb,
+                                     std::string* err_msg = nullptr);
 
 // Thread-safety: single-owner-thread per DirectScalCard instance (except atomic poisoned_ reads/latches).
 class DirectScalCard {
@@ -211,7 +363,7 @@ public:
     DirectScalCard(const DirectScalCard&) = delete;
     DirectScalCard& operator=(const DirectScalCard&) = delete;
 
-    // Default fail-closed module allowlist (Opus A P1-11): Node A ONLY (`4,5,6,7`).
+    // Default fail-closed module allowlist: Node A ONLY (`4,5,6,7`).
     // Modules 0..3 (live Node B) are refused unless `BANZ_ALLOWED_MODULES` overrides explicitly.
     static constexpr const char* kDefaultAllowedModules = "4,5,6,7";
     static bool is_module_allowed(uint32_t module_id,
@@ -222,7 +374,7 @@ public:
     void close() noexcept;
     bool is_open() const noexcept { return fd_ >= 0 && scal_ != nullptr; }
 
-    // Cross-rank abort & poison control (Opus A P0-4).
+    // Cross-rank abort & poison control.
     // Once a CG wait times out or observes peer abort, `poisoned_` latches true and all
     // subsequent `submit_*` / `launch_*` / `prepare_*` calls fail closed until `close()` + reopen.
     void set_abort(AbortCoordinator* ac, uint64_t epoch) noexcept {
@@ -307,7 +459,7 @@ public:
                                 std::string* err_msg = nullptr);
 
     // Persistent launch images: stage ECB + Static QMAN payload ONCE into HBM at prepare time,
-    // then dispatch repeatedly with ZERO per-step PDMA (`stage_us == 0.0`, Opus A P0-1).
+    // then dispatch repeatedly with ZERO per-step PDMA (`stage_us == 0.0`).
     bool prepare_tpc_launch(const TpcLaunchParams& params,
                             PreparedLaunch& out,
                             std::string* err_msg = nullptr,
@@ -323,7 +475,7 @@ public:
 
     // Appends optional `UPDATE_RECIPE_BASE_V2` + `DISPATCH_COMPUTE_ECB_LIST_V3` into `ccb`
     // (zero PDMA). Updates `last_recipe_base0_*` (and `last_tpc_isa_va_` for TPC) so a
-    // following normal launch can never skip `UPDATE_RECIPE_BASE_V2` (Opus A R1).
+    // following normal launch can never skip `UPDATE_RECIPE_BASE_V2`.
     // Fails closed if `poisoned_`, `pl.kernel_epoch != kernel_epoch_`, owning `scal_`
     // mismatch, cold launch on a warm-only TPC image, or non-zero `expected_code_hash` mismatch.
     bool enqueue_prepared(CommandStreamBuilder& ccb,
@@ -372,7 +524,7 @@ public:
 
     // Builds the 256B-padded synchronous single-op compute0 CCB used by `launch_tpc_sync`,
     // `launch_mme_sync`, and `launch_prepared_sync`.
-    // Pass-7 P0-1 (Opus #43): ALWAYS emits `UPDATE_RECIPE_BASE_V2` unconditionally before
+    // Pass-7 P0-1: ALWAYS emits `UPDATE_RECIPE_BASE_V2` unconditionally before
     // `ALLOC_BARRIER_V2` / `DISPATCH_COMPUTE_ECB_LIST_V3` regardless of `last_recipe_base0_*_`
     // so external/async chains can never leave hardware `recipe_base0` pointing at another image.
     bool build_sync_launch_ccb(uint8_t engine_group,
@@ -386,7 +538,7 @@ public:
                                std::string* err_msg = nullptr) const;
 
     // Appends final `DISPATCH_BARRIER` + `pad_to_256()` for `launch_chain_sync`; if `ccb.has_error()`
-    // is set, resets `last_recipe_base0_*_` trackers fail-closed (Opus #44a P1-1) so unsubmitted
+    // is set, resets `last_recipe_base0_*_` trackers fail-closed so unsubmitted
     // chain addresses can never suppress a subsequent `UPDATE_RECIPE_BASE_V2`.
     bool finalize_chain_sync_ccb(CommandStreamBuilder& ccb,
                                  std::string* err_msg = nullptr);
@@ -431,7 +583,7 @@ private:
         uint64_t cg_target = 0u;
         bool     force_order = false;
         uint32_t fo_inc    = 0u;
-        // CCB consumer credit ring (Opus A P1-1): queued `(cg_target, submitted_bytes)`.
+        // CCB consumer credit ring: queued `(cg_target, submitted_bytes)`.
         std::deque<std::pair<uint64_t, uint32_t>> inflight;
     };
 
@@ -545,11 +697,11 @@ private:
     uint64_t scratch_dev_va_  = 0u;
     uint64_t scratch_bytes_   = 16u * 1024u * 1024u;
 
-    // Single-thread owner guard for shared `ecb_host_` / HBM sync staging buffer (Opus 3A P2-3).
+    // Single-thread owner guard for shared `ecb_host_` / HBM sync staging buffer.
     std::atomic<std::thread::id> owner_thread_{};
 };
 
-// Free helper matching Opus A P0-2 snippet.
+// Free helper matching snippet.
 inline std::optional<SramWindow> query_sram_window(const DirectScalCard& card) noexcept {
     return card.query_sram_window();
 }

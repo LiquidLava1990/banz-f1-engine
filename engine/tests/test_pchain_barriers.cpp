@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Fable Wave 1/2 Core Engine CPU Unit Test & Adversarial Out-of-Order Simulator:
+// ore Engine CPU Unit Test & Adversarial Out-of-Order Simulator:
 //   - Fix #12: Deterministic single-box TPC start-engine rotation inside a group
 //              (full 24-TPC, binned 23-TPC, barrier reset, multi-box preservation,
 //               explicit start pinning, exact rotated engine_mask, no missed waits,
@@ -124,12 +124,12 @@ ge::MmeDescriptorTemplate make_mme_tmpl(uint32_t m, uint32_t k, uint32_t n,
 
 // 1. Unit tests for Fix #12 `ge::assign_chain_tpc_engines` + P0-1 default false + P1-1 bounds
 void test_fix12_assign_chain_tpc_engines() {
-    // Opus 5.5 P0-1: ChainBuildOptions::rotate_single_box_tpc MUST default to false!
+    // .5 P0-1: ChainBuildOptions::rotate_single_box_tpc MUST default to false!
     constexpr ge::ChainBuildOptions default_opts{};
     static_assert(!default_opts.rotate_single_box_tpc,
                   "ChainBuildOptions::rotate_single_box_tpc must default to false");
 
-    // Opus 5.5 P1-1: Uninitialized DirectScalCard::chain_num_{tpc,mme}() safely returns 0.
+    // .5 P1-1: Uninitialized DirectScalCard::chain_num_{tpc,mme} safely returns 0.
     ge::DirectScalCard uninit_card;
     REQUIRE(!uninit_card.has_qman_chain_sync());
     REQUIRE(uninit_card.chain_num_tpc() == 0u && uninit_card.chain_num_mme() == 0u);
@@ -141,7 +141,7 @@ void test_fix12_assign_chain_tpc_engines() {
     set5(single.tpc.box_size,  1u);
 
     // Dependent untagged single-box ops (flags=0, wait_before=kNone) ALWAYS stay on TPC 0
-    // even when rotate_single_box_tpc=true (Opus 5.5 P0-1: step_executor.cpp safety)!
+    // even when rotate_single_box_tpc=true!
     uint32_t cursor = 0u;
     for (uint32_t i = 0u; i < 5u; ++i) {
         const auto a = ge::assign_chain_tpc_engines(single, 24u, true, cursor);
@@ -216,7 +216,7 @@ void test_fix12_assign_chain_tpc_engines() {
     const auto ap = ge::assign_chain_tpc_engines(pinned, 24u, false, cursor);
     REQUIRE(!ap.out_of_range && ap.start_engine == 0u && ap.engine_mask == 1u && !ap.rotated);
 
-    // Opus 5.5 P1-1: Out-of-range explicit `tpc_start_engine >= n_tpc` MUST fail closed (no silent wrap!).
+    // .5 P1-1: Out-of-range explicit `tpc_start_engine >= n_tpc` MUST fail closed (no silent wrap!).
     pinned.tpc_start_engine = 23u;
     const auto ap_bad23 = ge::assign_chain_tpc_engines(pinned, 23u, false, cursor);
     REQUIRE(ap_bad23.out_of_range && ap_bad23.active_engines == 0u && ap_bad23.engine_mask == 0u);
@@ -242,7 +242,7 @@ void test_fix12_assign_chain_tpc_engines() {
     set5(huge.tpc.box_size,  1u);
     const auto ah = ge::assign_chain_tpc_engines(huge, 24u, true, cursor);
     REQUIRE(!ah.out_of_range && ah.active_engines == 24u && ah.engine_mask == 0x00FFFFFFu && ah.start_engine == 0u);
-    // Also verify ChainRegistry::register_tpc overflow guard (Opus 5.5 P2-4).
+    // Also verify ChainRegistry::register_tpc overflow guard.
     banz_pchain::ChainRegistry reg_ovf;
     ge::PreparedLaunch pl_ovf{};
     pl_ovf.engine_group = ge::kScalGroupTpc;
@@ -325,7 +325,7 @@ void test_fix12_adapter_sync_and_rotation_safety() {
         REQUIRE(sr.ok);
     }
 
-    // Case B1 (Opus 5.5 P0-1 regression proof): Dependent direct caller (`step_executor.cpp:2036-2038`
+    // Case B1: Dependent direct caller (`step_executor.cpp:2036-2038`
     // pattern) emits MME -> dt0(1-box, kWaitMme, writes 0x400000) -> dt1(1-box, kNone, flags=0,
     // reads/writes 0x400000) across dependent barriers `dbars = {0, 1, 2}`.
     // MUST stay serialized on TPC 0 with ZERO `kDataHazard` under default `ChainBuildOptions{}`
@@ -539,7 +539,7 @@ void test_footprint_extraction_and_conservative_fallback() {
     REQUIRE(banz_pchain::detail::extract_mme_footprint(mt_dual, 0x1000ULL, 0x2000ULL, 0x3000ULL, 0ULL).unknown);
     REQUIRE(!banz_pchain::detail::extract_mme_footprint(mt_dual, 0x1000ULL, 0x2000ULL, 0x3000ULL, 0x4000ULL).unknown);
 
-    // Opus 5.5 P1-2: Unpopulated, strided/wider-pitch, unaligned-stride, negative-offset,
+    // .5 P1-2: Unpopulated, strided/wider-pitch, unaligned-stride, negative-offset,
     // unaligned-AGU, header-dtype-mismatched, and swapped-index MME descriptors MUST fail closed!
     ge::MmeDescriptorTemplate mt_unpop{};
     mt_unpop.key = ge::MmeShapeKey{16u, 128u, 128u, ge::MmeDType::BF16, 0u, 0u, ge::MmeDType::BF16, 1u};

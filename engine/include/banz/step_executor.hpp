@@ -85,11 +85,11 @@ const char* step_batch_mode_name(StepBatchMode mode) noexcept;
 struct StepExecConfig {
     uint32_t world_size                      = 0u;   // 0 => inherit compiled graph world_size
     uint32_t rank                            = 0u;
-    bool     enable_b2b_no_fence             = true; // AllocBarrierV2::b2b_exec_with_no_fence (Win #14)
+    bool     enable_b2b_no_fence             = false; // HwFaultGated: unfenced ALLOC_BARRIER_V2 disabled forever
     bool     enable_mme_rmw_residual         = true; // MME RMW USER_DATA = 0x03F0340Du (Win #9)
     bool     enable_mme_fp8_out              = true; // FP8 output when not using BF16 RMW
-    bool     enable_sram_ping_pong           = ::ge::kEdmaPingPongSiliconValidated; // Off until 2-engine EDMA silicon gate passes (Opus A R2)
-    bool     use_prepared_launches           = true; // Persistent HBM ECB images (0 PDMA staging/step when card != nullptr, Opus A P0-1)
+    bool     enable_sram_ping_pong           = ::ge::kEdmaPingPongSiliconValidated; // Off until 2-engine EDMA silicon gate passes
+    bool     use_prepared_launches           = true; // Persistent HBM ECB images (0 PDMA staging/step when card!= nullptr)
     bool     enable_engram_async_prefetch    = true; // PDMA_ENGRAM(L+1) during layer L (Win #3)
     bool     enable_dual_step_ab             = true; // Interleave Lane A MME with Lane B TPC/EDMA/PDMA/AR
     bool     enable_layer_timing             = false;// Default false; true records per-layer us

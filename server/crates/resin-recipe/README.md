@@ -100,5 +100,5 @@ packs the generic `Media` bitmaps in checkpoint temporal/spatial patch order;
 their spans and content identities support distributed transport and partial
 image prefill. Native defaults match the pinned checkpoint; `media_config` can
 supply the checkpoint's `image_processor` object.
-Video and audio input remain unsupported. The pinned text/format oracle is `tests/fixtures/glm_hf.json`;
+Video and audio input remain unsupported. The pinned text/format oracle is `server/crates/resin-recipe/tests/fixtures/glm_hf.json`;
 `licenses/glm-MIT.txt` retains the upstream Z.AI notice.

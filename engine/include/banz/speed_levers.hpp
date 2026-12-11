@@ -536,7 +536,7 @@ struct SpeedLevers {
     bool async_cached_ccb = true;
     bool warm_tpc_icache = true;
     bool barrier_collapse = true;
-    bool b2b_no_fence = true;
+    bool b2b_no_fence = false;
     bool ecb_cmd_sfg = true;
     bool high_priority_stream = true;
     bool raw_fence_spin = true;

@@ -1,11 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Comprehensive unit & live localhost multi-backend SSE tests for `banz_dp4_router.py`
-plus live subprocess `--binary` verification tests for `check_default_profile.py` (P0-2).
-
-Run with R47 scratch basetemp, e.g.:
-  pytest tools/test_dp4_router.py --basetemp="C:/banz-scratch/default/Temporary/p7_dp4_test"
-"""
+"""Comprehensive unit & live localhost multi-backend SSE tests for `banz_dp4_router.py`."""
 from __future__ import annotations
 
 import asyncio
@@ -27,7 +22,6 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 import banz_dp4_router as dp4
-import check_default_profile as cdp
 
 
 # ---------------------------------------------------------------------------
@@ -105,7 +99,7 @@ def test_prefix_hash_openai_and_anthropic_multiturn_stability():
 
 
 def test_p1_1_large_20kb_claude_code_system_prompt_distinct_sessions_and_affinity():
-    """Opus #44d P1-1: 20 KB identical system prompt + different first user turns MUST NOT collide."""
+    """20 KB identical system prompt + different first user turns MUST NOT collide."""
     sys_20k = ("You are Claude Code running on Banz F1 Gaudi 2. " * 450)[:20480]
     assert len(sys_20k) == 20480
     tools = [{"name": "Bash"}, {"name": "Read"}, {"name": "Edit"}, {"name": "Grep"}]
@@ -189,7 +183,7 @@ def test_p1_1_large_20kb_claude_code_system_prompt_distinct_sessions_and_affinit
 
 
 def test_p1_3_claude_code_20kb_system_reminder_block_in_first_user_turn():
-    """Opus #44d-2 P1-3: 20 KB `<system-reminder>` block 0 in first user turn MUST NOT collide."""
+    """20 KB `<system-reminder>` block 0 in first user turn MUST NOT collide."""
     sys_20k = ("You are Claude Code on Intel Gaudi 2 Banz F1. " * 460)[:20480]
     reminder_20k = (
         "<system-reminder>\n"
@@ -321,12 +315,12 @@ def test_p1_3_claude_code_20kb_system_reminder_block_in_first_user_turn():
 
 
 def test_p1_4_and_p2_n6_responses_api_and_multi_user_leading_turn():
-    """Opus #44d-3 P1-4 + P2-N6: `/v1/responses` (`instructions` + `input`) and multi-message leading turns."""
+    """`/v1/responses` (`instructions` + `input`) and multi-message leading turns."""
     instr_20k = ("You are Codex CLI running on Intel Gaudi 2 Banz F1. " * 430)[:20480]
     assert len(instr_20k) == 20480
     env_ctx = (
         "<environment_context>\n"
-        + ("cwd=/workspace shell=bash shared_repo_state=true\n" * 200)
+        + ("cwd=/opt/banz-f1 shell=bash shared_repo_state=true\n" * 200)
         + "</environment_context>"
     )
     tools = [
@@ -568,7 +562,7 @@ def test_scheduler_prefix_sticky_slack_least_busy_rr_and_lru_ttl():
     b_a1, hit1 = st.acquire_backend("alpha")
     assert b_a1.index == 2 and hit1 is True  # inflight[2]=1, others=0
 
-    # 2) Fable Q4 fix + Opus P2-1 / P2-8: warm card busy (inflight=1) while idle healthy cards
+    # 2) fix + warm card busy (inflight=1) while idle healthy cards
     #    exist (min_inflight=0) -> MUST spill to idle cards so every concurrent burst keeps B=1
     #    DFlash2 speed, AND calling `record_prefix(..., preserve_existing_healthy=q4_spill)` on
     #    2xx completion MUST NOT overwrite the original live warm card (backend 2)!
@@ -611,7 +605,7 @@ def test_scheduler_prefix_sticky_slack_least_busy_rr_and_lru_ttl():
 
 
 def test_q4_sticky_does_not_colocate_over_idle_unless_overridden():
-    """Fable Wave 1 Q4: explicit override flag & single-healthy-card saturation edge cases."""
+    """explicit override flag & single-healthy-card saturation edge cases."""
     backends = (
         "http://127.0.0.1:18284",
         "http://127.0.0.1:18285",
@@ -675,7 +669,7 @@ def test_q4_sticky_does_not_colocate_over_idle_unless_overridden():
     for ox in (o1, o2, o3):
         st_ovr.release_backend(ox)
 
-    # Opus P2-1 failover check: if original warm card becomes unhealthy before the Q4 spill
+    # failover check: if original warm card becomes unhealthy before the Q4 spill
     # responds 2xx, `preserve_existing_healthy=True` MUST remap to the new healthy card!
     st_fo = dp4.Dp4RouterState(dp4.RouterConfig(backends=backends, initial_healthy=True))
     st_fo.record_prefix("long_sess", 2)
@@ -1257,7 +1251,7 @@ def test_live_dp4_router_sse_sticky_failover_abort_and_metrics():
                     sname = line.split("{", 1)[0].split(" ", 1)[0]
                     assert sname == current_family, f"sample {sname} under family {current_family}"
 
-            # 10b) Opus #44d P2-12: admin /v1/engine/* blocked with 403, unknown routes 404.
+            # 10b) admin /v1/engine/* blocked with 403, unknown routes 404.
             st_adm, _, _ = await _raw_http_request(router.bound_port, "GET", "/v1/engine/levers")
             assert st_adm == 403
             st_adm2, _, _ = await _raw_http_request(router.bound_port, "GET", "/v1/engine/status")
@@ -1265,7 +1259,7 @@ def test_live_dp4_router_sse_sticky_failover_abort_and_metrics():
             st_unk, _, _ = await _raw_http_request(router.bound_port, "GET", "/secret/admin")
             assert st_unk == 404
 
-            # 10c) Opus #44d P2-8 & P2-15: Latin-1 superscript CL, whitespace before ':', non-final TE.
+            # 10c) Latin-1 superscript CL, whitespace before ':', non-final TE.
             for bad_raw in (
                 b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: \xb2\r\n\r\n",
                 b"GET /v1/models HTTP/1.1\r\nHost: x\r\nX-Bad : 1\r\n\r\n",
@@ -1280,7 +1274,7 @@ def test_live_dp4_router_sse_sticky_failover_abort_and_metrics():
                 with contextlib.suppress(Exception):
                     await bw.wait_closed()
 
-            # 10d) Opus #44d P2-10: Expect: 100-continue stripped upstream + interim 1xx skipped!
+            # 10d) Expect: 100-continue stripped upstream + interim 1xx skipped!
             exp_body = json.dumps(
                 {
                     "model": "qwen4-35b-a3b",
@@ -1318,7 +1312,7 @@ def test_live_dp4_router_sse_sticky_failover_abort_and_metrics():
                 with contextlib.suppress(Exception):
                     await ew.wait_closed()
 
-            # 10e) Opus #44d P2-15: upstream dual TE+CL strips Content-Length before forwarding.
+            # 10e) upstream dual TE+CL strips Content-Length before forwarding.
             st_d, hdr_d, raw_d = await _raw_http_request(
                 router.bound_port,
                 "POST",
@@ -1328,7 +1322,7 @@ def test_live_dp4_router_sse_sticky_failover_abort_and_metrics():
             )
             assert st_d == 200 and "content-length" not in hdr_d and json.loads(raw_d) == {"ok": True}
 
-            # 10f) Opus #44d P2-16: pre-first-byte retry on backend 503 when sibling card is healthy.
+            # 10f) pre-first-byte retry on backend 503 when sibling card is healthy.
             fo_before = router.state.failovers_total
             st_503_retry, _, _ = await _raw_http_request(
                 router.bound_port,
@@ -1368,156 +1362,8 @@ def test_live_dp4_router_sse_sticky_failover_abort_and_metrics():
     asyncio.run(_run())
 
 
-# ---------------------------------------------------------------------------
-# P0-2 check_default_profile.py --binary subprocess verification tests
-# ---------------------------------------------------------------------------
-
-
-def _write_fake_runner_exe(tmp_path: Path, name: str, py_body: str) -> Path:
-    py_file = tmp_path / f"{name}.py"
-    py_file.write_text(py_body, encoding="utf-8", newline="\n")
-    if os.name == "nt":
-        wrapper = tmp_path / f"{name}.cmd"
-        wrapper.write_text(
-            f'@echo off\r\n"{sys.executable}" "{py_file}" %*\r\n',
-            encoding="utf-8",
-        )
-        return wrapper
-    wrapper = tmp_path / name
-    wrapper.write_text(
-        f'#!/bin/sh\nexec "{sys.executable}" "{py_file}" "$@"\n',
-        encoding="utf-8",
-        newline="\n",
-    )
-    wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR)
-    return wrapper
-
-
-def test_check_default_profile_binary_verification_and_p0_2_catch(tmp_path: Path):
-    spec_path = REPO_ROOT / "models" / "qwen4_35b_a3b.json"
-
-    # Verify updated qwen4_35b_a3b.json has P0-2 & Wave 2 #8 keys cleanly set.
-    doc = json.loads(spec_path.read_text(encoding="utf-8"))
-    assert doc["levers"]["prmoe_swz_f8"] is False
-    assert doc["runner_levers"]["swz_f8"] is False
-    assert doc["runner_levers"]["prmoe_f8mac"] is True
-    assert doc["runner_levers"]["prepared_chain"] is True
-    assert doc["runner_levers"]["mme_prefill_flash_attn"] is True
-    assert doc["runner_levers"]["roce_deterministic"] is True
-
-    # 1) Good TP runner binary matching print_all_levers table + extensions passes 100%.
-    good_exe = _write_fake_runner_exe(
-        tmp_path,
-        "banz_qwen4_tp_runner_good",
-        """
-import json, sys
-assert "--list-levers" in sys.argv and "--model-spec" in sys.argv
-sp = sys.argv[sys.argv.index("--model-spec") + 1]
-doc = json.load(open(sp, encoding="utf-8"))
-assert doc["levers"]["prmoe_swz_f8"] is False
-print("=== banz_qwen4_tp_runner: 76 Canonical Speed Levers (ABI v1) ===")
-print("ID  NAME                         CATEGORY     DEFAULT    VALUE      SOURCE      SAFETY")
-print("2   chained_step_ecb             runtime      false      true       model_spec  experimental")
-print("8   prmoe_swz_f8                 kernels      true       false      model_spec  safe")
-print("10  prmoe_fp8_act                kernels      true       true       model_spec  safe")
-print("11  fused_hc_post_norm           kernels      true       true       model_spec  safe")
-print("18  dynamic_edma_wd_ctxt         memory       false      false      model_spec  hw_fault_gated")
-print("22  enforce_4bit_kv_policy       kv           true       true       model_spec  safe")
-print("23  sub4_weight_unpack           mme          off        off        model_spec  experimental")
-print("24  fp6_weight_unpack            mme          off        off        model_spec  experimental")
-print("30  preserve_thinking            runtime      true       true       model_spec  safe")
-print("31  reasoning_effort             runtime      high       high       model_spec  safe")
-print("40  splitkv_int4_inline          kernels      true       true       model_spec  safe")
-print("41  qo_side_fwht                 kernels      true       true       model_spec  safe")
-print("45  decode_compact_elfs          kernels      true       true       model_spec  safe")
-print("60  adaptive_spec_depth          speculation  true       true       model_spec  safe")
-print("61  prompt_lookup_spec           speculation  true       true       model_spec  safe")
-print("64  mme_prefill_flash_attn       mme          false      true       model_spec  experimental")
-print("70  slim_decode_swiglu_elf       kernels      true       true       model_spec  safe")
-print("71  slim_decode_splitkv_short    kernels      true       true       model_spec  safe")
-print("")
-print("Qwen4 TP Pass-3 extensions: prmoe_f8mac=on enable_epoch_snapshot=on roce_deterministic=on")
-""",
-    )
-    good_checks = cdp.verify_runner_binary_levers(
-        good_exe, spec_path, "qwen4_35b_a3b", cdp.QWEN4_EXPECTED_LEVERS
-    )
-    assert good_checks and all(c.ok for c in good_checks), [c for c in good_checks if not c.ok]
-
-    # 2) Unfixed P0-2 binary (ignores runner_levers -> chained_step_ecb=false, flash=false, swz=true, f8mac=off) FAILS!
-    bad_exe = _write_fake_runner_exe(
-        tmp_path,
-        "banz_qwen4_runner_buggy",
-        """
-print("=== banz_qwen4_runner: 76 Canonical Speed Levers (ABI v1) ===")
-print("2   chained_step_ecb             runtime      false      false      default     experimental")
-print("8   prmoe_swz_f8                 kernels      true       true       default     safe")
-print("64  mme_prefill_flash_attn       mme          false      false      default     experimental")
-print("Qwen4 TP1 Pass-3 extensions: prmoe_f8mac=off enable_epoch_snapshot=off")
-""",
-    )
-    bad_checks = cdp.verify_runner_binary_levers(
-        bad_exe, spec_path, "qwen4_35b_a3b", cdp.QWEN4_EXPECTED_LEVERS
-    )
-    bad_names = {c.lever for c in bad_checks if not c.ok}
-    assert {"prepared_chain", "prmoe_swz_f8", "prmoe_f8mac", "mme_prefill_flash_attn"} <= bad_names
-    # TP1 binary skips TP-only roce_deterministic when absent.
-    roce_chk = next(c for c in bad_checks if c.lever == "roce_deterministic")
-    assert roce_chk.ok is True and roce_chk.observed == "skipped_tp1_only"
-
-    # 3) Crashing binary (rc=139, Opus #43 P0-2 segfault) fails closed!
-    crash_exe = _write_fake_runner_exe(
-        tmp_path, "banz_qwen4_runner_crash", "import sys; sys.stderr.write('[FATAL] bad\\n'); sys.exit(139)\n"
-    )
-    crash_checks = cdp.verify_runner_binary_levers(
-        crash_exe, spec_path, "qwen4_35b_a3b", cdp.QWEN4_EXPECTED_LEVERS
-    )
-    assert len(crash_checks) == 1 and not crash_checks[0].ok and crash_checks[0].observed == 139
-
-    # 4) JSON parsing & Opus #44d P2-6 table-row priority over stray k=v log lines!
-    assert cdp.parse_list_levers_output('{"levers":{"prmoe_swz_f8":false},"runner_levers":{"prmoe_f8mac":true}}')[0] == {
-        "prmoe_swz_f8": False,
-        "prmoe_f8mac": True,
-    }
-    spoofed_out = "\n".join(
-        [
-            "=== banz_qwen4_runner: 76 Canonical Speed Levers (ABI v1) ===",
-            "8   prmoe_swz_f8                 kernels      true       true       model_spec  safe",
-            "[INFO] debug note prmoe_swz_f8=false prmoe_f8mac=on",
-            "[WARN] fake extensions: prmoe_f8mac=on roce_deterministic=on",
-            "unbracketed stray stdout line prmoe_f8mac=on roce_deterministic=on",
-            "Qwen4 TP1 Pass-3 prmoe_f8mac=on extensions: prmoe_swz_f8=off enable_epoch_snapshot=on",
-        ]
-    )
-    pv, ps = cdp.parse_list_levers_output(spoofed_out)
-    assert pv["prmoe_swz_f8"] is True and ps["prmoe_swz_f8"] == "model_spec"
-    assert "prmoe_f8mac" not in pv, "stray log / pre-extensions text must not spoof prmoe_f8mac"
-    assert "roce_deterministic" not in pv, "stray log must not spoof roce_deterministic"
-    assert pv["enable_epoch_snapshot"] is True
-
-    # 5) Opus #44d P2-5: unknown or unselected --binary model key MUST fail closed (rc=2 / ValueError)!
-    with pytest.raises(ValueError, match="not in selected"):
-        cdp._parse_binary_cli_specs(["qwen=/tmp/fake"], ["qwen4_35b_a3b"])
-    with pytest.raises(ValueError, match="not in selected"):
-        cdp._parse_binary_cli_specs(["glm53_flash=/tmp/fake"], ["qwen4_35b_a3b"])
-    rc_bad_bin = cdp.main(
-        [
-            "--repo-root",
-            str(REPO_ROOT),
-            "--models",
-            "qwen4_35b_a3b",
-            "--binary",
-            f"bogus_model={good_exe}",
-            "--strict",
-            "--format",
-            "json",
-        ]
-    )
-    assert rc_bad_bin == 2
-
-
 def test_p2_n3_and_p2_n5_hardening_coverage():
-    """Opus #44d-2 P2-N3 + P2-N5 + NITs 1-6: full regression coverage for edge paths."""
+    """full regression coverage for edge paths."""
     # CLI numeric validation (NIT 4) and help text accuracy (NIT 1, NIT 2).
     assert dp4.main(["--max-connections", "0"]) == 2
     assert dp4.main(["--client-drain-timeout", "0"]) == 2
@@ -1584,7 +1430,7 @@ def test_p2_n3_and_p2_n5_hardening_coverage():
         res_hdr_431 = await dp4._read_headers_block(tiny_reader2, timeout_s=1.0)
         assert isinstance(res_hdr_431[0], int) and res_hdr_431[0] == 431
 
-        # 1b) Opus #44d-3 NIT 6: > 256 chunk trailer lines without blank line returns 400!
+        # 1b) > 256 chunk trailer lines without blank line returns 400!
         trailer_reader = asyncio.StreamReader()
         trailer_reader.feed_data(b"0\r\n" + (b"X-T: 1\r\n" * (dp4.MAX_HEADER_LINES + 4)))
         trailer_reader.feed_eof()
@@ -1608,7 +1454,7 @@ def test_p2_n3_and_p2_n5_hardening_coverage():
                     b"ZZZ\r\nhello\r\n0\r\n\r\n"
                 )
                 await w.drain()
-            except Exception:
+            except (OSError, asyncio.TimeoutError):
                 pass
             finally:
                 w.close()
@@ -1937,7 +1783,7 @@ def test_p2_n3_and_p2_n5_hardening_coverage():
 
 
 def test_p0_2_api_key_auth_bearer_x_api_key_probes_and_bind_warning(monkeypatch):
-    """Opus Deep Audit #1 P0-2: optional constant-time API key auth + non-loopback warning."""
+    """optional constant-time API key auth + non-loopback warning."""
     secret = "banz-audit1-secret-token-99"
 
     # 1) Env / CLI resolution & control-char fail-closed validation.

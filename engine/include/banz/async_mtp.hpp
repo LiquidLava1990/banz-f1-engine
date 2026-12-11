@@ -143,7 +143,7 @@ public:
                       uint32_t* out_slot = nullptr) noexcept;
 
     // Record device DMA/kernel completion for `slot` with its 128-byte MtpState snapshot.
-    // Fail-closed checks (Opus A P1-9):
+    // Fail-closed checks:
     //   1. Verifies `device_state.step_seq_id == static_cast<int32_t>(queued_step_id + 1)`
     //      (rejects stale D2H snapshots from previous slot occupants).
     //   2. Verifies `accepted_count` is in `[1, num_draft_k + 1]`.

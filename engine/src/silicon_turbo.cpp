@@ -59,7 +59,7 @@ ExpertMappingTable MoeArcDispatchBuilder::make_table_from_active(const uint16_t*
 ExpertMappingTable MoeArcDispatchBuilder::make_table_from_active(const uint16_t* active_slot_ids,
                                                                  size_t count) noexcept {
     // Legacy identity slot->slot mapping; prefer `make_table_from_pairs` for real
-    // physical expert IDs (Opus A P1-5).
+    // physical expert IDs.
     ExpertMappingTable tbl = make_cold_table();
     if (!active_slot_ids) return tbl;
     for (size_t i = 0; i < count; ++i) {
@@ -243,7 +243,7 @@ void MoeArcDispatchBuilder::emit_moe_layer_dispatch(uint8_t  addr_index,
                                                     uint8_t  router_wait_wd_ctxt_id) {
     const uint8_t bank_base = static_cast<uint8_t>((bank_index & 1u) * kExpertMappingEntryCount);
 
-    // Step 0 (Opus A P1-5 race guard): emit an explicit preceding `WD_FENCE_AND_EXE`
+    // Step 0: emit an explicit preceding `WD_FENCE_AND_EXE`
     // referencing a pre-loaded router-wait WD context (`virtual_sob_bitmap = kVirtSobBitTpc`)
     // before the mapping-table DMA so it CANNOT race the router TPC even if `wait_for_eng`
     // only waits for local engine idle.
@@ -630,7 +630,7 @@ bool EdmaSramPingPong::build_linear_prefetch_ctxt(const EdmaPingPongPrefetchSpec
     out_ctxt.sig_inc_value      = spec.sig_inc_value;
 
     // Partition linear transfer across all 5 compute EDMAs in 128B-aligned byte slices.
-    // Opus A P1-6 overrun fix:
+    // overrun fix:
     //   For 18 MiB (18,874,368 B = 147,456 x 128B chunks), ceil(147456/5)*128 = 3,774,976 B.
     //   Previously EDMA4 started at 4 * 3,774,976 = 15,099,904 and ran 3,774,976 B to
     //   18,874,880 (+512 B past Bank A into live Bank B!).
@@ -813,7 +813,7 @@ void EdmaSramPingPong::emit_layer_overlap_dispatch(CommandStreamBuilder& ccb,
     // Dispatch 5-EDMA prefetch (Layer L+1 -> Prefetch Bank) and MME compute
     // (Layer L <- Active Bank) back-to-back into the Compute Scheduler CCB so
     // both engine groups execute concurrently on-chip.
-    // Opus A P1-5: set `single_dynamic_chunk = true` ONLY when list <= 256 B;
+    // set `single_dynamic_chunk = true` ONLY when list <= 256 B;
     // multi-chunk MoE lists MUST dispatch with `single_dynamic_chunk = false`!
     assert(edma_dyn_ecb_bytes > 0u && (edma_dyn_ecb_bytes % kEcbChunkBytes) == 0u);
     assert(mme_dyn_ecb_bytes  > 0u && (mme_dyn_ecb_bytes  % kEcbChunkBytes) == 0u);
@@ -860,7 +860,7 @@ bool build_int4_weight_unpack_sram_plan(const Int4WeightUnpackSramParams& params
                                                  num_groups,
                                                  params.n_dim,
                                                  false);
-    // Tensor 2 (SRAM BF16 output tile): keep L0 cache enabled (Opus A S10: l0cd=1 on
+    // Tensor 2 (SRAM BF16 output tile): keep L0 cache enabled (S10: l0cd=1 on
     // outputs caused 18x regression in Gate 3 receipt).
     out_plan.out_sram_desc  = make_tpc_tensor_2d(params.sram_out_bf16_va,
                                                  kTpcDtBf16,

@@ -54,7 +54,9 @@ QWEN4_MME_CACHE = REPO_ROOT / "build" / "mme_caches" / "qwen4_mme_tp1_p6.bzf1"
 
 def _require_runner() -> Path:
     if not DEFAULT_RUNNER_BIN.is_file():
-        pytest.skip(f"banz_unified_runner binary not found at {DEFAULT_RUNNER_BIN}")
+        if os.environ.get("BANZ_ALLOW_MISSING_RUNNER") == "1":
+            pytest.xfail(f"BANZ_ALLOW_MISSING_RUNNER=1: banz_unified_runner binary absent at {DEFAULT_RUNNER_BIN}")
+        pytest.fail(f"banz_unified_runner binary not found at {DEFAULT_RUNNER_BIN}. Build banz_unified_runner or set BANZ_UNIFIED_RUNNER_BIN (set BANZ_ALLOW_MISSING_RUNNER=1 only when intentionally running without a compiled runner).")
     return DEFAULT_RUNNER_BIN
 
 
@@ -112,6 +114,7 @@ def test_selftest_and_list_levers() -> None:
     by_name = {x["name"]: x for x in lv["levers"]}
     assert len(by_name) == lv["lever_count"]
     assert by_name["dynamic_edma_wd_ctxt"]["safety"] == "hw_fault_gated"
+    assert by_name["b2b_no_fence"]["safety"] == "hw_fault_gated"
     if "qwen4_swz_f8" in by_name:
         assert by_name["qwen4_swz_f8"]["safety"] == "hw_fault_gated"
 
@@ -398,7 +401,7 @@ def test_drafter_cow_sizing_and_hw_fault_gates() -> None:
         assert plan["kv_capacity"]["cow_slots_per_seq"] == expected_blk
 
     # Hardware-fault-gated levers MUST fail closed
-    for bad_lever in ("dynamic_edma_wd_ctxt=on", "qwen4_swz_f8=on"):
+    for bad_lever in ("dynamic_edma_wd_ctxt=on", "qwen4_swz_f8=on", "b2b_no_fence=on"):
         proc = _run_cli(
             ["--model-spec", glm_spec, "--lever", bad_lever, "--plan-json"],
             expect_ok=False,
@@ -407,3 +410,79 @@ def test_drafter_cow_sizing_and_hw_fault_gates() -> None:
         doc = json.loads(proc.stdout)
         assert doc["overall_pass"] is False
         assert doc["speed_levers"]["ok"] is False
+
+
+def test_wave16_levers_all_8_shipped_models_and_experimental_gates() -> None:
+    # 1) All 8 shipped models/*.json specs pass with lever planning & safe defaults
+    shipped_specs = sorted(
+        p for p in MODELS_DIR.glob("*.json") if p.name != "schema.json"
+    )
+    assert len(shipped_specs) == 8, f"Expected 8 shipped model specs, got {[p.name for p in shipped_specs]}"
+    for sp in shipped_specs:
+        plan = _run_plan_json(["--model-spec", str(sp)])
+        w16 = plan["wave16_levers"]
+        assert w16["device_topk_sample"] is True
+        pen_on_disk = (DEFAULT_TPC_DIR / "banz_apply_penalties_bf16.o").is_file()
+        assert w16["device_penalty_mask"] is pen_on_disk
+        assert w16["wave_mme_fp8_moe"] is False
+        assert w16["wave_mme_arc_op9"] is False
+        assert w16["dsa_ecb_ptr_swap"] is bool(w16["dsa_swap_eligible"])
+        assert w16["edma_sram_prefetch"] is False
+        assert w16["penalty_vocab_shard"] > 0
+        assert w16["penalty_cacheline_box_rows"] >= 1
+        if pen_on_disk:
+            assert w16["penalty_elf_present"] is True
+            assert "banz_topk64_bf16" in plan["elf_manifest"]["required_kernels"]
+            assert "banz_apply_penalties_bf16" in plan["elf_manifest"]["required_kernels"]
+
+    # 2) Experimental levers MUST fail closed without --allow-experimental
+    glm_spec = str(MODELS_DIR / "glm53_flash.json")
+    for exp_lever in (
+        "wave_mme_fp8_moe=on",
+        "wave_mme_arc_op9=on",
+        "edma_sram_prefetch=on",
+    ):
+        proc = _run_cli(
+            ["--model-spec", glm_spec, "--lever", exp_lever, "--plan-json"],
+            expect_ok=False,
+        )
+        assert proc.returncode != 0
+        doc = json.loads(proc.stdout)
+        assert doc["overall_pass"] is False
+        assert doc["speed_levers"]["ok"] is False
+
+    # 3) Experimental levers succeed cleanly with --allow-experimental
+    exp_plan = _run_plan_json([
+        "--model-spec", glm_spec,
+        "--allow-experimental",
+        "--lever", "device_penalty_mask=on,wave_mme_fp8_moe=on,wave_mme_arc_op9=on,dsa_ecb_ptr_swap=on,edma_sram_prefetch=on",
+    ])
+    w16_exp = exp_plan["wave16_levers"]
+    assert w16_exp["device_penalty_mask"] is True
+    assert w16_exp["wave_mme_fp8_moe"] is True
+    assert w16_exp["wave_mme_arc_op9"] is True
+    assert w16_exp["wave_mme_eligible"] is True
+    assert w16_exp["wave_mme_dispatch_mode"] == "single_ccb_sched_fence"
+    assert w16_exp["wave_mme_arc_fw"] == "fw_v1.2a"
+    assert w16_exp["wave_mme_arc_abi_version"] == 4
+    assert w16_exp["dsa_ecb_ptr_swap"] is True
+    assert w16_exp["dsa_swap_eligible"] is True
+    assert w16_exp["dsa_swap_budget_mib"] == 52
+    assert w16_exp["edma_sram_prefetch"] is True
+    assert "banz_apply_penalties_bf16" in exp_plan["elf_manifest"]["required_kernels"]
+    assert "banz_patch_mme_ecb" in exp_plan["elf_manifest"]["required_kernels"]
+    assert "banz_moe_gu_scale_swiglu_f8_bf16" in exp_plan["elf_manifest"]["required_kernels"]
+    assert "banz_moe_dn_scale_scatter_bf16" in exp_plan["elf_manifest"]["required_kernels"]
+
+    # 4) --list-levers exposes all 6 runtime levers
+    lv_proc = _run_cli(["--list-levers", "--json"], expect_ok=True)
+    lv = json.loads(lv_proc.stdout)
+    w16_names = {x["name"] for x in lv["wave16_levers"]}
+    assert w16_names == {
+        "device_topk_sample",
+        "device_penalty_mask",
+        "wave_mme_fp8_moe",
+        "wave_mme_arc_op9",
+        "dsa_ecb_ptr_swap",
+        "edma_sram_prefetch",
+    }

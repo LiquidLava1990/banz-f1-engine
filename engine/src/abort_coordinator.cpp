@@ -176,7 +176,7 @@ bool AbortCoordinator::init_shm(const std::string& shm_name,
     int fd = -1;
 
     if (create_and_reset) {
-        // Creator path (Opus A P1-10): open strictly with O_CREAT | O_EXCL.
+        // Creator path: open strictly with O_CREAT | O_EXCL.
         // Only unlink a stale segment on explicit creator reset (`create_and_reset == true`).
         fd = ::shm_open(normalized.c_str(), O_CREAT | O_EXCL | O_RDWR, 0600);
         if (fd < 0 && errno == EEXIST) {
@@ -199,7 +199,7 @@ bool AbortCoordinator::init_shm(const std::string& shm_name,
             return false;
         }
     } else {
-        // Attacher path (Opus A P1-10): NEVER pass O_CREAT, NEVER ftruncate, NEVER reset!
+        // Attacher path: NEVER pass O_CREAT, NEVER ftruncate, NEVER reset!
         // Retry O_RDWR briefly until rank 0 creates and sizes the segment.
         const auto deadline = std::chrono::steady_clock::now() +
                               std::chrono::milliseconds(attach_timeout_ms);

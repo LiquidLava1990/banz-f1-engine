@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// CPU-only unit test & 64K/128K host-CPU benchmark for Fable Wave 2 #14:
+// CPU-only unit test & 64K/128K host-CPU benchmark for
 // Resident Reusable FlashAttention Template (`tools/banz_mme_prefill_flash_dispatch.hpp`).
 //
 // Verifies with ZERO GPU access (`ACCEL_CNT=0`):
@@ -845,7 +845,7 @@ void test_aligned_buf_memo_and_fail_closed_api() {
             }
         }
     }
-    // Declare `card` BEFORE `tc` so reverse destruction destroys the cache first (Opus 5.5 P2-1).
+    // Declare `card` BEFORE `tc` so reverse destruction destroys the cache first.
     ge::DirectScalCard card;
     banz_mme_flash::PrefillFlashTemplateCache tc(24ULL << 20);
     for (uint32_t q_off : {0u, 1024u, 16384u, 64512u, 130048u}) {
@@ -904,7 +904,7 @@ void test_opus_p1_context_guard_mme_hash_and_p2_fixes() {
 
     // Normal ELF reload (`invalidate_tpc_icache()`) increments `kernel_epoch()` (triggering
     // `clear()` on next `execute_sync`) while leaving `scal_instance_id()` UNCHANGED so
-    // `free_slot` still frees SCAL HBM and calls `unmap_host` with zero leak (Opus 5.5 R2).
+    // `free_slot` still frees SCAL HBM and calls `unmap_host` with zero leak.
     ge::DirectScalCard card;
     banz_mme_flash::PrefillFlashTemplateCache tc(24ULL << 20);
     const uint64_t e0 = card.kernel_epoch();

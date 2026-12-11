@@ -36,7 +36,7 @@ add_library(banz_f1 SHARED
     engine/src/c_abi.cpp
 )
 
-# Guard against orphaned C++20 engine sources (Opus Track C P1-30).
+# Guard against orphaned C++20 engine sources.
 file(GLOB _BANZ_ENGINE_SRCS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/*.cpp")
 get_target_property(_BANZ_LISTED_SRCS banz_f1 SOURCES)
 foreach(_src IN LISTS _BANZ_ENGINE_SRCS)
@@ -124,13 +124,13 @@ if(BANZ_BUILD_TESTS)
     target_compile_options(test_banz_sync_recipe_base PRIVATE -Wall -Wextra -Wpedantic -O2)
     add_test(NAME banz_sync_recipe_base COMMAND test_banz_sync_recipe_base)
 
-    add_executable(test_banz_pchain_fable_w12
-        engine/tests/test_pchain_fable_w12.cpp
+    add_executable(test_banz_pchain_barriers
+        engine/tests/test_pchain_barriers.cpp
     )
-    target_include_directories(test_banz_pchain_fable_w12 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
-    target_link_libraries(test_banz_pchain_fable_w12 PRIVATE banz_f1)
-    target_compile_options(test_banz_pchain_fable_w12 PRIVATE -Wall -Wextra -Wpedantic -O2)
-    add_test(NAME banz_pchain_fable_w12 COMMAND test_banz_pchain_fable_w12)
+    target_include_directories(test_banz_pchain_barriers PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_banz_pchain_barriers PRIVATE banz_f1)
+    target_compile_options(test_banz_pchain_barriers PRIVATE -Wall -Wextra -Wpedantic -O2)
+    add_test(NAME banz_pchain_barriers COMMAND test_banz_pchain_barriers)
 
     add_executable(test_banz_flash_resident_template
         engine/tests/test_flash_resident_template.cpp
@@ -163,4 +163,11 @@ if(BANZ_BUILD_TESTS)
     target_link_libraries(test_banz_native_mme_desc PRIVATE banz_f1)
     target_compile_options(test_banz_native_mme_desc PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
     add_test(NAME banz_native_mme_desc COMMAND test_banz_native_mme_desc)
+
+    add_executable(test_banz_edma_sram_prefetch
+        engine/tests/test_edma_sram_prefetch.cpp
+    )
+    target_link_libraries(test_banz_edma_sram_prefetch PRIVATE banz_f1)
+    target_compile_options(test_banz_edma_sram_prefetch PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME banz_edma_sram_prefetch COMMAND test_banz_edma_sram_prefetch)
 endif()

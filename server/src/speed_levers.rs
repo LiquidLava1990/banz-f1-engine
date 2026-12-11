@@ -49,6 +49,15 @@ const QWEN4_SWZ_F8_GATE_REASON: &str =
     "Qwen4 SWZ256 MoE layout is NO-GO (incompatible with live FP8 per-route MoE kernels); \
      always rejected fail-closed.";
 
+const B2B_NO_FENCE_NOGO_MESSAGE: &str =
+    "lever 'b2b_no_fence' is hardware-fault/no-go-gated (HwFaultGated) on Intel Gaudi 2: \
+     unfenced ALLOC_BARRIER_V2 (b2b_exec_with_no_fence=1) causes silent compute race / output \
+     corruption and is permanently disabled across all models.";
+
+const B2B_NO_FENCE_GATE_REASON: &str =
+    "Unfenced ALLOC_BARRIER_V2 (b2b_exec_with_no_fence=1) causes silent compute race on Gaudi 2; \
+     always rejected fail-closed.";
+
 /// Functional grouping of each speed lever.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[repr(u8)]
@@ -471,11 +480,11 @@ pub const LEVER_CATALOG: [LeverDescriptor; SPEED_LEVER_COUNT] = [
         env_var: "BANZ_LEVER_B2B_NO_FENCE",
         category: LeverCategory::Runtime,
         value_type: LeverType::Bool,
-        safety: LeverSafety::Safe,
-        default_value: "true",
-        allowed_values: BOOL_VALUES,
-        description: "Set ALLOC_BARRIER_V2 bit 25 (b2b_exec_with_no_fence) between back-to-back ECBs (Qwen4-only; no-op on GLM-5.3).",
-        gate_reason: "",
+        safety: LeverSafety::HwFaultGated,
+        default_value: "false",
+        allowed_values: FAULT_GATED_VALUES,
+        description: "Unfenced ALLOC_BARRIER_V2 bit 25 (b2b_exec_with_no_fence=1; permanently locked off for Gaudi 2 safety).",
+        gate_reason: B2B_NO_FENCE_GATE_REASON,
     },
     LeverDescriptor {
         id: LeverId::EcbCmdSfg,
@@ -1564,7 +1573,7 @@ impl Default for SpeedLevers {
             async_cached_ccb: true,
             warm_tpc_icache: true,
             barrier_collapse: true,
-            b2b_no_fence: true,
+            b2b_no_fence: false,
             ecb_cmd_sfg: true,
             high_priority_stream: true,
             raw_fence_spin: true,
@@ -1811,10 +1820,10 @@ impl SpeedLevers {
                 ));
             };
             if desc.safety == LeverSafety::HwFaultGated && bval {
-                let msg = if id == LeverId::Qwen4SwzF8 {
-                    QWEN4_SWZ_F8_NOGO_MESSAGE
-                } else {
-                    EDMA_FAULT_MESSAGE
+                let msg = match id {
+                    LeverId::Qwen4SwzF8 => QWEN4_SWZ_F8_NOGO_MESSAGE,
+                    LeverId::B2bNoFence => B2B_NO_FENCE_NOGO_MESSAGE,
+                    _ => EDMA_FAULT_MESSAGE,
                 };
                 return Err(LeverError::new(
                     LeverErrorKind::HwFaultGated,
@@ -2361,6 +2370,13 @@ impl SpeedLevers {
                 LeverErrorKind::HwFaultGated,
                 "qwen4_swz_f8",
                 QWEN4_SWZ_F8_NOGO_MESSAGE,
+            ));
+        }
+        if self.b2b_no_fence {
+            return Err(LeverError::new(
+                LeverErrorKind::HwFaultGated,
+                "b2b_no_fence",
+                B2B_NO_FENCE_NOGO_MESSAGE,
             ));
         }
         if self.enforce_4bit_kv_policy && self.kv_mode.bits_per_elem() > MAX_POLICY_KV_BITS_PER_ELEM
@@ -3332,7 +3348,9 @@ mod tests {
                     gated += 1;
                     assert_eq!(d.default_value, "false");
                     assert!(
-                        d.name == "dynamic_edma_wd_ctxt" || d.name == "qwen4_swz_f8",
+                        d.name == "dynamic_edma_wd_ctxt"
+                            || d.name == "qwen4_swz_f8"
+                            || d.name == "b2b_no_fence",
                         "unexpected HwFaultGated lever {}",
                         d.name
                     );
@@ -3357,9 +3375,9 @@ mod tests {
 
         assert_eq!(bools, 71);
         assert_eq!(enums, 7);
-        assert_eq!(safe, 64);
+        assert_eq!(safe, 63);
         assert_eq!(experimental, 12);
-        assert_eq!(gated, 2);
+        assert_eq!(gated, 3);
         assert_eq!(defaults.overridden_count(), 0);
         assert!(!defaults.static_qman_5edma);
         assert!(!defaults.fused_hc_pre_mix);
@@ -3553,6 +3571,12 @@ mod tests {
         assert_eq!(qerr.kind, LeverErrorKind::HwFaultGated);
         assert!(!l.qwen4_swz_f8);
 
+        let b2b_err = l
+            .set("b2b_no_fence", "on", LeverSource::Cli, ApplyOptions::permissive())
+            .unwrap_err();
+        assert_eq!(b2b_err.kind, LeverErrorKind::HwFaultGated);
+        assert!(!l.b2b_no_fence);
+
         let env_err = l
             .apply_env_pairs(
                 [("BANZ_LEVER_DYNAMIC_EDMA_WD_CTXT", "true")],
@@ -3730,8 +3754,10 @@ mod tests {
 
     #[test]
     fn endpoint_json_export_and_flat_roundtrip() {
-        let mut l = SpeedLevers::default();
-        l.model_id = Some("glm-5.3-flash".to_string());
+        let mut l = SpeedLevers {
+            model_id: Some("glm-5.3-flash".to_string()),
+            ..SpeedLevers::default()
+        };
         l.parse_overrides(
             "kv_mode=fwht_int4,reasoning_effort=xhigh,warm_tpc_icache=off,\
              sram_lm_head_shortlist=32k,sub4_weight_unpack=int4,\
@@ -3768,7 +3794,7 @@ mod tests {
         assert!(endpoint.contains("\"resolved_reasoning_effort\":\"max\""));
         assert!(endpoint.contains("\"wire_value\":\"max\""));
         assert!(endpoint.contains(
-            "\"safe\":64,\"experimental\":12,\"experimental_enabled\":3,\"hw_fault_gated\":2,\"overridden\":10"
+            "\"safe\":63,\"experimental\":12,\"experimental_enabled\":3,\"hw_fault_gated\":3,\"overridden\":10"
         ));
         assert!(endpoint.contains("SILICON_GATES_PASS3_RECEIPT.md"));
         assert!(!endpoint.contains('\u{2014}'));
@@ -3781,18 +3807,17 @@ mod tests {
 
     #[test]
     fn merges_shipped_qwen4_and_glm53_specs() {
-        for candidates in [
-            [
-                "../models/qwen4_35b_a3b.json",
-                "models/qwen4_35b_a3b.json",
-                "/workspace/models/qwen4_35b_a3b.json",
-            ],
-            [
-                "../models/glm53_flash.json",
-                "models/glm53_flash.json",
-                "/workspace/models/glm53_flash.json",
-            ],
-        ] {
+        let env_root = std::env::var("BANZ_REPO_ROOT").ok();
+        for fname in ["qwen4_35b_a3b.json", "glm53_flash.json"] {
+            let mut candidates: Vec<String> = Vec::new();
+            if let Some(ref root) = env_root
+                && !root.is_empty()
+            {
+                candidates.push(format!("{root}/models/{fname}"));
+            }
+            candidates.push(format!("../models/{fname}"));
+            candidates.push(format!("models/{fname}"));
+            candidates.push(format!("../../models/{fname}"));
             if let Some(content) = candidates
                 .iter()
                 .find_map(|p| std::fs::read_to_string(p).ok())
@@ -3966,8 +3991,10 @@ mod tests {
         assert!(!is_glm_model_id("/"));
 
         // P2 #5: Some("") and whitespace fall back to bound model_id (matching C++).
-        let mut eff = SpeedLevers::default();
-        eff.model_id = Some("zai-org/GLM-5.3-Flash".to_string());
+        let mut eff = SpeedLevers {
+            model_id: Some("zai-org/GLM-5.3-Flash".to_string()),
+            ..SpeedLevers::default()
+        };
         eff.set(
             "reasoning_effort",
             "xhigh",
@@ -4102,7 +4129,7 @@ mod tests {
         assert!(rt.enforce_4bit_kv_policy);
         assert_eq!(rt.sub4_weight_unpack, Sub4WeightUnpack::Off);
 
-        // Opus #32 P1-1: sub4_weight_unpack is Experimental (full FP8 weights policy lock).
+        // sub4_weight_unpack is Experimental (full FP8 weights policy lock).
         let mut s4 = SpeedLevers::default();
         assert!(
             s4.set(

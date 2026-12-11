@@ -329,7 +329,7 @@ struct LongCtxConfig {
     // packed `[h0(128B), h1(128B)]` per token (`stride1=256, stride2=128, stride3=block_tokens*256`)
     // and 8 B FP32 scales `[s_h0, s_h1]` (`stride1=2, stride2=1, stride3=block_tokens*2`).
     // Restricted to `d_head == 256 && group_size == 256` (`sc_per_tok == 1`, 8 B scale rows;
-    // Opus 3A P2-1 fail-closed guard). Clears `kFlagFlatScales` and disables `use_fast_f8_interior`.
+    // fail-closed guard). Clears `kFlagFlatScales` and disables `use_fast_f8_interior`.
     bool     kv_token_major_h2 = false;
     // Opt-in 32-float vectorized scale load (`MAT_FLAG_TOK_MAJOR_H2_SC = 1<<19`, requires updated
     // `banz_mme_attn_tile_bf16.o` ELF + `kv_token_major_h2 == true && h_kv == 2`).
@@ -348,7 +348,7 @@ inline constexpr bool is_4bit_kv_policy_compliant(KvFormat fmt) noexcept {
     return fmt == KvFormat::kInt4Lin || fmt == KvFormat::kInt4Swz || fmt == KvFormat::kPure3Bit;
 }
 
-// [Opus Sweep #3 P2 #11] Causal-verify shared mode unpacks up to `seq_lens[batch - 1]` while Mode 2
+// Causal-verify shared mode unpacks up to `seq_lens[batch - 1]` while Mode 2
 // softmax masks each row group `r` to `seq_lens[r]`. Host callers MUST supply non-decreasing,
 // non-negative `seq_lens[0..count-1]`; fails closed if violated.
 inline bool validate_causal_verify_seq_lens(const int32_t* seq_lens,
@@ -767,7 +767,7 @@ inline bool build_longctx_segment_ops(const ge::MmeDescriptorCache& mme_cache,
             if (err_msg) *err_msg = "kv_token_major_h2 requires non-zero block_tokens and num_blocks";
             return false;
         }
-        // Opus 3A P2-1: Qwen4 token-major scale rows are 8 B (`[s_h0, s_h1]`, sc_per_tok == 1).
+        // Qwen4 token-major scale rows are 8 B (`[s_h0, s_h1]`, sc_per_tok == 1).
         // Fail closed on g128 or D=512 (16 B scale rows) to prevent silent stride overrun.
         if (cfg.d_head != 256u || cfg.group_size != 256u) {
             if (err_msg) {

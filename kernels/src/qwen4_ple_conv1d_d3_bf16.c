@@ -16,7 +16,7 @@
 // SRF 0 (apply_silu):    int              non-zero applies SiLU(y) = y * sigmoid(y)
 // SRF 1 (has_init_state):int              non-zero loads initial 9-slot state (else zero-init)
 // SRF 2 (seq_len):       int              <= 0 defaults to dim1(in_x)
-// SRF 3 (commit_mode):   int              Opus Qwen4 P1-1 speculative rollback control (4 SRFs total).
+// SRF 3 (commit_mode): int Qwen4 P1-1 speculative rollback control (4 SRFs total).
 //                                         REQUIRED: ALL callers MUST pass all 4 SRFs explicitly
 //                                         (set commit_mode = 0 for normal commit-all). `scal_packets.cpp`
 //                                         sets `num_valid_srfs = n`, so omitting SRF 3 leaves HW SRF 3

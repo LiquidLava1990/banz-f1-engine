@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Banz F1 Engine: Clean-Room Fused Native FP8xFP8 Per-Route MoE Gate+Up GEMV +
 // SwiGLU + Dynamic Per-Route FP8_143 Quantization Kernel
-// (`kernels/src/banz_prmoe_f8mac_gu_swiglu_fp8.c` - Fable Wave 5).
+// (`kernels/src/banz_prmoe_f8mac_gu_swiglu_fp8.c` -).
 //
 // Folds routed SwiGLU -> dynamic FP8_143 directly into the `prmoe_gu` epilogue,
 // removing 40 barriers + 40 launches + 100% of `s_exp_gu` HBM traffic on Qwen4-35B-A3B

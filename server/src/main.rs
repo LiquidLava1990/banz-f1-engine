@@ -1039,7 +1039,7 @@ mod tests {
         assert!(no_live_dry_run);
         assert!(no_warn.is_none());
 
-        // Wave-12 Item #8: --host-kv-gib first-class alias (0 = disabled/zero-overhead, >0 validated).
+        // host-kv-gib first-class alias (0 = disabled/zero-overhead, >0 validated).
         let hkv_sp = parse_cli_args(&to_strings(&["--serve", "--host-kv-gib", "64"]))
             .expect("parse --host-kv-gib 64");
         assert!((hkv_sp.cfg.host_kv_cache_gib - 64.0).abs() < 1e-9);

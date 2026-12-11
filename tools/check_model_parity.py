@@ -27,6 +27,7 @@ STATUS_WIRED = "WIRED"
 STATUS_PARTIAL = "PARTIAL"
 STATUS_UNWIRED = "UNWIRED"
 STATUS_EXCLUDED_OPT_OUT = "EXCLUDED_OPT_OUT"
+_CPP_STR_LIT_RE = re.compile(r'"(?:\\.|[^"\\])*"')
 
 BNZW_MAGIC = b"BNZW0001"
 BNZW_HEADER_FMT = "<8sIIIIIIQQQQ"
@@ -330,7 +331,7 @@ def _read_safetensors_header_keys(st_path: Path) -> list[str]:
         if hdr_len == 0 or hdr_len > (128 << 20):
             return []
         hdr = json.loads(fh.read(hdr_len).decode("utf-8"))
-    return [k for k in hdr.keys() if k != "__metadata__"]
+    return [k for k in hdr if k != "__metadata__"]
 
 
 def read_hf_inventory(hf_dir: Path) -> dict[str, object]:
@@ -343,7 +344,7 @@ def read_hf_inventory(hf_dir: Path) -> dict[str, object]:
         idx = json.loads(index_path.read_text(encoding="utf-8"))
         wm = idx.get("weight_map", {})
         if isinstance(wm, dict):
-            tensor_names = sorted(str(k) for k in wm.keys())
+            tensor_names = sorted(str(k) for k in wm)
     else:
         for st_file in sorted(hf_dir.glob("*.safetensors")):
             tensor_names.extend(_read_safetensors_header_keys(st_file))
@@ -464,7 +465,7 @@ def extract_cpp_struct_span(source: str, struct_name: str = "EngineLevers") -> t
 
 
 def _strip_string_literals(text: str) -> str:
-    return re.sub(r'"(?:\\.|[^"\\])*"', '""', text)
+    return _CPP_STR_LIT_RE.sub('""', text)
 
 
 def scan_skip_markers(model_key: str, runner_path: Path, repo_root: Path) -> list[SkipMarker]:
@@ -575,7 +576,7 @@ def detect_dead_levers(
             continue
         aliases = (name,) + LEVER_RUNNER_ALIASES.get(name, ())
         declared = any(a in declared_fields for a in aliases)
-        spec_val = spec_levers.get(name, None)
+        spec_val = spec_levers.get(name)
         spec_active = (spec_val is True) or (
             isinstance(spec_val, str) and spec_val.strip().lower() not in ("off", "none", "false", "")
         )
@@ -877,18 +878,21 @@ def audit_model_features(
                 ),
             )
         )
-    if hf_inv is not None and ("index_share_for_mtp_iteration" in hf_text_cfg):
-        if bool(hf_text_cfg["index_share_for_mtp_iteration"]) != spec_idx_share:
-            mismatches.append(
-                SchemaMismatch(
-                    model=model_key,
-                    field="index_share_for_mtp_iteration",
-                    spec_value=str(spec_idx_share).lower(),
-                    observed_value=str(bool(hf_text_cfg["index_share_for_mtp_iteration"])).lower(),
-                    verified_from="hf",
-                    detail="HF config.json index_share_for_mtp_iteration disagrees with model spec.",
-                )
+    if (
+        hf_inv is not None
+        and ("index_share_for_mtp_iteration" in hf_text_cfg)
+        and (bool(hf_text_cfg["index_share_for_mtp_iteration"]) != spec_idx_share)
+    ):
+        mismatches.append(
+            SchemaMismatch(
+                model=model_key,
+                field="index_share_for_mtp_iteration",
+                spec_value=str(spec_idx_share).lower(),
+                observed_value=str(bool(hf_text_cfg["index_share_for_mtp_iteration"])).lower(),
+                verified_from="hf",
+                detail="HF config.json index_share_for_mtp_iteration disagrees with model spec.",
             )
+        )
 
     # --- (4) model.visual.* (vision tower) ---
     has_vision = bool(hf_ref.get("multimodal_vision", False)) or ("vision_config" in hf_cfg)

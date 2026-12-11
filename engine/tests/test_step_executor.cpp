@@ -67,18 +67,22 @@ std::string resolve_models_dir(int argc, char** argv) {
     if (argc > 1 && argv[1] != nullptr && argv[1][0] != '\0') {
         return std::string(argv[1]);
     }
-    const char* candidates[] = {
-        "/workspace/models",
-        "models",
-        "../models",
-        "../../models",
-        "/workspace/models",
-    };
+    std::vector<std::string> candidates;
+    if (const char* env_root = std::getenv("BANZ_REPO_ROOT"); env_root && env_root[0] != '\0') {
+        candidates.push_back(std::string(env_root) + "/models");
+    }
+#ifdef BANZ_REPO_ROOT
+    candidates.push_back(std::string(BANZ_REPO_ROOT) + "/models");
+#endif
+    candidates.push_back("models");
+    candidates.push_back("../models");
+    candidates.push_back("../../models");
+    candidates.push_back("../../../models");
     std::error_code ec;
-    for (const char* c : candidates) {
+    for (const auto& c : candidates) {
         if (std::filesystem::exists(std::filesystem::path(c) / "qwen4_35b_a3b.json", ec) &&
             std::filesystem::exists(std::filesystem::path(c) / "glm53_flash.json", ec)) {
-            return std::string(c);
+            return c;
         }
     }
     std::fprintf(stderr, "FAIL: Could not locate models directory containing qwen4_35b_a3b.json & glm53_flash.json\n");
@@ -566,7 +570,7 @@ void test_step_executor_qwen4_tier1_and_full_decode() {
     banz::StepExecConfig cfg{};
     cfg.world_size                   = 1u;
     cfg.rank                         = 0u;
-    cfg.enable_b2b_no_fence          = true;
+    cfg.enable_b2b_no_fence          = false;
     cfg.enable_mme_rmw_residual      = true;
     cfg.enable_mme_fp8_out           = true;
     cfg.enable_sram_ping_pong        = true;
@@ -629,7 +633,7 @@ void test_step_executor_qwen4_tier1_and_full_decode() {
         uint32_t saw_gdn_recur = 0u;
         uint32_t saw_mhc_sinkhorn = 0u;
         for (const auto& op : tr.ops) {
-            REQUIRE(op.b2b_no_fence);
+            REQUIRE(!op.b2b_no_fence);
             if (op.op_kind == banz::StepOpKind::MME) {
                 REQUIRE(op.rows == 9u);
                 REQUIRE(op.mme_shape.m == 9u); // Strictly non-padded (never 16!)
@@ -886,7 +890,7 @@ void test_step_executor_glm53_tier1_and_full_decode() {
         REQUIRE(tr.count_split_k_ops() >= 45u);
         REQUIRE(tr.all_tpc_grids_aligned_24());
         for (const auto& op : tr.ops) {
-            REQUIRE(op.b2b_no_fence);
+            REQUIRE(!op.b2b_no_fence);
             if (op.op_kind == banz::StepOpKind::MME) {
                 REQUIRE(op.mme_shape.m == 9u); // Zero 9->16 padding!
             }
@@ -1064,6 +1068,13 @@ void test_zero_25wg_tpc_tail_waves_and_config_toggles() {
     for (const auto& op : tr.ops) {
         REQUIRE(!op.b2b_no_fence);
     }
+
+    // Verify enabling HwFaultGated b2b_no_fence is rejected fail-closed.
+    banz::StepExecConfig bad_b2b_cfg{};
+    bad_b2b_cfg.enable_b2b_no_fence = true;
+    banz::StepExecutor bad_b2b_exec(q_graph, mme_cache, tpc_reg, sram, bad_b2b_cfg);
+    const auto bad_tr = bad_b2b_exec.compile_step_plan(req);
+    REQUIRE(!bad_tr.ok);
 
     pass("Zero 25-WG TPC tail waves (25->24, 49->48) across R={25..73} & config toggle enforcement");
 }
@@ -1346,7 +1357,7 @@ std::vector<uint8_t> make_synthetic_tpc_elf64(const std::vector<uint8_t>& text_p
 }
 
 void test_repass_a_c_r1_r2_code_hash_icache_and_hotswap_guards() {
-    // 1) Opus A R2: EDMA SRAM ping-pong MUST default OFF (`kEdmaPingPongSiliconValidated == false`)
+    // 1) EDMA SRAM ping-pong MUST default OFF (`kEdmaPingPongSiliconValidated == false`)
     //    in BOTH `TurboTuneParams` and `StepExecConfig`, and `validate_live_readiness` refuses `true`!
     REQUIRE(!ge::kEdmaPingPongSiliconValidated);
     ge::TurboTuneParams default_tune{};
@@ -1358,7 +1369,7 @@ void test_repass_a_c_r1_r2_code_hash_icache_and_hotswap_guards() {
     const auto spec  = load_model_spec("qwen4_35b_a3b.json");
     const auto graph = compile_graph(spec, ge::TurboMode::Tier1Synthetic2Layer, 1u, 16u);
     REQUIRE(graph.verification().sram.ping_pong_bytes == 0ull);
-    // Live SRAM window size propagation into `LayerGraph::compile` (Opus A P0-2).
+    // Live SRAM window size propagation into `LayerGraph::compile`.
     {
         ge::CompileOptions custom_sram = ge::CompileOptions::for_cpu_dry_run(1u, 0u);
         custom_sram.mode            = ge::TurboMode::Tier1Synthetic2Layer;
@@ -1381,7 +1392,7 @@ void test_repass_a_c_r1_r2_code_hash_icache_and_hotswap_guards() {
     pp_on_cfg.world_size            = 1u;
     pp_on_cfg.enable_sram_ping_pong = true;
     banz::StepExecutor pp_exec(graph, mme_cache, tpc_reg, sram, pp_on_cfg, &card, &ac);
-    // Opus A P0-4: StepExecutor attaches `AbortCoordinator` onto `DirectScalCard`.
+    // StepExecutor attaches `AbortCoordinator` onto `DirectScalCard`.
     REQUIRE(card.abort_coordinator() == &ac);
 
     banz::StepRequest req{};
@@ -1401,7 +1412,7 @@ void test_repass_a_c_r1_r2_code_hash_icache_and_hotswap_guards() {
     }
     REQUIRE(saw_edma_gate_err);
 
-    // 2) Opus A R1 + code_hash mismatch rejection + cold/warm TPC static ECB selection + R4!
+    // 2) + code_hash mismatch rejection + cold/warm TPC static ECB selection + R4!
     ge::PreparedLaunch pl_tpc{};
     pl_tpc.exec_dev_va             = 0x0000005000001000ULL;
     pl_tpc.dyn_core_addr           = 0x00002000u;
@@ -1420,7 +1431,7 @@ void test_repass_a_c_r1_r2_code_hash_icache_and_hotswap_guards() {
     REQUIRE(err.find("code_hash mismatch") != std::string::npos);
 
     // First (cold) enqueue: emits UPDATE_RECIPE_BASE_V2 + DISPATCH_ECB_V3 with static_chunks=1,
-    // and updates `last_recipe_base0_tpc()` and `last_tpc_isa_va()` (Opus A R1!).
+    // and updates `last_recipe_base0_tpc` and `last_tpc_isa_va`.
     ge::CommandStreamBuilder ccb_cold;
     REQUIRE(card.enqueue_prepared(ccb_cold, pl_tpc, &err, pl_tpc.code_hash));
     REQUIRE(card.last_recipe_base0_tpc() == pl_tpc.exec_dev_va);
@@ -1508,7 +1519,7 @@ void test_repass_a_c_r1_r2_code_hash_icache_and_hotswap_guards() {
     REQUIRE(slot2 != nullptr && slot2->code_hash != hash1 && slot2->image.small_vlm);
     std::filesystem::remove_all(scratch_dir, ec);
 
-    // 4) Opus A R4 & R5: stale owning `scal_` handle skipped safely in `free_prepared_launch`,
+    // 4) stale owning `scal_` handle skipped safely in `free_prepared_launch`,
     //    and `mark_poisoned()` fails closed cleanly.
     ge::PreparedLaunch foreign{};
     foreign.hbm_scal_buf      = reinterpret_cast<void*>(0x1234u);

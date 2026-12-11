@@ -46,6 +46,15 @@ constexpr std::string_view kQwen4SwzF8GateReason =
     "Qwen4 SWZ256 MoE layout is NO-GO (incompatible with live FP8 per-route MoE kernels); "
     "always rejected fail-closed.";
 
+constexpr std::string_view kB2bNoFenceNoGoMessage =
+    "lever 'b2b_no_fence' is hardware-fault/no-go-gated (HwFaultGated) on Intel Gaudi 2: "
+    "unfenced ALLOC_BARRIER_V2 (b2b_exec_with_no_fence=1) causes silent compute race / output corruption "
+    "and is permanently disabled across all models.";
+
+constexpr std::string_view kB2bNoFenceGateReason =
+    "Unfenced ALLOC_BARRIER_V2 (b2b_exec_with_no_fence=1) causes silent compute race on Gaudi 2; "
+    "always rejected fail-closed.";
+
 const std::array<LeverDescriptor, kSpeedLeverCount> kCatalog = {{
     // --- runtime (14) ---
     {LeverId::AsyncCachedCcb, "async_cached_ccb", "BANZ_LEVER_ASYNC_CACHED_CCB",
@@ -58,8 +67,9 @@ const std::array<LeverDescriptor, kSpeedLeverCount> kCatalog = {{
      LeverCategory::Runtime, LeverType::Bool, LeverSafety::Safe, "true", "on,off",
      "Collapse serial barriers into smart {MME|TPC} overlap barrier groups (Qwen4-only; no-op on GLM-5.3).", ""},
     {LeverId::B2bNoFence, "b2b_no_fence", "BANZ_LEVER_B2B_NO_FENCE",
-     LeverCategory::Runtime, LeverType::Bool, LeverSafety::Safe, "true", "on,off",
-     "Set ALLOC_BARRIER_V2 bit 25 (b2b_exec_with_no_fence) between back-to-back ECBs (Qwen4-only; no-op on GLM-5.3).", ""},
+     LeverCategory::Runtime, LeverType::Bool, LeverSafety::HwFaultGated, "false", "off",
+     "Unfenced ALLOC_BARRIER_V2 bit 25 (b2b_exec_with_no_fence=1; permanently locked off for Gaudi 2 safety).",
+     kB2bNoFenceGateReason},
     {LeverId::EcbCmdSfg, "ecb_cmd_sfg", "BANZ_LEVER_ECB_CMD_SFG",
      LeverCategory::Runtime, LeverType::Bool, LeverSafety::Safe, "true", "on,off",
      "Emit ECB_CMD_SFG mid-layer external signals for zero-host-wait chaining (Qwen4-only; no-op on GLM-5.3).", ""},
@@ -1293,7 +1303,10 @@ LeverResult SpeedLevers::set(std::string_view name,
         }
         const bool bval = *parsed;
         if (desc.safety == LeverSafety::HwFaultGated && bval) {
-            const std::string_view msg = (id == LeverId::Qwen4SwzF8) ? kQwen4SwzF8NoGoMessage : kEdmaFaultMessage;
+            const std::string_view msg =
+                (id == LeverId::Qwen4SwzF8) ? kQwen4SwzF8NoGoMessage :
+                (id == LeverId::B2bNoFence) ? kB2bNoFenceNoGoMessage :
+                kEdmaFaultMessage;
             return make_error(LeverStatus::HwFaultGated, desc.name, std::string(msg));
         }
         if (id == LeverId::Enforce4bitKvPolicy && !bval && source == LeverSource::ModelSpec &&
@@ -1777,6 +1790,10 @@ LeverResult SpeedLevers::validate(LeverApplyOptions opts) const {
     if (qwen4_swz_f8) {
         return make_error(LeverStatus::HwFaultGated, "qwen4_swz_f8",
                           std::string(kQwen4SwzF8NoGoMessage));
+    }
+    if (b2b_no_fence) {
+        return make_error(LeverStatus::HwFaultGated, "b2b_no_fence",
+                          std::string(kB2bNoFenceNoGoMessage));
     }
     if (enforce_4bit_kv_policy && kv_bits_per_elem() > kMaxPolicyKvBitsPerElem) {
         return make_error(LeverStatus::KvPolicyViolation, "kv_mode",

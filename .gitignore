@@ -1,6 +1,7 @@
 # Build artifacts
 build/
 target/
+.cc/
 *.o
 *.so
 *.so.*

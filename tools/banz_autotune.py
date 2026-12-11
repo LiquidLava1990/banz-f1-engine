@@ -20,7 +20,13 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable
 
-FORBIDDEN_LEVERS = frozenset({"dynamic_edma_wd_ctxt"})
+def _require(cond: object, msg: object = "invariant check failed") -> None:
+    """Enforce a runtime invariant unconditionally (never stripped by python -O)."""
+    if not cond:
+        raise ValueError(str(msg))
+
+
+FORBIDDEN_LEVERS = frozenset({"dynamic_edma_wd_ctxt", "qwen4_swz_f8", "b2b_no_fence"})
 LOCKED_TRUE_LEVERS = frozenset({"enforce_4bit_kv_policy"})
 # Full FP8 weights policy lock: sub-FP8 weight unpack levers stay "off" unless --allow-experimental.
 LOCKED_OFF_WEIGHT_LEVERS = frozenset({"sub4_weight_unpack", "fp6_weight_unpack"})
@@ -86,7 +92,7 @@ LEVER_DEFAULTS: dict[str, object] = {
     "async_cached_ccb": True,
     "warm_tpc_icache": True,
     "barrier_collapse": True,
-    "b2b_no_fence": True,
+    "b2b_no_fence": False,
     "ecb_cmd_sfg": True,
     "high_priority_stream": True,
     "raw_fence_spin": True,
@@ -297,6 +303,13 @@ def format_levers_arg(levers: dict[str, object]) -> str:
     return ",".join(f"{k}={fmt_val(v)}" for k, v in sorted(levers.items()))
 
 
+_RE_RUNNER_TOK_S = re.compile(r"(?:agg_)?tok[_/]s\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)", re.I)
+_RE_RUNNER_STEP_MS = re.compile(r"step_ms\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)", re.I)
+_RE_RUNNER_COS = re.compile(r"cos(?:_final)?\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)", re.I)
+_RE_RUNNER_NAN = re.compile(r"nan(?:_count)?\s*[:=]\s*([0-9]+)", re.I)
+_RE_RUNNER_EXACT = re.compile(r"exact\s*[:=]\s*(true|false|1|0)", re.I)
+
+
 def parse_runner_output(stdout: str) -> TrialMetrics:
     """Parse JSON line (preferred) or key=value metrics from runner stdout."""
     for line in reversed(stdout.splitlines()):
@@ -316,13 +329,13 @@ def parse_runner_output(stdout: str) -> TrialMetrics:
                     )
             except (ValueError, TypeError):
                 pass
-    m_tok = re.search(r"(?:agg_)?tok[_/]s\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)", stdout, re.I)
+    m_tok = _RE_RUNNER_TOK_S.search(stdout)
     if not m_tok:
         return TrialMetrics(0.0, ok=False, note="missing tok_s in output")
-    m_ms = re.search(r"step_ms\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)", stdout, re.I)
-    m_cos = re.search(r"cos(?:_final)?\s*[:=]\s*([0-9]+(?:\.[0-9]+)?)", stdout, re.I)
-    m_nan = re.search(r"nan(?:_count)?\s*[:=]\s*([0-9]+)", stdout, re.I)
-    m_ex = re.search(r"exact\s*[:=]\s*(true|false|1|0)", stdout, re.I)
+    m_ms = _RE_RUNNER_STEP_MS.search(stdout)
+    m_cos = _RE_RUNNER_COS.search(stdout)
+    m_nan = _RE_RUNNER_NAN.search(stdout)
+    m_ex = _RE_RUNNER_EXACT.search(stdout)
     exact = True if not m_ex else m_ex.group(1).lower() in ("true", "1")
     return TrialMetrics(
         tok_s=float(m_tok.group(1)),
@@ -431,9 +444,10 @@ def autotune(
 def make_shell_runner(cmd_template: str, timeout_s: int) -> Callable[[dict[str, object]], TrialMetrics]:
     def _run(cfg: dict[str, object]) -> TrialMetrics:
         cmd = cmd_template.replace("{levers}", shlex.quote(format_levers_arg(cfg)))
+        argv = shlex.split(cmd)
         try:
             proc = subprocess.run(
-                cmd, shell=True, capture_output=True, text=True, timeout=timeout_s, check=False
+                argv, shell=False, capture_output=True, text=True, timeout=timeout_s, check=False
             )
         except subprocess.TimeoutExpired:
             return TrialMetrics(0.0, ok=False, note="timeout")
@@ -473,30 +487,30 @@ def self_test() -> int:
     ]
     tuned, decs = autotune(init, cands, mock_run, min_gain_pct=0.5, min_cos=0.995, require_exact=True, pairs=2)
     by_name = {d.lever: d for d in decs if d.accepted or d.lever != "kv_mode"}
-    assert tuned["good_fast"] is True
-    assert tuned["slow_lever"] is False
-    assert tuned["kv_mode"] == "pure3bit"
-    assert tuned["enforce_4bit_kv_policy"] is True
-    assert "dynamic_edma_wd_ctxt" not in tuned
-    assert by_name["dynamic_edma_wd_ctxt"].reason == "hw_fault_gated"
-    assert by_name["enforce_4bit_kv_policy"].reason == "policy_locked_true"
-    assert by_name["bad_nan"].reason == "nan_detected"
-    assert by_name["bad_cos"].reason.startswith("cos<")
-    assert by_name["bad_exact"].reason == "not_exact"
+    _require(tuned["good_fast"] is True, 'tuned["good_fast"] is True')
+    _require(tuned["slow_lever"] is False, 'tuned["slow_lever"] is False')
+    _require(tuned["kv_mode"] == "pure3bit", 'tuned["kv_mode"] == "pure3bit"')
+    _require(tuned["enforce_4bit_kv_policy"] is True, 'tuned["enforce_4bit_kv_policy"] is True')
+    _require("dynamic_edma_wd_ctxt" not in tuned, '"dynamic_edma_wd_ctxt" not in tuned')
+    _require(by_name["dynamic_edma_wd_ctxt"].reason == "hw_fault_gated", 'by_name["dynamic_edma_wd_ctxt"].reason == "hw_fault_gated"')
+    _require(by_name["enforce_4bit_kv_policy"].reason == "policy_locked_true", 'by_name["enforce_4bit_kv_policy"].reason == "policy_locked_true"')
+    _require(by_name["bad_nan"].reason == "nan_detected", 'by_name["bad_nan"].reason == "nan_detected"')
+    _require(by_name["bad_cos"].reason.startswith("cos<"), 'by_name["bad_cos"].reason.startswith("cos<")')
+    _require(by_name["bad_exact"].reason == "not_exact", 'by_name["bad_exact"].reason == "not_exact"')
     p1 = parse_runner_output('log\n{"agg_tok_s": 165.7, "step_ms": 48.3, "cos_final": 0.9991, "nan": 0}')
-    assert abs(p1.tok_s - 165.7) < 1e-6 and abs(p1.cos - 0.9991) < 1e-6
+    _require(abs(p1.tok_s - 165.7) < 1e-6 and abs(p1.cos - 0.9991) < 1e-6, 'abs(p1.tok_s - 165.7) < 1e-6 and abs(p1.cos - 0.9991) < 1e-6')
     p2 = parse_runner_output("BENCH tok_s=285.74 step_ms=3.50 cos=0.9977 nan=0 exact=true")
-    assert abs(p2.tok_s - 285.74) < 1e-6 and p2.exact
+    _require(abs(p2.tok_s - 285.74) < 1e-6 and p2.exact, 'abs(p2.tok_s - 285.74) < 1e-6 and p2.exact')
 
     # Pass-5 candidate catalog & experimental / full-FP8 weight policy gate checks.
-    assert len(LEVER_DEFAULTS) == 76
-    assert len(ENUM_LEVER_VALUES) == 7
-    assert len(EXPERIMENTAL_LEVERS) == 15
-    assert LOCKED_OFF_WEIGHT_LEVERS == frozenset({"sub4_weight_unpack", "fp6_weight_unpack"})
+    _require(len(LEVER_DEFAULTS) == 76, 'len(LEVER_DEFAULTS) == 76')
+    _require(len(ENUM_LEVER_VALUES) == 7, 'len(ENUM_LEVER_VALUES) == 7')
+    _require(len(EXPERIMENTAL_LEVERS) == 15, 'len(EXPERIMENTAL_LEVERS) == 15')
+    _require(LOCKED_OFF_WEIGHT_LEVERS == frozenset({"sub4_weight_unpack", "fp6_weight_unpack"}), 'LOCKED_OFF_WEIGHT_LEVERS == frozenset({"sub4_weight_unpack", "fp6_weight_unpack"})')
     safe_p5 = build_pass5_candidates(include_experimental=False)
     all_p5 = build_pass5_candidates(include_experimental=True)
-    assert len(safe_p5) == 5
-    assert len(all_p5) == 12
+    _require(len(safe_p5) == 5, 'len(safe_p5) == 5')
+    _require(len(all_p5) == 12, 'len(all_p5) == 12')
 
     def mock_p5(cfg: dict[str, object]) -> TrialMetrics:
         spd = 100.0
@@ -521,43 +535,43 @@ def self_test() -> int:
     strict_tuned, strict_decs = autotune(
         p5_base, all_p5 + [("sub4_weight_unpack", ["int4", "nvfp4"])], mock_p5, allow_experimental=False
     )
-    assert strict_tuned["prmoe_grp8_decode"] is True
-    assert strict_tuned["slim_decode_swiglu_elf"] is True
-    assert strict_tuned["fp6_weight_unpack"] == "off"
-    assert strict_tuned["sub4_weight_unpack"] == "off"
-    assert not strict_tuned.get("mme_prefill_flash_attn", False)
+    _require(strict_tuned["prmoe_grp8_decode"] is True, 'strict_tuned["prmoe_grp8_decode"] is True')
+    _require(strict_tuned["slim_decode_swiglu_elf"] is True, 'strict_tuned["slim_decode_swiglu_elf"] is True')
+    _require(strict_tuned["fp6_weight_unpack"] == "off", 'strict_tuned["fp6_weight_unpack"] == "off"')
+    _require(strict_tuned["sub4_weight_unpack"] == "off", 'strict_tuned["sub4_weight_unpack"] == "off"')
+    _require(not strict_tuned.get("mme_prefill_flash_attn", False), 'not strict_tuned.get("mme_prefill_flash_attn", False)')
     exp_gated = {d.lever for d in strict_decs if d.reason == "experimental_gated"}
     wt_locked = {d.lever for d in strict_decs if d.reason == "weight_policy_locked_off"}
-    assert len(exp_gated) == 6 and "mme_prefill_flash_attn" in exp_gated
-    assert wt_locked == {"fp6_weight_unpack", "sub4_weight_unpack"}
+    _require(len(exp_gated) == 6 and "mme_prefill_flash_attn" in exp_gated, 'len(exp_gated) == 6 and "mme_prefill_flash_attn" in exp_gated')
+    _require(wt_locked == {"fp6_weight_unpack", "sub4_weight_unpack"}, 'wt_locked == {"fp6_weight_unpack", "sub4_weight_unpack"}')
 
     exp_tuned, _ = autotune(
         p5_base, all_p5 + [("sub4_weight_unpack", ["nvfp4"])], mock_p5, allow_experimental=True
     )
-    assert exp_tuned["mme_prefill_flash_attn"] is True
-    assert exp_tuned["fp6_weight_unpack"] == "fp6_e3m2"
-    assert exp_tuned["sub4_weight_unpack"] == "nvfp4"
-    assert exp_tuned["prmoe_grp8_decode"] is True
+    _require(exp_tuned["mme_prefill_flash_attn"] is True, 'exp_tuned["mme_prefill_flash_attn"] is True')
+    _require(exp_tuned["fp6_weight_unpack"] == "fp6_e3m2", 'exp_tuned["fp6_weight_unpack"] == "fp6_e3m2"')
+    _require(exp_tuned["sub4_weight_unpack"] == "nvfp4", 'exp_tuned["sub4_weight_unpack"] == "nvfp4"')
+    _require(exp_tuned["prmoe_grp8_decode"] is True, 'exp_tuned["prmoe_grp8_decode"] is True')
 
     # Pre-Pass-5 profile omitting slim_decode_* inherits default ON (evaluates on->off, not off->on).
     omitted_base: dict[str, object] = {}
     _, omitted_decs = autotune(omitted_base, safe_p5, mock_p5, allow_experimental=False)
     slim_dec = next(d for d in omitted_decs if d.lever == "slim_decode_swiglu_elf")
-    assert slim_dec.old_val == "on" and slim_dec.new_val == "off" and not slim_dec.accepted
+    _require(slim_dec.old_val == "on" and slim_dec.new_val == "off" and not slim_dec.accepted, 'slim_dec.old_val == "on" and slim_dec.new_val == "off" and not slim_dec.accepted')
 
-    # Opus #32 P2-13: registry defaults for true & enum levers, bare candidate expansion, and
+    # registry defaults for true & enum levers, bare candidate expansion, and
     # case/hyphen normalization on forbidden & locked levers (DYNAMIC-EDMA-WD-CTXT, etc.).
-    assert lever_default("warm-tpc-icache") is True
-    assert lever_default("KV-MODE") == "int4"
-    assert lever_default("reasoning_effort") == "high"
-    assert lever_default("tpc_two_boxes") is False
+    _require(lever_default("warm-tpc-icache") is True, 'lever_default("warm-tpc-icache") is True')
+    _require(lever_default("KV-MODE") == "int4", 'lever_default("KV-MODE") == "int4"')
+    _require(lever_default("reasoning_effort") == "high", 'lever_default("reasoning_effort") == "high"')
+    _require(lever_default("tpc_two_boxes") is False, 'lever_default("tpc_two_boxes") is False')
     bare_parsed = parse_candidates_arg("warm-tpc-icache,kv_mode,tpc_two_boxes,sub4_weight_unpack=off|int4", {})
-    assert bare_parsed == [
+    _require(bare_parsed == [
         ("warm_tpc_icache", [False]),
         ("kv_mode", ["fwht_int4", "pure3bit"]),
         ("tpc_two_boxes", [True]),
         ("sub4_weight_unpack", ["off", "int4"]),
-    ]
+    ], 'bare_parsed == [ ("warm_tpc_icache", [False]), ("kv_mode", ["fwht_int4", "pure3bit"]), ("tpc_...')
     poisoned_init: dict[str, object] = {
         "DYNAMIC-EDMA-WD-CTXT": True,
         "ENFORCE-4BIT-KV-POLICY": False,
@@ -571,17 +585,17 @@ def self_test() -> int:
         ("FP6-WEIGHT-UNPACK", ["int6"]),
     ]
     clean_tuned, alias_decs = autotune(poisoned_init, alias_cands, mock_p5, allow_experimental=False)
-    assert "dynamic_edma_wd_ctxt" not in clean_tuned and "DYNAMIC-EDMA-WD-CTXT" not in clean_tuned
-    assert clean_tuned["enforce_4bit_kv_policy"] is True
-    assert clean_tuned["sub4_weight_unpack"] == "off"
-    assert clean_tuned["fp6_weight_unpack"] == "off"
+    _require("dynamic_edma_wd_ctxt" not in clean_tuned and "DYNAMIC-EDMA-WD-CTXT" not in clean_tuned, '"dynamic_edma_wd_ctxt" not in clean_tuned and "DYNAMIC-EDMA-WD-CTXT" not in clean_tuned')
+    _require(clean_tuned["enforce_4bit_kv_policy"] is True, 'clean_tuned["enforce_4bit_kv_policy"] is True')
+    _require(clean_tuned["sub4_weight_unpack"] == "off", 'clean_tuned["sub4_weight_unpack"] == "off"')
+    _require(clean_tuned["fp6_weight_unpack"] == "off", 'clean_tuned["fp6_weight_unpack"] == "off"')
     alias_reasons = {d.lever: d.reason for d in alias_decs}
-    assert alias_reasons == {
+    _require(alias_reasons == {
         "dynamic_edma_wd_ctxt": "hw_fault_gated",
         "enforce_4bit_kv_policy": "policy_locked_true",
         "sub4_weight_unpack": "weight_policy_locked_off",
         "fp6_weight_unpack": "weight_policy_locked_off",
-    }
+    }, 'alias_reasons == { "dynamic_edma_wd_ctxt": "hw_fault_gated", "enforce_4bit_kv_policy": "polic...')
 
     print("BANZ_AUTOTUNE_SELFTEST_PASS (24/24 checks)")
     return 0

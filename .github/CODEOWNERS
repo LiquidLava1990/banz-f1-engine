@@ -1,0 +1,10 @@
+# Default code owners for banz-f1-engine
+* @LiquidLava1990
+
+# Engine runtime, model runners, server, router, and tooling
+/engine/ @LiquidLava1990
+/server/ @LiquidLava1990
+/tools/ @LiquidLava1990
+/models/ @LiquidLava1990
+/tests/ @LiquidLava1990
+/.github/ @LiquidLava1990

@@ -6,7 +6,7 @@
 // VPU registers and updates exact FP32 online softmax `(m_b, l_b, O_b)` across ALL B
 // concurrent sequences sharing that prefix (e.g. 80K-200K repository prompt).
 //
-// UNGATED INT4 & Suffix-Merge Contracts (closes Opus T2 P1-2, P1-3, P1-4):
+// UNGATED INT4 & Suffix-Merge Contracts (closes T2 P1-2, P1-3, P1-4):
 //   - `small_vlm = 0` REQUIRED on the Direct-SCAL descriptor (32 KiB static VLM exceeds the
 //     16 KiB small-VLM cap; legal because ZERO SFU/LUT instructions are emitted).
 //   - `kv_is_int4` modes (strict 4D bounds validated on k_cache, v_cache, and kv_scales):

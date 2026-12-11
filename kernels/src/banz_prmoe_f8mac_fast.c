@@ -28,7 +28,7 @@
 //     `accum_out == 1/2` (race-free FP32 VLM weighted router sum into `[N, B]`, with
 //     `f8m_fixed_zip` amortized once per token rather than once per expert!).
 //
-// Opus Gate & Hardware Safety Guarantees:
+// & Hardware Safety Guarantees:
 //   - `.text` strictly < 65,536 B; `.rodata == 0 B`; `.tpc_metadata[4] == 0x00`.
 //   - Zero SFU LUTs (no `lookup_*`, no `calc_fp_special`).
 //   - Zero `SW_L0CS` on stores (only on streaming `w_fp8` vector loads).

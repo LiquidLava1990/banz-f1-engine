@@ -22,19 +22,21 @@ Usage:
   python3 tools/banz_codegen_tpc.py --list-presets
   python3 tools/banz_codegen_tpc.py --preset qwen4_hc_post_norm_fused_bf16 --out out.c
   python3 tools/banz_codegen_tpc.py --recipe my_fusion.json --out my_kernel.c --compile my_kernel.o
-  python3 tools/banz_codegen_tpc.py --self-test "/var/tmp/banz-scratch/default/worker_b1/codegen_st"
+  python3 tools/banz_codegen_tpc.py --self-test <scratch_dir>
 """
 from __future__ import annotations
 
 import argparse
+from dataclasses import dataclass, field
 import json
-import os
+import math
 from pathlib import Path
 import re
 import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 from typing import Any
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -57,6 +59,9 @@ SUPPORTED_OPS = frozenset({
 })
 
 _IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_PARTIAL_CALL_RE = re.compile(r"\bv_[a-z0-9]+_(ld|st)_tnsr_partial(?:_b)?\s*\(([^;]+)\)")
+_DISASM_LUT_RE = re.compile(r"\b(?:lookup_1c|lookup_2c|lookup_c|calc_fp_special)\b")
+
 _C_KEYWORDS = frozenset({
     "auto", "break", "case", "char", "const", "continue", "default", "do", "double",
     "else", "enum", "extern", "float", "for", "goto", "if", "inline", "int", "long",
@@ -65,7 +70,6 @@ _C_KEYWORDS = frozenset({
     "main", "begin", "end",
 })
 
-# Static forbidden patterns in generated Gaudi 2 TPC-C source.
 _FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("v_f32_reduce_* SFU intrinsic", re.compile(r"\bv_f32_reduce_[a-z0-9_]+\b")),
     ("lookup_* SFU LUT intrinsic", re.compile(r"\blookup_[a-z0-9_]+\b")),
@@ -76,15 +80,86 @@ _FORBIDDEN_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 )
 
 
+class CodegenError(ValueError):
+    """Typed recipe validation or code generation error."""
+
+    errcode: str = "E2000_CODEGEN_RECIPE"
+
+
+class CodegenCompileError(RuntimeError):
+    """Typed error raised when tpc-clang compilation or ELF verification fails."""
+
+    errcode: str = "E2001_CODEGEN_COMPILE"
+
+
+@dataclass(frozen=True)
+class HelperFlags:
+    """Boolean toggles selecting which inline TPC-C helper functions to emit."""
+
+    need_reduce: bool = False
+    need_bcast0: bool = False
+    need_ld_bf16_swz: bool = False
+    need_ld_bf16_lin: bool = False
+    need_st_bf16_swz: bool = False
+    need_st_bf16_lin: bool = False
+    need_ld_f32: bool = False
+    need_st_f32: bool = False
+    need_silu: bool = False
+    need_sigmoid: bool = False
+
+
+@dataclass
+class StepEmitContext:
+    """Parameters and mutable operand state for emitting an elementwise step block."""
+
+    in_map: dict[str, dict[str, Any]]
+    out_map: dict[str, dict[str, Any]]
+    srf_map: dict[str, dict[str, Any]]
+    defined_vars: set[str]
+    indent: str
+    col_expr: str
+    row_expr: str
+    valid_expr: str
+    use_linear: bool
+    full_128_only: bool
+    allow_stores: bool
+    hc_local_col_expr: str = "d"
+    hc_weight_var: str = "w_s"
+    loaded_tensors: dict[tuple[str, str], str] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class NormKernelSpec:
+    """Validated metadata for emitting a fused (grouped) RMSNorm kernel."""
+
+    vr: dict[str, Any]
+    pre_steps: list[dict[str, Any]]
+    norm_step: dict[str, Any]
+    post_steps: list[dict[str, Any]]
+    norm_in: str
+    norm_gamma: str
+    norm_out_id: str
+    norm_store: str | None
+    eps_expr: str
+    woff_expr: str
+    two_step: bool
+    has_group: bool
+    hc_step: dict[str, Any] | None
+    hc_scale_expr: str
+    hc_y_name: str
+    hc_inj_name: str
+    need_linear: bool
+
+
 def _check_ident(name: str, kind: str) -> str:
     if not isinstance(name, str) or not _IDENT_RE.match(name) or name in _C_KEYWORDS:
-        raise ValueError(f"Invalid C identifier for {kind}: {name!r}")
+        raise CodegenError(f"Invalid C identifier for {kind}: {name!r}")
     return name
 
 
 def _fmt_f32(val: float) -> str:
     v = float(val)
-    if v == 0.0:
+    if math.isclose(v, 0.0, abs_tol=0.0):
         return "0.0f"
     s = repr(v)
     if "." not in s and "e" not in s and "E" not in s:
@@ -224,97 +299,242 @@ BUILTIN_PRESETS: dict[str, dict[str, Any]] = {
     },
 }
 
+_HELPER_SNIPPETS: dict[str, str] = {
+    "need_reduce": """// Pure-VPU 6-step butterfly add reduction (ZERO SFU LUTs -> .tpc_metadata[4] == 0x00).
+static inline float64 banz_cg_reduce_add_f32_nolut(float64 x) {
+  const uint64 g = read_lane_id_4b_b() & 7u;
+  const uchar256 m4 = (uchar256)((128u + (g ^ 4u)) * 0x01010101u);
+  const uchar256 m2 = (uchar256)((128u + (g ^ 2u)) * 0x01010101u);
+  const uchar256 m1 = (uchar256)((128u + (g ^ 1u)) * 0x01010101u);
+  x = x + v_f32_mov_dual_group_all_b(x, 0xFFFFFFFFu, 1, 0, 3, 2, MkWrA(3, 3, 3, 3), 0);
+  x = x + v_f32_mov_dual_group_all_b(x, 0xFFFFFFFFu, 2, 3, 0, 1, MkWrA(3, 3, 3, 3), 0);
+  x = x + v_f32_mov_group_b(x, 0xFFFFFFFFu,
+                            SW_GROUP0_EN | SW_GROUP1_EN | SW_DUAL_GROUP0_EN |
+                                SW_DUAL_GROUP1_EN | SW_DUAL_GROUP2_EN | SW_DUAL_GROUP3_EN,
+                            0);
+  x = x + v_f32_shuffle_b(x, m4, 0, 0);
+  x = x + v_f32_shuffle_b(x, m2, 0, 0);
+  x = x + v_f32_shuffle_b(x, m1, 0, 0);
+  return x;
+}
+""",
+    "need_bcast0": """// Pure-VPU broadcast of lane 0 across all 64 FP32 lanes (ZERO SFU LUTs).
+static inline float64 banz_cg_bcast_lane0_f32(float64 v) {
+  float64 g = v_f32_mov_dual_group_all_b(v, 0xFFFFFFFFu, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
+  g = v_f32_mov_group_b(g, 0xFFFFFFFFu,
+                        SW_GROUP1_EN | SW_DUAL_GROUP0_EN | SW_DUAL_GROUP1_EN |
+                            SW_DUAL_GROUP2_EN | SW_DUAL_GROUP3_EN,
+                        g);
+  return v_f32_shuffle_b(g, (uchar256)((uint64)(0x80u * 0x01010101u)), 0, 0);
+}
+""",
+    "need_ld_bf16_swz": """static inline float128 banz_cg_ld_bf16_f32(tensor t, int5 pos, int valid) {
+  const bfloat128 raw = (valid == 128)
+                            ? v_bf16_ld_tnsr_b(pos, t)
+                            : v_bf16_ld_tnsr_partial_b(pos, t, (char)(valid - 1), 0);
+  return v_convert_bf16_to_f32_all_b(raw);
+}
+""",
+    "need_ld_bf16_lin": """static inline float128 banz_cg_ld_bf16_f32_lin(tensor t, int5 pos, int valid) {
+  const bfloat128 raw = (valid == 128)
+                            ? v_bf16_ld_tnsr_b(pos, t)
+                            : v_bf16_ld_tnsr_partial_b(pos, t, (char)(valid - 1), 0);
+  return convert_bfloat128_to_float128(raw, SW_LINEAR);
+}
+""",
+    "need_st_bf16_swz": """static inline void banz_cg_st_f32_bf16(tensor t, int5 pos, float128 v, int valid) {
+  const bfloat128 obf = convert_float128_to_bfloat128(v, SW_RHNE);
+  if (valid == 128) {
+    v_bf16_st_tnsr(pos, t, obf);
+  } else {
+    v_bf16_st_tnsr_partial(pos, t, obf, (char)(valid - 1), 0);
+  }
+}
+""",
+    "need_st_bf16_lin": """static inline void banz_cg_st_f32_bf16_lin(tensor t, int5 pos, float128 v, int valid) {
+  const bfloat128 obf = convert_float128_to_bfloat128(v, SW_LINEAR | SW_RHNE);
+  if (valid == 128) {
+    v_bf16_st_tnsr(pos, t, obf);
+  } else {
+    v_bf16_st_tnsr_partial(pos, t, obf, (char)(valid - 1), 0);
+  }
+}
+""",
+    "need_ld_f32": """static inline float128 banz_cg_ld_f32_pair(tensor t, int col, int row, int valid) {
+  const int c0 = s_i32_min(64, valid);
+  const int5 p0 = {col, row, 0, 0, 0};
+  const float64 v0 = (c0 == 64)
+                         ? v_f32_ld_tnsr_b(p0, t)
+                         : v_f32_ld_tnsr_partial_b(p0, t, (char)(c0 - 1), 0);
+  float64 v1 = 0.0f;
+  if (valid > 64) {
+    const int c1 = valid - 64;
+    const int5 p1 = {col + 64, row, 0, 0, 0};
+    v1 = (c1 == 64)
+             ? v_f32_ld_tnsr_b(p1, t)
+             : v_f32_ld_tnsr_partial_b(p1, t, (char)(c1 - 1), 0);
+  }
+  return (float128){v0, v1};
+}
+""",
+    "need_st_f32": """static inline void banz_cg_st_f32_pair(tensor t, int col, int row, float128 v, int valid) {
+  const int c0 = s_i32_min(64, valid);
+  const int5 p0 = {col, row, 0, 0, 0};
+  if (c0 == 64) {
+    v_f32_st_tnsr(p0, t, v.v1);
+  } else {
+    v_f32_st_tnsr_partial(p0, t, v.v1, (char)(c0 - 1), 0);
+  }
+  if (valid > 64) {
+    const int c1 = valid - 64;
+    const int5 p1 = {col + 64, row, 0, 0, 0};
+    if (c1 == 64) {
+      v_f32_st_tnsr(p1, t, v.v2);
+    } else {
+      v_f32_st_tnsr_partial(p1, t, v.v2, (char)(c1 - 1), 0);
+    }
+  }
+}
+""",
+    "need_silu": """static inline float128 banz_cg_silu_f128(float128 x) {
+  float64 o0 = 0.0f;
+  float64 o1 = 0.0f;
+  #pragma clang loop unroll(disable)
+  for (int h = 0; h < 2; ++h) {
+    const float64 z = (h == 0) ? x.v1 : x.v2;
+    const float64 y = z * tpc_sigmoid_f32_safe(z);
+    if (h == 0) o0 = y;
+    else        o1 = y;
+  }
+  return (float128){o0, o1};
+}
+""",
+    "need_sigmoid": """static inline float128 banz_cg_sigmoid_f128(float128 x) {
+  float64 o0 = 0.0f;
+  float64 o1 = 0.0f;
+  #pragma clang loop unroll(disable)
+  for (int h = 0; h < 2; ++h) {
+    const float64 z = (h == 0) ? x.v1 : x.v2;
+    const float64 y = tpc_sigmoid_f32_safe(z);
+    if (h == 0) o0 = y;
+    else        o1 = y;
+  }
+  return (float128){o0, o1};
+}
+""",
+}
+
 
 # ---------------------------------------------------------------------------
 # Recipe Validation & Code Generation
 # ---------------------------------------------------------------------------
 
-def validate_recipe(recipe: dict[str, Any]) -> dict[str, Any]:
+def _validate_tensor_specs(
+    specs: list[Any],
+    kind: str,
+    allowed_ranks: tuple[int, ...],
+    seen_params: set[str],
+    *,
+    include_alias: bool = False,
+) -> dict[str, dict[str, Any]]:
+    tensor_map: dict[str, dict[str, Any]] = {}
+    for spec in specs:
+        nm = _check_ident(spec["name"], f"{kind} tensor")
+        dt = str(spec.get("dtype", "bf16")).lower()
+        rank = int(spec.get("rank", 2))
+        if dt not in ("bf16", "f32"):
+            raise CodegenError(f"Unsupported {kind} dtype {dt!r} for {nm} (use bf16 or f32)")
+        if rank not in allowed_ranks:
+            raise CodegenError(f"Unsupported {kind} rank {rank} for {nm} (allowed: {allowed_ranks})")
+        if nm in seen_params:
+            raise CodegenError(f"Duplicate parameter name: {nm}")
+        seen_params.add(nm)
+        entry: dict[str, Any] = {"name": nm, "dtype": dt, "rank": rank}
+        if include_alias:
+            entry["may_alias"] = spec.get("may_alias")
+        tensor_map[nm] = entry
+    return tensor_map
+
+
+def _validate_srfs(srfs: list[Any], seen_params: set[str]) -> dict[str, dict[str, Any]]:
+    srf_map: dict[str, dict[str, Any]] = {}
+    for spec in srfs:
+        nm = _check_ident(spec["name"], "SRF parameter")
+        ty = str(spec.get("type", "float")).lower()
+        if ty not in ("int", "float"):
+            raise CodegenError(f"Unsupported SRF type {ty!r} for {nm} (use int or float)")
+        if nm in seen_params:
+            raise CodegenError(f"Duplicate parameter name: {nm}")
+        seen_params.add(nm)
+        srf_map[nm] = {"name": nm, "type": ty, "default": spec.get("default")}
+    return srf_map
+
+
+def _validate_steps(steps: list[Any], out_map: dict[str, dict[str, Any]]) -> tuple[int | None, int | None]:
+    errors: list[str] = []
+    norm_indices: list[int] = []
+    hc_indices: list[int] = []
+    for idx, st in enumerate(steps):
+        if not isinstance(st, dict):
+            errors.append(f"Step {idx} must be a JSON object")
+            continue
+        op = str(st.get("op", ""))
+        if op not in SUPPORTED_OPS:
+            errors.append(f"Step {idx}: unsupported op {op!r}; supported: {sorted(SUPPORTED_OPS)}")
+        _check_ident(st["out"], f"step[{idx}].out")
+        dest_key = st.get("store")
+        if dest_key is not None and out_map.get(str(dest_key)) is None:
+            errors.append(f"Step {idx}: store target {dest_key!r} not declared in outputs")
+        if op == "rms_norm":
+            norm_indices.append(idx)
+        elif op == "hc_post_inject":
+            hc_indices.append(idx)
+    if len(norm_indices) > 1:
+        errors.append("At most one `rms_norm` reduction barrier is supported per fused kernel")
+    if len(hc_indices) > 1:
+        errors.append("At most one `hc_post_inject` op is supported per fused kernel")
+    if hc_indices and norm_indices and hc_indices[0] > norm_indices[0]:
+        errors.append("`hc_post_inject` must precede `rms_norm` in fused recipe")
+    if errors:
+        raise CodegenError("; ".join(errors))
+    return (norm_indices[0] if norm_indices else None), (hc_indices[0] if hc_indices else None)
+
+
+def _require_recipe_lists(recipe: Any) -> tuple[str, list[Any], list[Any], list[Any], list[Any]]:
     if not isinstance(recipe, dict):
-        raise ValueError("Recipe root must be a JSON object")
+        raise CodegenError("Recipe root must be a JSON object")
     kname = _check_ident(str(recipe.get("name", "")), "recipe.name")
     inputs = recipe.get("inputs")
     outputs = recipe.get("outputs")
     steps = recipe.get("steps")
     srfs = recipe.get("srfs", [])
-    if not isinstance(inputs, list) or not inputs:
-        raise ValueError("Recipe must specify at least one input tensor")
-    if not isinstance(outputs, list) or not outputs:
-        raise ValueError("Recipe must specify at least one output tensor")
-    if not isinstance(steps, list) or not steps:
-        raise ValueError("Recipe must specify at least one op step")
-    if not isinstance(srfs, list):
-        raise ValueError("Recipe srfs must be a list")
+    bad_fields = [
+        lbl
+        for lbl, val, non_empty in (
+            ("inputs", inputs, True),
+            ("outputs", outputs, True),
+            ("steps", steps, True),
+            ("srfs", srfs, False),
+        )
+        if not isinstance(val, list) or (non_empty and not val)
+    ]
+    if bad_fields:
+        raise CodegenError(f"Recipe missing or invalid list field(s): {bad_fields}")
+    return kname, inputs, outputs, steps, srfs
 
+
+def validate_recipe(recipe: dict[str, Any]) -> dict[str, Any]:
+    """Validate a declarative JSON fusion recipe and return normalized metadata."""
+    kname, inputs, outputs, steps, srfs = _require_recipe_lists(recipe)
     seen_params: set[str] = set()
-    in_map: dict[str, dict[str, Any]] = {}
-    out_map: dict[str, dict[str, Any]] = {}
-    srf_map: dict[str, dict[str, Any]] = {}
-
-    for spec in inputs:
-        nm = _check_ident(spec["name"], "input tensor")
-        dt = str(spec.get("dtype", "bf16")).lower()
-        rank = int(spec.get("rank", 2))
-        if dt not in ("bf16", "f32"):
-            raise ValueError(f"Unsupported input dtype {dt!r} for {nm} (use bf16 or f32)")
-        if rank not in (1, 2):
-            raise ValueError(f"Unsupported input rank {rank} for {nm} (use 1 or 2)")
-        if nm in seen_params:
-            raise ValueError(f"Duplicate parameter name: {nm}")
-        seen_params.add(nm)
-        in_map[nm] = {"name": nm, "dtype": dt, "rank": rank}
-
-    for spec in outputs:
-        nm = _check_ident(spec["name"], "output tensor")
-        dt = str(spec.get("dtype", "bf16")).lower()
-        rank = int(spec.get("rank", 2))
-        if dt not in ("bf16", "f32"):
-            raise ValueError(f"Unsupported output dtype {dt!r} for {nm} (use bf16 or f32)")
-        if rank != 2:
-            raise ValueError(f"Output tensor {nm} must have rank 2 ([D, T])")
-        if nm in seen_params:
-            raise ValueError(f"Duplicate parameter name: {nm}")
-        seen_params.add(nm)
-        out_map[nm] = {"name": nm, "dtype": dt, "rank": rank, "may_alias": spec.get("may_alias")}
-
-    for spec in srfs:
-        nm = _check_ident(spec["name"], "SRF parameter")
-        ty = str(spec.get("type", "float")).lower()
-        if ty not in ("int", "float"):
-            raise ValueError(f"Unsupported SRF type {ty!r} for {nm} (use int or float)")
-        if nm in seen_params:
-            raise ValueError(f"Duplicate parameter name: {nm}")
-        seen_params.add(nm)
-        srf_map[nm] = {"name": nm, "type": ty, "default": spec.get("default")}
-
-    norm_indices: list[int] = []
-    hc_indices: list[int] = []
-    for idx, st in enumerate(steps):
-        if not isinstance(st, dict):
-            raise ValueError(f"Step {idx} must be a JSON object")
-        op = str(st.get("op", ""))
-        if op not in SUPPORTED_OPS:
-            raise ValueError(f"Step {idx}: unsupported op {op!r}; supported: {sorted(SUPPORTED_OPS)}")
-        _check_ident(st["out"], f"step[{idx}].out")
-        if "store" in st and st["store"] is not None:
-            st_name = str(st["store"])
-            if st_name not in out_map:
-                raise ValueError(f"Step {idx}: store target {st_name!r} not declared in outputs")
-        if op == "rms_norm":
-            norm_indices.append(idx)
-        if op == "hc_post_inject":
-            hc_indices.append(idx)
-
-    if len(norm_indices) > 1:
-        raise ValueError("At most one `rms_norm` reduction barrier is supported per fused kernel")
-    if len(hc_indices) > 1:
-        raise ValueError("At most one `hc_post_inject` op is supported per fused kernel")
-    if hc_indices and norm_indices and hc_indices[0] > norm_indices[0]:
-        raise ValueError("`hc_post_inject` must precede `rms_norm` in fused recipe")
+    in_map = _validate_tensor_specs(inputs, "input", (1, 2), seen_params)
+    out_map = _validate_tensor_specs(outputs, "output", (2,), seen_params, include_alias=True)
+    srf_map = _validate_srfs(srfs, seen_params)
+    norm_idx, hc_idx = _validate_steps(steps, out_map)
 
     vlm_elems = int(recipe.get("vlm_cache_elems", DEFAULT_VLM_CACHE_ELEMS))
     if vlm_elems <= 0 or (vlm_elems & 127) != 0 or vlm_elems > MAX_VLM_CACHE_ELEMS:
-        raise ValueError(
+        raise CodegenError(
             f"vlm_cache_elems={vlm_elems} must be a positive multiple of 128 and <= {MAX_VLM_CACHE_ELEMS}"
         )
 
@@ -328,8 +548,8 @@ def validate_recipe(recipe: dict[str, Any]) -> dict[str, Any]:
         "out_map": out_map,
         "srf_map": srf_map,
         "steps": steps,
-        "norm_idx": norm_indices[0] if norm_indices else None,
-        "hc_idx": hc_indices[0] if hc_indices else None,
+        "norm_idx": norm_idx,
+        "hc_idx": hc_idx,
         "vlm_cache_elems": vlm_elems,
     }
 
@@ -341,370 +561,207 @@ def _scalar_expr(
     default: float,
     srf_map: dict[str, dict[str, Any]],
 ) -> str:
-    if srf_key in step and step[srf_key] is not None:
-        sn = str(step[srf_key])
+    if (sn_raw := step.get(srf_key)) is not None:
+        sn = str(sn_raw)
         if sn not in srf_map or srf_map[sn]["type"] != "float":
-            raise ValueError(f"Expected float SRF {sn!r} for {srf_key}")
+            raise CodegenError(f"Expected float SRF {sn!r} for {srf_key}")
         return sn
     return _fmt_f32(float(step.get(val_key, default)))
 
 
-def _emit_helpers(
-    need_reduce: bool,
-    need_bcast0: bool,
-    need_ld_bf16_swz: bool,
-    need_ld_bf16_lin: bool,
-    need_st_bf16_swz: bool,
-    need_st_bf16_lin: bool,
-    need_ld_f32: bool,
-    need_st_f32: bool,
-    need_silu: bool,
-    need_sigmoid: bool,
-) -> list[str]:
+def _emit_helpers(flags: HelperFlags) -> list[str]:
+    """Emit all requested inline TPC-C helper definitions in deterministic order."""
     lines: list[str] = []
-    if need_reduce:
-        lines.extend([
-            "// Pure-VPU 6-step butterfly add reduction (ZERO SFU LUTs -> .tpc_metadata[4] == 0x00).",
-            "static inline float64 banz_cg_reduce_add_f32_nolut(float64 x) {",
-            "  const uint64 g = read_lane_id_4b_b() & 7u;",
-            "  const uchar256 m4 = (uchar256)((128u + (g ^ 4u)) * 0x01010101u);",
-            "  const uchar256 m2 = (uchar256)((128u + (g ^ 2u)) * 0x01010101u);",
-            "  const uchar256 m1 = (uchar256)((128u + (g ^ 1u)) * 0x01010101u);",
-            "  x = x + v_f32_mov_dual_group_all_b(x, 0xFFFFFFFFu, 1, 0, 3, 2, MkWrA(3, 3, 3, 3), 0);",
-            "  x = x + v_f32_mov_dual_group_all_b(x, 0xFFFFFFFFu, 2, 3, 0, 1, MkWrA(3, 3, 3, 3), 0);",
-            "  x = x + v_f32_mov_group_b(x, 0xFFFFFFFFu,",
-            "                            SW_GROUP0_EN | SW_GROUP1_EN | SW_DUAL_GROUP0_EN |",
-            "                                SW_DUAL_GROUP1_EN | SW_DUAL_GROUP2_EN | SW_DUAL_GROUP3_EN,",
-            "                            0);",
-            "  x = x + v_f32_shuffle_b(x, m4, 0, 0);",
-            "  x = x + v_f32_shuffle_b(x, m2, 0, 0);",
-            "  x = x + v_f32_shuffle_b(x, m1, 0, 0);",
-            "  return x;",
-            "}",
-            "",
-        ])
-    if need_bcast0:
-        lines.extend([
-            "// Pure-VPU broadcast of lane 0 across all 64 FP32 lanes (ZERO SFU LUTs).",
-            "static inline float64 banz_cg_bcast_lane0_f32(float64 v) {",
-            "  float64 g = v_f32_mov_dual_group_all_b(v, 0xFFFFFFFFu, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);",
-            "  g = v_f32_mov_group_b(g, 0xFFFFFFFFu,",
-            "                        SW_GROUP1_EN | SW_DUAL_GROUP0_EN | SW_DUAL_GROUP1_EN |",
-            "                            SW_DUAL_GROUP2_EN | SW_DUAL_GROUP3_EN,",
-            "                        g);",
-            "  return v_f32_shuffle_b(g, (uchar256)((uint64)(0x80u * 0x01010101u)), 0, 0);",
-            "}",
-            "",
-        ])
-    if need_ld_bf16_swz:
-        lines.extend([
-            "static inline float128 banz_cg_ld_bf16_f32(tensor t, int5 pos, int valid) {",
-            "  const bfloat128 raw = (valid == 128)",
-            "                            ? v_bf16_ld_tnsr_b(pos, t)",
-            "                            : v_bf16_ld_tnsr_partial_b(pos, t, (char)(valid - 1), 0);",
-            "  return v_convert_bf16_to_f32_all_b(raw);",
-            "}",
-            "",
-        ])
-    if need_ld_bf16_lin:
-        lines.extend([
-            "static inline float128 banz_cg_ld_bf16_f32_lin(tensor t, int5 pos, int valid) {",
-            "  const bfloat128 raw = (valid == 128)",
-            "                            ? v_bf16_ld_tnsr_b(pos, t)",
-            "                            : v_bf16_ld_tnsr_partial_b(pos, t, (char)(valid - 1), 0);",
-            "  return convert_bfloat128_to_float128(raw, SW_LINEAR);",
-            "}",
-            "",
-        ])
-    if need_st_bf16_swz:
-        lines.extend([
-            "static inline void banz_cg_st_f32_bf16(tensor t, int5 pos, float128 v, int valid) {",
-            "  const bfloat128 obf = convert_float128_to_bfloat128(v, SW_RHNE);",
-            "  if (valid == 128) {",
-            "    v_bf16_st_tnsr(pos, t, obf);",
-            "  } else {",
-            "    v_bf16_st_tnsr_partial(pos, t, obf, (char)(valid - 1), 0);",
-            "  }",
-            "}",
-            "",
-        ])
-    if need_st_bf16_lin:
-        lines.extend([
-            "static inline void banz_cg_st_f32_bf16_lin(tensor t, int5 pos, float128 v, int valid) {",
-            "  const bfloat128 obf = convert_float128_to_bfloat128(v, SW_LINEAR | SW_RHNE);",
-            "  if (valid == 128) {",
-            "    v_bf16_st_tnsr(pos, t, obf);",
-            "  } else {",
-            "    v_bf16_st_tnsr_partial(pos, t, obf, (char)(valid - 1), 0);",
-            "  }",
-            "}",
-            "",
-        ])
-    if need_ld_f32:
-        lines.extend([
-            "static inline float128 banz_cg_ld_f32_pair(tensor t, int col, int row, int valid) {",
-            "  const int c0 = s_i32_min(64, valid);",
-            "  const int5 p0 = {col, row, 0, 0, 0};",
-            "  const float64 v0 = (c0 == 64)",
-            "                         ? v_f32_ld_tnsr_b(p0, t)",
-            "                         : v_f32_ld_tnsr_partial_b(p0, t, (char)(c0 - 1), 0);",
-            "  float64 v1 = 0.0f;",
-            "  if (valid > 64) {",
-            "    const int c1 = valid - 64;",
-            "    const int5 p1 = {col + 64, row, 0, 0, 0};",
-            "    v1 = (c1 == 64)",
-            "             ? v_f32_ld_tnsr_b(p1, t)",
-            "             : v_f32_ld_tnsr_partial_b(p1, t, (char)(c1 - 1), 0);",
-            "  }",
-            "  return (float128){v0, v1};",
-            "}",
-            "",
-        ])
-    if need_st_f32:
-        lines.extend([
-            "static inline void banz_cg_st_f32_pair(tensor t, int col, int row, float128 v, int valid) {",
-            "  const int c0 = s_i32_min(64, valid);",
-            "  const int5 p0 = {col, row, 0, 0, 0};",
-            "  if (c0 == 64) {",
-            "    v_f32_st_tnsr(p0, t, v.v1);",
-            "  } else {",
-            "    v_f32_st_tnsr_partial(p0, t, v.v1, (char)(c0 - 1), 0);",
-            "  }",
-            "  if (valid > 64) {",
-            "    const int c1 = valid - 64;",
-            "    const int5 p1 = {col + 64, row, 0, 0, 0};",
-            "    if (c1 == 64) {",
-            "      v_f32_st_tnsr(p1, t, v.v2);",
-            "    } else {",
-            "      v_f32_st_tnsr_partial(p1, t, v.v2, (char)(c1 - 1), 0);",
-            "    }",
-            "  }",
-            "}",
-            "",
-        ])
-    if need_silu:
-        lines.extend([
-            "static inline float128 banz_cg_silu_f128(float128 x) {",
-            "  float64 o0 = 0.0f;",
-            "  float64 o1 = 0.0f;",
-            "  #pragma clang loop unroll(disable)",
-            "  for (int h = 0; h < 2; ++h) {",
-            "    const float64 z = (h == 0) ? x.v1 : x.v2;",
-            "    const float64 y = z * tpc_sigmoid_f32_safe(z);",
-            "    if (h == 0) o0 = y;",
-            "    else        o1 = y;",
-            "  }",
-            "  return (float128){o0, o1};",
-            "}",
-            "",
-        ])
-    if need_sigmoid:
-        lines.extend([
-            "static inline float128 banz_cg_sigmoid_f128(float128 x) {",
-            "  float64 o0 = 0.0f;",
-            "  float64 o1 = 0.0f;",
-            "  #pragma clang loop unroll(disable)",
-            "  for (int h = 0; h < 2; ++h) {",
-            "    const float64 z = (h == 0) ? x.v1 : x.v2;",
-            "    const float64 y = tpc_sigmoid_f32_safe(z);",
-            "    if (h == 0) o0 = y;",
-            "    else        o1 = y;",
-            "  }",
-            "  return (float128){o0, o1};",
-            "}",
-            "",
-        ])
+    for key, snippet in _HELPER_SNIPPETS.items():
+        if getattr(flags, key):
+            lines.extend(snippet.split("\n"))
     return lines
 
 
-def _emit_step_block(
-    steps: list[dict[str, Any]],
-    in_map: dict[str, dict[str, Any]],
-    out_map: dict[str, dict[str, Any]],
-    srf_map: dict[str, dict[str, Any]],
-    defined_vars: set[str],
-    indent: str,
-    col_expr: str,
-    row_expr: str,
-    valid_expr: str,
-    use_linear: bool,
-    full_128_only: bool,
-    allow_stores: bool,
-    hc_local_col_expr: str = "d",
-    hc_weight_var: str = "w_s",
+def _format_main_signature(
+    inputs: list[dict[str, Any]],
+    outputs: list[dict[str, Any]],
+    srfs: list[dict[str, Any]],
 ) -> list[str]:
+    """Format the TPC-C `void main(...)` parameter signature lines."""
+    sig_params = [f"tensor {x['name']}" for x in inputs]
+    sig_params.extend(f"tensor {x['name']}" for x in outputs)
+    sig_params.extend(f"{s['type']} {s['name']}" for s in srfs)
+    out = [f"void main({sig_params[0]}" + ("," if len(sig_params) > 1 else ") {")]
+    for idx in range(1, len(sig_params)):
+        sfx = "," if idx + 1 < len(sig_params) else ") {"
+        out.append(f"          {sig_params[idx]}{sfx}")
+    return out
+
+
+def _resolve_operand(
+    ctx: StepEmitContext,
+    lines: list[str],
+    name: str,
+    *,
+    is_1d: bool = False,
+    override_col: str | None = None,
+) -> str:
+    """Resolve an SSA value or emit a cached tensor load into `lines`."""
+    if name in ctx.defined_vars:
+        return f"v_{name}"
+    if name not in ctx.in_map:
+        raise CodegenError(f"Reference to undefined tensor/SSA value: {name!r}")
+    spec = ctx.in_map[name]
+    c_e = override_col if override_col is not None else ctx.col_expr
+    r_e = "0" if (is_1d or spec["rank"] == 1) else ctx.row_expr
+    key = (name, f"{c_e}|{r_e}")
+    if key in ctx.loaded_tensors:
+        return ctx.loaded_tensors[key]
+    var = f"ld_{name}_{len(ctx.loaded_tensors)}"
+    if spec["dtype"] == "f32":
+        lines.append(f"{ctx.indent}const float128 {var} = banz_cg_ld_f32_pair({name}, {c_e}, {r_e}, {ctx.valid_expr});")
+    elif ctx.full_128_only:
+        conv = (
+            f"convert_bfloat128_to_float128(v_bf16_ld_tnsr_b((int5){{{c_e}, {r_e}, 0, 0, 0}}, {name}), SW_LINEAR)"
+            if ctx.use_linear
+            else f"v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b((int5){{{c_e}, {r_e}, 0, 0, 0}}, {name}))"
+        )
+        lines.append(f"{ctx.indent}const float128 {var} = {conv};")
+    else:
+        fn = "banz_cg_ld_bf16_f32_lin" if ctx.use_linear else "banz_cg_ld_bf16_f32"
+        lines.append(
+            f"{ctx.indent}const float128 {var} = {fn}({name}, (int5){{{c_e}, {r_e}, 0, 0, 0}}, {ctx.valid_expr});"
+        )
+    ctx.loaded_tensors[key] = var
+    return var
+
+
+def _emit_store_stmt(
+    ctx: StepEmitContext,
+    lines: list[str],
+    out_name: str,
+    var_name: str,
+    bf_var: str | None = None,
+) -> None:
+    """Emit tensor store statement(s) respecting dtype, partial tails, and alignment."""
+    if not ctx.allow_stores:
+        return
+    ospec = ctx.out_map[out_name]
+    pos = f"(int5){{{ctx.col_expr}, {ctx.row_expr}, 0, 0, 0}}"
+    if ospec["dtype"] == "f32":
+        st_args = f"{out_name}, {ctx.col_expr}, {ctx.row_expr}, {var_name}, {ctx.valid_expr}"
+        lines.append(f"{ctx.indent}banz_cg_st_f32_pair({st_args});")
+        return
+    if bf_var is not None:
+        if ctx.full_128_only:
+            lines.append(f"{ctx.indent}v_bf16_st_tnsr({pos}, {out_name}, {bf_var});")
+            return
+        partial_call = (
+            f"v_bf16_st_tnsr_partial({pos}, {out_name}, {bf_var}, (char)({ctx.valid_expr} - 1), 0);"
+        )
+        lines.extend([
+            f"{ctx.indent}if ({ctx.valid_expr} == 128) {{",
+            f"{ctx.indent}  v_bf16_st_tnsr({pos}, {out_name}, {bf_var});",
+            f"{ctx.indent}}} else {{",
+            f"{ctx.indent}  {partial_call}",
+            f"{ctx.indent}}}",
+        ])
+        return
+    if ctx.full_128_only:
+        sw = "SW_LINEAR | SW_RHNE" if ctx.use_linear else "SW_RHNE"
+        lines.append(
+            f"{ctx.indent}v_bf16_st_tnsr({pos}, {out_name}, convert_float128_to_bfloat128({var_name}, {sw}));"
+        )
+        return
+    fn = "banz_cg_st_f32_bf16_lin" if ctx.use_linear else "banz_cg_st_f32_bf16"
+    lines.append(f"{ctx.indent}{fn}({out_name}, {pos}, {var_name}, {ctx.valid_expr});")
+
+
+def _emit_round_bf16_pair(
+    ctx: StepEmitContext,
+    lines: list[str],
+    out_id: str,
+    rhs_expr: str,
+    round_bf16: bool,
+) -> str | None:
+    """Emit optional BF16 RHNE round-trip for hc_post_inject or residual_add."""
+    vout = f"v_{out_id}"
+    if not round_bf16:
+        lines.append(f"{ctx.indent}const float128 {vout} = {rhs_expr};")
+        return None
+    sw = "SW_LINEAR | SW_RHNE" if ctx.use_linear else "SW_RHNE"
+    bf_var = f"bf_{out_id}"
+    lines.append(f"{ctx.indent}const float128 raw_{out_id} = {rhs_expr};")
+    lines.append(f"{ctx.indent}const bfloat128 {bf_var} = convert_float128_to_bfloat128(raw_{out_id}, {sw});")
+    if ctx.use_linear:
+        lines.append(f"{ctx.indent}const float128 {vout} = convert_bfloat128_to_float128({bf_var}, SW_LINEAR);")
+    else:
+        lines.append(f"{ctx.indent}const float128 {vout} = v_convert_bf16_to_f32_all_b({bf_var});")
+    return bf_var
+
+
+def _emit_single_op(ctx: StepEmitContext, st: dict[str, Any], lines: list[str]) -> str | None:
+    """Emit C statements for one elementwise step; return optional `bf_*` variable name."""
+    op = st["op"]
+    out_id = st["out"]
+    vout = f"v_{out_id}"
+    match op:
+        case "hc_post_inject":
+            vh = _resolve_operand(ctx, lines, st["h"])
+            vy = _resolve_operand(ctx, lines, st["y"], override_col=ctx.hc_local_col_expr)
+            rhs = (
+                f"{{v_f32_mac_b({ctx.hc_weight_var}, {vy}.v1, {vh}.v1, 0), "
+                f"v_f32_mac_b({ctx.hc_weight_var}, {vy}.v2, {vh}.v2, 0)}}"
+            )
+            return _emit_round_bf16_pair(ctx, lines, out_id, rhs, bool(st.get("round_bf16", True)))
+        case "residual_add":
+            va = _resolve_operand(ctx, lines, st["a"])
+            vb = _resolve_operand(ctx, lines, st["b"])
+            return _emit_round_bf16_pair(
+                ctx, lines, out_id, f"{{{va}.v1 + {vb}.v1, {va}.v2 + {vb}.v2}}", bool(st.get("round_bf16", True))
+            )
+        case "add":
+            va = _resolve_operand(ctx, lines, st["a"])
+            vb = _resolve_operand(ctx, lines, st["b"])
+            lines.append(f"{ctx.indent}const float128 {vout} = {{{va}.v1 + {vb}.v1, {va}.v2 + {vb}.v2}};")
+        case "mul":
+            va = _resolve_operand(ctx, lines, st["a"])
+            vb = _resolve_operand(ctx, lines, st["b"])
+            lines.append(f"{ctx.indent}const float128 {vout} = {{{va}.v1 * {vb}.v1, {va}.v2 * {vb}.v2}};")
+        case "bias_add":
+            vx = _resolve_operand(ctx, lines, st["in"])
+            vb = _resolve_operand(ctx, lines, st["bias"], is_1d=True)
+            lines.append(f"{ctx.indent}const float128 {vout} = {{{vx}.v1 + {vb}.v1, {vx}.v2 + {vb}.v2}};")
+        case "scale":
+            vx = _resolve_operand(ctx, lines, st["in"])
+            sc = _scalar_expr(st, "scale_srf", "factor", 1.0, ctx.srf_map)
+            lines.append(f"{ctx.indent}const float128 {vout} = {{{vx}.v1 * ({sc}), {vx}.v2 * ({sc})}};")
+        case "silu":
+            vx = _resolve_operand(ctx, lines, st["in"])
+            lines.append(f"{ctx.indent}const float128 {vout} = banz_cg_silu_f128({vx});")
+        case "sigmoid":
+            vx = _resolve_operand(ctx, lines, st["in"])
+            lines.append(f"{ctx.indent}const float128 {vout} = banz_cg_sigmoid_f128({vx});")
+        case "cast_bf16_f32":
+            vx = _resolve_operand(ctx, lines, st["in"])
+            lines.append(f"{ctx.indent}const float128 {vout} = {vx};")
+        case _:
+            raise CodegenError(f"Unexpected op inside elementwise block: {op!r}")
+    return None
+
+
+def _emit_step_block(steps: list[dict[str, Any]], ctx: StepEmitContext) -> list[str]:
     """Emit C statements evaluating a sequence of elementwise `float128` steps."""
     lines: list[str] = []
-    loaded_tensors: dict[tuple[str, str], str] = {}
-
-    def _ref(name: str, is_1d: bool = False, override_col: str | None = None) -> str:
-        if name in defined_vars:
-            return f"v_{name}"
-        if name not in in_map:
-            raise ValueError(f"Reference to undefined tensor/SSA value: {name!r}")
-        spec = in_map[name]
-        c_e = override_col if override_col is not None else col_expr
-        r_e = "0" if (is_1d or spec["rank"] == 1) else row_expr
-        key = (name, f"{c_e}|{r_e}")
-        if key in loaded_tensors:
-            return loaded_tensors[key]
-        var = f"ld_{name}_{len(loaded_tensors)}"
-        if spec["dtype"] == "f32":
-            lines.append(f"{indent}const float128 {var} = banz_cg_ld_f32_pair({name}, {c_e}, {r_e}, {valid_expr});")
-        elif full_128_only:
-            if use_linear:
-                lines.append(
-                    f"{indent}const float128 {var} = convert_bfloat128_to_float128("
-                    f"v_bf16_ld_tnsr_b((int5){{{c_e}, {r_e}, 0, 0, 0}}, {name}), SW_LINEAR);"
-                )
-            else:
-                lines.append(
-                    f"{indent}const float128 {var} = v_convert_bf16_to_f32_all_b("
-                    f"v_bf16_ld_tnsr_b((int5){{{c_e}, {r_e}, 0, 0, 0}}, {name}));"
-                )
-        else:
-            fn = "banz_cg_ld_bf16_f32_lin" if use_linear else "banz_cg_ld_bf16_f32"
-            lines.append(
-                f"{indent}const float128 {var} = {fn}({name}, (int5){{{c_e}, {r_e}, 0, 0, 0}}, {valid_expr});"
-            )
-        loaded_tensors[key] = var
-        return var
-
-    def _emit_store(out_name: str, var_name: str, bf_var: str | None = None) -> None:
-        if not allow_stores:
-            return
-        ospec = out_map[out_name]
-        if ospec["dtype"] == "f32":
-            lines.append(
-                f"{indent}banz_cg_st_f32_pair({out_name}, {col_expr}, {row_expr}, {var_name}, {valid_expr});"
-            )
-        elif bf_var is not None:
-            if full_128_only:
-                lines.append(
-                    f"{indent}v_bf16_st_tnsr((int5){{{col_expr}, {row_expr}, 0, 0, 0}}, {out_name}, {bf_var});"
-                )
-            else:
-                lines.extend([
-                    f"{indent}if ({valid_expr} == 128) {{",
-                    f"{indent}  v_bf16_st_tnsr((int5){{{col_expr}, {row_expr}, 0, 0, 0}}, {out_name}, {bf_var});",
-                    f"{indent}}} else {{",
-                    f"{indent}  v_bf16_st_tnsr_partial((int5){{{col_expr}, {row_expr}, 0, 0, 0}}, {out_name}, {bf_var}, (char)({valid_expr} - 1), 0);",
-                    f"{indent}}}",
-                ])
-        elif full_128_only:
-            sw = "SW_LINEAR | SW_RHNE" if use_linear else "SW_RHNE"
-            lines.append(
-                f"{indent}v_bf16_st_tnsr((int5){{{col_expr}, {row_expr}, 0, 0, 0}}, {out_name}, "
-                f"convert_float128_to_bfloat128({var_name}, {sw}));"
-            )
-        else:
-            fn = "banz_cg_st_f32_bf16_lin" if use_linear else "banz_cg_st_f32_bf16"
-            lines.append(
-                f"{indent}{fn}({out_name}, (int5){{{col_expr}, {row_expr}, 0, 0, 0}}, {var_name}, {valid_expr});"
-            )
-
     for st in steps:
-        op = st["op"]
         out_id = st["out"]
         vout = f"v_{out_id}"
-        bf_var: str | None = None
-        if op == "hc_post_inject":
-            vh = _ref(st["h"])
-            vy = _ref(st["y"], override_col=hc_local_col_expr)
-            if st.get("round_bf16", True):
-                sw = "SW_LINEAR | SW_RHNE" if use_linear else "SW_RHNE"
-                bf_var = f"bf_{out_id}"
-                lines.append(
-                    f"{indent}const float128 raw_{out_id} = {{"
-                    f"v_f32_mac_b({hc_weight_var}, {vy}.v1, {vh}.v1, 0), "
-                    f"v_f32_mac_b({hc_weight_var}, {vy}.v2, {vh}.v2, 0)}};"
-                )
-                lines.append(f"{indent}const bfloat128 {bf_var} = convert_float128_to_bfloat128(raw_{out_id}, {sw});")
-                if use_linear:
-                    lines.append(f"{indent}const float128 {vout} = convert_bfloat128_to_float128({bf_var}, SW_LINEAR);")
-                else:
-                    lines.append(f"{indent}const float128 {vout} = v_convert_bf16_to_f32_all_b({bf_var});")
-            else:
-                lines.append(
-                    f"{indent}const float128 {vout} = {{"
-                    f"v_f32_mac_b({hc_weight_var}, {vy}.v1, {vh}.v1, 0), "
-                    f"v_f32_mac_b({hc_weight_var}, {vy}.v2, {vh}.v2, 0)}};"
-                )
-        elif op == "residual_add":
-            va = _ref(st["a"])
-            vb = _ref(st["b"])
-            if st.get("round_bf16", True):
-                sw = "SW_LINEAR | SW_RHNE" if use_linear else "SW_RHNE"
-                bf_var = f"bf_{out_id}"
-                lines.append(f"{indent}const float128 raw_{out_id} = {{{va}.v1 + {vb}.v1, {va}.v2 + {vb}.v2}};")
-                lines.append(f"{indent}const bfloat128 {bf_var} = convert_float128_to_bfloat128(raw_{out_id}, {sw});")
-                if use_linear:
-                    lines.append(f"{indent}const float128 {vout} = convert_bfloat128_to_float128({bf_var}, SW_LINEAR);")
-                else:
-                    lines.append(f"{indent}const float128 {vout} = v_convert_bf16_to_f32_all_b({bf_var});")
-            else:
-                lines.append(f"{indent}const float128 {vout} = {{{va}.v1 + {vb}.v1, {va}.v2 + {vb}.v2}};")
-        elif op == "add":
-            va = _ref(st["a"])
-            vb = _ref(st["b"])
-            lines.append(f"{indent}const float128 {vout} = {{{va}.v1 + {vb}.v1, {va}.v2 + {vb}.v2}};")
-        elif op == "mul":
-            va = _ref(st["a"])
-            vb = _ref(st["b"])
-            lines.append(f"{indent}const float128 {vout} = {{{va}.v1 * {vb}.v1, {va}.v2 * {vb}.v2}};")
-        elif op == "bias_add":
-            vx = _ref(st["in"])
-            vb = _ref(st["bias"], is_1d=True)
-            lines.append(f"{indent}const float128 {vout} = {{{vx}.v1 + {vb}.v1, {vx}.v2 + {vb}.v2}};")
-        elif op == "scale":
-            vx = _ref(st["in"])
-            sc = _scalar_expr(st, "scale_srf", "factor", 1.0, srf_map)
-            lines.append(f"{indent}const float128 {vout} = {{{vx}.v1 * ({sc}), {vx}.v2 * ({sc})}};")
-        elif op == "silu":
-            vx = _ref(st["in"])
-            lines.append(f"{indent}const float128 {vout} = banz_cg_silu_f128({vx});")
-        elif op == "sigmoid":
-            vx = _ref(st["in"])
-            lines.append(f"{indent}const float128 {vout} = banz_cg_sigmoid_f128({vx});")
-        elif op == "cast_bf16_f32":
-            vx = _ref(st["in"])
-            lines.append(f"{indent}const float128 {vout} = {vx};")
-        else:
-            raise ValueError(f"Unexpected op inside elementwise block: {op!r}")
-
-        defined_vars.add(out_id)
+        bf_var = _emit_single_op(ctx, st, lines)
+        ctx.defined_vars.add(out_id)
         if st.get("store"):
-            _emit_store(str(st["store"]), vout, bf_var=bf_var)
-        lines.append(f"{indent}(void){vout};")
-
+            _emit_store_stmt(ctx, lines, str(st["store"]), vout, bf_var=bf_var)
+        lines.append(f"{ctx.indent}(void){vout};")
     return lines
 
 
-def generate_tpc_c(recipe: dict[str, Any], include_path: str = DEFAULT_COMMON_INCLUDE) -> str:
-    """Compile a declarative JSON fusion recipe into clean-room Apache-2.0 Gaudi 2 TPC-C source."""
-    vr = validate_recipe(recipe)
-    kname = vr["name"]
-    desc = vr["description"]
-    inputs = vr["inputs"]
-    outputs = vr["outputs"]
-    srfs = vr["srfs"]
-    in_map = vr["in_map"]
-    out_map = vr["out_map"]
-    srf_map = vr["srf_map"]
-    steps = vr["steps"]
-    norm_idx = vr["norm_idx"]
-    hc_idx = vr["hc_idx"]
-    vlm_elems = vr["vlm_cache_elems"]
-    vlm_vecs = vlm_elems // 128
-
-    has_f32_in = any(x["dtype"] == "f32" for x in inputs)
-    has_f32_out = any(x["dtype"] == "f32" for x in outputs)
-    has_cast_f32 = any(st["op"] == "cast_bf16_f32" for st in steps)
-    need_silu = any(st["op"] == "silu" for st in steps)
-    need_sigmoid = any(st["op"] == "sigmoid" for st in steps)
-    need_linear = has_f32_in or has_f32_out or has_cast_f32
-
-    header: list[str] = [
+def _build_file_header(kname: str, desc: str, include_path: str) -> list[str]:
+    return [
         "// SPDX-License-Identifier: Apache-2.0",
         f"// Auto-generated by Banz F1 `tools/banz_codegen_tpc.py`, kernel: `{kname}`",
         f"// {desc}",
@@ -715,394 +772,441 @@ def generate_tpc_c(recipe: dict[str, Any], include_path: str = DEFAULT_COMMON_IN
         "//   * Strict get_dim_size bounds guards on every tensor operand",
         "//",
         "// Compile:",
-        f"//   /opt/habanalabs/bin/tpc-clang -march=gaudi2 -O2 -Wall -Wextra -Werror -Isrc -Icommon -c {kname}.c -o {kname}.o",
+        (
+            "//   /opt/habanalabs/bin/tpc-clang -march=gaudi2 -O2 -Wall -Wextra -Werror "
+            f"-Isrc -Icommon -c {kname}.c -o {kname}.o"
+        ),
         "",
         f'#include "{include_path}"',
         "",
     ]
 
-    sig_params: list[str] = []
-    for x in inputs:
-        sig_params.append(f"tensor {x['name']}")
-    for x in outputs:
-        sig_params.append(f"tensor {x['name']}")
-    for s in srfs:
-        sig_params.append(f"{s['type']} {s['name']}")
 
-    def _sig_lines() -> list[str]:
-        out = [f"void main({sig_params[0]}" + ("," if len(sig_params) > 1 else ") {")]
-        for i in range(1, len(sig_params)):
-            sfx = "," if i + 1 < len(sig_params) else ") {"
-            out.append(f"          {sig_params[i]}{sfx}")
-        return out
+def _emit_min_dim_lines(var_name: str, dim_idx: int, tensor_names: list[str]) -> list[str]:
+    """Emit `int <var_name> = min(get_dim_size(t, dim_idx), ...)` statements."""
+    lines = [f"  int {var_name} = (int)get_dim_size({tensor_names[0]}, {dim_idx});"]
+    for tn in tensor_names[1:]:
+        lines.append(f"  {var_name} = s_i32_min({var_name}, (int)get_dim_size({tn}, {dim_idx}));")
+    return lines
 
-    # ------------------------------------------------------------------
-    # Case A: Single-pass streaming elementwise fusion (no `rms_norm`).
-    # ------------------------------------------------------------------
-    if norm_idx is None:
-        if hc_idx is not None:
-            raise ValueError("Standalone `hc_post_inject` without `rms_norm` should use qwen4_hc_ops_bf16 mode 2")
-        need_bf16_in = any(x["dtype"] == "bf16" for x in inputs)
-        need_bf16_out = any(x["dtype"] == "bf16" for x in outputs)
-        helpers = _emit_helpers(
-            need_reduce=False,
-            need_bcast0=False,
-            need_ld_bf16_swz=need_bf16_in and not need_linear,
-            need_ld_bf16_lin=need_bf16_in and need_linear,
-            need_st_bf16_swz=need_bf16_out and not need_linear,
-            need_st_bf16_lin=need_bf16_out and need_linear,
-            need_ld_f32=has_f32_in,
-            need_st_f32=has_f32_out,
-            need_silu=need_silu,
-            need_sigmoid=need_sigmoid,
-        )
-        body: list[str] = _sig_lines()
-        all_t = [x["name"] for x in inputs] + [x["name"] for x in outputs]
-        dim2_t = [x["name"] for x in inputs if x["rank"] == 2] + [x["name"] for x in outputs]
-        body.append(f"  int width = (int)get_dim_size({all_t[0]}, 0);")
-        for tn in all_t[1:]:
-            body.append(f"  width = s_i32_min(width, (int)get_dim_size({tn}, 0));")
-        body.append(f"  int rows = (int)get_dim_size({dim2_t[0]}, 1);")
-        for tn in dim2_t[1:]:
-            body.append(f"  rows = s_i32_min(rows, (int)get_dim_size({tn}, 1));")
-        body.append("  if (width <= 0 || rows <= 0) return;")
-        body.append("  const int5 begin = get_index_space_offset();")
-        body.append("  const int5 end = begin + get_index_space_size();")
-        body.append("  const int r_end = s_i32_min(end[1], rows);")
-        body.append("  const int t_end = s_i32_min(end[0], (width + 127) >> 7);")
-        body.append("  #pragma clang loop unroll(disable)")
-        body.append("  for (int r = begin[1]; r < r_end; ++r) {")
-        body.append("    #pragma clang loop unroll(disable)")
-        body.append("    for (int tile = begin[0]; tile < t_end; ++tile) {")
-        body.append("      const int col = tile << 7;")
-        body.append("      const int valid = s_i32_min(128, width - col);")
-        body.append("      if (valid <= 0) continue;")
-        body.extend(
-            _emit_step_block(
-                steps=steps,
-                in_map=in_map,
-                out_map=out_map,
-                srf_map=srf_map,
-                defined_vars=set(),
-                indent="      ",
-                col_expr="col",
-                row_expr="r",
-                valid_expr="valid",
-                use_linear=need_linear,
-                full_128_only=False,
-                allow_stores=True,
-            )
-        )
-        body.append("    }")
-        body.append("  }")
-        body.append("}")
-        body.append("")
-        return "\n".join(header + helpers + body)
 
-    # ------------------------------------------------------------------
-    # Case B: Fused Pre-Op + (Grouped) RMSNorm / +1 GemmaRMSNorm + Post-Op.
-    #   Dedicated tight VLM-cached fast path for `G % 128 == 0 && G <= vlm_cache_elems`
-    #   plus hazard-free arbitrary-G / tail fallback (`h_out == h` in-place safe!).
-    # ------------------------------------------------------------------
-    pre_steps = steps[:norm_idx]
-    norm_step = steps[norm_idx]
-    post_steps = steps[norm_idx + 1 :]
-    norm_in = str(norm_step["in"])
-    norm_gamma = str(norm_step["gamma"])
-    if norm_gamma not in in_map:
-        raise ValueError(f"rms_norm gamma tensor {norm_gamma!r} not in recipe inputs")
-    norm_out_id = str(norm_step["out"])
-    norm_store = norm_step.get("store")
-    eps_expr = _scalar_expr(norm_step, "eps_srf", "epsilon", 1e-6, srf_map)
-    woff_expr = _scalar_expr(norm_step, "weight_offset_srf", "weight_offset", 0.0, srf_map)
-    two_step = bool(norm_step.get("two_step_rounding", False))
-    has_group = ("group_size_srf" in norm_step) or (int(norm_step.get("group_size", 0) or 0) > 0) or (hc_idx is not None)
-    hc_step = steps[hc_idx] if hc_idx is not None else None
-    hc_scale_expr = (
-        _scalar_expr(hc_step, "scale_srf", "scale", 0.25, srf_map) if hc_step is not None else "0.25f"
-    )
-    hc_y_name = str(hc_step["y"]) if hc_step is not None else ""
-    hc_inj_name = str(hc_step["raw_inj"]) if hc_step is not None else ""
+def _emit_index_space_vars(
+    dim0_var: str,
+    dim0_max: str,
+    dim1_var: str = "",
+    dim1_max: str = "",
+) -> list[str]:
+    """Emit `begin`/`end` index space declarations and clamped upper bounds."""
+    lines = [
+        "  const int5 begin = get_index_space_offset();",
+        "  const int5 end = begin + get_index_space_size();",
+    ]
+    if dim1_var:
+        lines.append(f"  const int {dim1_var} = s_i32_min(end[1], {dim1_max});")
+    lines.append(f"  const int {dim0_var} = s_i32_min(end[0], {dim0_max});")
+    return lines
 
-    # Determine tensors whose dim0 is full width `S * G` vs `G` (`y`) vs `S` (`raw_inj`).
-    full_w_tensors = [
-        x["name"] for x in inputs if x["name"] not in (hc_y_name, hc_inj_name)
-    ] + [x["name"] for x in outputs]
-    row_tensors = [x["name"] for x in inputs if x["rank"] == 2] + [x["name"] for x in outputs]
 
-    # Pre-check if fallback uses `banz_cg_ld_bf16_f32_lin` / `banz_cg_st_f32_bf16_lin`.
+def _emit_entry_header(
+    vr: dict[str, Any],
+    width_var: str,
+    exclude_width: tuple[str, ...] = (),
+) -> list[str]:
+    """Emit `void main(...)` signature plus `min(get_dim_size(...))` for dim 0 and dim 1."""
+    inputs, outputs = vr["inputs"], vr["outputs"]
+    w_tensors = [x["name"] for x in inputs if x["name"] not in exclude_width] + [x["name"] for x in outputs]
+    r_tensors = [x["name"] for x in inputs if x["rank"] == 2] + [x["name"] for x in outputs]
+    lines = _format_main_signature(inputs, outputs, vr["srfs"])
+    lines.extend(_emit_min_dim_lines(width_var, 0, w_tensors))
+    lines.extend(_emit_min_dim_lines("rows", 1, r_tensors))
+    return lines
+
+
+def _select_helper_flags(
+    vr: dict[str, Any],
+    *,
+    need_reduce: bool,
+    need_bcast0: bool,
+    force_linear_bf16: bool,
+) -> HelperFlags:
+    """Build HelperFlags from recipe tensor dtypes and op list."""
+    inputs, outputs, steps = vr["inputs"], vr["outputs"], vr["steps"]
     need_bf16_in = any(x["dtype"] == "bf16" for x in inputs)
     need_bf16_out = any(x["dtype"] == "bf16" for x in outputs)
-    helpers = _emit_helpers(
-        need_reduce=True,
-        need_bcast0=(hc_step is not None),
-        need_ld_bf16_swz=False,
-        need_ld_bf16_lin=need_bf16_in,
-        need_st_bf16_swz=False,
-        need_st_bf16_lin=need_bf16_out,
-        need_ld_f32=has_f32_in,
-        need_st_f32=has_f32_out,
-        need_silu=need_silu,
-        need_sigmoid=need_sigmoid,
+    return HelperFlags(
+        need_reduce=need_reduce,
+        need_bcast0=need_bcast0,
+        need_ld_bf16_swz=need_bf16_in and not force_linear_bf16,
+        need_ld_bf16_lin=need_bf16_in and force_linear_bf16,
+        need_st_bf16_swz=need_bf16_out and not force_linear_bf16,
+        need_st_bf16_lin=need_bf16_out and force_linear_bf16,
+        need_ld_f32=any(x["dtype"] == "f32" for x in inputs),
+        need_st_f32=any(x["dtype"] == "f32" for x in outputs),
+        need_silu=any(st["op"] == "silu" for st in steps),
+        need_sigmoid=any(st["op"] == "sigmoid" for st in steps),
     )
 
-    body = _sig_lines()
-    body.append(f"  int total_w = (int)get_dim_size({full_w_tensors[0]}, 0);")
-    for tn in full_w_tensors[1:]:
-        body.append(f"  total_w = s_i32_min(total_w, (int)get_dim_size({tn}, 0));")
-    body.append(f"  int rows = (int)get_dim_size({row_tensors[0]}, 1);")
-    for tn in row_tensors[1:]:
-        body.append(f"  rows = s_i32_min(rows, (int)get_dim_size({tn}, 1));")
 
-    if has_group:
-        if "group_size_srf" in norm_step and norm_step["group_size_srf"] is not None:
-            gsrf = str(norm_step["group_size_srf"])
-            if gsrf not in srf_map or srf_map[gsrf]["type"] != "int":
-                raise ValueError(f"Expected int SRF {gsrf!r} for group_size_srf")
-            fb_g = f"(int)get_dim_size({hc_y_name}, 0)" if hc_step is not None else "total_w"
+def _emit_streaming_kernel(vr: dict[str, Any], header: list[str], need_linear: bool) -> str:
+    """Emit Case A: single-pass streaming elementwise fusion (no `rms_norm`)."""
+    if vr["hc_idx"] is not None:
+        raise CodegenError("Standalone `hc_post_inject` without `rms_norm` should use qwen4_hc_ops_bf16 mode 2")
+    steps = vr["steps"]
+    helpers = _emit_helpers(
+        _select_helper_flags(vr, need_reduce=False, need_bcast0=False, force_linear_bf16=need_linear)
+    )
+    body = _emit_entry_header(vr, "width")
+    body.append("  if (width <= 0 || rows <= 0) return;")
+    body.extend(_emit_index_space_vars("t_end", "(width + 127) >> 7", "r_end", "rows"))
+    body.extend([
+        "  #pragma clang loop unroll(disable)",
+        "  for (int r = begin[1]; r < r_end; ++r) {",
+        "    #pragma clang loop unroll(disable)",
+        "    for (int tile = begin[0]; tile < t_end; ++tile) {",
+        "      const int col = tile << 7;",
+        "      const int valid = s_i32_min(128, width - col);",
+        "      if (valid <= 0) continue;",
+    ])
+    ctx = StepEmitContext(
+        in_map=vr["in_map"],
+        out_map=vr["out_map"],
+        srf_map=vr["srf_map"],
+        defined_vars=set(),
+        indent="      ",
+        col_expr="col",
+        row_expr="r",
+        valid_expr="valid",
+        use_linear=need_linear,
+        full_128_only=False,
+        allow_stores=True,
+    )
+    body.extend(_emit_step_block(steps, ctx))
+    body.extend(["    }", "  }", "}", ""])
+    return "\n".join(header + helpers + body)
+
+
+def _emit_hc_weight_lines(spec: NormKernelSpec, indent: str) -> list[str]:
+    if spec.hc_step is None:
+        return []
+    return [
+        (
+            f"{indent}const bfloat128 raw_inj_bf = "
+            f"v_bf16_ld_tnsr_partial_b((int5){{s, r, 0, 0, 0}}, {spec.hc_inj_name}, 0, 0);"
+        ),
+        (
+            f"{indent}const float64 raw_inj_f = "
+            f"convert_bfloat128_to_float128(raw_inj_bf, SW_LINEAR).v1 * ({spec.hc_scale_expr});"
+        ),
+        f"{indent}const float64 w_s = banz_cg_bcast_lane0_f32(2.0f * tpc_sigmoid_f32_safe(raw_inj_f));",
+    ]
+
+
+def _emit_norm_scale_lines(
+    spec: NormKernelSpec,
+    indent: str,
+    valid_e: str,
+    use_lin: bool,
+    full_only: bool,
+) -> list[str]:
+    """Emit gamma load, RMS scaling, optional two-step rounding, store, and post-steps."""
+    out_l: list[str] = []
+    vr = spec.vr
+    g_spec = vr["in_map"][spec.norm_gamma]
+    if g_spec["dtype"] == "f32":
+        out_l.append(f"{indent}const float128 wg = banz_cg_ld_f32_pair({spec.norm_gamma}, col, 0, {valid_e});")
+    elif full_only:
+        conv = (
+            f"convert_bfloat128_to_float128(v_bf16_ld_tnsr_b((int5){{col, 0, 0, 0, 0}}, {spec.norm_gamma}), SW_LINEAR)"
+            if use_lin
+            else f"v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b((int5){{col, 0, 0, 0, 0}}, {spec.norm_gamma}))"
+        )
+        out_l.append(f"{indent}const float128 wg = {conv};")
+    else:
+        out_l.append(
+            f"{indent}const float128 wg = banz_cg_ld_bf16_f32_lin("
+            f"{spec.norm_gamma}, (int5){{col, 0, 0, 0, 0}}, {valid_e});"
+        )
+    out_l.append(f"{indent}float128 n_f = {{x_val.v1 * inv_rms, x_val.v2 * inv_rms}};")
+    if spec.two_step:
+        sw = "SW_LINEAR | SW_RHNE" if use_lin else "SW_RHNE"
+        if use_lin:
+            out_l.append(
+                f"{indent}n_f = convert_bfloat128_to_float128("
+                f"convert_float128_to_bfloat128(n_f, {sw}), SW_LINEAR);"
+            )
+        else:
+            out_l.append(f"{indent}n_f = v_convert_bf16_to_f32_all_b(convert_float128_to_bfloat128(n_f, {sw}));")
+    out_l.append(
+        f"{indent}const float128 v_{spec.norm_out_id} = {{"
+        f"n_f.v1 * (wg.v1 + ({spec.woff_expr})), "
+        f"n_f.v2 * (wg.v2 + ({spec.woff_expr}))}};"
+    )
+    if spec.norm_store:
+        ospec = vr["out_map"][spec.norm_store]
+        if ospec["dtype"] == "f32":
+            out_l.append(
+                f"{indent}banz_cg_st_f32_pair({spec.norm_store}, col, r, v_{spec.norm_out_id}, {valid_e});"
+            )
+        elif full_only:
+            sw = "SW_LINEAR | SW_RHNE" if use_lin else "SW_RHNE"
+            out_l.append(
+                f"{indent}v_bf16_st_tnsr((int5){{col, r, 0, 0, 0}}, {spec.norm_store}, "
+                f"convert_float128_to_bfloat128(v_{spec.norm_out_id}, {sw}));"
+            )
+        else:
+            out_l.append(
+                f"{indent}banz_cg_st_f32_bf16_lin({spec.norm_store}, (int5){{col, r, 0, 0, 0}}, "
+                f"v_{spec.norm_out_id}, {valid_e});"
+            )
+    out_l.append(f"{indent}(void)v_{spec.norm_out_id};")
+    if spec.post_steps:
+        post_ctx = StepEmitContext(
+            in_map=vr["in_map"],
+            out_map=vr["out_map"],
+            srf_map=vr["srf_map"],
+            defined_vars={spec.norm_out_id},
+            indent=indent,
+            col_expr="col",
+            row_expr="r",
+            valid_expr=valid_e,
+            use_linear=use_lin,
+            full_128_only=full_only,
+            allow_stores=True,
+        )
+        out_l.extend(_emit_step_block(spec.post_steps, post_ctx))
+    return out_l
+
+
+def _emit_pre_norm_value(
+    spec: NormKernelSpec,
+    indent: str,
+    target_decl: str,
+    *,
+    valid_expr: str,
+    use_linear: bool,
+    full_128_only: bool,
+    allow_stores: bool,
+) -> list[str]:
+    """Emit pre-norm evaluation or direct load into `target_decl` (e.g. `const bfloat128 x_bf`)."""
+    vr = spec.vr
+    lines: list[str] = []
+    if spec.pre_steps:
+        ctx = StepEmitContext(
+            in_map=vr["in_map"],
+            out_map=vr["out_map"],
+            srf_map=vr["srf_map"],
+            defined_vars=set(),
+            indent=indent,
+            col_expr="col",
+            row_expr="r",
+            valid_expr=valid_expr,
+            use_linear=use_linear,
+            full_128_only=full_128_only,
+            allow_stores=allow_stores,
+        )
+        lines.extend(_emit_step_block(spec.pre_steps, ctx))
+        if (
+            (last_st := next((x for x in reversed(spec.pre_steps) if x["out"] == spec.norm_in), None)) is not None
+            and last_st["op"] in ("hc_post_inject", "residual_add")
+            and last_st.get("round_bf16", True)
+        ):
+            lines.append(f"{indent}{target_decl} = bf_{spec.norm_in};")
+        else:
+            sw = "SW_LINEAR | SW_RHNE" if use_linear else "SW_RHNE"
+            lines.append(f"{indent}{target_decl} = convert_float128_to_bfloat128(v_{spec.norm_in}, {sw});")
+        return lines
+
+    if vr["in_map"][spec.norm_in]["dtype"] == "f32":
+        tmp_name = "x_f" if full_128_only else ("x_in_f" if target_decl.startswith("const") else "x_in2")
+        lines.append(f"{indent}const float128 {tmp_name} = banz_cg_ld_f32_pair({spec.norm_in}, col, r, {valid_expr});")
+        lines.append(f"{indent}{target_decl} = convert_float128_to_bfloat128({tmp_name}, SW_LINEAR | SW_RHNE);")
+    elif full_128_only:
+        lines.append(f"{indent}{target_decl} = v_bf16_ld_tnsr_b((int5){{col, r, 0, 0, 0}}, {spec.norm_in});")
+    else:
+        lines.append(
+            f"{indent}{target_decl} = (valid == 128) "
+            f"? v_bf16_ld_tnsr_b((int5){{col, r, 0, 0, 0}}, {spec.norm_in}) "
+            f": v_bf16_ld_tnsr_partial_b((int5){{col, r, 0, 0, 0}}, {spec.norm_in}, (char)(valid - 1), 0);"
+        )
+    return lines
+
+
+def _emit_norm_preamble(spec: NormKernelSpec) -> list[str]:
+    """Emit dimension guards, group bounds, and VLM cache declaration for Case B."""
+    vr = spec.vr
+    body = _emit_entry_header(vr, "total_w", exclude_width=(spec.hc_y_name, spec.hc_inj_name))
+
+    if spec.has_group:
+        fb_g = f"(int)get_dim_size({spec.hc_y_name}, 0)" if spec.hc_step is not None else "total_w"
+        if (gsrf_raw := spec.norm_step.get("group_size_srf")) is not None:
+            gsrf = str(gsrf_raw)
+            if gsrf not in vr["srf_map"] or vr["srf_map"][gsrf]["type"] != "int":
+                raise CodegenError(f"Expected int SRF {gsrf!r} for group_size_srf")
             body.append(f"  const int G = ({gsrf} > 0) ? {gsrf} : {fb_g};")
         else:
-            g_const = int(norm_step.get("group_size", 0) or 0)
-            fb_g = f"(int)get_dim_size({hc_y_name}, 0)" if hc_step is not None else "total_w"
+            g_const = int(spec.norm_step.get("group_size", 0) or 0)
             body.append(f"  const int G = {g_const if g_const > 0 else fb_g};")
-        body.append("  if (G <= 0 || total_w < G || rows <= 0) return;")
-        body.append("  const int S = total_w / G;")
-        if hc_step is not None:
-            body.append(f"  if ((int)get_dim_size({hc_y_name}, 0) < G) return;")
-            body.append(f"  if ((int)get_dim_size({hc_inj_name}, 0) < S) return;")
-        body.append("  const int5 begin = get_index_space_offset();")
-        body.append("  const int5 end = begin + get_index_space_size();")
-        body.append("  const int s_end = s_i32_min(end[0], S);")
-        body.append("  const int r_end = s_i32_min(end[1], rows);")
+        body.extend(["  if (G <= 0 || total_w < G || rows <= 0) return;", "  const int S = total_w / G;"])
+        if spec.hc_step is not None:
+            body.append(f"  if ((int)get_dim_size({spec.hc_y_name}, 0) < G) return;")
+            body.append(f"  if ((int)get_dim_size({spec.hc_inj_name}, 0) < S) return;")
+        body.extend([
+            "  const int5 begin = get_index_space_offset();",
+            "  const int5 end = begin + get_index_space_size();",
+            "  const int s_end = s_i32_min(end[0], S);",
+            "  const int r_end = s_i32_min(end[1], rows);",
+        ])
     else:
         body.append("  const int G = total_w;")
         body.append("  if (G <= 0 || rows <= 0) return;")
-        body.append("  const int5 begin = get_index_space_offset();")
-        body.append("  const int5 end = begin + get_index_space_size();")
-        body.append("  const int r_end = s_i32_min(end[0], rows);")
+        body.extend(_emit_index_space_vars("r_end", "rows"))
+    body.extend([
+        "  const float64 inv_g = tpc_rcp_nonneg_f32((float64)(float)G);",
+        f"  bfloat128 saved[{vr['vlm_cache_elems'] // 128}];",
+        "",
+    ])
+    return body
 
-    body.append("  const float64 inv_g = tpc_rcp_nonneg_f32((float64)(float)G);")
-    body.append(f"  bfloat128 saved[{vlm_vecs}];")
-    body.append("")
 
-    # Helper for norm multiply + optional two-step rounding + post-steps
-    def _emit_norm_scale(
-        indent: str,
-        x_var: str,
-        col_e: str,
-        row_e: str,
-        valid_e: str,
-        use_lin: bool,
-        full_only: bool,
-    ) -> list[str]:
-        out_l: list[str] = []
-        g_spec = in_map[norm_gamma]
-        if g_spec["dtype"] == "f32":
-            out_l.append(f"{indent}const float128 wg = banz_cg_ld_f32_pair({norm_gamma}, {col_e}, 0, {valid_e});")
-        elif full_only:
-            if use_lin:
-                out_l.append(
-                    f"{indent}const float128 wg = convert_bfloat128_to_float128("
-                    f"v_bf16_ld_tnsr_b((int5){{{col_e}, 0, 0, 0, 0}}, {norm_gamma}), SW_LINEAR);"
-                )
-            else:
-                out_l.append(
-                    f"{indent}const float128 wg = v_convert_bf16_to_f32_all_b("
-                    f"v_bf16_ld_tnsr_b((int5){{{col_e}, 0, 0, 0, 0}}, {norm_gamma}));"
-                )
-        else:
-            out_l.append(
-                f"{indent}const float128 wg = banz_cg_ld_bf16_f32_lin("
-                f"{norm_gamma}, (int5){{{col_e}, 0, 0, 0, 0}}, {valid_e});"
-            )
-        out_l.append(f"{indent}float128 n_f = {{{x_var}.v1 * inv_rms, {x_var}.v2 * inv_rms}};")
-        if two_step:
-            sw = "SW_LINEAR | SW_RHNE" if use_lin else "SW_RHNE"
-            if use_lin:
-                out_l.append(f"{indent}n_f = convert_bfloat128_to_float128(convert_float128_to_bfloat128(n_f, {sw}), SW_LINEAR);")
-            else:
-                out_l.append(f"{indent}n_f = v_convert_bf16_to_f32_all_b(convert_float128_to_bfloat128(n_f, {sw}));")
-        out_l.append(
-            f"{indent}const float128 v_{norm_out_id} = {{"
-            f"n_f.v1 * (wg.v1 + ({woff_expr})), "
-            f"n_f.v2 * (wg.v2 + ({woff_expr}))}};"
+def _emit_d_tile_loop_open(indent: str) -> list[str]:
+    """Emit the 128-element tile loop header over dimension G."""
+    return [
+        f"{indent}#pragma clang loop unroll(disable)",
+        f"{indent}for (int d = 0; d < G; d += 128) {{",
+        f"{indent}  const int col = base_d + d;",
+    ]
+
+
+def _emit_norm_loop_header(spec: NormKernelSpec, outer_ind: str) -> tuple[list[str], str]:
+    """Emit outer row loop and optional group loop opening, returning (lines, body_indent)."""
+    lines = [
+        f"{outer_ind}#pragma clang loop unroll(disable)",
+        f"{outer_ind}for (int r = {'begin[1]' if spec.has_group else 'begin[0]'}; r < r_end; ++r) {{",
+    ]
+    if spec.has_group:
+        lines.extend([
+            f"{outer_ind}  #pragma clang loop unroll(disable)",
+            f"{outer_ind}  for (int s = begin[0]; s < s_end; ++s) {{",
+            f"{outer_ind}    const int base_d = s * G;",
+        ])
+        inner_ind = outer_ind + "    "
+    else:
+        lines.append(f"{outer_ind}  const int base_d = 0;")
+        inner_ind = outer_ind + "  "
+    lines.extend(_emit_hc_weight_lines(spec, inner_ind))
+    lines.append(f"{inner_ind}float128 ss = {{(float64)0.0f, (float64)0.0f}};")
+    lines.extend(_emit_d_tile_loop_open(inner_ind))
+    return lines, inner_ind
+
+
+def _emit_norm_fast_path(spec: NormKernelSpec) -> list[str]:
+    """Emit VLM-cached fast path for `(G & 127) == 0 && G <= vlm_elems`."""
+    vlm_elems = spec.vr["vlm_cache_elems"]
+    fast_lin = spec.need_linear
+    loop_hdr, inner_ind = _emit_norm_loop_header(spec, "    ")
+    body = [f"  if ((G & 127) == 0 && G <= {vlm_elems}) {{"] + loop_hdr
+    body.extend(
+        _emit_pre_norm_value(
+            spec,
+            inner_ind + "  ",
+            "const bfloat128 x_bf",
+            valid_expr="128",
+            use_linear=fast_lin,
+            full_128_only=True,
+            allow_stores=True,
         )
-        if norm_store:
-            ospec = out_map[str(norm_store)]
-            if ospec["dtype"] == "f32":
-                out_l.append(
-                    f"{indent}banz_cg_st_f32_pair({norm_store}, {col_e}, {row_e}, v_{norm_out_id}, {valid_e});"
-                )
-            elif full_only:
-                sw = "SW_LINEAR | SW_RHNE" if use_lin else "SW_RHNE"
-                out_l.append(
-                    f"{indent}v_bf16_st_tnsr((int5){{{col_e}, {row_e}, 0, 0, 0}}, {norm_store}, "
-                    f"convert_float128_to_bfloat128(v_{norm_out_id}, {sw}));"
-                )
-            else:
-                out_l.append(
-                    f"{indent}banz_cg_st_f32_bf16_lin({norm_store}, (int5){{{col_e}, {row_e}, 0, 0, 0}}, "
-                    f"v_{norm_out_id}, {valid_e});"
-                )
-        out_l.append(f"{indent}(void)v_{norm_out_id};")
-        if post_steps:
-            out_l.extend(
-                _emit_step_block(
-                    steps=post_steps,
-                    in_map=in_map,
-                    out_map=out_map,
-                    srf_map=srf_map,
-                    defined_vars={norm_out_id},
-                    indent=indent,
-                    col_expr=col_e,
-                    row_expr=row_e,
-                    valid_expr=valid_e,
-                    use_linear=use_lin,
-                    full_128_only=full_only,
-                    allow_stores=True,
-                )
-            )
-        return out_l
-
-    def _emit_hc_weight(indent: str) -> list[str]:
-        if hc_step is None:
-            return []
-        return [
-            f"{indent}const bfloat128 raw_inj_bf = v_bf16_ld_tnsr_partial_b((int5){{s, r, 0, 0, 0}}, {hc_inj_name}, 0, 0);",
-            f"{indent}const float64 raw_inj_f = convert_bfloat128_to_float128(raw_inj_bf, SW_LINEAR).v1 * ({hc_scale_expr});",
-            f"{indent}const float64 w_s = banz_cg_bcast_lane0_f32(2.0f * tpc_sigmoid_f32_safe(raw_inj_f));",
-        ]
-
-    # Fast path: `(G & 127) == 0 && G <= vlm_elems` (zero HBM re-read of updated residual!)
-    fast_lin = need_linear
-    body.append(f"  if ((G & 127) == 0 && G <= {vlm_elems}) {{")
-    body.append("    #pragma clang loop unroll(disable)")
-    body.append(f"    for (int r = {'begin[1]' if has_group else 'begin[0]'}; r < r_end; ++r) {{")
-    inner_ind = "      "
-    if has_group:
-        body.append("      #pragma clang loop unroll(disable)")
-        body.append("      for (int s = begin[0]; s < s_end; ++s) {")
-        body.append("        const int base_d = s * G;")
-        inner_ind = "        "
-    else:
-        body.append("      const int base_d = 0;")
-    body.extend(_emit_hc_weight(inner_ind))
-    body.append(f"{inner_ind}float128 ss = {{(float64)0.0f, (float64)0.0f}};")
-    body.append(f"{inner_ind}#pragma clang loop unroll(disable)")
-    body.append(f"{inner_ind}for (int d = 0; d < G; d += 128) {{")
-    body.append(f"{inner_ind}  const int col = base_d + d;")
-    pre_def: set[str] = set()
-    if pre_steps:
-        body.extend(
-            _emit_step_block(
-                steps=pre_steps,
-                in_map=in_map,
-                out_map=out_map,
-                srf_map=srf_map,
-                defined_vars=pre_def,
-                indent=inner_ind + "  ",
-                col_expr="col",
-                row_expr="r",
-                valid_expr="128",
-                use_linear=fast_lin,
-                full_128_only=True,
-                allow_stores=True,
-            )
-        )
-        last_st = next((x for x in reversed(pre_steps) if x["out"] == norm_in), None)
-        if last_st is not None and last_st["op"] in ("hc_post_inject", "residual_add") and last_st.get("round_bf16", True):
-            body.append(f"{inner_ind}  const bfloat128 x_bf = bf_{norm_in};")
-        else:
-            sw = "SW_LINEAR | SW_RHNE" if fast_lin else "SW_RHNE"
-            body.append(f"{inner_ind}  const bfloat128 x_bf = convert_float128_to_bfloat128(v_{norm_in}, {sw});")
-    else:
-        if in_map[norm_in]["dtype"] == "f32":
-            body.append(f"{inner_ind}  const float128 x_f = banz_cg_ld_f32_pair({norm_in}, col, r, 128);")
-            body.append(f"{inner_ind}  const bfloat128 x_bf = convert_float128_to_bfloat128(x_f, SW_LINEAR | SW_RHNE);")
-        else:
-            body.append(f"{inner_ind}  const bfloat128 x_bf = v_bf16_ld_tnsr_b((int5){{col, r, 0, 0, 0}}, {norm_in});")
-    body.append(f"{inner_ind}  saved[d >> 7] = x_bf;")
-    body.append(f"{inner_ind}  ss = v_bf16_mac_acc32_b(x_bf, x_bf, ss);")
+    )
+    body.extend([
+        f"{inner_ind}  saved[d >> 7] = x_bf;",
+        f"{inner_ind}  ss = v_bf16_mac_acc32_b(x_bf, x_bf, ss);",
+        f"{inner_ind}}}",
+        f"{inner_ind}const float64 total_sq = banz_cg_reduce_add_f32_nolut(ss.v1 + ss.v2);",
+        f"{inner_ind}const float64 inv_rms = tpc_rsqrt_f32_safe(total_sq * inv_g + ({spec.eps_expr}));",
+    ])
+    body.extend(_emit_d_tile_loop_open(inner_ind))
+    body.append(
+        f"{inner_ind}  const float128 x_val = convert_bfloat128_to_float128(saved[d >> 7], SW_LINEAR);"
+        if fast_lin
+        else f"{inner_ind}  const float128 x_val = v_convert_bf16_to_f32_all_b(saved[d >> 7]);"
+    )
+    body.extend(_emit_norm_scale_lines(spec, inner_ind + "  ", "128", fast_lin, True))
     body.append(f"{inner_ind}}}")
-    body.append(f"{inner_ind}const float64 total_sq = banz_cg_reduce_add_f32_nolut(ss.v1 + ss.v2);")
-    body.append(f"{inner_ind}const float64 inv_rms = tpc_rsqrt_f32_safe(total_sq * inv_g + ({eps_expr}));")
-    body.append(f"{inner_ind}#pragma clang loop unroll(disable)")
-    body.append(f"{inner_ind}for (int d = 0; d < G; d += 128) {{")
-    body.append(f"{inner_ind}  const int col = base_d + d;")
-    if fast_lin:
-        body.append(f"{inner_ind}  const float128 x_val = convert_bfloat128_to_float128(saved[d >> 7], SW_LINEAR);")
-    else:
-        body.append(f"{inner_ind}  const float128 x_val = v_convert_bf16_to_f32_all_b(saved[d >> 7]);")
-    body.extend(_emit_norm_scale(inner_ind + "  ", "x_val", "col", "r", "128", fast_lin, True))
-    body.append(f"{inner_ind}}}")
-    if has_group:
+    if spec.has_group:
         body.append("      }")
-    body.append("    }")
-    body.append("    return;")
-    body.append("  }")
-    body.append("")
+    body.extend(["    }", "    return;", "  }", ""])
+    return body
 
-    # General fallback: non-128-aligned `G` or `G > vlm_elems` (strictly SW_LINEAR + hazard-free alias).
-    body.append("  const int64 lanes = (int64)read_lane_id_4b_b();")
-    body.append("  #pragma clang loop unroll(disable)")
-    body.append(f"  for (int r = {'begin[1]' if has_group else 'begin[0]'}; r < r_end; ++r) {{")
-    fb_ind = "    "
-    if has_group:
-        body.append("    #pragma clang loop unroll(disable)")
-        body.append("    for (int s = begin[0]; s < s_end; ++s) {")
-        body.append("      const int base_d = s * G;")
-        fb_ind = "      "
-    else:
-        body.append("    const int base_d = 0;")
-    body.extend(_emit_hc_weight(fb_ind))
-    body.append(f"{fb_ind}float128 ss = {{(float64)0.0f, (float64)0.0f}};")
-    body.append(f"{fb_ind}#pragma clang loop unroll(disable)")
-    body.append(f"{fb_ind}for (int d = 0; d < G; d += 128) {{")
-    body.append(f"{fb_ind}  const int col = base_d + d;")
-    body.append(f"{fb_ind}  const int valid = s_i32_min(128, G - d);")
-    if pre_steps:
-        body.extend(
-            _emit_step_block(
-                steps=pre_steps,
-                in_map=in_map,
-                out_map=out_map,
-                srf_map=srf_map,
-                defined_vars=set(),
-                indent=fb_ind + "  ",
-                col_expr="col",
-                row_expr="r",
-                valid_expr="valid",
-                use_linear=True,
-                full_128_only=False,
-                allow_stores=False,
-            )
+
+def _emit_norm_fallback_pass2(spec: NormKernelSpec, fb_ind: str) -> list[str]:
+    """Emit pass 2 of the general fallback path (VLM read or alias-safe recompute + scale)."""
+    vlm_elems = spec.vr["vlm_cache_elems"]
+    body = [
+        f"{fb_ind}const float64 total_sq = banz_cg_reduce_add_f32_nolut(ss.v1 + ss.v2);",
+        f"{fb_ind}const float64 inv_rms = tpc_rsqrt_f32_safe(total_sq * inv_g + ({spec.eps_expr}));",
+    ]
+    body.extend(_emit_d_tile_loop_open(fb_ind))
+    body.extend([
+        f"{fb_ind}  const int valid = s_i32_min(128, G - d);",
+        f"{fb_ind}  bfloat128 r_bf;",
+        f"{fb_ind}  if (d < {vlm_elems}) {{",
+        f"{fb_ind}    r_bf = saved[d >> 7];",
+        f"{fb_ind}  }} else {{",
+    ])
+    body.extend(
+        _emit_pre_norm_value(
+            spec,
+            fb_ind + "    ",
+            "r_bf",
+            valid_expr="valid",
+            use_linear=True,
+            full_128_only=False,
+            allow_stores=True,
         )
-        last_st = next((x for x in reversed(pre_steps) if x["out"] == norm_in), None)
-        if last_st is not None and last_st["op"] in ("hc_post_inject", "residual_add") and last_st.get("round_bf16", True):
-            body.append(f"{fb_ind}  const bfloat128 x_bf = bf_{norm_in};")
-        else:
-            body.append(f"{fb_ind}  const bfloat128 x_bf = convert_float128_to_bfloat128(v_{norm_in}, SW_LINEAR | SW_RHNE);")
-        # Cache d < vlm_elems and write side outputs ONLY when cached (defer d >= vlm_elems to pass 2 for alias safety!).
+    )
+    body.append(f"{fb_ind}  }}")
+    body.append(f"{fb_ind}  const float128 x_val = convert_bfloat128_to_float128(r_bf, SW_LINEAR);")
+    body.extend(_emit_norm_scale_lines(spec, fb_ind + "  ", "valid", True, False))
+    body.append(f"{fb_ind}}}")
+    if spec.has_group:
+        body.append("    }")
+    body.extend(["  }", "}", ""])
+    return body
+
+
+def _emit_norm_fallback_path(spec: NormKernelSpec) -> list[str]:
+    """Emit general alias-safe fallback path for non-128-aligned `G` or `G > vlm_elems`."""
+    vlm_elems = spec.vr["vlm_cache_elems"]
+    out_map = spec.vr["out_map"]
+    loop_hdr, fb_ind = _emit_norm_loop_header(spec, "  ")
+    body = ["  const int64 lanes = (int64)read_lane_id_4b_b();"] + loop_hdr
+    body.append(f"{fb_ind}  const int valid = s_i32_min(128, G - d);")
+    body.extend(
+        _emit_pre_norm_value(
+            spec,
+            fb_ind + "  ",
+            "const bfloat128 x_bf",
+            valid_expr="valid",
+            use_linear=True,
+            full_128_only=False,
+            allow_stores=False,
+        )
+    )
+    if spec.pre_steps:
         body.append(f"{fb_ind}  if (d < {vlm_elems}) {{")
         body.append(f"{fb_ind}    saved[d >> 7] = x_bf;")
-        for pst in pre_steps:
-            if pst.get("store"):
-                snm = str(pst["store"])
-                if out_map[snm]["dtype"] == "f32":
-                    body.append(f"{fb_ind}    banz_cg_st_f32_pair({snm}, col, r, v_{pst['out']}, valid);")
-                else:
-                    body.append(f"{fb_ind}    banz_cg_st_f32_bf16_lin({snm}, (int5){{col, r, 0, 0, 0}}, v_{pst['out']}, valid);")
+        for pst in spec.pre_steps:
+            if (store_name := pst.get("store")) is None:
+                continue
+            snm = str(store_name)
+            if out_map[snm]["dtype"] == "f32":
+                body.append(f"{fb_ind}    banz_cg_st_f32_pair({snm}, col, r, v_{pst['out']}, valid);")
+            else:
+                body.append(
+                    f"{fb_ind}    banz_cg_st_f32_bf16_lin("
+                    f"{snm}, (int5){{col, r, 0, 0, 0}}, v_{pst['out']}, valid);"
+                )
         body.append(f"{fb_ind}  }}")
     else:
-        if in_map[norm_in]["dtype"] == "f32":
-            body.append(f"{fb_ind}  const float128 x_in_f = banz_cg_ld_f32_pair({norm_in}, col, r, valid);")
-            body.append(f"{fb_ind}  const bfloat128 x_bf = convert_float128_to_bfloat128(x_in_f, SW_LINEAR | SW_RHNE);")
-        else:
-            body.append(
-                f"{fb_ind}  const bfloat128 x_bf = (valid == 128) "
-                f"? v_bf16_ld_tnsr_b((int5){{col, r, 0, 0, 0}}, {norm_in}) "
-                f": v_bf16_ld_tnsr_partial_b((int5){{col, r, 0, 0, 0}}, {norm_in}, (char)(valid - 1), 0);"
-            )
         body.append(f"{fb_ind}  if (d < {vlm_elems}) saved[d >> 7] = x_bf;")
     body.extend([
         f"{fb_ind}  if (valid == 128) {{",
@@ -1115,153 +1219,164 @@ def generate_tpc_c(recipe: dict[str, Any], include_path: str = DEFAULT_COMMON_IN
         f"{fb_ind}    ss.v2 = v_f32_mac_b(r1, r1, ss.v2, 0);",
         f"{fb_ind}  }}",
         f"{fb_ind}}}",
-        f"{fb_ind}const float64 total_sq = banz_cg_reduce_add_f32_nolut(ss.v1 + ss.v2);",
-        f"{fb_ind}const float64 inv_rms = tpc_rsqrt_f32_safe(total_sq * inv_g + ({eps_expr}));",
-        f"{fb_ind}#pragma clang loop unroll(disable)",
-        f"{fb_ind}for (int d = 0; d < G; d += 128) {{",
-        f"{fb_ind}  const int col = base_d + d;",
-        f"{fb_ind}  const int valid = s_i32_min(128, G - d);",
-        f"{fb_ind}  bfloat128 r_bf;",
-        f"{fb_ind}  if (d < {vlm_elems}) {{",
-        f"{fb_ind}    r_bf = saved[d >> 7];",
-        f"{fb_ind}  }} else {{",
     ])
-    if pre_steps:
-        body.extend(
-            _emit_step_block(
-                steps=pre_steps,
-                in_map=in_map,
-                out_map=out_map,
-                srf_map=srf_map,
-                defined_vars=set(),
-                indent=fb_ind + "    ",
-                col_expr="col",
-                row_expr="r",
-                valid_expr="valid",
-                use_linear=True,
-                full_128_only=False,
-                allow_stores=True,
-            )
-        )
-        last_st = next((x for x in reversed(pre_steps) if x["out"] == norm_in), None)
-        if last_st is not None and last_st["op"] in ("hc_post_inject", "residual_add") and last_st.get("round_bf16", True):
-            body.append(f"{fb_ind}    r_bf = bf_{norm_in};")
-        else:
-            body.append(f"{fb_ind}    r_bf = convert_float128_to_bfloat128(v_{norm_in}, SW_LINEAR | SW_RHNE);")
-    else:
-        if in_map[norm_in]["dtype"] == "f32":
-            body.append(f"{fb_ind}    const float128 x_in2 = banz_cg_ld_f32_pair({norm_in}, col, r, valid);")
-            body.append(f"{fb_ind}    r_bf = convert_float128_to_bfloat128(x_in2, SW_LINEAR | SW_RHNE);")
-        else:
-            body.append(
-                f"{fb_ind}    r_bf = (valid == 128) "
-                f"? v_bf16_ld_tnsr_b((int5){{col, r, 0, 0, 0}}, {norm_in}) "
-                f": v_bf16_ld_tnsr_partial_b((int5){{col, r, 0, 0, 0}}, {norm_in}, (char)(valid - 1), 0);"
-            )
-    body.append(f"{fb_ind}  }}")
-    body.append(f"{fb_ind}  const float128 x_val = convert_bfloat128_to_float128(r_bf, SW_LINEAR);")
-    body.extend(_emit_norm_scale(fb_ind + "  ", "x_val", "col", "r", "valid", True, False))
-    body.append(f"{fb_ind}}}")
-    if has_group:
-        body.append("    }")
-    body.append("  }")
-    body.append("}")
-    body.append("")
+    body.extend(_emit_norm_fallback_pass2(spec, fb_ind))
+    return body
+
+
+def _emit_norm_kernel(vr: dict[str, Any], header: list[str], need_linear: bool) -> str:
+    """Emit Case B: fused pre-op + (grouped) RMSNorm + post-op kernel."""
+    steps = vr["steps"]
+    norm_idx = vr["norm_idx"]
+    hc_idx = vr["hc_idx"]
+    norm_step = steps[norm_idx]
+    norm_gamma = str(norm_step["gamma"])
+    if norm_gamma not in vr["in_map"]:
+        raise CodegenError(f"rms_norm gamma tensor {norm_gamma!r} not in recipe inputs")
+    hc_step = steps[hc_idx] if hc_idx is not None else None
+    spec = NormKernelSpec(
+        vr=vr,
+        pre_steps=steps[:norm_idx],
+        norm_step=norm_step,
+        post_steps=steps[norm_idx + 1 :],
+        norm_in=str(norm_step["in"]),
+        norm_gamma=norm_gamma,
+        norm_out_id=str(norm_step["out"]),
+        norm_store=str(norm_step["store"]) if norm_step.get("store") else None,
+        eps_expr=_scalar_expr(norm_step, "eps_srf", "epsilon", 1e-6, vr["srf_map"]),
+        woff_expr=_scalar_expr(norm_step, "weight_offset_srf", "weight_offset", 0.0, vr["srf_map"]),
+        two_step=bool(norm_step.get("two_step_rounding", False)),
+        has_group=(
+            ("group_size_srf" in norm_step)
+            or (int(norm_step.get("group_size", 0) or 0) > 0)
+            or (hc_idx is not None)
+        ),
+        hc_step=hc_step,
+        hc_scale_expr=(
+            _scalar_expr(hc_step, "scale_srf", "scale", 0.25, vr["srf_map"])
+            if hc_step is not None
+            else "0.25f"
+        ),
+        hc_y_name=str(hc_step["y"]) if hc_step is not None else "",
+        hc_inj_name=str(hc_step["raw_inj"]) if hc_step is not None else "",
+        need_linear=need_linear,
+    )
+    helpers = _emit_helpers(
+        _select_helper_flags(vr, need_reduce=True, need_bcast0=(hc_step is not None), force_linear_bf16=True)
+    )
+    body = _emit_norm_preamble(spec) + _emit_norm_fast_path(spec) + _emit_norm_fallback_path(spec)
     return "\n".join(header + helpers + body)
+
+
+def generate_tpc_c(recipe: dict[str, Any], include_path: str = DEFAULT_COMMON_INCLUDE) -> str:
+    """Compile a declarative JSON fusion recipe into clean-room Apache-2.0 Gaudi 2 TPC-C source."""
+    vr = validate_recipe(recipe)
+    need_linear = (
+        any(x["dtype"] == "f32" for x in vr["inputs"])
+        or any(x["dtype"] == "f32" for x in vr["outputs"])
+        or any(st["op"] == "cast_bf16_f32" for st in vr["steps"])
+    )
+    header = _build_file_header(vr["name"], vr["description"], include_path)
+    if vr["norm_idx"] is None:
+        return _emit_streaming_kernel(vr, header, need_linear)
+    return _emit_norm_kernel(vr, header, need_linear)
 
 
 # ---------------------------------------------------------------------------
 # Static Safety Linter & Pure-Python ELF Verifier
 # ---------------------------------------------------------------------------
 
+def _split_top_level_args(args_str: str) -> list[str]:
+    """Split a C argument list on top-level commas, respecting nested `()` and `{}`."""
+    parts: list[str] = []
+    depth_p = 0
+    depth_b = 0
+    cur: list[str] = []
+    for ch in args_str:
+        match ch:
+            case "(":
+                depth_p += 1
+            case ")":
+                depth_p -= 1
+            case "{":
+                depth_b += 1
+            case "}":
+                depth_b -= 1
+            case "," if depth_p == 0 and depth_b == 0:
+                parts.append("".join(cur).strip())
+                cur = []
+                continue
+        cur.append(ch)
+    if cur:
+        parts.append("".join(cur).strip())
+    return parts
+
+
 def lint_tpc_source(src: str) -> list[str]:
     """Static safety audit for Gaudi 2 Direct-SCAL TPC-C constraints."""
     errors: list[str] = []
-    # Strip line comments before regex scanning so explanatory comments never false-positive.
-    code_only = "\n".join(line.split("//", 1)[0] for line in src.splitlines())
-    if "SPDX-License-Identifier: Apache-2.0" not in src.splitlines()[0]:
+    lines = src.splitlines()
+    code_only = "\n".join(line.split("//", 1)[0] for line in lines)
+    if not lines or "SPDX-License-Identifier: Apache-2.0" not in lines[0]:
         errors.append("Missing Apache-2.0 SPDX header on line 1")
     if "tpc_math_safe.h" not in code_only:
         errors.append("Missing #include of tpc_math_safe.h")
     if "get_dim_size(" not in code_only:
         errors.append("Missing get_dim_size bounds guard")
     for label, pat in _FORBIDDEN_PATTERNS:
-        m = pat.search(code_only)
-        if m:
-            errors.append(f"Forbidden pattern ({label}): {m.group(0)!r}")
-    # Verify every `*_partial` call provides an explicit `0` element-offset (4th/5th arg).
-    for m in re.finditer(r"\bv_[a-z0-9]+_(ld|st)_tnsr_partial(?:_b)?\s*\(([^;]+)\)", code_only):
-        kind = m.group(1)
-        args_str = m.group(2)
-        # Split top-level commas (ignore commas inside `(int5){...}` or nested casts/calls).
-        parts: list[str] = []
-        depth_p = depth_b = 0
-        cur: list[str] = []
-        for ch in args_str:
-            if ch == "(":
-                depth_p += 1
-            elif ch == ")":
-                depth_p -= 1
-            elif ch == "{":
-                depth_b += 1
-            elif ch == "}":
-                depth_b -= 1
-            if ch == "," and depth_p == 0 and depth_b == 0:
-                parts.append("".join(cur).strip())
-                cur = []
-            else:
-                cur.append(ch)
-        if cur:
-            parts.append("".join(cur).strip())
+        if (match := pat.search(code_only)) is not None:
+            errors.append(f"Forbidden pattern ({label}): {match.group(0)!r}")
+    for match in _PARTIAL_CALL_RE.finditer(code_only):
+        kind = match.group(1)
+        parts = _split_top_level_args(match.group(2))
         off_idx = 3 if kind == "ld" else 4
         if len(parts) <= off_idx or parts[off_idx] != "0":
-            errors.append(f"Partial {kind} missing explicit `0` element offset: {m.group(0)!r}")
+            errors.append(f"Partial {kind} missing explicit `0` element offset: {match.group(0)!r}")
     return errors
+
+
+def _read_elf_sh_entry(raw: bytes, sh_fmt: str, shoff: int, shentsize: int, idx: int) -> tuple[int, int, int]:
+    vals = struct.unpack_from(sh_fmt, raw, shoff + idx * shentsize)
+    return int(vals[0]), int(vals[4]), int(vals[5])
+
+
+def _decode_shstr_entry(shstr: bytes, off: int) -> str:
+    end = shstr.find(b"\x00", off)
+    chunk = shstr[off:end] if end >= 0 else shstr[off:]
+    return chunk.decode("ascii", errors="replace")
 
 
 def inspect_tpc_elf(obj_path: Path) -> dict[str, Any]:
     """Parse ELF32/ELF64 section headers in pure Python to extract `.text`, `.rodata`, `.tpc_metadata`."""
     raw = obj_path.read_bytes()
     if len(raw) < 52 or raw[:4] != b"\x7fELF":
-        raise ValueError(f"{obj_path}: not a valid ELF file")
+        raise CodegenError(f"{obj_path}: not a valid ELF file")
     ei_class = raw[4]
-    if ei_class == 1:  # ELF32
+    if ei_class == 1:
         shoff = struct.unpack_from("<I", raw, 32)[0]
         shentsize, shnum, shstrndx = struct.unpack_from("<HHH", raw, 46)
-        sh_fmt = "<IIIIIIIIII"
-        is_64 = False
-    elif ei_class == 2:  # ELF64
+        sh_fmt, is_64 = "<IIIIIIIIII", False
+    elif ei_class == 2:
         shoff = struct.unpack_from("<Q", raw, 40)[0]
         shentsize, shnum, shstrndx = struct.unpack_from("<HHH", raw, 58)
-        sh_fmt = "<IIQQQQIIQQ"
-        is_64 = True
+        sh_fmt, is_64 = "<IIQQQQIIQQ", True
     else:
-        raise ValueError(f"{obj_path}: unsupported ELF class {ei_class}")
+        raise CodegenError(f"{obj_path}: unsupported ELF class {ei_class}")
 
-    def _read_sh(idx: int) -> tuple[int, int, int]:
-        vals = struct.unpack_from(sh_fmt, raw, shoff + idx * shentsize)
-        return (int(vals[0]), int(vals[4]), int(vals[5]))  # sh_name, sh_offset, sh_size
-
-    _, str_off, str_sz = _read_sh(shstrndx)
+    _, str_off, str_sz = _read_elf_sh_entry(raw, sh_fmt, shoff, shentsize, shstrndx)
     shstr = raw[str_off : str_off + str_sz]
-
-    def _sname(off: int) -> str:
-        end = shstr.find(b"\x00", off)
-        return shstr[off : (end if end >= 0 else len(shstr))].decode("ascii", errors="replace")
 
     text_size = 0
     rodata_size = 0
     meta_bytes = b""
-    sections: dict[str, int] = {}
-    for i in range(shnum):
-        nm_off, s_off, s_sz = _read_sh(i)
-        nm = _sname(nm_off)
-        sections[nm] = s_sz
+    for idx in range(shnum):
+        nm_off, s_off, s_sz = _read_elf_sh_entry(raw, sh_fmt, shoff, shentsize, idx)
+        nm = _decode_shstr_entry(shstr, nm_off)
         if nm == ".text":
             text_size = s_sz
         elif nm == ".rodata" or nm.startswith(".rodata."):
             rodata_size += s_sz
-        elif nm in (".tpc_metadata", ".IndexMap", ".tpc_meta") and nm == ".tpc_metadata":
+        elif nm == ".tpc_metadata":
             meta_bytes = raw[s_off : s_off + s_sz]
 
     meta4 = meta_bytes[4] if len(meta_bytes) > 4 else None
@@ -1279,12 +1394,48 @@ def inspect_tpc_elf(obj_path: Path) -> dict[str, Any]:
 
 
 def find_tpc_clang(explicit: str = "") -> str | None:
+    """Locate the Gaudi 2 `tpc-clang` compiler binary if available."""
     if explicit:
         return explicit if Path(explicit).is_file() else None
     for cand in ("/opt/habanalabs/bin/tpc-clang", shutil.which("tpc-clang") or ""):
         if cand and Path(cand).is_file():
             return cand
     return None
+
+
+def _count_disasm_lut_ops(tpc_dir: Path, o_path: Path) -> int | None:
+    """Disassemble ELF object if llvm-objdump exists beside tpc-clang and count LUT ops."""
+    for dump_name in ("tpc-llvm-objdump", "llvm-objdump"):
+        dp = (tpc_dir / dump_name).resolve()
+        if dp.is_file():
+            dproc = subprocess.run(
+                [str(dp), "-d", str(o_path)],
+                capture_output=True,
+                text=True,
+                timeout=60,
+                check=False,
+            )
+            if dproc.returncode == 0:
+                return len(_DISASM_LUT_RE.findall(dproc.stdout))
+            return None
+    return None
+
+
+def _verify_elf_invariants(o_path: Path, info: dict[str, Any], vlm_spills: int, lut_hits: int) -> None:
+    """Enforce zero-LUT, zero-rodata, zero-spill, and I-cache size invariants on compiled ELF."""
+    violations: list[str] = []
+    if info["meta4_int"] is not None and info["meta4_int"] != 0:
+        violations.append(f".tpc_metadata[4] == {info['meta4']} (expected 0x00)")
+    if info["text_bytes"] <= 0 or info["text_bytes"] >= ICACHE_LIMIT_BYTES:
+        violations.append(f".text={info['text_bytes']} B outside (0, {ICACHE_LIMIT_BYTES})")
+    if info["rodata_bytes"] != 0:
+        violations.append(f"unexpected .rodata={info['rodata_bytes']} B (expected 0)")
+    if vlm_spills != 0:
+        violations.append(f"regalloc reported {vlm_spills} spills")
+    if lut_hits != 0:
+        violations.append(f"disassembly contains {lut_hits} SFU LUT instructions")
+    if violations:
+        raise CodegenCompileError(f"{o_path}: " + "; ".join(violations))
 
 
 def compile_and_verify_tpc(
@@ -1294,9 +1445,12 @@ def compile_and_verify_tpc(
     tpc_clang: str,
 ) -> dict[str, Any]:
     """Compile `.c` -> `.o` with strict Gaudi 2 flags and inspect ELF metadata + regalloc spills."""
+    clang_bin = Path(tpc_clang).resolve()
+    if not clang_bin.is_file():
+        raise CodegenCompileError(f"tpc-clang binary not found: {clang_bin}")
     o_path.parent.mkdir(parents=True, exist_ok=True)
     cmd = [
-        tpc_clang,
+        str(clang_bin),
         "-march=gaudi2",
         "-O2",
         "-Wall",
@@ -1305,45 +1459,25 @@ def compile_and_verify_tpc(
         "-Rpass-analysis=regalloc",
     ]
     for inc in include_dirs:
-        cmd.extend(["-I", str(inc)])
-    cmd.extend(["-c", str(c_path), "-o", str(o_path)])
+        cmd.extend(["-I", str(inc.resolve())])
+    cmd.extend(["-c", str(c_path.resolve()), "-o", str(o_path.resolve())])
 
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120, check=False)
     if proc.returncode != 0:
-        raise RuntimeError(
+        raise CodegenCompileError(
             f"tpc-clang failed ({proc.returncode}) on {c_path}:\n{proc.stdout}\n{proc.stderr}"
         )
 
     regalloc_lines = [ln.strip() for ln in proc.stderr.splitlines() if "spill" in ln.lower() or "reload" in ln.lower()]
     vlm_spills = len(regalloc_lines)
-
     info = inspect_tpc_elf(o_path)
     info["regalloc_spill_lines"] = vlm_spills
     info["regalloc_notes"] = regalloc_lines
-
-    # Also disassemble if `llvm-objdump` / `tpc-llvm-objdump` sits alongside `tpc-clang` to verify 0 LUT ops.
-    tpc_dir = Path(tpc_clang).parent
-    lut_hits = 0
-    for dump_name in ("tpc-llvm-objdump", "llvm-objdump"):
-        dp = tpc_dir / dump_name
-        if dp.is_file():
-            dproc = subprocess.run([str(dp), "-d", str(o_path)], capture_output=True, text=True, timeout=60)
-            if dproc.returncode == 0:
-                dis = dproc.stdout
-                lut_hits = len(re.findall(r"\b(?:lookup_1c|lookup_2c|lookup_c|calc_fp_special)\b", dis))
-                info["disasm_lut_ops"] = lut_hits
-            break
-
-    if info["meta4_int"] is not None and info["meta4_int"] != 0:
-        raise AssertionError(f"{o_path}: .tpc_metadata[4] == {info['meta4']} (expected 0x00, LUT-free!)")
-    if info["text_bytes"] <= 0 or info["text_bytes"] >= ICACHE_LIMIT_BYTES:
-        raise AssertionError(f"{o_path}: .text={info['text_bytes']} B outside (0, {ICACHE_LIMIT_BYTES})")
-    if info["rodata_bytes"] != 0:
-        raise AssertionError(f"{o_path}: unexpected .rodata={info['rodata_bytes']} B (expected 0)")
-    if vlm_spills != 0:
-        raise AssertionError(f"{o_path}: regalloc reported {vlm_spills} spills: {regalloc_lines[:5]}")
-    if lut_hits != 0:
-        raise AssertionError(f"{o_path}: disassembly contains {lut_hits} SFU LUT instructions!")
+    lut_opt = _count_disasm_lut_ops(clang_bin.parent, o_path)
+    lut_hits = lut_opt if lut_opt is not None else 0
+    if lut_opt is not None:
+        info["disasm_lut_ops"] = lut_opt
+    _verify_elf_invariants(o_path, info, vlm_spills, lut_hits)
     return info
 
 
@@ -1352,26 +1486,17 @@ def compile_and_verify_tpc(
 # ---------------------------------------------------------------------------
 
 def default_selftest_dir() -> Path:
-    if os.name == "nt":
-        return Path("C:/banz-scratch/default/Temporary/worker_b1/codegen_st")
-    return Path("/var/tmp/banz-scratch/default/worker_b1/codegen_st")
+    """Return a platform-appropriate scratch directory for `--self-test`."""
+    return Path(tempfile.gettempdir()) / "banz_codegen_selftest"
 
 
-def run_self_test(work_dir: Path, tpc_clang_override: str = "", require_compile: bool = False) -> int:
-    work_dir.mkdir(parents=True, exist_ok=True)
-    common_hdr = REPO_ROOT / "kernels" / "common" / "tpc_math_safe.h"
-    include_arg = "tpc_math_safe.h"
-    inc_dirs = [REPO_ROOT / "kernels" / "common", REPO_ROOT / "kernels" / "src"]
-
-    tpc_clang = find_tpc_clang(tpc_clang_override)
-    if require_compile and tpc_clang is None:
-        print("ERROR: --require-compile specified but tpc-clang not found", file=sys.stderr)
-        return 2
-
-    # Custom JSON recipe testing norm + post-op chain (silu + bias_add + scale + mul + cast_bf16_f32).
-    custom_recipe: dict[str, Any] = {
+def _custom_selftest_recipe() -> dict[str, Any]:
+    return {
         "name": "custom_norm_post_chain_f32",
-        "description": "Custom recipe exercising residual_add -> rms_norm -> bias_add -> silu -> scale -> cast_bf16_f32",
+        "description": (
+            "Custom recipe exercising residual_add -> rms_norm -> "
+            "bias_add -> silu -> scale -> cast_bf16_f32"
+        ),
         "inputs": [
             {"name": "x", "dtype": "bf16", "rank": 2},
             {"name": "res_in", "dtype": "bf16", "rank": 2},
@@ -1397,27 +1522,63 @@ def run_self_test(work_dir: Path, tpc_clang_override: str = "", require_compile:
         ],
     }
 
-    recipes = list(BUILTIN_PRESETS.values()) + [custom_recipe]
+
+def _run_negative_selftest_guards() -> None:
+    """Verify the static linter and identifier validator reject forbidden constructs."""
+    hdr = '// SPDX-License-Identifier: Apache-2.0\n#include "tpc_math_safe.h"\nint x=get_dim_size(a,0); '
+    bad_cases = (
+        hdr + "float64 y=v_f32_reduce_add(z);",
+        hdr + "v_bf16_st_tnsr_partial(p, t, v, 3, 1);",
+        hdr + "v_bf16_st_tnsr(p, t, v, SW_L0CS);",
+        hdr + "lookup_1c(a, 0);",
+    )
+    for bc in bad_cases:
+        if not lint_tpc_source(bc):
+            raise CodegenError(f"Linter failed to catch bad pattern: {bc}")
+    rejected = False
+    try:
+        validate_recipe({
+            "name": "bad;name",
+            "inputs": [{"name": "a"}],
+            "outputs": [{"name": "b"}],
+            "steps": [{"op": "silu", "in": "a", "out": "c"}],
+        })
+    except CodegenError:
+        rejected = True
+    if not rejected:
+        raise CodegenError("Expected CodegenError for invalid recipe identifier")
+
+
+def run_self_test(work_dir: Path, tpc_clang_override: str = "", require_compile: bool = False) -> int:
+    """Generate, statically lint, and optionally compile all built-in + custom TPC recipes."""
+    work_dir.mkdir(parents=True, exist_ok=True)
+    common_hdr = REPO_ROOT / "kernels" / "common" / "tpc_math_safe.h"
+    inc_dirs = [REPO_ROOT / "kernels" / "common", REPO_ROOT / "kernels" / "src"]
+
+    tpc_clang = find_tpc_clang(tpc_clang_override)
+    if require_compile and tpc_clang is None:
+        print("ERROR: --require-compile specified but tpc-clang not found", file=sys.stderr)
+        return 2
+
+    recipes = list(BUILTIN_PRESETS.values()) + [_custom_selftest_recipe()]
     compiled_count = 0
     for rec in recipes:
         rpath = work_dir / f"{rec['name']}.json"
         rpath.write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
         loaded = json.loads(rpath.read_text(encoding="utf-8"))
-        # Emit with project-relative header if compiling via `-I kernels/common`, or validate default path too.
-        default_src = generate_tpc_c(loaded, include_path=DEFAULT_COMMON_INCLUDE)
-        errs = lint_tpc_source(default_src)
-        assert not errs, f"Lint failed for {rec['name']}: {errs}"
+        if (errs := lint_tpc_source(generate_tpc_c(loaded, include_path=DEFAULT_COMMON_INCLUDE))):
+            raise CodegenError(f"Lint failed for {rec['name']}: {errs}")
 
         c_path = work_dir / f"{rec['name']}.c"
-        # Use `tpc_math_safe.h` when writing to external scratch so `-I kernels/common` resolves cleanly.
-        compile_src = generate_tpc_c(loaded, include_path=include_arg if common_hdr.is_file() else DEFAULT_COMMON_INCLUDE)
-        errs2 = lint_tpc_source(compile_src)
-        assert not errs2, f"Compile-src lint failed for {rec['name']}: {errs2}"
+        compile_src = generate_tpc_c(
+            loaded, include_path="tpc_math_safe.h" if common_hdr.is_file() else DEFAULT_COMMON_INCLUDE
+        )
+        if (errs2 := lint_tpc_source(compile_src)):
+            raise CodegenError(f"Compile-src lint failed for {rec['name']}: {errs2}")
         c_path.write_text(compile_src, encoding="utf-8")
 
         if tpc_clang is not None and common_hdr.is_file():
-            o_path = work_dir / f"{rec['name']}.o"
-            info = compile_and_verify_tpc(c_path, o_path, inc_dirs, tpc_clang)
+            info = compile_and_verify_tpc(c_path, work_dir / f"{rec['name']}.o", inc_dirs, tpc_clang)
             compiled_count += 1
             print(
                 f"  [PASS+ELF] {rec['name']:<34s} .text={info['text_bytes']:5d} B "
@@ -1427,23 +1588,7 @@ def run_self_test(work_dir: Path, tpc_clang_override: str = "", require_compile:
         else:
             print(f"  [PASS+LINT] {rec['name']:<33s} lines={len(compile_src.splitlines()):3d} (tpc-clang absent)")
 
-    # Negative linter tests: ensure forbidden patterns are caught!
-    bad_cases = [
-        "// SPDX-License-Identifier: Apache-2.0\n#include \"tpc_math_safe.h\"\nint x=get_dim_size(a,0); float64 y=v_f32_reduce_add(z);",
-        "// SPDX-License-Identifier: Apache-2.0\n#include \"tpc_math_safe.h\"\nint x=get_dim_size(a,0); v_bf16_st_tnsr_partial(p, t, v, 3, 1);",
-        "// SPDX-License-Identifier: Apache-2.0\n#include \"tpc_math_safe.h\"\nint x=get_dim_size(a,0); v_bf16_st_tnsr(p, t, v, SW_L0CS);",
-        "// SPDX-License-Identifier: Apache-2.0\n#include \"tpc_math_safe.h\"\nint x=get_dim_size(a,0); lookup_1c(a, 0);",
-    ]
-    for bc in bad_cases:
-        assert lint_tpc_source(bc), f"Linter failed to catch bad pattern: {bc}"
-
-    # Negative identifier injection test
-    try:
-        validate_recipe({"name": "bad;name", "inputs": [{"name": "a"}], "outputs": [{"name": "b"}], "steps": [{"op": "silu", "in": "a", "out": "c"}]})
-        raise AssertionError("Expected ValueError for invalid recipe identifier")
-    except ValueError:
-        pass
-
+    _run_negative_selftest_guards()
     print(
         f"BANZ_CODEGEN_TPC_SELF_TEST PASS (recipes={len(recipes)}/{len(recipes)} lint_clean, "
         f"elf_compiled={compiled_count}, negative_guards=5/5)"
@@ -1451,7 +1596,40 @@ def run_self_test(work_dir: Path, tpc_clang_override: str = "", require_compile:
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
+def _resolve_contained_output(raw_path: str) -> Path:
+    """Resolve output path and reject `..` traversal escaping its base directory."""
+    candidate = Path(raw_path)
+    if ".." in candidate.parts:
+        raise CodegenError(f"Refusing parent-traversal path: {raw_path!r}")
+    base_dir = candidate.parent.resolve() if candidate.is_absolute() else Path.cwd().resolve()
+    resolved = (base_dir / candidate.name if candidate.is_absolute() else base_dir / candidate).resolve()
+    if not resolved.is_relative_to(base_dir):
+        raise CodegenError(f"Output path {resolved} escapes base directory {base_dir}")
+    return resolved
+
+
+def _write_and_compile_output(args: argparse.Namespace, src: str) -> int:
+    """Write generated C source to `--out` and optionally compile + verify ELF."""
+    out_p = _resolve_contained_output(args.out)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    out_p.write_text(src, encoding="utf-8")
+    print(f"BANZ_CODEGEN_WROTE {out_p} ({len(src.splitlines())} lines, 0 lint errors)")
+    if not args.compile:
+        return 0
+    tc = find_tpc_clang(args.tpc_clang)
+    if tc is None:
+        print("ERROR: tpc-clang not found for --compile", file=sys.stderr)
+        return 2
+    inc_dirs = [Path(d) for d in args.include_dir] or [
+        REPO_ROOT / "kernels" / "common",
+        REPO_ROOT / "kernels" / "src",
+    ]
+    info = compile_and_verify_tpc(out_p, _resolve_contained_output(args.compile), inc_dirs, tc)
+    print("BANZ_CODEGEN_ELF_OK", json.dumps(info))
+    return 0
+
+
+def _build_cli_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(
         description="Banz F1 Auto-Fused LUT-Free Gaudi 2 TPC-C Micro-Kernel Generator"
     )
@@ -1465,61 +1643,64 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--tpc-clang", default="", help="Explicit path to tpc-clang binary")
     ap.add_argument("--include-dir", action="append", default=[], help="Extra -I dir(s) for --compile")
     ap.add_argument("--require-compile", action="store_true", help="Fail --self-test if tpc-clang is absent")
-    ap.add_argument("--self-test", nargs="?", const="__DEFAULT__", default=None, help="Run codegen self-test (optional scratch dir)")
-    args = ap.parse_args(argv)
+    ap.add_argument(
+        "--self-test",
+        nargs="?",
+        const="__DEFAULT__",
+        default=None,
+        help="Run codegen self-test (optional scratch dir)",
+    )
+    return ap
 
+
+def _load_cli_recipe(args: argparse.Namespace) -> dict[str, Any] | None:
+    """Resolve CLI `--preset` or `--recipe` into a recipe dict."""
+    if args.preset:
+        if args.preset not in BUILTIN_PRESETS:
+            raise CodegenError(f"unknown preset {args.preset!r}; available: {sorted(BUILTIN_PRESETS)}")
+        return BUILTIN_PRESETS[args.preset]
+    if args.recipe:
+        return json.loads(Path(args.recipe).read_text(encoding="utf-8"))
+    return None
+
+
+def _execute_recipe_cli(ap: argparse.ArgumentParser, args: argparse.Namespace, recipe: dict[str, Any]) -> int:
+    if args.dump_recipe:
+        print(json.dumps(recipe, indent=2))
+        return 0
+    src = generate_tpc_c(recipe, include_path=args.include)
+    if (lint_errs := lint_tpc_source(src)):
+        for err in lint_errs:
+            print(f"LINT_ERROR: {err}", file=sys.stderr)
+        return 1
+    if args.out:
+        return _write_and_compile_output(args, src)
+    if args.compile:
+        ap.error("--compile requires --out <kernel.c>")
+    sys.stdout.write(src)
+    return 0
+
+
+def main(argv: list[str] | None = None) -> int:
+    """CLI entry point for generating, linting, and verifying Gaudi 2 TPC-C kernels."""
+    ap = _build_cli_parser()
+    args = ap.parse_args(argv)
     if args.list_presets:
         for nm, rec in sorted(BUILTIN_PRESETS.items()):
             print(f"  {nm:<34s} {rec['description']}")
         return 0
-
     if args.self_test is not None:
         st_dir = default_selftest_dir() if args.self_test == "__DEFAULT__" else Path(args.self_test).resolve()
         return run_self_test(st_dir, tpc_clang_override=args.tpc_clang, require_compile=args.require_compile)
-
-    if args.preset:
-        if args.preset not in BUILTIN_PRESETS:
-            print(f"ERROR: unknown preset {args.preset!r}; available: {sorted(BUILTIN_PRESETS)}", file=sys.stderr)
-            return 2
-        recipe = BUILTIN_PRESETS[args.preset]
-    elif args.recipe:
-        recipe = json.loads(Path(args.recipe).read_text(encoding="utf-8"))
-    else:
+    try:
+        recipe = _load_cli_recipe(args)
+    except CodegenError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    if recipe is None:
         ap.print_help()
         return 0
-
-    if args.dump_recipe:
-        print(json.dumps(recipe, indent=2))
-        return 0
-
-    src = generate_tpc_c(recipe, include_path=args.include)
-    lint_errs = lint_tpc_source(src)
-    if lint_errs:
-        for e in lint_errs:
-            print(f"LINT_ERROR: {e}", file=sys.stderr)
-        return 1
-
-    if args.out:
-        out_p = Path(args.out).resolve()
-        out_p.parent.mkdir(parents=True, exist_ok=True)
-        out_p.write_text(src, encoding="utf-8")
-        print(f"BANZ_CODEGEN_WROTE {out_p} ({len(src.splitlines())} lines, 0 lint errors)")
-        if args.compile:
-            tc = find_tpc_clang(args.tpc_clang)
-            if tc is None:
-                print("ERROR: tpc-clang not found for --compile", file=sys.stderr)
-                return 2
-            inc_dirs = [Path(d) for d in args.include_dir] or [
-                REPO_ROOT / "kernels" / "common",
-                REPO_ROOT / "kernels" / "src",
-            ]
-            info = compile_and_verify_tpc(out_p, Path(args.compile).resolve(), inc_dirs, tc)
-            print("BANZ_CODEGEN_ELF_OK", json.dumps(info))
-    else:
-        if args.compile:
-            ap.error("--compile requires --out <kernel.c>")
-        sys.stdout.write(src)
-    return 0
+    return _execute_recipe_cli(ap, args, recipe)
 
 
 if __name__ == "__main__":

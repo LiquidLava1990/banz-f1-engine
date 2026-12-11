@@ -79,6 +79,8 @@ from urllib.parse import parse_qs, urlparse
 
 GAUDI_PCI_VENDOR = 0x1DA3
 GAUDI2_PCI_DEVICE_IDS = frozenset({0x1020, 0x1021})
+_ACCEL_IDX_RE = re.compile(r"accel(\d+)")
+_FLOAT_NUM_RE = re.compile(r"-?\d+(?:\.\d+)?")
 
 # Verified Gaudi 2 BAR0 -> CFG -> PCIE_WRAP (`mmPCIE_WRAP_BASE`) mapping:
 #   VUART_BAR_OFFSET (0x4000000) + VUART_CFG_OFFSET (0x4C01000) == 0x8C01000
@@ -380,7 +382,7 @@ class MmapBar0Reader:
                 )
             self._fd = fd
             self._mm = mm
-        except Exception:
+        except (OSError, ValueError, BufferError):
             os.close(fd)
             raise
 
@@ -595,7 +597,7 @@ def _discover_accel_map(sys_accel_root: Path) -> Dict[str, int]:
     if not sys_accel_root.is_dir():
         return mapping
     for entry in sorted(sys_accel_root.iterdir(), key=lambda p: p.name):
-        m = re.fullmatch(r"accel(\d+)", entry.name)
+        m = _ACCEL_IDX_RE.fullmatch(entry.name)
         if not m:
             continue
         accel_idx = int(m.group(1))
@@ -714,7 +716,7 @@ def discover_gaudi2_devices(
 
 
 def _parse_first_float(raw: str) -> Optional[float]:
-    m = re.search(r"-?\d+(?:\.\d+)?", raw or "")
+    m = _FLOAT_NUM_RE.search(raw or "")
     if not m:
         return None
     try:
@@ -986,7 +988,7 @@ class VuartMonitor:
         active_bdfs = {d.bdf for d in devices}
 
         # Close readers for any device that disappeared.
-        for bdf in list(self._readers.keys()):
+        for bdf in list(self._readers):
             if bdf not in active_bdfs:
                 rdr = self._readers.pop(bdf, None)
                 if rdr is not None:
@@ -1394,7 +1396,7 @@ class VuartHttpServer(ThreadingHTTPServer):
 class _VuartRequestHandler(BaseHTTPRequestHandler):
     server: VuartHttpServer  # type: ignore[assignment]
 
-    def log_message(self, format: str, *args: Any) -> None:
+    def log_message(self, format: str, *args: object) -> None:
         # Suppress noisy default stderr access logs during 24/7 monitoring.
         return
 

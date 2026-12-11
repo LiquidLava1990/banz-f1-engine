@@ -427,7 +427,7 @@ NativeMmeCompileResult compile_gaudi2_mme_descriptor(
     const bool fp8_in     = is_fp8_dtype(key.dtype);
     const uint32_t P      = input_port_elems(key.dtype);
 
-    // [W12-Audit P0-3] Fail closed on unverified transpose / FP8 AGU interleave modes
+    // Fail closed on unverified transpose / FP8 AGU interleave modes
     // until their exact hardware AGU/interleave tables are golden-verified.
     if (key.trans_a != 0u &&
         (chosen_geo == MmeGeometry::Sym2x2_H || chosen_geo == MmeGeometry::Tall1x4)) {

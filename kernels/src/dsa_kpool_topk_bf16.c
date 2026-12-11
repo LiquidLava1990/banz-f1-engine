@@ -107,7 +107,7 @@ typedef struct {
 
 // Wait until a vector `st_tnsr` carrying upper-16-bit `tag` (0xA5A50000, 0x5A5A0000, or 0xC3C30000)
 // commits to HBM/L2 and becomes observable to scalar `s_i32_ld_g` (zero ASO/SOB dependency!).
-// Opus Track B N-1: returns `timed_out = 1` on hitting the 4,096-retry ceiling so callers NEVER
+// N-1: returns `timed_out = 1` on hitting the 4,096-retry ceiling so callers NEVER
 // consume stale words or silently drop winners as `-1` (triggers safe fallback path instead).
 // Returned by value (pure SPU registers, avoiding TPC-C address_space(1) SLM stack indirection).
 static inline TopkTagRead s_ld_tagged_u32(__global void* addr, unsigned int tag) {
@@ -743,7 +743,7 @@ static inline void run_radix_topk(tensor in_scores,
         }
       }
 
-      // Opus Track B N-1: Only commit Pass 5 SLM output if EVERY tagged read succeeded and produced
+      // N-1: Only commit Pass 5 SLM output if EVERY tagged read succeeded and produced
       // all `top_k` winners; otherwise fall through immediately to the exact scalar fallback below!
       if (!timed_out && out_pos == top_k) {
         // Emit final `(idx, score)` pairs AFTER all `cache_invalidate` calls are finished!

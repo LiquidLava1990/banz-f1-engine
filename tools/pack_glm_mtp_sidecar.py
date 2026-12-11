@@ -44,7 +44,7 @@ if str(_TOOLS_DIR) not in sys.path:
 import banz_pack as bp  # noqa: E402
 
 DEFAULT_MODEL_DIR = "/data/models/GLM-5.3-Flash-FP8"
-DEFAULT_SPEC_PATH = "/workspace/models/glm53_flash.json"
+DEFAULT_SPEC_PATH = "/opt/banz-f1/models/glm53_flash.json"
 DEFAULT_REF_PACK_DIR = "/data/packs/glm53_flash_tp4"
 DEFAULT_OUT_DIR = "/data/packs/glm53_flash_tp4_mtp_l45"
 DEFAULT_PREFIX = "model.language_model.layers.45."
@@ -896,7 +896,8 @@ def verify_sidecar(
                 if list(rebuilt_w.shape) != hf_shape or rebuilt_w.tobytes() != exp_w_bytes:
                     raise ValueError(f"BYTE DIFF reconstructing sharded tensor {wname} along HF axis {hf_axis}!")
                 if has_scale:
-                    assert exp_s_arr is not None
+                    if exp_s_arr is None:
+                        raise ValueError(f"Expected scale array missing for {wname}")
                     rebuilt_s = np.ascontiguousarray(np.concatenate(s_rank_arrs, axis=hf_axis))
                     if list(rebuilt_s.shape) != list(exp_s_arr.shape) or rebuilt_s.tobytes() != exp_s_bytes:
                         raise ValueError(f"BYTE DIFF reconstructing sharded scale {sname} along HF axis {hf_axis}!")
@@ -1082,14 +1083,18 @@ def run_self_test(work_dir: Path) -> int:
         scan_all_fp8_exp15=True,
         strict_l45_schema=False,
     )
-    assert rep["status"] == "PASS"
-    assert rep["sidecar_tensors_per_rank"] == 11
-    assert rep["hf_excluded_tensors"] == 2
-    assert rep["reconstruction"]["byte_diffs"] == 0
-    assert rep["fp8_exp15_full_scan"]["remaining_finite_exp15_bytes"] == 0
+    def _req(cond: object, msg: str) -> None:
+        if not cond:
+            raise ValueError(msg)
+
+    _req(rep["status"] == "PASS", f"sidecar verify failed: {rep['status']}")
+    _req(rep["sidecar_tensors_per_rank"] == 11, f"unexpected sidecar_tensors_per_rank={rep['sidecar_tensors_per_rank']}")
+    _req(rep["hf_excluded_tensors"] == 2, f"unexpected hf_excluded_tensors={rep['hf_excluded_tensors']}")
+    _req(rep["reconstruction"]["byte_diffs"] == 0, "non-zero reconstruction byte_diffs")
+    _req(rep["fp8_exp15_full_scan"]["remaining_finite_exp15_bytes"] == 0, "remaining finite exp15 bytes")
     for r in range(4):
-        assert (out_dir / f"mtp_l45_rank{r}.bnzw").is_file()
-        assert not (out_dir / f"rank{r}.bnzw").exists()
+        _req((out_dir / f"mtp_l45_rank{r}.bnzw").is_file(), f"missing mtp_l45_rank{r}.bnzw")
+        _req(not (out_dir / f"rank{r}.bnzw").exists(), f"unexpected rank{r}.bnzw")
     print("PACK_GLM_MTP_SIDECAR_SELF_TEST PASS")
     return 0
 

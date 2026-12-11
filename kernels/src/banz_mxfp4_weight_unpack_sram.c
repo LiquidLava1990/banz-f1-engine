@@ -5,7 +5,7 @@
 // Clean-room Intel Gaudi 2 TPC-C kernel supporting (100% ABI-compatible):
 //   - mode == 0     (OCP MXFP4 linear): E2M1 4-bit weights + UE8M0 shared exponent per 32 elems
 //   - mode == 1     (NVFP4 linear):     E2M1 4-bit weights + FP8 E4M3FN scale per 16 elems * global_scale
-//                                       (single-rounded FP32 multiply -> BF16 SW_RHNE, Opus P1-2)
+//                                       (single-rounded FP32 multiply -> BF16 SW_RHNE)
 //   - mode == 0x100 (OCP MXFP4 split-halves fast path): byte[j] = lo(w[j]) | (hi(w[j+128]) << 4)
 //   - mode == 0x101 (NVFP4 split-halves fast path):     byte[j] = lo(w[j]) | (hi(w[j+128]) << 4)
 //

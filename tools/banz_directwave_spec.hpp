@@ -450,7 +450,7 @@ struct MtpVerifyLaunchConfig {
         ::ge::ChainOpSpec sp{};
         sp.engine_group = ::ge::kScalGroupTpc;
         sp.wait_before  = ::ge::ChainBarrierMode::kNone;
-        sp.signal_after = true; // Safe for `in_chain_sob_reset = true` (Opus P1-1)
+        sp.signal_after = true; // Safe for `in_chain_sob_reset = true`
         if (!make_mtp_verify_tpc_params(kernel_text_va, kernel_code_hash, small_vlm,
                                         batch_dev[b], cfg, sp.tpc, err_msg)) {
             return false;
@@ -2094,7 +2094,7 @@ struct N2OrdinalGuardResult {
     std::string under_thresh_err;
 };
 
-// Verifies the Opus N-2 producer-ordinal wait contract in `ChainedStepBuilder`:
+// Verifies the N-2 producer-ordinal wait contract in `ChainedStepBuilder`:
 //   - Case A (positive): 2 TPC producers (`sig_inc=4`, 24 TPCs -> ordinal 3 then 6 units of 32)
 //     followed by an MME consumer waiting on `thresh=6` -> PASS finalize + integrity + DAG.
 //   - Case B (negative): same 2 TPC producers, MME consumer waiting on `thresh=3` (< 6) ->

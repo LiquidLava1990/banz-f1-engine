@@ -470,7 +470,7 @@ BlockTpcNonTensorDesc make_tpc_non_tensor_desc(
     uint8_t wr_rate_limit_rst_token = kTpcDefaultWrRateLimitRstToken,
     uint8_t rd_rate_limit_rst_token = kTpcDefaultRdRateLimitRstToken) noexcept;
 
-// Optional hardware PDMA H2D in-flight reduction configuration (Silicon Win #13 / Opus A P1-7).
+// Optional hardware PDMA H2D in-flight reduction configuration (Silicon Win #13 /).
 // Note: PDMA reduction is valid ONLY for H2D (`kPdmaHost2Dev`). Intel HCL uses `has_payload=1`
 // with SOB addressing (unproven with `signal_to_cg=1` on `pdma_tx0`).
 struct PdmaReductionOpt {

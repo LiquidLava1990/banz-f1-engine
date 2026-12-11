@@ -31,7 +31,7 @@ inline void set_tl_error(const char* msg) noexcept {
     }
 }
 
-// Explicit GeDrafterKind validation (closes Opus W7 P1-2: GE_DRAFTER_PROMPT_LOOKUP = 6 is a
+// Explicit GeDrafterKind validation (closes GE_DRAFTER_PROMPT_LOOKUP = 6 is a
 // zero-weight host-side Rust control-plane drafter in server/src/prompt_lookup.rs; unknown
 // values > 6 fail closed with GE_ERR_INVALID_ARG instead of falling through silently).
 GeStatus validate_drafter_kind(uint32_t raw_kind, GeDrafterKind& out_kind) {

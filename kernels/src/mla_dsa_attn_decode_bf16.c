@@ -16,7 +16,7 @@
 //   - 4-head GQA / absorbed-MLA KV reuse (`head + 3 < h_end && kv_h(h) == kv_h(h+3)`):
 //     reads K and V ONCE from HBM per 4 query heads (4x HBM KV bandwidth amplification!).
 //     Uses 18 KiB VLM (`q4[40]` + `o4[32]`), safely inside unlocked 64 KiB VLM.
-//   - Exact pure-VPU even/odd FP32 zip epilogue when `emit_unnormalized != 0` (Opus P0-6).
+//   - Exact pure-VPU even/odd FP32 zip epilogue when `emit_unnormalized!= 0`.
 //   - Preserves P1-11 bounds guards, P1-19 unsupported head-dim NaN sentinel, NaN-safe partial masking,
 //     and fully-masked row output (`0.0`, `LSE = -1e30f`).
 //

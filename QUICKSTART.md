@@ -1,6 +1,6 @@
 # Quickstart Guide: Fresh Intel Gaudi 2 Machine to Serving
 
-This guide takes you from a fresh Ubuntu 22.04/24.04 Intel Gaudi 2 Linux host to packing HuggingFace weights and serving OpenAI + Anthropic compatible streaming inference with `banz-f1-engine`.
+This guide takes you from a fresh Ubuntu 22.04/24.04 Intel Gaudi 2 Linux host to compiling all 85 LUT-free TPC-C kernels, packing HuggingFace weights, serving OpenAI + Anthropic streaming inference, and running the honest FP8 fidelity verification suite.
 
 ---
 
@@ -11,11 +11,8 @@ Install the Intel Gaudi 2 Linux kernel driver (`habanalabs`) and runtime librari
 Verify your Gaudi 2 cards and runtime libraries are visible:
 
 ```bash
-# Confirm Gaudi 2 devices are present
 ls -l /dev/accel/accel*
 hl-smi
-
-# Confirm Direct-SCAL and RoCE userspace libraries exist
 ls -l /usr/lib/habanalabs/libscal.so* /usr/lib/habanalabs/libhbl.so* /opt/habanalabs/bin/tpc-clang
 ```
 
@@ -42,7 +39,7 @@ git clone https://github.com/LiquidLava1990/banz-f1-engine.git
 cd banz-f1-engine
 ```
 
-### Step 2a: Compile All 82 LUT-Free TPC-C Kernels
+### Step 2a: Compile All 85 LUT-Free TPC-C Kernels
 
 ```bash
 mkdir -p build/tpc_elfs
@@ -55,19 +52,26 @@ for src in kernels/src/*.c tpc_kernels/*.c; do
     extra_flags="-DSKV_NO_L0CS"
   fi
   /opt/habanalabs/bin/tpc-clang -march=gaudi2 -O2 $extra_flags \
-    -Wall -Wextra -Werror -Ikernels/src -Ikernels/common \
+    -Wall -Wextra -Werror -Ikernels/src -Ikernels/common -Itpc_kernels \
     -c "$src" -o "build/tpc_elfs/${base}.o"
 done
+ls -1 build/tpc_elfs/*.o | wc -l   # Expected: 85
 ```
 
-### Step 2b: Build C++20 Compiler Library, CTest Suite, and Model Runners
+Or run the all-in-one CPU-only container build & verification script on a Gaudi host:
+
+```bash
+bash scripts/build_on_gaudi.sh
+```
+
+### Step 2b: Build C++20 Compiler Library, 13 CTest Suites, and Model Runners
 
 ```bash
 cmake -S . -B build/linux-x86_64 -G Ninja -DCMAKE_BUILD_TYPE=Release
 cmake --build build/linux-x86_64 -j 8
 ctest --test-dir build/linux-x86_64 --output-on-failure
 
-# Build standalone model runners (example: Unified, Qwen4 TP1, GLM-5.3 TP4)
+# Build standalone model runners (Unified, Qwen4 TP1, GLM-5.3 TP4)
 mkdir -p build/bin
 CXX_FLAGS="-std=c++20 -O3 -march=native -Iengine/include -Itools -Lbuild/linux-x86_64 -Wl,-rpath,\$ORIGIN/../linux-x86_64 -lbanz_f1 -ldl -lpthread -lrt"
 g++ $CXX_FLAGS tools/banz_unified_runner.cpp -o build/bin/banz_unified_runner
@@ -75,12 +79,13 @@ g++ $CXX_FLAGS tools/banz_qwen4_runner.cpp   -o build/bin/banz_qwen4_runner
 g++ $CXX_FLAGS tools/banz_glm53_runner.cpp   -o build/bin/banz_glm53_runner
 ```
 
-### Step 2c: Build the Rust OpenAI/Anthropic HTTP/SSE Server
+### Step 2c: Build & Test the Rust OpenAI/Anthropic HTTP/SSE Server
 
 ```bash
 cd server
-cargo build --release --jobs 8
+cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --jobs 8
+cargo build --release --jobs 8
 cd ..
 ```
 
@@ -98,7 +103,7 @@ python3 tools/banz_forge.py inspect /data/models/Qwen4-35B-A3B-FP8 \
 # 2. Run Day-1 safetensors diagnostics (RMSNorm +1 check, FP8 exponent range, fusable weights)
 python3 tools/banz_forge.py oracle /data/models/Qwen4-35B-A3B-FP8
 
-# 3. Generate architecture-driven speed lever plan
+# 3. Generate architecture-driven speed lever plan (85-ELF catalog)
 python3 tools/banz_forge.py lever-plan models/qwen4_custom.json --tp 1
 
 # 4. Pack weights into fast mmap-ready .bnzw shards (capped at 8 threads)
@@ -119,9 +124,12 @@ For 4-card TP4 models (such as GLM-5.3-Flash), pass `--tp 4` to both `lever-plan
 
 ### Option A: Single-Card (TP1) or Multi-Card (TP4) Server
 
+Select target Gaudi 2 modules cleanly via `BANZ_ALLOWED_MODULES` (and optionally reserve cards via `BANZ_DENIED_MODULES`):
+
 ```bash
 export LD_LIBRARY_PATH="$PWD/build/linux-x86_64:/usr/lib/habanalabs:${LD_LIBRARY_PATH:-}"
-export HABANA_VISIBLE_MODULES="0"   # or "0,1,2,3" for TP4
+export BANZ_ALLOWED_MODULES="0"        # or "0,1,2,3" for TP4
+export BANZ_DENIED_MODULES=""          # optional comma-separated reserved module IDs
 
 ./server/target/release/banz-f1-server \
   --listen 0.0.0.0:8000 \
@@ -132,9 +140,9 @@ export HABANA_VISIBLE_MODULES="0"   # or "0,1,2,3" for TP4
 # Optional: add --host-kv-gib <N> to enable tiered host RAM KV swap offload (defaults to 0 / off).
 ```
 
-### Option B: Scale Across 4 Cards with Prefix-Sticky DP4 Routing
+### Option B: Scale Across Multiple Cards with Prefix-Sticky DP4 Routing
 
-Launch 4 independent TP1 `banz-f1-server` workers on ports `8010..8013` (one per Gaudi 2 module), then front them with `banz_dp4_router.py`:
+Launch independent TP1 `banz-f1-server` workers on ports `8010..8013` (one per Gaudi 2 module), then front them with `tools/banz_dp4_router.py`:
 
 ```bash
 python3 tools/banz_dp4_router.py \
@@ -151,7 +159,7 @@ python3 tools/banz_vuart_watch.py --interval 5 --out ./vuart_status.json
 
 ---
 
-## 5. Verify with `curl`
+## 5. Verify Endpoints & Honest FP8 Fidelity
 
 ### OpenAI Chat Completions (`/v1/chat/completions`)
 
@@ -161,14 +169,13 @@ curl -sS http://127.0.0.1:8000/v1/chat/completions \
   -H "Authorization: Bearer replace-with-your-secret-key" \
   -d '{
     "model": "qwen4-35b-a3b",
-    "messages": [{"role": "user", "content": "Explain how Intel Gaudi 2 MME and TPC engines overlap work."}],
-    "max_tokens": 128,
+    "messages": [{"role": "user", "content": "Write an iterative Python function fib(n) returning the nth Fibonacci number."}],
     "temperature": 0.0,
-    "stream": true
+    "max_tokens": 256
   }'
 ```
 
-### Anthropic Messages API (`/v1/messages`)
+### Anthropic Messages (`/v1/messages`)
 
 ```bash
 curl -sS http://127.0.0.1:8000/v1/messages \
@@ -177,26 +184,18 @@ curl -sS http://127.0.0.1:8000/v1/messages \
   -H "anthropic-version: 2023-06-01" \
   -d '{
     "model": "qwen4-35b-a3b",
-    "max_tokens": 128,
-    "messages": [{"role": "user", "content": "Write a 3-line haiku about high-bandwidth HBM2E."}]
+    "max_tokens": 256,
+    "messages": [{"role": "user", "content": "Explain how Gaudi 2 SOB and MON synchronization works in 3 concise bullets."}]
   }'
 ```
 
-### Health & Prometheus Metrics
+### Honest End-to-End FP8 Fidelity Suite (`tools/banz_fidelity_eval.py`)
+
+Verify coding AST execution, exact math, JSON schema adherence, tool calls, and 4K/16K/32K/64K NIAH retrieval on your live server:
 
 ```bash
-curl -sS http://127.0.0.1:8000/health
-curl -sS -H "Authorization: Bearer replace-with-your-secret-key" http://127.0.0.1:8000/metrics | head -n 30
-```
-
----
-
-## 6. Offline Synthetic Frontier Lab (Zero Model Downloads)
-
-Verify all 10 zero-download synthetic frontier model presets (6 families + 4 sibling variants) and `banz_forge.py` without downloading gigabytes of weights:
-
-```bash
-python3 tools/banz_forge.py --self-test
-python3 tools/banz_synth_model_lab.py run --families all --root /tmp/banz_synth_lab
-pytest tools/test_banz_synth_model_lab.py
+python3 tools/banz_fidelity_eval.py \
+  --url http://127.0.0.1:8000 \
+  --api-key "replace-with-your-secret-key" \
+  --suite all
 ```

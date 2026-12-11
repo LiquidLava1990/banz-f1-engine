@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Lightweight single-instance Banz F1 server keeper (follows claude_gaudi_keeper pattern).
+"""Supervise a single Banz F1 server instance with ECC-spike fencing.
 
 Checks HTTP /ready (gated by 1-tok golden boot check) and hl-smi uncorrected ECC
 on the allowed module subset ONLY (default 4,5,6,7; never touches live Node B 0-3).
@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import signal
 import subprocess
 import sys
@@ -21,7 +22,14 @@ from pathlib import Path
 from typing import Callable
 
 
+def _require(cond: object, msg: object = "invariant check failed") -> None:
+    """Enforce a runtime invariant unconditionally (never stripped by python -O)."""
+    if not cond:
+        raise ValueError(str(msg))
+
+
 def acquire_lock(lock_path: Path) -> object | None:
+    """Acquire an exclusive non-blocking POSIX lock on lock_path."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     fh = lock_path.open("a+", encoding="utf-8")
     try:
@@ -36,6 +44,7 @@ def acquire_lock(lock_path: Path) -> object | None:
 
 
 def query_uncorrected_ecc(allowed_modules: set[int]) -> dict[int, int]:
+    """Query uncorrected aggregate ECC counters for the allowed Gaudi modules."""
     proc = subprocess.run(
         ["hl-smi", "-Q", "module_id,ecc.errors.uncorrected.aggregate.total", "-f", "csv,noheader,nounits"],
         capture_output=True, text=True, timeout=10, check=True,
@@ -52,6 +61,7 @@ def query_uncorrected_ecc(allowed_modules: set[int]) -> dict[int, int]:
 
 
 def check_ready(url: str, timeout_s: float = 5.0) -> bool:
+    """Return True iff the server readiness endpoint responds with HTTP 200."""
     try:
         with urllib.request.urlopen(url, timeout=timeout_s) as resp:
             return resp.status == 200
@@ -60,6 +70,7 @@ def check_ready(url: str, timeout_s: float = 5.0) -> bool:
 
 
 def detect_ecc_spike(baseline: dict[int, int], current: dict[int, int]) -> list[tuple[int, int, int]]:
+    """Return (module, baseline, current) tuples for any module with increased ECC errors."""
     spikes: list[tuple[int, int, int]] = []
     for mod, val in sorted(current.items()):
         base = baseline.get(mod, 0)
@@ -77,6 +88,7 @@ def keeper_step(
     miss_count: int,
     max_misses: int,
 ) -> tuple[str, int]:
+    """Execute one supervision poll step, fencing on ECC spike or restarting after max_misses."""
     cur_ecc = ecc_fn()
     spikes = detect_ecc_spike(baseline_ecc, cur_ecc)
     if spikes:
@@ -92,26 +104,29 @@ def keeper_step(
 
 
 def self_test() -> int:
+    """Run deterministic offline self-tests for healthy, degraded, restart, and ECC fence paths."""
     events: list[str] = []
     base = {4: 0, 5: 0, 6: 0, 7: 0}
     st, m = keeper_step(base, lambda: dict(base), lambda: True, lambda: events.append("rst"),
                         lambda s: events.append(f"fence:{s}"), 0, 2)
-    assert st == "healthy" and m == 0 and not events
+    _require(st == "healthy" and m == 0 and not events, f"healthy check failed: {st}, {m}, {events}")
     st, m = keeper_step(base, lambda: dict(base), lambda: False, lambda: events.append("rst"),
                         lambda s: events.append(f"fence:{s}"), 0, 2)
-    assert st == "degraded" and m == 1 and not events
+    _require(st == "degraded" and m == 1 and not events, f"degraded check failed: {st}, {m}, {events}")
     st, m = keeper_step(base, lambda: dict(base), lambda: False, lambda: events.append("rst"),
                         lambda s: events.append(f"fence:{s}"), m, 2)
-    assert st == "restarted" and m == 0 and events == ["rst"]
+    _require(st == "restarted" and m == 0 and events == ["rst"], f"restart check failed: {st}, {m}, {events}")
     bad = {4: 0, 5: 1, 6: 0, 7: 0}
     st, m = keeper_step(base, lambda: bad, lambda: True, lambda: events.append("rst"),
                         lambda s: events.append(f"fence:{s[0][0]}"), 0, 2)
-    assert st == "fenced_ecc" and events == ["rst", "fence:5"]
+    _require(st == "fenced_ecc" and events == ["rst", "fence:5"], f"fence check failed: {st}, {events}")
     print("BANZ_KEEPER_SELFTEST_PASS (4/4 checks)")
     return 0
 
 
 def main(argv: list[str]) -> int:
+    """CLI entry point for the Banz F1 server keeper."""
+    default_lock = Path.home() / ".cache" / "banz-f1" / "keeper.lock"
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--ready-url", default="http://127.0.0.1:18280/ready")
@@ -120,12 +135,16 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--interval", type=int, default=15)
     ap.add_argument("--max-misses", type=int, default=3)
     ap.add_argument("--max-restarts", type=int, default=5)
-    ap.add_argument("--lock-file", type=Path, default=Path("/var/tmp/banz-f1-keeper.lock"))
+    ap.add_argument("--lock-file", type=Path, default=default_lock)
     args = ap.parse_args(argv)
     if args.self_test:
         return self_test()
     if not args.start_cmd:
         ap.error("--start-cmd is required unless --self-test is set")
+
+    start_argv = shlex.split(args.start_cmd)
+    if not start_argv:
+        ap.error("--start-cmd parsed to an empty command")
 
     lock = acquire_lock(args.lock_file)
     if lock is None:
@@ -164,7 +183,7 @@ def main(argv: list[str]) -> int:
         if restarts > 1:
             stop.wait(backoff)
         if not stop.is_set():
-            child = subprocess.Popen(args.start_cmd, shell=True)
+            child = subprocess.Popen(start_argv, shell=False)
 
     def _fence(spikes: list[tuple[int, int, int]]) -> None:
         _kill_child()
@@ -195,4 +214,3 @@ def main(argv: list[str]) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main(sys.argv[1:]))
-

@@ -35,7 +35,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
 ENV PATH="/root/.cargo/bin:${PATH}"
 
-WORKDIR /workspace
+WORKDIR /opt/banz-f1-engine
 
 COPY CMakeLists.txt LICENSE COMMERCIAL_LICENSE.md NOTICE README.md QUICKSTART.md BENCHMARKS.md ARCHITECTURE.md ./
 COPY engine/ ./engine/
@@ -50,8 +50,8 @@ COPY scripts/ ./scripts/
 # 1. Compile all 82 LUT-free Gaudi 2 TPC-C kernels if tpc-clang is available in the base image
 RUN set -euo pipefail; \
     if [ -x /opt/habanalabs/bin/tpc-clang ]; then \
-      mkdir -p /workspace/build/tpc_elfs; \
-      for src in /workspace/kernels/src/*.c /workspace/tpc_kernels/*.c; do \
+      mkdir -p /opt/banz-f1-engine/build/tpc_elfs; \
+      for src in /opt/banz-f1-engine/kernels/src/*.c /opt/banz-f1-engine/tpc_kernels/*.c; do \
         base="$(basename "$src" .c)"; \
         extra_flags=""; \
         if [ "$base" = "banz_mxfp4_weight_unpack_sram" ]; then \
@@ -60,9 +60,9 @@ RUN set -euo pipefail; \
           extra_flags="-DSKV_NO_L0CS"; \
         fi; \
         /opt/habanalabs/bin/tpc-clang -march=gaudi2 -O2 $extra_flags \
-          -Wall -Wextra -Werror -I/workspace/kernels/src -I/workspace/kernels/common \
-          -c "$src" -o "/workspace/build/tpc_elfs/${base}.o"; \
-        meta4="$(readelf -x .tpc_metadata "/workspace/build/tpc_elfs/${base}.o" 2>/dev/null | awk '/0x00000000/{print substr($3,1,2); exit}')"; \
+          -Wall -Wextra -Werror -I/opt/banz-f1-engine/kernels/src -I/opt/banz-f1-engine/kernels/common \
+          -c "$src" -o "/opt/banz-f1-engine/build/tpc_elfs/${base}.o"; \
+        meta4="$(readelf -x .tpc_metadata "/opt/banz-f1-engine/build/tpc_elfs/${base}.o" 2>/dev/null | awk '/0x00000000/{print substr($3,1,2); exit}')"; \
         if [ "${meta4:-00}" != "00" ]; then \
           echo "ERROR: ${base}.o has non-zero SFU LUT metadata 0x${meta4}" >&2; \
           exit 1; \
@@ -71,15 +71,15 @@ RUN set -euo pipefail; \
     fi
 
 # 2. Build C++20 Direct-SCAL compiler library + CTest suite (capped at 8 threads)
-RUN cmake -S /workspace -B /workspace/build/linux-x86_64 -G Ninja -DCMAKE_BUILD_TYPE=Release \
-    && cmake --build /workspace/build/linux-x86_64 -j 8
+RUN cmake -S /opt/banz-f1-engine -B /opt/banz-f1-engine/build/linux-x86_64 -G Ninja -DCMAKE_BUILD_TYPE=Release \
+    && cmake --build /opt/banz-f1-engine/build/linux-x86_64 -j 8
 
 # 3. Build Rust OpenAI/Anthropic HTTP/SSE server (capped at 8 jobs)
-RUN cd /workspace/server && cargo build --release --jobs 8
+RUN cd /opt/banz-f1-engine/server && cargo build --release --jobs 8
 
-ENV LD_LIBRARY_PATH="/workspace/build/linux-x86_64:/usr/lib/habanalabs"
+ENV LD_LIBRARY_PATH="/opt/banz-f1-engine/build/linux-x86_64:/usr/lib/habanalabs"
 
 EXPOSE 8000
 
-ENTRYPOINT ["/workspace/server/target/release/banz-f1-server"]
+ENTRYPOINT ["/opt/banz-f1-engine/server/target/release/banz-f1-server"]
 CMD ["--list-models"]

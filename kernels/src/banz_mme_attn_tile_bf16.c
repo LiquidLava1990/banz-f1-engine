@@ -22,7 +22,7 @@
 //   3: merge_finalize  - Unified online-softmax `(m, l, O)` merge and/or BF16 finalize:
 //                        * default (tile_len > 0): merge tile `(t0, t1)` -> `(t2, t3)`.
 //                        * `MAT_FLAG_MERGE_TWO`: merge two full `[D, H_q, B]` unnormalized
-//                          accumulators (`t0/t1` prefix + `t2/t3` suffix), closing Opus P1-2
+//                          accumulators (`t0/t1` prefix + `t2/t3` suffix), closing
 //                          for `cascade_prefix_attn_bf16.c` `out_ml`.
 //                        * `tile_len == 0 && FINALIZE_BF16`: finalize `(t2, t3) -> t4`.
 //   4: quant_q_fp8     - Quantize Q `[D, M]` BF16 -> Q_fp8 `[D, M]` FP8_143 + `q_scales [M]` FP32.

@@ -28,7 +28,7 @@ pub const MAX_DRAFT_K: usize = 16;
 pub const MAX_SUPPORTED_INDEXED_TOKENS: usize = 524_288;
 /// Default per-sequence ring capacity (64K tokens -> ~16 MiB/slot instead of ~130 MiB/slot at 512K;
 /// callers may opt up to [`MAX_SUPPORTED_INDEXED_TOKENS`] and MUST index long prompts in chunks off
-/// the scheduler hot path per Opus B1 P1-1/P1-2).
+/// the scheduler hot path).
 pub const DEFAULT_MAX_INDEXED_TOKENS: usize = 65_536;
 /// Default cross-turn session / tool-call ring buffer capacity.
 pub const DEFAULT_SESSION_RING_CAPACITY: usize = 16_384;
@@ -121,10 +121,10 @@ impl RecencyPair {
     /// Removes `pos` if present; returns `true` when both slots are now empty.
     #[inline]
     fn remove(&mut self, pos: u64) -> bool {
-        if self.newest == pos {
-            self.newest = self.prev;
-            self.prev = EMPTY_POS;
-        } else if self.prev == pos {
+        if self.newest == pos || self.prev == pos {
+            if self.newest == pos {
+                self.newest = self.prev;
+            }
             self.prev = EMPTY_POS;
         }
         self.newest == EMPTY_POS

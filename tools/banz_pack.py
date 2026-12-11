@@ -37,8 +37,48 @@ import re
 import struct
 import sys
 import time
-from typing import Any
+from typing import Any, Protocol
 import zlib
+
+
+class _NdArray(Protocol):
+    """Minimal structural protocol for NumPy ndarray parameters without importing numpy at module load."""
+
+    @property
+    def ndim(self) -> int:
+        """Number of array dimensions."""
+        ...
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        """Tuple of array dimension sizes."""
+        ...
+
+
+class _SeekableReader(Protocol):
+    """Minimal binary seekable reader protocol for streaming shard slicing."""
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        """Move stream cursor to byte offset."""
+        ...
+
+    def read(self, size: int = -1) -> bytes:
+        """Read up to size bytes from the stream."""
+        ...
+
+
+class _ByteWriter(Protocol):
+    """Minimal binary writer protocol for streaming shard emission."""
+
+    def write(self, data: bytes | bytearray | memoryview) -> int:
+        """Write raw bytes to the output stream."""
+        ...
+
+def _require(cond: object, msg: object = "invariant check failed") -> None:
+    """Enforce a runtime invariant unconditionally (never stripped by python -O)."""
+    if not cond:
+        raise ValueError(str(msg))
+
 
 MAGIC = b"BNZW0001"
 VERSION_V1 = 1
@@ -46,11 +86,11 @@ VERSION = 2
 SUPPORTED_VERSIONS = (VERSION_V1, VERSION)
 HEADER_FMT = "<8sIIIIIIQQQQ"
 HEADER_SIZE = struct.calcsize(HEADER_FMT)
-assert HEADER_SIZE == 64
+_require(HEADER_SIZE == 64, 'HEADER_SIZE == 64')
 
 HEADER_V2_EXT_FMT = "<II"
 HEADER_V2_EXT_SIZE = struct.calcsize(HEADER_V2_EXT_FMT)
-assert HEADER_V2_EXT_SIZE == 8
+_require(HEADER_V2_EXT_SIZE == 8, 'HEADER_V2_EXT_SIZE == 8')
 
 ALIGN = 256
 ENGRAM_HOST_ALIGN = 4096
@@ -201,7 +241,7 @@ def build_fp8_e4m3_to_f32_table(gaudi2_ieee: bool = False) -> list[float]:
 
 OCP_E4M3_DIV2_LUT_BYTES = build_ocp_e4m3_div2_lut()
 # Compile-time mathematical invariant: NO shifted byte can ever be a finite OCP exp==15 code!
-assert all(not (0x78 <= (b & 0x7F) <= 0x7E) for b in OCP_E4M3_DIV2_LUT_BYTES)
+_require(all(not (0x78 <= (b & 0x7F) <= 0x7E) for b in OCP_E4M3_DIV2_LUT_BYTES), 'all(not (0x78 <= (b & 0x7F) <= 0x7E) for b in OCP_E4M3_DIV2_LUT_BYTES)')
 _NP_CACHE: dict[str, Any] = {}
 
 
@@ -250,11 +290,11 @@ def _swar_block_exp15_mask(np: Any, we: Any, nr: int, nc: int, blk_r: int, blk_c
 
 
 def shift_ocp_e4m3_blocks_to_g2(
-    w_u8: Any,
-    scale_f32: Any,
+    w_u8: _NdArray,
+    scale_f32: _NdArray,
     configured_blk: int = 128,
     raw_buf: bytearray | None = None,
-) -> tuple[Any, Any, dict[str, int]]:
+) -> tuple[_NdArray, _NdArray, dict[str, int]]:
     """Shift only `[blk_r, blk_c]` blocks containing finite OCP `exp==15` bytes (`[256..448]`) by `÷2`.
 
     Blocks without finite `exp==15` bytes remain 100% bit-identical. Companion `scale_f32` entries
@@ -369,7 +409,7 @@ def shift_ocp_e4m3_blocks_to_g2(
     )
 
 
-def f32_to_g2_fp8_143_rhne(x_f32: Any) -> Any:
+def f32_to_g2_fp8_143_rhne(x_f32: _NdArray | float | list[float]) -> _NdArray:
     """Exact vectorized IEEE-754 FP32 -> native Gaudi 2 IEEE FP8_143 (bias 7, max 240.0, RHNE)."""
     np = _require_numpy()
     xf = np.asarray(x_f32, dtype=np.float32)
@@ -406,9 +446,9 @@ def f32_to_g2_fp8_143_rhne(x_f32: Any) -> Any:
 
 
 def quantize_bf16_to_g2_fp8_143_block128(
-    w_bf16_u16: Any,
+    w_bf16_u16: _NdArray,
     block_size: int = DENSE_FP8_BLOCK,
-) -> tuple[Any, Any, float]:
+) -> tuple[_NdArray, _NdArray, float]:
     """Quantize a 2D BF16 weight `[N, K]` into block-`[128, 128]` native Gaudi 2 FP8_143 + F32 scales.
 
     Returns `(w_fp8_u8[N, K], weight_scale_inv_f32[ceil(N/blk), ceil(K/blk)], worst_block_cosine)`.
@@ -573,7 +613,7 @@ def crc32_update(data: bytes | bytearray | memoryview, seed: int = 0) -> int:
     return zlib.crc32(data, seed) & 0xFFFFFFFF
 
 
-def parse_crc32_value(val: Any) -> int:
+def parse_crc32_value(val: object) -> int:
     if isinstance(val, int) and not isinstance(val, bool):
         if 0 <= val <= 0xFFFFFFFF:
             return val
@@ -622,19 +662,20 @@ class CrcWriter:
 def atomic_write_bytes(path: Path, data: bytes) -> None:
     """P1-7: Write `*.tmp`, flush + fsync, then atomically `os.replace`."""
     tmp_path = path.parent / (path.name + ".tmp")
+    moved = False
     try:
         with tmp_path.open("wb") as f:
             f.write(data)
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp_path, path)
-    except BaseException:
-        if tmp_path.exists():
+        moved = True
+    finally:
+        if not moved and tmp_path.exists():
             try:
                 tmp_path.unlink()
             except OSError:
                 pass
-        raise
 
 
 def read_safetensors_header(path: Path) -> tuple[dict[str, Any], int]:
@@ -1103,9 +1144,8 @@ class ShardingPolicy:
                 self._check_recurrent_head_div(name, low, world_size)
                 if shape[0] > 1 and shape[0] % world_size == 0:
                     return ("shard", 0)
-            if any(p in low for p in self.row_pats):
-                if shape[1] > 1 and shape[1] % world_size == 0:
-                    return ("shard", 1)
+            if any(p in low for p in self.row_pats) and shape[1] > 1 and shape[1] % world_size == 0:
+                return ("shard", 1)
         return ("rep", -1)
 
 
@@ -1148,7 +1188,7 @@ def build_sharding_plan(
             half = t["shape"][axis] // 2
             splits = [half, half]
         elif mode == "fused3":
-            assert policy.gdn_qkv_splits is not None
+            _require(policy.gdn_qkv_splits is not None, 'policy.gdn_qkv_splits is not None')
             splits = list(policy.gdn_qkv_splits)
         classified[t["name"]] = (mode, axis, splits)
         parent_info[t["name"]] = (mode, axis, t["shape"], splits)
@@ -1204,7 +1244,7 @@ def build_sharding_plan(
                         f"(parent_axis={p_shape[p_axis]}, scale_axis={shape[p_axis]}) at TP{world_size}"
                     )
             elif p_mode == "fused3":
-                assert p_splits is not None
+                _require(p_splits is not None, 'p_splits is not None')
                 blk = resolve_scale_block_size(p_shape[p_axis], shape[p_axis], policy.weight_block_size)
                 s_splits: list[int] = []
                 for s in p_splits:
@@ -1345,7 +1385,7 @@ def extract_diffusion_meta(spec: dict[str, Any] | None, cfg: dict[str, Any]) -> 
     return {"enabled": False}
 
 
-def stream_copy_span(src_f: Any, dst_f: Any, src_offset: int, nbytes: int) -> None:
+def stream_copy_span(src_f: _SeekableReader, dst_f: _ByteWriter, src_offset: int, nbytes: int) -> None:
     src_f.seek(src_offset)
     rem = nbytes
     while rem > 0:
@@ -1357,8 +1397,8 @@ def stream_copy_span(src_f: Any, dst_f: Any, src_offset: int, nbytes: int) -> No
 
 
 def stream_slice_axis(
-    src_f: Any,
-    dst_f: Any,
+    src_f: _SeekableReader,
+    dst_f: _ByteWriter,
     src_offset: int,
     shape: list[int],
     dtype: str,
@@ -1401,8 +1441,8 @@ def stream_slice_axis(
 
 
 def stream_slice_fused_splits(
-    src_f: Any,
-    dst_f: Any,
+    src_f: _SeekableReader,
+    dst_f: _ByteWriter,
     src_offset: int,
     shape: list[int],
     dtype: str,
@@ -1435,8 +1475,8 @@ def stream_slice_fused_splits(
 
 
 def stream_slice_fused_halves(
-    src_f: Any,
-    dst_f: Any,
+    src_f: _SeekableReader,
+    dst_f: _ByteWriter,
     src_offset: int,
     shape: list[int],
     dtype: str,
@@ -1452,8 +1492,8 @@ def stream_slice_fused_halves(
 
 
 def stream_slice_ep_mod0(
-    src_f: Any,
-    dst_f: Any,
+    src_f: _SeekableReader,
+    dst_f: _ByteWriter,
     src_offset: int,
     shape: list[int],
     dtype: str,
@@ -1469,7 +1509,7 @@ def stream_slice_ep_mod0(
 
 
 def stream_slice_last_axis(
-    src_f: Any, dst_f: Any, src_offset: int, shape: list[int], dtype: str, rank: int, world_size: int
+    src_f: _SeekableReader, dst_f: _ByteWriter, src_offset: int, shape: list[int], dtype: str, rank: int, world_size: int
 ) -> None:
     stream_slice_axis(src_f, dst_f, src_offset, shape, dtype, len(shape) - 1, rank, world_size)
 
@@ -2104,7 +2144,7 @@ def pack_single_rank(
 
             cw = CrcWriter(dst_f)
             written_rel = 0
-            for item, (raw_shape, raw_nbytes), entry in zip(rank_items, rank_raw_info, toc_tensors):
+            for item, (raw_shape, raw_nbytes), entry in zip(rank_items, rank_raw_info, toc_tensors, strict=True):
                 pad = entry["offset"] - written_rel
                 if pad > 0:
                     dst_f.write(b"\x00" * pad)
@@ -2157,14 +2197,14 @@ def pack_single_rank(
                             f"Unsupported shard mode {mode} axis {axis} for tensor {item['name']} shape={item['shape']}"
                         )
                 else:
-                    assert np is not None
+                    _require(np is not None, 'np is not None')
                     tmode = item.get("transpose_mode")
                     arr: Any
                     if item.get("ocp_shift_scale_name"):
                         sname = str(item["ocp_shift_scale_name"])
                         s_item = item_by_name[sname]
                         s_local = _local_raw_shape_and_bytes(s_item, rank, world_size)
-                        assert s_local is not None
+                        _require(s_local is not None, 's_local is not None')
                         s_shape, s_nbytes = s_local[0], s_local[1]
                         w_buf = _read_local_slice_bytes(open_files, item, raw_nbytes, rank, world_size)
                         s_buf = _read_local_slice_bytes(open_files, s_item, s_nbytes, rank, world_size)
@@ -2187,7 +2227,7 @@ def pack_single_rank(
                             pname = str(item["ocp_shift_parent_name"])
                             p_item = item_by_name[pname]
                             p_local = _local_raw_shape_and_bytes(p_item, rank, world_size)
-                            assert p_local is not None
+                            _require(p_local is not None, 'p_local is not None')
                             w_buf = _read_local_slice_bytes(open_files, p_item, p_local[1], rank, world_size)
                             s_buf = _read_local_slice_bytes(open_files, item, raw_nbytes, rank, world_size)
                             w_u8 = np.frombuffer(w_buf, dtype=np.uint8).reshape(p_local[0])
@@ -2213,7 +2253,7 @@ def pack_single_rank(
                             pname = str(item["synthetic_scale_for"])
                             p_item = item_by_name[pname]
                             p_local = _local_raw_shape_and_bytes(p_item, rank, world_size)
-                            assert p_local is not None
+                            _require(p_local is not None, 'p_local is not None')
                             w_buf = _read_local_slice_bytes(open_files, p_item, p_local[1], rank, world_size)
                             w_u16 = np.frombuffer(w_buf, dtype=np.dtype("<u2")).reshape(p_local[0])
                             _, sc_f32, _ = quantize_bf16_to_g2_fp8_143_block128(w_u16, DENSE_FP8_BLOCK)
@@ -2597,34 +2637,34 @@ def run_self_test(work_dir: Path) -> int:
         src_dir, out_tp2, tp=2, spec_path="", jobs=2, extra_engram_patterns=[],
         ep=False, exclude_vision=True,
     )
-    assert rc == 0
+    _require(rc == 0, 'rc == 0')
     # P1-7: No leftover *.tmp files after atomic replace.
-    assert not list(out_tp2.glob("*.tmp")), "Orphan .tmp file left after atomic pack!"
+    _require(not list(out_tp2.glob("*.tmp")), "Orphan .tmp file left after atomic pack!")
 
     tp2_manifest = json.loads((out_tp2 / "manifest.json").read_text(encoding="utf-8"))
-    assert tp2_manifest["version"] == VERSION
-    assert tp2_manifest["excluded_tensors"] == 1, "Vision tensor should have been excluded with --exclude-vision"
+    _require(tp2_manifest["version"] == VERSION, 'tp2_manifest["version"] == VERSION')
+    _require(tp2_manifest["excluded_tensors"] == 1, "Vision tensor should have been excluded with --exclude-vision")
 
     # P0-11: Verify natural integer shard order & monotone contiguous global_row_offset!
     eng_m = tp2_manifest["engram"]
-    assert eng_m["enabled"] is True
-    assert eng_m["storage_dtype"] == "F8_E4M3"
-    assert eng_m["split_ngram_parts"] == 12
-    assert eng_m["rows_per_shard"] == 4
-    assert eng_m["packed_row_bytes"] == 16
-    assert "weight_scale_bf16_f32" in eng_m and "hash_cols" in eng_m
+    _require(eng_m["enabled"] is True, 'eng_m["enabled"] is True')
+    _require(eng_m["storage_dtype"] == "F8_E4M3", 'eng_m["storage_dtype"] == "F8_E4M3"')
+    _require(eng_m["split_ngram_parts"] == 12, 'eng_m["split_ngram_parts"] == 12')
+    _require(eng_m["rows_per_shard"] == 4, 'eng_m["rows_per_shard"] == 4')
+    _require(eng_m["packed_row_bytes"] == 16, 'eng_m["packed_row_bytes"] == 16')
+    _require("weight_scale_bf16_f32" in eng_m and "hash_cols" in eng_m, '"weight_scale_bf16_f32" in eng_m and "hash_cols" in eng_m')
     shard_entries = [t for t in eng_m["tables"] if ".shard_" in t["name"]]
-    assert [t["name"] for t in shard_entries] == [
+    _require([t["name"] for t in shard_entries] == [
         f"model.layers.1.engram.tables.ngram_embedding.shard_{k}.weight" for k in range(12)
-    ], f"Shard ordering is NOT natural integer order: {[t['name'] for t in shard_entries]}"
-    assert [t["global_row_offset"] for t in shard_entries] == [k * 4 for k in range(12)]
+    ], f"Shard ordering is NOT natural integer order: {[t['name'] for t in shard_entries]}")
+    _require([t["global_row_offset"] for t in shard_entries] == [k * 4 for k in range(12)], '[t["global_row_offset"] for t in shard_entries] == [k * 4 for k in range(12)]')
     eng_rep = verify_engram_host_table(out_tp2, eng_m)
-    assert eng_rep["crc32_mode"] == "full"
+    _require(eng_rep["crc32_mode"] == "full", 'eng_rep["crc32_mode"] == "full"')
     print("SELF_TEST_ENGRAM_VERIFY", json.dumps(eng_rep))
 
     for r in range(2):
         rep = verify_bnzw_file(out_tp2 / f"rank{r}.bnzw", compute_fnv1a=True)
-        assert rep["version"] == 2 and rep["crc32_mode"] == "full", rep
+        _require(rep["version"] == 2 and rep["crc32_mode"] == "full", rep)
         print("SELF_TEST_TP2_VERIFY", json.dumps(rep))
 
     o_slices, gu_slices, gusc_slices, dn_slices = [], [], [], []
@@ -2632,49 +2672,49 @@ def run_self_test(work_dir: Path) -> int:
         p = out_tp2 / f"rank{r}.bnzw"
         with p.open("rb") as f:
             hdr = struct.unpack(HEADER_FMT, f.read(HEADER_SIZE))
-            assert hdr[1] == 2 and hdr[7] == HEADER_SIZE + HEADER_V2_EXT_SIZE
+            _require(hdr[1] == 2 and hdr[7] == HEADER_SIZE + HEADER_V2_EXT_SIZE, 'hdr[1] == 2 and hdr[7] == HEADER_SIZE + HEADER_V2_EXT_SIZE')
             f.seek(hdr[7])
             toc = json.loads(f.read(hdr[8]).decode("utf-8"))
             data_off = hdr[9]
             by_name = {t["name"]: t for t in toc["tensors"]}
-            assert "model.visual.blocks.0.attn.qkv.weight" not in by_name
-            assert "model.layers.1.engram.tables.ngram_embedding.shard_0.weight" not in by_name
+            _require("model.visual.blocks.0.attn.qkv.weight" not in by_name, '"model.visual.blocks.0.attn.qkv.weight" not in by_name')
+            _require("model.layers.1.engram.tables.ngram_embedding.shard_0.weight" not in by_name, '"model.layers.1.engram.tables.ngram_embedding.shard_0.weight" not in by_name')
 
             # P1-4: global_shape + shard_index + crc32 on EVERY TOC entry!
             for te in toc["tensors"]:
-                assert "global_shape" in te and "shard_index" in te and "crc32" in te, te
+                _require("global_shape" in te and "shard_index" in te and "crc32" in te, te)
 
             qe = by_name["model.layers.0.self_attn.q_proj.weight"]
-            assert qe["shape"] == [4, 16] and qe["global_shape"] == [8, 16] and qe["shard_index"] == r
+            _require(qe["shape"] == [4, 16] and qe["global_shape"] == [8, 16] and qe["shard_index"] == r, 'qe["shape"] == [4, 16] and qe["global_shape"] == [8, 16] and qe["shard_index"] == r')
             f.seek(data_off + qe["offset"])
-            assert f.read(qe["nbytes"]) == q_raw[r * qe["nbytes"] : (r + 1) * qe["nbytes"]]
+            _require(f.read(qe["nbytes"]) == q_raw[r * qe["nbytes"] : (r + 1) * qe["nbytes"]], 'f.read(qe["nbytes"]) == q_raw[r * qe["nbytes"] : (r + 1) * qe["nbytes"]]')
 
             qsce = by_name["model.layers.0.self_attn.q_proj.weight_scale_inv"]
-            assert qsce["shape"] == [2, 2] and qsce["global_shape"] == [4, 2] and qsce["shard_axis"] == 0
+            _require(qsce["shape"] == [2, 2] and qsce["global_shape"] == [4, 2] and qsce["shard_axis"] == 0, 'qsce["shape"] == [2, 2] and qsce["global_shape"] == [4, 2] and qsce["shard_axis"] == 0')
 
             oe = by_name["model.layers.0.self_attn.o_proj.weight"]
-            assert oe["shape"] == [8, 8] and oe["global_shape"] == [8, 16] and oe["shard_axis"] == 1
+            _require(oe["shape"] == [8, 8] and oe["global_shape"] == [8, 16] and oe["shard_axis"] == 1, 'oe["shape"] == [8, 8] and oe["global_shape"] == [8, 16] and oe["shard_axis"] == 1')
             f.seek(data_off + oe["offset"])
             o_slices.append(f.read(oe["nbytes"]))
 
             osce = by_name["model.layers.0.self_attn.o_proj.weight_scale_inv"]
-            assert osce["shape"] == [2, 2] and osce["shard_mode"] == "shard" and osce["shard_axis"] == 1
+            _require(osce["shape"] == [2, 2] and osce["shard_mode"] == "shard" and osce["shard_axis"] == 1, 'osce["shape"] == [2, 2] and osce["shard_mode"] == "shard" and osce["shard_axis"] == 1')
 
             # P0-9: 3D fused gate_up MUST be `fused2` on axis=1: rank r gets [gate_r(2 rows) | up_r(2 rows)]!
             gue = by_name["model.layers.0.mlp.experts.gate_up_proj"]
-            assert gue["shape"] == [4, 4, 16] and gue["global_shape"] == [4, 8, 16]
-            assert gue["shard_mode"] == "fused2" and gue["shard_axis"] == 1, gue
-            assert gue["fused_splits"] == [2, 2], gue
+            _require(gue["shape"] == [4, 4, 16] and gue["global_shape"] == [4, 8, 16], 'gue["shape"] == [4, 4, 16] and gue["global_shape"] == [4, 8, 16]')
+            _require(gue["shard_mode"] == "fused2" and gue["shard_axis"] == 1, gue)
+            _require(gue["fused_splits"] == [2, 2], gue)
             f.seek(data_off + gue["offset"])
             gu_slices.append(f.read(gue["nbytes"]))
 
             gusce = by_name["model.layers.0.mlp.experts.gate_up_proj.weight_scale_inv"]
-            assert gusce["shape"] == [4, 2, 2] and gusce["shard_mode"] == "fused2" and gusce["shard_axis"] == 1, gusce
+            _require(gusce["shape"] == [4, 2, 2] and gusce["shard_mode"] == "fused2" and gusce["shard_axis"] == 1, gusce)
             f.seek(data_off + gusce["offset"])
             gusc_slices.append(f.read(gusce["nbytes"]))
 
             dne = by_name["model.layers.0.mlp.experts.down_proj"]
-            assert dne["shape"] == [4, 16, 4] and dne["shard_axis"] == 2
+            _require(dne["shape"] == [4, 16, 4] and dne["shard_axis"] == 2, 'dne["shape"] == [4, 16, 4] and dne["shard_axis"] == 2')
             f.seek(data_off + dne["offset"])
             dn_slices.append(f.read(dne["nbytes"]))
 
@@ -2685,24 +2725,24 @@ def run_self_test(work_dir: Path) -> int:
         gate_1 = src_e[2 * 16 : 4 * 16]
         up_0 = src_e[4 * 16 : 6 * 16]
         up_1 = src_e[6 * 16 : 8 * 16]
-        assert gu_slices[0][e * 64 : (e + 1) * 64] == gate_0 + up_0, "rank 0 did NOT get [gate_0 | up_0]!"
-        assert gu_slices[1][e * 64 : (e + 1) * 64] == gate_1 + up_1, "rank 1 did NOT get [gate_1 | up_1]!"
+        _require(gu_slices[0][e * 64 : (e + 1) * 64] == gate_0 + up_0, "rank 0 did NOT get [gate_0 | up_0]!")
+        _require(gu_slices[1][e * 64 : (e + 1) * 64] == gate_1 + up_1, "rank 1 did NOT get [gate_1 | up_1]!")
 
         sc_e = e3d_gu_sc[e * 4 * 8 : (e + 1) * 4 * 8]  # [4, 2] F32 => 8B per row
-        assert gusc_slices[0][e * 16 : (e + 1) * 16] == sc_e[0:8] + sc_e[16:24], "rank 0 fused2 scale mismatch!"
-        assert gusc_slices[1][e * 16 : (e + 1) * 16] == sc_e[8:16] + sc_e[24:32], "rank 1 fused2 scale mismatch!"
+        _require(gusc_slices[0][e * 16 : (e + 1) * 16] == sc_e[0:8] + sc_e[16:24], "rank 0 fused2 scale mismatch!")
+        _require(gusc_slices[1][e * 16 : (e + 1) * 16] == sc_e[8:16] + sc_e[24:32], "rank 1 fused2 scale mismatch!")
 
     rebuilt_o = bytearray()
     for row in range(8):
         rebuilt_o.extend(o_slices[0][row * 16 : (row + 1) * 16])
         rebuilt_o.extend(o_slices[1][row * 16 : (row + 1) * 16])
-    assert bytes(rebuilt_o) == o_raw, "2D axis-1 row shard mismatch!"
+    _require(bytes(rebuilt_o) == o_raw, "2D axis-1 row shard mismatch!")
 
     rebuilt_dn = bytearray()
     for row in range(4 * 16):
         rebuilt_dn.extend(dn_slices[0][row * 4 : (row + 1) * 4])
         rebuilt_dn.extend(dn_slices[1][row * 4 : (row + 1) * 4])
-    assert bytes(rebuilt_dn) == e3d_dn, "3D axis-2 down shard mismatch!"
+    _require(bytes(rebuilt_dn) == e3d_dn, "3D axis-2 down shard mismatch!")
 
     # P1-1: Corrupt 1 payload byte and 1 TOC byte -> verify_bnzw_file MUST raise ValueError!
     corrupt_p = work_dir / "corrupt_payload.bnzw"
@@ -2715,7 +2755,7 @@ def run_self_test(work_dir: Path) -> int:
         verify_bnzw_file(corrupt_p)
         raise AssertionError("Expected CRC32 mismatch on corrupted payload!")
     except ValueError as ex:
-        assert "CRC32 mismatch" in str(ex), ex
+        _require("CRC32 mismatch" in str(ex), ex)
 
     corrupt_toc = work_dir / "corrupt_toc.bnzw"
     bad_toc = bytearray(orig_bytes)
@@ -2725,7 +2765,7 @@ def run_self_test(work_dir: Path) -> int:
         verify_bnzw_file(corrupt_toc)
         raise AssertionError("Expected TOC CRC32 mismatch on corrupted TOC!")
     except ValueError as ex:
-        assert "TOC CRC32 mismatch" in str(ex), ex
+        _require("TOC CRC32 mismatch" in str(ex), ex)
 
     # Verify v1 backward compatibility in verify_bnzw_file!
     v1_path = work_dir / "compat_v1.bnzw"
@@ -2741,13 +2781,13 @@ def run_self_test(work_dir: Path) -> int:
     v1_hdr = struct.pack(HEADER_FMT, MAGIC, 1, 0, 0, 1, ALIGN, 1, HEADER_SIZE, len(v1_toc), v1_data_off, 256)
     v1_path.write_bytes(v1_hdr + v1_toc + b"\x00" * (v1_data_off - HEADER_SIZE - len(v1_toc)) + v1_payload)
     v1_rep = verify_bnzw_file(v1_path)
-    assert v1_rep["version"] == 1 and v1_rep["crc32_mode"] == "sample_v1", v1_rep
+    _require(v1_rep["version"] == 1 and v1_rep["crc32_mode"] == "sample_v1", v1_rep)
 
     # ------------------------------------------------------------------
     # 2. EP2 Pack & Verify (`--ep`: `e % world_size == rank`)
     # ------------------------------------------------------------------
     rc = execute_pack(src_dir, out_ep2, tp=2, spec_path="", jobs=2, extra_engram_patterns=[], ep=True)
-    assert rc == 0
+    _require(rc == 0, 'rc == 0')
     ep_gu_slices = []
     for r in range(2):
         rep = verify_bnzw_file(out_ep2 / f"rank{r}.bnzw")
@@ -2758,19 +2798,19 @@ def run_self_test(work_dir: Path) -> int:
             toc = json.loads(f.read(hdr[8]).decode("utf-8"))
             data_off = hdr[9]
             by_name = {t["name"]: t for t in toc["tensors"]}
-            assert toc["ep"] is True
+            _require(toc["ep"] is True, 'toc["ep"] is True')
             # Default exclude_vision=False preserves vision weights!
-            assert "model.visual.blocks.0.attn.qkv.weight" in by_name
+            _require("model.visual.blocks.0.attn.qkv.weight" in by_name, '"model.visual.blocks.0.attn.qkv.weight" in by_name')
             for e in range(4):
                 ename = f"model.layers.0.mlp.experts.{e}.gate_proj.weight"
                 if e % 2 == r:
-                    assert ename in by_name and by_name[ename]["shape"] == [4, 8]
+                    _require(ename in by_name and by_name[ename]["shape"] == [4, 8], 'ename in by_name and by_name[ename]["shape"] == [4, 8]')
                     f.seek(data_off + by_name[ename]["offset"])
-                    assert f.read(by_name[ename]["nbytes"]) == exp2d[e]
+                    _require(f.read(by_name[ename]["nbytes"]) == exp2d[e], 'f.read(by_name[ename]["nbytes"]) == exp2d[e]')
                 else:
-                    assert ename not in by_name
+                    _require(ename not in by_name, 'ename not in by_name')
             gue = by_name["model.layers.0.mlp.experts.gate_up_proj"]
-            assert gue["shape"] == [2, 8, 16] and gue["shard_mode"] == "ep"
+            _require(gue["shape"] == [2, 8, 16] and gue["shard_mode"] == "ep", 'gue["shape"] == [2, 8, 16] and gue["shard_mode"] == "ep"')
             f.seek(data_off + gue["offset"])
             ep_gu_slices.append(f.read(gue["nbytes"]))
     rebuilt_ep_gu = bytearray()
@@ -2778,7 +2818,7 @@ def run_self_test(work_dir: Path) -> int:
         owner = e % 2
         local_idx = e // 2
         rebuilt_ep_gu.extend(ep_gu_slices[owner][local_idx * 128 : (local_idx + 1) * 128])
-    assert bytes(rebuilt_ep_gu) == e3d_gu
+    _require(bytes(rebuilt_ep_gu) == e3d_gu, 'bytes(rebuilt_ep_gu) == e3d_gu')
 
     # ------------------------------------------------------------------
     # 3. TP8 KV-head replication + 2D fused2 gate_up_proj + mlp.gate router + F8_E4M3FNUZ
@@ -2834,10 +2874,10 @@ def run_self_test(work_dir: Path) -> int:
         encoding="utf-8",
     )
     rc = execute_pack(gqa_dir, out_tp8, tp=8, spec_path=str(gqa_spec_path), jobs=4, extra_engram_patterns=[], ep=None)
-    assert rc == 0
+    _require(rc == 0, 'rc == 0')
     gqa_manifest = json.loads((out_tp8 / "manifest.json").read_text(encoding="utf-8"))
-    assert gqa_manifest["ep"] is True and gqa_manifest["engram"]["enabled"] is False
-    assert not (out_tp8 / "engram_host_table.bin").exists()
+    _require(gqa_manifest["ep"] is True and gqa_manifest["engram"]["enabled"] is False, 'gqa_manifest["ep"] is True and gqa_manifest["engram"]["enabled"] is False')
+    _require(not (out_tp8 / "engram_host_table.bin").exists(), 'not (out_tp8 / "engram_host_table.bin").exists()')
 
     kv_head_bytes = 16 * 32
     gu_row_b = 32 * 2  # BF16
@@ -2851,21 +2891,21 @@ def run_self_test(work_dir: Path) -> int:
             by_name = {t["name"]: t for t in toc["tensors"]}
             kv_idx = r // 2
             ke = by_name["model.layers.0.self_attn.k_proj.weight"]
-            assert ke["shape"] == [16, 32] and ke["shard_mode"] == "kv_rep_shard" and ke["shard_index"] == kv_idx
+            _require(ke["shape"] == [16, 32] and ke["shard_mode"] == "kv_rep_shard" and ke["shard_index"] == kv_idx, 'ke["shape"] == [16, 32] and ke["shard_mode"] == "kv_rep_shard" and ke["shard_index"] == kv_idx')
             f.seek(data_off + ke["offset"])
-            assert f.read(ke["nbytes"]) == k_raw[kv_idx * kv_head_bytes : (kv_idx + 1) * kv_head_bytes]
+            _require(f.read(ke["nbytes"]) == k_raw[kv_idx * kv_head_bytes : (kv_idx + 1) * kv_head_bytes], 'f.read(ke["nbytes"]) == k_raw[kv_idx * kv_head_bytes : (kv_idx + 1) * kv_head_bytes]')
 
             # P0-9: 2D dense gate_up_proj [128, 32] -> rank r gets [gate_r(8 rows) | up_r(8 rows)]!
             gup = by_name["model.layers.0.mlp.gate_up_proj.weight"]
-            assert gup["shape"] == [16, 32] and gup["shard_mode"] == "fused2" and gup["shard_axis"] == 0, gup
+            _require(gup["shape"] == [16, 32] and gup["shard_mode"] == "fused2" and gup["shard_axis"] == 0, gup)
             f.seek(data_off + gup["offset"])
             got_gup = f.read(gup["nbytes"])
             exp_gate = dense_gu_raw[(r * 8) * gu_row_b : ((r + 1) * 8) * gu_row_b]
             exp_up = dense_gu_raw[(64 + r * 8) * gu_row_b : (64 + (r + 1) * 8) * gu_row_b]
-            assert got_gup == exp_gate + exp_up, f"2D fused2 mismatch on rank {r}!"
+            _require(got_gup == exp_gate + exp_up, f"2D fused2 mismatch on rank {r}!")
 
-            assert by_name["model.layers.3.mlp.gate.weight"]["shard_mode"] == "rep"
-            assert by_name["model.layers.3.mlp.gate.e_score_correction_bias"]["shard_mode"] == "rep"
+            _require(by_name["model.layers.3.mlp.gate.weight"]["shard_mode"] == "rep", 'by_name["model.layers.3.mlp.gate.weight"]["shard_mode"] == "rep"')
+            _require(by_name["model.layers.3.mlp.gate.e_score_correction_bias"]["shard_mode"] == "rep", 'by_name["model.layers.3.mlp.gate.e_score_correction_bias"]["shard_mode"] == "rep"')
 
     # ------------------------------------------------------------------
     # 4. P0-10 (1D/3D KDA head sharding) + P1-6 (fused3 GDN in_proj_qkv)
@@ -2912,23 +2952,23 @@ def run_self_test(work_dir: Path) -> int:
         }),
         encoding="utf-8",
     )
-    assert execute_pack(kda_dir, out_kda, tp=4, spec_path=str(kda_spec), jobs=2, extra_engram_patterns=[]) == 0
+    _require(execute_pack(kda_dir, out_kda, tp=4, spec_path=str(kda_spec), jobs=2, extra_engram_patterns=[]) == 0, 'execute_pack(kda_dir, out_kda, tp=4, spec_path=str(kda_spec), jobs=2, extra_engram_patterns=[...')
     with (out_kda / "rank0.bnzw").open("rb") as f:
         hdr = struct.unpack(HEADER_FMT, f.read(HEADER_SIZE))
         f.seek(hdr[7])
         by_name = {t["name"]: t for t in json.loads(f.read(hdr[8]).decode("utf-8"))["tensors"]}
-        assert by_name["model.language_model.layers.0.self_attn.q_conv1d.weight"]["shape"] == [8, 1, 4]
-        assert by_name["model.language_model.layers.0.self_attn.k_conv1d.weight"]["shape"] == [8, 1, 4]
-        assert by_name["model.language_model.layers.0.self_attn.v_conv1d.weight"]["shape"] == [8, 1, 4]
-        assert by_name["model.language_model.layers.0.self_attn.A_log"]["shape"] == [2]
-        assert by_name["model.language_model.layers.0.self_attn.dt_bias"]["shape"] == [8]
-        assert by_name["model.language_model.layers.0.self_attn.b_proj.weight"]["shape"] == [2, 16]
-        assert by_name["model.language_model.layers.0.self_attn.f_b_proj.weight"]["shape"] == [8, 8]
-        assert by_name["model.language_model.layers.0.self_attn.g_b_proj.weight"]["shape"] == [8, 8]
+        _require(by_name["model.language_model.layers.0.self_attn.q_conv1d.weight"]["shape"] == [8, 1, 4], 'by_name["model.language_model.layers.0.self_attn.q_conv1d.weight"]["shape"] == [8, 1, 4]')
+        _require(by_name["model.language_model.layers.0.self_attn.k_conv1d.weight"]["shape"] == [8, 1, 4], 'by_name["model.language_model.layers.0.self_attn.k_conv1d.weight"]["shape"] == [8, 1, 4]')
+        _require(by_name["model.language_model.layers.0.self_attn.v_conv1d.weight"]["shape"] == [8, 1, 4], 'by_name["model.language_model.layers.0.self_attn.v_conv1d.weight"]["shape"] == [8, 1, 4]')
+        _require(by_name["model.language_model.layers.0.self_attn.A_log"]["shape"] == [2], 'by_name["model.language_model.layers.0.self_attn.A_log"]["shape"] == [2]')
+        _require(by_name["model.language_model.layers.0.self_attn.dt_bias"]["shape"] == [8], 'by_name["model.language_model.layers.0.self_attn.dt_bias"]["shape"] == [8]')
+        _require(by_name["model.language_model.layers.0.self_attn.b_proj.weight"]["shape"] == [2, 16], 'by_name["model.language_model.layers.0.self_attn.b_proj.weight"]["shape"] == [2, 16]')
+        _require(by_name["model.language_model.layers.0.self_attn.f_b_proj.weight"]["shape"] == [8, 8], 'by_name["model.language_model.layers.0.self_attn.f_b_proj.weight"]["shape"] == [8, 8]')
+        _require(by_name["model.language_model.layers.0.self_attn.g_b_proj.weight"]["shape"] == [8, 8], 'by_name["model.language_model.layers.0.self_attn.g_b_proj.weight"]["shape"] == [8, 8]')
         # Protective replicated rules MUST remain replicated (incl. indexer.index_qk_proj containing "k_proj"!)
-        assert by_name["model.language_model.layers.0.self_attn.f_a_proj.weight"]["shard_mode"] == "rep"
-        assert by_name["model.language_model.layers.0.self_attn.o_norm.weight"]["shard_mode"] == "rep"
-        assert by_name["model.language_model.layers.3.self_attn.indexer.index_qk_proj.weight"]["shard_mode"] == "rep"
+        _require(by_name["model.language_model.layers.0.self_attn.f_a_proj.weight"]["shard_mode"] == "rep", 'by_name["model.language_model.layers.0.self_attn.f_a_proj.weight"]["shard_mode"] == "rep"')
+        _require(by_name["model.language_model.layers.0.self_attn.o_norm.weight"]["shard_mode"] == "rep", 'by_name["model.language_model.layers.0.self_attn.o_norm.weight"]["shard_mode"] == "rep"')
+        _require(by_name["model.language_model.layers.3.self_attn.indexer.index_qk_proj.weight"]["shard_mode"] == "rep", 'by_name["model.language_model.layers.3.self_attn.indexer.index_qk_proj.weight"]["shard_mode"]...')
 
     # P1-6: fused3 GDN `in_proj_qkv` `[Q=32 | K=32 | V=64] x H=16` at TP2
     gdn_dir = work_dir / "synthetic_gdn_tp2"
@@ -2957,7 +2997,7 @@ def run_self_test(work_dir: Path) -> int:
         }),
         encoding="utf-8",
     )
-    assert execute_pack(gdn_dir, out_gdn, tp=2, spec_path=str(gdn_spec), jobs=2, extra_engram_patterns=[]) == 0
+    _require(execute_pack(gdn_dir, out_gdn, tp=2, spec_path=str(gdn_spec), jobs=2, extra_engram_patterns=[]) == 0, 'execute_pack(gdn_dir, out_gdn, tp=2, spec_path=str(gdn_spec), jobs=2, extra_engram_patterns=[...')
     for r in range(2):
         verify_bnzw_file(out_gdn / f"rank{r}.bnzw")
         with (out_gdn / f"rank{r}.bnzw").open("rb") as f:
@@ -2965,16 +3005,16 @@ def run_self_test(work_dir: Path) -> int:
             f.seek(hdr[7])
             by_name = {t["name"]: t for t in json.loads(f.read(hdr[8]).decode("utf-8"))["tensors"]}
             qe = by_name["model.language_model.layers.0.linear_attn.in_proj_qkv.weight"]
-            assert qe["shard_mode"] == "fused3" and qe["shape"] == [64, 16] and qe["fused_splits"] == [16, 16, 32], qe
+            _require(qe["shard_mode"] == "fused3" and qe["shape"] == [64, 16] and qe["fused_splits"] == [16, 16, 32], qe)
             f.seek(hdr[9] + qe["offset"])
             got = f.read(qe["nbytes"])
             exp_q = gdn_qkv_raw[(0 + r * 16) * 16 : (0 + (r + 1) * 16) * 16]
             exp_k = gdn_qkv_raw[(32 + r * 16) * 16 : (32 + (r + 1) * 16) * 16]
             exp_v = gdn_qkv_raw[(64 + r * 32) * 16 : (64 + (r + 1) * 32) * 16]
-            assert got == exp_q + exp_k + exp_v, f"fused3 rank {r} mismatch!"
+            _require(got == exp_q + exp_k + exp_v, f"fused3 rank {r} mismatch!")
 
             qse = by_name["model.language_model.layers.0.linear_attn.in_proj_qkv.weight_scale_inv"]
-            assert qse["shard_mode"] == "fused3" and qse["shape"] == [4, 1] and qse["fused_splits"] == [1, 1, 2], qse
+            _require(qse["shard_mode"] == "fused3" and qse["shape"] == [4, 1] and qse["fused_splits"] == [1, 1, 2], qse)
             f.seek(hdr[9] + qse["offset"])
             got_sc = f.read(qse["nbytes"])
             exp_sc = (
@@ -2982,7 +3022,7 @@ def run_self_test(work_dir: Path) -> int:
                 + gdn_qkv_sc[(2 + r) * 4 : (2 + r + 1) * 4]
                 + gdn_qkv_sc[(4 + r * 2) * 4 : (4 + (r + 1) * 2) * 4]
             )
-            assert got_sc == exp_sc, f"fused3 scale rank {r} mismatch!"
+            _require(got_sc == exp_sc, f"fused3 scale rank {r} mismatch!")
 
     # ------------------------------------------------------------------
     # 5. Negative guards: P1-4 block-scale alignment & P1-5 head-split divisibility & unknown dtype
@@ -3041,16 +3081,16 @@ def run_self_test(work_dir: Path) -> int:
     np = _require_numpy()
     ocp_tbl = build_fp8_e4m3_to_f32_table(gaudi2_ieee=False)
     g2_tbl = build_fp8_e4m3_to_f32_table(gaudi2_ieee=True)
-    assert OCP_E4M3_DIV2_LUT_BYTES[0x00] == 0x00, "+0.0 must stay 0x00"
-    assert OCP_E4M3_DIV2_LUT_BYTES[0x80] == 0x80, "-0.0 must stay 0x80"
-    assert OCP_E4M3_DIV2_LUT_BYTES[0x7F] == 0x7F, "+NaN must map to 0x7F"
-    assert OCP_E4M3_DIV2_LUT_BYTES[0xFF] == 0x7F, "-NaN must map to canonical 0x7F"
-    assert OCP_E4M3_DIV2_LUT_BYTES[0x7E] == 0x76 and g2_tbl[0x76] == 224.0, "448 -> 224 failed"
-    assert OCP_E4M3_DIV2_LUT_BYTES[0xFE] == 0xF6 and g2_tbl[0xF6] == -224.0, "-448 -> -224 failed"
-    assert OCP_E4M3_DIV2_LUT_BYTES[0x0F] == 0x08, "e=1,m=7 (15/2=7.5) RHNE must tie-to-even 8 (e=1,m=0)"
-    assert OCP_E4M3_DIV2_LUT_BYTES[0x09] == 0x04, "e=1,m=1 (9/2=4.5) RHNE must tie-to-even 4"
-    assert OCP_E4M3_DIV2_LUT_BYTES[0x01] == 0x00, "e=0,m=1 (0.5) RHNE must tie-to-even 0"
-    assert OCP_E4M3_DIV2_LUT_BYTES[0x81] == 0x80, "-subnormal m=1 must preserve -0.0 sign"
+    _require(OCP_E4M3_DIV2_LUT_BYTES[0x00] == 0x00, "+0.0 must stay 0x00")
+    _require(OCP_E4M3_DIV2_LUT_BYTES[0x80] == 0x80, "-0.0 must stay 0x80")
+    _require(OCP_E4M3_DIV2_LUT_BYTES[0x7F] == 0x7F, "+NaN must map to 0x7F")
+    _require(OCP_E4M3_DIV2_LUT_BYTES[0xFF] == 0x7F, "-NaN must map to canonical 0x7F")
+    _require(OCP_E4M3_DIV2_LUT_BYTES[0x7E] == 0x76 and g2_tbl[0x76] == 224.0, "448 -> 224 failed")
+    _require(OCP_E4M3_DIV2_LUT_BYTES[0xFE] == 0xF6 and g2_tbl[0xF6] == -224.0, "-448 -> -224 failed")
+    _require(OCP_E4M3_DIV2_LUT_BYTES[0x0F] == 0x08, "e=1,m=7 (15/2=7.5) RHNE must tie-to-even 8 (e=1,m=0)")
+    _require(OCP_E4M3_DIV2_LUT_BYTES[0x09] == 0x04, "e=1,m=1 (9/2=4.5) RHNE must tie-to-even 4")
+    _require(OCP_E4M3_DIV2_LUT_BYTES[0x01] == 0x00, "e=0,m=1 (0.5) RHNE must tie-to-even 0")
+    _require(OCP_E4M3_DIV2_LUT_BYTES[0x81] == 0x80, "-subnormal m=1 must preserve -0.0 sign")
     max_norm_abs = 0.0
     max_norm_rel = 0.0
     max_sub_abs = 0.0
@@ -3059,21 +3099,21 @@ def run_self_test(work_dir: Path) -> int:
         m = b & 0x07
         out_b = OCP_E4M3_DIV2_LUT_BYTES[b]
         if e == 15 and m == 7:
-            assert out_b == 0x7F
+            _require(out_b == 0x7F, 'out_b == 0x7F')
             continue
-        assert (out_b & 0x78) != 0x78, f"byte 0x{b:02x} shifted to invalid G2 exp==15 byte 0x{out_b:02x}"
+        _require((out_b & 0x78) != 0x78, f"byte 0x{b:02x} shifted to invalid G2 exp==15 byte 0x{out_b:02x}")
         expected_v = ocp_tbl[b] * 0.5
         got_v = g2_tbl[out_b]
-        assert math.isfinite(got_v), f"byte 0x{b:02x} -> 0x{out_b:02x} not finite in G2 fp8_143"
+        _require(math.isfinite(got_v), f"byte 0x{b:02x} -> 0x{out_b:02x} not finite in G2 fp8_143")
         err = abs(got_v - expected_v)
         if e >= 2:
             max_norm_abs = max(max_norm_abs, err)
             max_norm_rel = max(max_norm_rel, err / abs(expected_v))
-            assert got_v == expected_v, f"Normal e>=2 rounding loss at 0x{b:02x}: {got_v} != {expected_v}"
+            _require(got_v == expected_v, f"Normal e>=2 rounding loss at 0x{b:02x}: {got_v} != {expected_v}")
         else:
             max_sub_abs = max(max_sub_abs, err)
-            assert err <= (2.0 ** -10) + 1e-12, f"e<=1 RHNE err too big at 0x{b:02x}: {err}"
-    assert max_norm_abs == 0.0 and max_norm_rel == 0.0
+            _require(err <= (2.0 ** -10) + 1e-12, f"e<=1 RHNE err too big at 0x{b:02x}: {err}")
+    _require(max_norm_abs == 0.0 and max_norm_rel == 0.0, 'max_norm_abs == 0.0 and max_norm_rel == 0.0')
     # Exhaustively verify zero-carry SWAR uint64 detector across all 256 byte codes (incl. 0x7F/0xFF NaN!).
     for b in range(256):
         blk_test = np.full((8, 8), b, dtype=np.uint8)
@@ -3081,9 +3121,7 @@ def run_self_test(work_dir: Path) -> int:
         got_hit = bool(got_m[0, 0])
         exp_hit = (0x78 <= (b & 0x7F) <= 0x7E)
         exp_nan = ((b & 0x7F) == 0x7F)
-        assert got_hit == exp_hit and got_nan == exp_nan, (
-            f"SWAR detector mismatch at byte 0x{b:02x}: got=({got_hit},{got_nan}), exp=({exp_hit},{exp_nan})"
-        )
+        _require(got_hit == exp_hit and got_nan == exp_nan, f"SWAR detector mismatch at byte 0x{b:02x}: got=({got_hit},{got_nan}), exp=({exp_hit},{exp_nan})")
     # Also test majority-shifted branch (cnt*2 >= blks_per_e, 1 unshifted block with 0xFF preserved bit-identical!).
     maj_w = np.full((256, 256), 0x7E, dtype=np.uint8)
     maj_w[0, 0] = 0xFF        # NaN in shifted block (0,0) -> canonicalized to 0x7F
@@ -3091,10 +3129,10 @@ def run_self_test(work_dir: Path) -> int:
     maj_w[128, 128] = 0xFF    # NaN in unshifted block (1,1) -> stays 0xFF bit-identical!
     maj_s = np.ones((2, 2), dtype=np.dtype("<f4"))
     mw_out, ms_out, m_st = shift_ocp_e4m3_blocks_to_g2(maj_w, maj_s, configured_blk=128)
-    assert m_st["shifted_blocks"] == 3 and m_st["nan_bytes_canonicalized"] == 1
-    assert mw_out[0, 0] == 0x7F and mw_out[0, 1] == 0x76
-    assert np.array_equal(mw_out[128:, 128:], maj_w[128:, 128:]) and mw_out[128, 128] == 0xFF
-    assert np.array_equal(ms_out, np.array([[2.0, 2.0], [2.0, 1.0]], dtype=np.dtype("<f4")))
+    _require(m_st["shifted_blocks"] == 3 and m_st["nan_bytes_canonicalized"] == 1, 'm_st["shifted_blocks"] == 3 and m_st["nan_bytes_canonicalized"] == 1')
+    _require(mw_out[0, 0] == 0x7F and mw_out[0, 1] == 0x76, 'mw_out[0, 0] == 0x7F and mw_out[0, 1] == 0x76')
+    _require(np.array_equal(mw_out[128:, 128:], maj_w[128:, 128:]) and mw_out[128, 128] == 0xFF, 'np.array_equal(mw_out[128:, 128:], maj_w[128:, 128:]) and mw_out[128, 128] == 0xFF')
+    _require(np.array_equal(ms_out, np.array([[2.0, 2.0], [2.0, 1.0]], dtype=np.dtype("<f4"))), 'np.array_equal(ms_out, np.array([[2.0, 2.0], [2.0, 1.0]], dtype=np.dtype("<f4")))')
     print(
         f"SELF_TEST_OCP_LUT_EXACT max_norm_abs={max_norm_abs:.1e} "
         f"max_norm_rel={max_norm_rel:.1e} max_sub_abs={max_sub_abs:.7f} (<=2^-10)"
@@ -3137,9 +3175,9 @@ def run_self_test(work_dir: Path) -> int:
     edge_w[145, 135] = np.uint8(0x7C)  # +384.0 in bottom-right partial block (1,1)
     edge_s = np.ones((2, 2), dtype=np.dtype("<f4"))
     ew_out, es_out, e_st = shift_ocp_e4m3_blocks_to_g2(edge_w, edge_s, configured_blk=128)
-    assert e_st["shifted_blocks"] == 1 and e_st["remaining_finite_exp15_bytes"] == 0
-    assert es_out[0, 0] == 1.0 and es_out[0, 1] == 1.0 and es_out[1, 0] == 1.0 and es_out[1, 1] == 2.0
-    assert ew_out[145, 135] == 0x74 and ew_out[0, 0] == 0x38
+    _require(e_st["shifted_blocks"] == 1 and e_st["remaining_finite_exp15_bytes"] == 0, 'e_st["shifted_blocks"] == 1 and e_st["remaining_finite_exp15_bytes"] == 0')
+    _require(es_out[0, 0] == 1.0 and es_out[0, 1] == 1.0 and es_out[1, 0] == 1.0 and es_out[1, 1] == 2.0, 'es_out[0, 0] == 1.0 and es_out[0, 1] == 1.0 and es_out[1, 0] == 1.0 and es_out[1, 1] == 2.0')
+    _require(ew_out[145, 135] == 0x74 and ew_out[0, 0] == 0x38, 'ew_out[145, 135] == 0x74 and ew_out[0, 0] == 0x38')
 
     # BF16 dense projections (eligible) + protected tensors (must NEVER be quantized)
     # Qwen4-scaled asymmetric GDN: nkh=4, nvh=8, khd=128, vhd=128 -> Q=512, K=512, V=1024 -> total 2048!
@@ -3214,28 +3252,28 @@ def run_self_test(work_dir: Path) -> int:
 
     # 6b: Pack TP1 with ALL fast-pack flags enabled (default quant_lm_head=False first).
     out_fp_tp1 = work_dir / "packed_fastpack_tp1"
-    assert execute_pack(
+    _require(execute_pack(
         fp_dir, out_fp_tp1, tp=1, spec_path="", jobs=2, extra_engram_patterns=[],
         ocp_to_g2_fp8=True, pretranspose_moe_n_fast=True, quant_dense_fp8=True,
         quant_lm_head=False, upcast_gdn_params=True,
-    ) == 0
+    ) == 0, 'execute_pack( fp_dir, out_fp_tp1, tp=1, spec_path="", jobs=2, extra_engram_patterns=[], ocp_t...')
     rep_fp1 = verify_bnzw_file(out_fp_tp1 / "rank0.bnzw")
-    assert rep_fp1["crc32_mode"] == "full"
+    _require(rep_fp1["crc32_mode"] == "full", 'rep_fp1["crc32_mode"] == "full"')
     m_fp1 = json.loads((out_fp_tp1 / "manifest.json").read_text(encoding="utf-8"))
-    assert m_fp1["fp8_format"] == "gaudi2_ieee_143"
-    assert m_fp1["ocp_to_g2_fp8"]["shifted_blocks"] == 3, m_fp1["ocp_to_g2_fp8"]  # 2 in gate + 1 in down
-    assert m_fp1["ocp_to_g2_fp8"]["total_blocks"] == 24
-    assert m_fp1["ocp_to_g2_fp8"]["remaining_finite_exp15_bytes"] == 0
-    assert m_fp1["ocp_to_g2_fp8"]["nan_bytes_canonicalized"] == 1
-    assert m_fp1["moe_layout"] == "n_fastest"
-    assert m_fp1["scales_grouped_after_weights"] is True
-    assert m_fp1["conv1d_channel_fastest"] is True
-    assert m_fp1["gdn_params_upcast_f32"] is True
-    assert m_fp1["pretranspose_summary"]["rank0_gate_up_zero_gap_pairs"] == 1
+    _require(m_fp1["fp8_format"] == "gaudi2_ieee_143", 'm_fp1["fp8_format"] == "gaudi2_ieee_143"')
+    _require(m_fp1["ocp_to_g2_fp8"]["shifted_blocks"] == 3, m_fp1["ocp_to_g2_fp8"])  # 2 in gate + 1 in down
+    _require(m_fp1["ocp_to_g2_fp8"]["total_blocks"] == 24, 'm_fp1["ocp_to_g2_fp8"]["total_blocks"] == 24')
+    _require(m_fp1["ocp_to_g2_fp8"]["remaining_finite_exp15_bytes"] == 0, 'm_fp1["ocp_to_g2_fp8"]["remaining_finite_exp15_bytes"] == 0')
+    _require(m_fp1["ocp_to_g2_fp8"]["nan_bytes_canonicalized"] == 1, 'm_fp1["ocp_to_g2_fp8"]["nan_bytes_canonicalized"] == 1')
+    _require(m_fp1["moe_layout"] == "n_fastest", 'm_fp1["moe_layout"] == "n_fastest"')
+    _require(m_fp1["scales_grouped_after_weights"] is True, 'm_fp1["scales_grouped_after_weights"] is True')
+    _require(m_fp1["conv1d_channel_fastest"] is True, 'm_fp1["conv1d_channel_fastest"] is True')
+    _require(m_fp1["gdn_params_upcast_f32"] is True, 'm_fp1["gdn_params_upcast_f32"] is True')
+    _require(m_fp1["pretranspose_summary"]["rank0_gate_up_zero_gap_pairs"] == 1, 'm_fp1["pretranspose_summary"]["rank0_gate_up_zero_gap_pairs"] == 1')
     q_info = m_fp1["quant_dense_fp8"]
-    assert q_info["tensor_count"] == 5, q_info["quantized_tensors"]
-    assert q_info["worst_block_cosine"] > 0.999, q_info
-    assert "lm_head.weight" not in q_info["quantized_tensors"]
+    _require(q_info["tensor_count"] == 5, q_info["quantized_tensors"])
+    _require(q_info["worst_block_cosine"] > 0.999, q_info)
+    _require("lm_head.weight" not in q_info["quantized_tensors"], '"lm_head.weight" not in q_info["quantized_tensors"]')
 
     with (out_fp_tp1 / "rank0.bnzw").open("rb") as f:
         hdr = struct.unpack(HEADER_FMT, f.read(HEADER_SIZE))
@@ -3251,66 +3289,66 @@ def run_self_test(work_dir: Path) -> int:
             if is_fp8_scale_tensor(te["name"]):
                 seen_scale = True
             else:
-                assert not seen_scale, f"Weight tensor {te['name']} appeared after a scale tensor!"
+                _require(not seen_scale, f"Weight tensor {te['name']} appeared after a scale tensor!")
 
         # Verify 0-gap contiguous `[gate_proj.weight; up_proj.weight]` + non-square `[512,256]->[256,512]` transpose!
         ge = by_name["model.language_model.layers.0.mlp.experts.0.gate_proj.weight"]
         ue = by_name["model.language_model.layers.0.mlp.experts.0.up_proj.weight"]
         de = by_name["model.language_model.layers.0.mlp.experts.0.down_proj.weight"]
-        assert ue["offset"] == ge["offset"] + ge["nbytes"], f"Expected 0 gap between gate and up, got {ue['offset'] - (ge['offset'] + ge['nbytes'])}"
-        assert ge["layout"] == "n_fastest" and ge["shape"] == [256, 512]
-        assert ue["layout"] == "n_fastest" and ue["shape"] == [256, 512]
-        assert de["layout"] == "n_fastest" and de["shape"] == [512, 256]
+        _require(ue["offset"] == ge["offset"] + ge["nbytes"], f"Expected 0 gap between gate and up, got {ue['offset'] - (ge['offset'] + ge['nbytes'])}")
+        _require(ge["layout"] == "n_fastest" and ge["shape"] == [256, 512], 'ge["layout"] == "n_fastest" and ge["shape"] == [256, 512]')
+        _require(ue["layout"] == "n_fastest" and ue["shape"] == [256, 512], 'ue["layout"] == "n_fastest" and ue["shape"] == [256, 512]')
+        _require(de["layout"] == "n_fastest" and de["shape"] == [512, 256], 'de["layout"] == "n_fastest" and de["shape"] == [512, 256]')
 
         # Verify transposed shifted gate_proj bytes + unshifted blocks bit-identical + transposed scales!
         f.seek(doff + ge["offset"])
         got_gate_t = np.frombuffer(f.read(ge["nbytes"]), dtype=np.uint8).reshape(256, 512)
         got_gate = got_gate_t.T  # Undo N-fastest transpose -> original [N=512, K=256] coords
         rem_mag = got_gate & np.uint8(0x7F)
-        assert int(((rem_mag >= 0x78) & (rem_mag <= 0x7E)).sum()) == 0
+        _require(int(((rem_mag >= 0x78) & (rem_mag <= 0x7E)).sum()) == 0, 'int(((rem_mag >= 0x78) & (rem_mag <= 0x7E)).sum()) == 0')
         # Unshifted blocks (0,1), (1,0), (1,1), (2,0), (2,1), (3,0) MUST be 100% bit-identical!
-        assert np.array_equal(got_gate[:128, 128:], e0_gate[:128, 128:])
-        assert np.array_equal(got_gate[128:384, :], e0_gate[128:384, :])
-        assert np.array_equal(got_gate[384:, :128], e0_gate[384:, :128])
+        _require(np.array_equal(got_gate[:128, 128:], e0_gate[:128, 128:]), 'np.array_equal(got_gate[:128, 128:], e0_gate[:128, 128:])')
+        _require(np.array_equal(got_gate[128:384, :], e0_gate[128:384, :]), 'np.array_equal(got_gate[128:384, :], e0_gate[128:384, :])')
+        _require(np.array_equal(got_gate[384:, :128], e0_gate[384:, :128]), 'np.array_equal(got_gate[384:, :128], e0_gate[384:, :128])')
         # Shifted block (0,0) special bytes: 0x7E->0x76, 0xFE->0xF6, 0x00->0x00, 0x80->0x80, 0x7F->0x7F, 0xFF->0x7F
-        assert got_gate[0, 6] == 0x76 and got_gate[0, 13] == 0xF6
-        assert got_gate[0, 14] == 0x00 and got_gate[0, 15] == 0x80
-        assert got_gate[0, 16] == 0x7F and got_gate[0, 17] == 0x7F
-        assert got_gate[450, 200] == 0xF6
+        _require(got_gate[0, 6] == 0x76 and got_gate[0, 13] == 0xF6, 'got_gate[0, 6] == 0x76 and got_gate[0, 13] == 0xF6')
+        _require(got_gate[0, 14] == 0x00 and got_gate[0, 15] == 0x80, 'got_gate[0, 14] == 0x00 and got_gate[0, 15] == 0x80')
+        _require(got_gate[0, 16] == 0x7F and got_gate[0, 17] == 0x7F, 'got_gate[0, 16] == 0x7F and got_gate[0, 17] == 0x7F')
+        _require(got_gate[450, 200] == 0xF6, 'got_gate[450, 200] == 0xF6')
 
         gse = by_name["model.language_model.layers.0.mlp.experts.0.gate_proj.weight_scale_inv"]
-        assert gse["layout"] == "n_fastest" and gse["shape"] == [2, 4]
+        _require(gse["layout"] == "n_fastest" and gse["shape"] == [2, 4], 'gse["layout"] == "n_fastest" and gse["shape"] == [2, 4]')
         f.seek(doff + gse["offset"])
         got_gsc_t = np.frombuffer(f.read(gse["nbytes"]), dtype=np.dtype("<f4")).reshape(2, 4)
         exp_gsc = e0_gate_sc.copy()
         exp_gsc[0, 0] *= 2.0
         exp_gsc[3, 1] *= 2.0
-        assert np.array_equal(got_gsc_t, exp_gsc.T), f"Scale transpose/shift mismatch: {got_gsc_t} vs {exp_gsc.T}"
+        _require(np.array_equal(got_gsc_t, exp_gsc.T), f"Scale transpose/shift mismatch: {got_gsc_t} vs {exp_gsc.T}")
 
         # Verify conv1d `[2048,1,4]->[4,2048]` and `[128,4]->[4,128]` channel-fastest transpose!
         ce = by_name["model.language_model.layers.0.linear_attn.conv1d.weight"]
-        assert ce["shape"] == [4, 2048] and ce["layout"] == "channel_fastest" and ce["shard_mode"] == "rep"
+        _require(ce["shape"] == [4, 2048] and ce["layout"] == "channel_fastest" and ce["shard_mode"] == "rep", 'ce["shape"] == [4, 2048] and ce["layout"] == "channel_fastest" and ce["shard_mode"] == "rep"')
         f.seek(doff + ce["offset"])
         got_conv = np.frombuffer(f.read(ce["nbytes"]), dtype=np.dtype("<u2")).reshape(4, 2048)
-        assert np.array_equal(got_conv, conv1d_u16.reshape(2048, 4).T)
+        _require(np.array_equal(got_conv, conv1d_u16.reshape(2048, 4).T), 'np.array_equal(got_conv, conv1d_u16.reshape(2048, 4).T)')
 
         ce2 = by_name["model.language_model.layers.1.ple.conv1d.weight"]
-        assert ce2["shape"] == [4, 128] and ce2["layout"] == "channel_fastest"
+        _require(ce2["shape"] == [4, 128] and ce2["layout"] == "channel_fastest", 'ce2["shape"] == [4, 128] and ce2["layout"] == "channel_fastest"')
         f.seek(doff + ce2["offset"])
         got_conv2 = np.frombuffer(f.read(ce2["nbytes"]), dtype=np.dtype("<u2")).reshape(4, 128)
-        assert np.array_equal(got_conv2, conv1d_2d_u16.T)
+        _require(np.array_equal(got_conv2, conv1d_2d_u16.T), 'np.array_equal(got_conv2, conv1d_2d_u16.T)')
 
         # Verify shared_expert stayed untransposed (only routed MoE transposed) & was quantized to FP8_143!
         she = by_name["model.language_model.layers.0.mlp.shared_expert.gate_proj.weight"]
-        assert she["dtype"] == "F8_E4M3" and "layout" not in she
-        assert "model.language_model.layers.0.mlp.shared_expert.gate_proj.weight_scale_inv" in by_name
+        _require(she["dtype"] == "F8_E4M3" and "layout" not in she, 'she["dtype"] == "F8_E4M3" and "layout" not in she')
+        _require("model.language_model.layers.0.mlp.shared_expert.gate_proj.weight_scale_inv" in by_name, '"model.language_model.layers.0.mlp.shared_expert.gate_proj.weight_scale_inv" in by_name')
 
         # Verify dt_bias was upcast BF16 -> F32 accurately!
         dbe = by_name["model.language_model.layers.0.linear_attn.dt_bias"]
-        assert dbe["dtype"] == "F32" and dbe["shape"] == [8] and dbe["nbytes"] == 32
+        _require(dbe["dtype"] == "F32" and dbe["shape"] == [8] and dbe["nbytes"] == 32, 'dbe["dtype"] == "F32" and dbe["shape"] == [8] and dbe["nbytes"] == 32')
         f.seek(doff + dbe["offset"])
         got_db = np.frombuffer(f.read(32), dtype=np.dtype("<f4"))
-        assert np.allclose(got_db, dt_bias_f32, atol=1e-6)
+        _require(np.allclose(got_db, dt_bias_f32, atol=1e-6), 'np.allclose(got_db, dt_bias_f32, atol=1e-6)')
 
         # Verify protected tensors were NEVER quantized!
         for prot in (
@@ -3323,26 +3361,26 @@ def run_self_test(work_dir: Path) -> int:
             "model.language_model.layers.0.mlp.shared_expert_gate.weight",
             "lm_head.weight",
         ):
-            assert by_name[prot]["dtype"] == "BF16", f"Protected tensor {prot} was unexpectedly quantized!"
+            _require(by_name[prot]["dtype"] == "BF16", f"Protected tensor {prot} was unexpectedly quantized!")
 
         # Verify ZERO remaining finite exp==15 bytes in ANY quantized dense tensor!
         for qname in q_info["quantized_tensors"]:
             qe = by_name[qname]
-            assert qe["dtype"] == "F8_E4M3"
+            _require(qe["dtype"] == "F8_E4M3", 'qe["dtype"] == "F8_E4M3"')
             f.seek(doff + qe["offset"])
             qb = np.frombuffer(f.read(qe["nbytes"]), dtype=np.uint8)
-            assert int((((qb & 0x7F) >= 0x78) & ((qb & 0x7F) <= 0x7E)).sum()) == 0
+            _require(int((((qb & 0x7F) >= 0x78) & ((qb & 0x7F) <= 0x7E)).sum()) == 0, 'int((((qb & 0x7F) >= 0x78) & ((qb & 0x7F) <= 0x7E)).sum()) == 0')
 
     # Verify `--quant-lm-head` opts in `lm_head.weight`!
     out_fp_lmh = work_dir / "packed_fastpack_tp1_lmh"
-    assert execute_pack(
+    _require(execute_pack(
         fp_dir, out_fp_lmh, tp=1, spec_path="", jobs=2, extra_engram_patterns=[],
         quant_dense_fp8=True, quant_lm_head=True,
-    ) == 0
+    ) == 0, 'execute_pack( fp_dir, out_fp_lmh, tp=1, spec_path="", jobs=2, extra_engram_patterns=[], quant...')
     m_lmh = json.loads((out_fp_lmh / "manifest.json").read_text(encoding="utf-8"))
-    assert "lm_head.weight" in m_lmh["quant_dense_fp8"]["quantized_tensors"]
-    assert m_lmh["quant_dense_fp8"]["tensor_count"] == 6
-    assert verify_bnzw_file(out_fp_lmh / "rank0.bnzw")["crc32_mode"] == "full"
+    _require("lm_head.weight" in m_lmh["quant_dense_fp8"]["quantized_tensors"], '"lm_head.weight" in m_lmh["quant_dense_fp8"]["quantized_tensors"]')
+    _require(m_lmh["quant_dense_fp8"]["tensor_count"] == 6, 'm_lmh["quant_dense_fp8"]["tensor_count"] == 6')
+    _require(verify_bnzw_file(out_fp_lmh / "rank0.bnzw")["crc32_mode"] == "full", 'verify_bnzw_file(out_fp_lmh / "rank0.bnzw")["crc32_mode"] == "full"')
 
     # 6c: Asymmetric GDN TP2 & TP4 grouped `[Q_r | K_r | V_r]` on BOTH `in_proj_qkv` AND `conv1d`!
     # Also include explicit `"conv1d"` inside spec `replicated` (matching `models/qwen4_35b_a3b.json`!)
@@ -3371,9 +3409,9 @@ def run_self_test(work_dir: Path) -> int:
     qkv_row_b = 256 * 2
     for tp_deg, use_spec in ((2, ""), (4, str(q4_style_spec))):
         out_gtp = work_dir / f"packed_q4_gdn_tp{tp_deg}"
-        assert execute_pack(
+        _require(execute_pack(
             fp_dir, out_gtp, tp=tp_deg, spec_path=use_spec, jobs=2, extra_engram_patterns=[],
-        ) == 0
+        ) == 0, 'execute_pack( fp_dir, out_gtp, tp=tp_deg, spec_path=use_spec, jobs=2, extra_engram_patterns=[...')
         qp = 512 // tp_deg
         kp = 512 // tp_deg
         vp = 1024 // tp_deg
@@ -3385,8 +3423,8 @@ def run_self_test(work_dir: Path) -> int:
                 by_name = {t["name"]: t for t in json.loads(f.read(hdr[8]).decode("utf-8"))["tensors"]}
                 doff = hdr[9]
                 qe = by_name["model.language_model.layers.0.linear_attn.in_proj_qkv.weight"]
-                assert qe["shard_mode"] == "fused3" and qe["shape"] == [2048 // tp_deg, 256]
-                assert qe["fused_splits"] == [qp, kp, vp], qe
+                _require(qe["shard_mode"] == "fused3" and qe["shape"] == [2048 // tp_deg, 256], 'qe["shard_mode"] == "fused3" and qe["shape"] == [2048 // tp_deg, 256]')
+                _require(qe["fused_splits"] == [qp, kp, vp], qe)
                 f.seek(doff + qe["offset"])
                 got_qkv = f.read(qe["nbytes"])
                 exp_qkv = (
@@ -3394,11 +3432,11 @@ def run_self_test(work_dir: Path) -> int:
                     + qkv_bf16_raw[(512 + r * kp) * qkv_row_b : (512 + (r + 1) * kp) * qkv_row_b]
                     + qkv_bf16_raw[(1024 + r * vp) * qkv_row_b : (1024 + (r + 1) * vp) * qkv_row_b]
                 )
-                assert got_qkv == exp_qkv, f"GDN TP{tp_deg} in_proj_qkv rank {r} mismatch!"
+                _require(got_qkv == exp_qkv, f"GDN TP{tp_deg} in_proj_qkv rank {r} mismatch!")
 
                 ce = by_name["model.language_model.layers.0.linear_attn.conv1d.weight"]
-                assert ce["shard_mode"] == "fused3" and ce["shape"] == [2048 // tp_deg, 1, 4], ce
-                assert ce["fused_splits"] == [qp, kp, vp], ce
+                _require(ce["shard_mode"] == "fused3" and ce["shape"] == [2048 // tp_deg, 1, 4], ce)
+                _require(ce["fused_splits"] == [qp, kp, vp], ce)
                 f.seek(doff + ce["offset"])
                 got_c = np.frombuffer(f.read(ce["nbytes"]), dtype=np.dtype("<u2")).reshape(2048 // tp_deg, 1, 4)
                 exp_c = np.concatenate(
@@ -3409,17 +3447,17 @@ def run_self_test(work_dir: Path) -> int:
                     ],
                     axis=0,
                 )
-                assert np.array_equal(got_c, exp_c), f"GDN TP{tp_deg} conv1d rank {r} mismatch!"
+                _require(np.array_equal(got_c, exp_c), f"GDN TP{tp_deg} conv1d rank {r} mismatch!")
 
                 # Non-GDN `ple.conv1d.weight` [128, 4] stays replicated!
-                assert by_name["model.language_model.layers.1.ple.conv1d.weight"]["shard_mode"] == "rep"
+                _require(by_name["model.language_model.layers.1.ple.conv1d.weight"]["shard_mode"] == "rep", 'by_name["model.language_model.layers.1.ple.conv1d.weight"]["shard_mode"] == "rep"')
 
     # Also verify TP2 composition: fused3 conv1d + pretranspose_moe_n_fast -> `[4, 1024]` + `shard_axis=1`!
     out_gtp2_pt = work_dir / "packed_q4_gdn_tp2_pretrans"
-    assert execute_pack(
+    _require(execute_pack(
         fp_dir, out_gtp2_pt, tp=2, spec_path=str(q4_style_spec), jobs=2, extra_engram_patterns=[],
         ocp_to_g2_fp8=True, pretranspose_moe_n_fast=True, quant_dense_fp8=True,
-    ) == 0
+    ) == 0, 'execute_pack( fp_dir, out_gtp2_pt, tp=2, spec_path=str(q4_style_spec), jobs=2, extra_engram_p...')
     for r in range(2):
         verify_bnzw_file(out_gtp2_pt / f"rank{r}.bnzw")
         with (out_gtp2_pt / f"rank{r}.bnzw").open("rb") as f:
@@ -3427,9 +3465,9 @@ def run_self_test(work_dir: Path) -> int:
             f.seek(hdr[7])
             by_name = {t["name"]: t for t in json.loads(f.read(hdr[8]).decode("utf-8"))["tensors"]}
             ce = by_name["model.language_model.layers.0.linear_attn.conv1d.weight"]
-            assert ce["shape"] == [4, 1024] and ce["global_shape"] == [4, 2048]
-            assert ce["shard_mode"] == "fused3" and ce["shard_axis"] == 1 and ce["fused_splits"] == [256, 256, 512]
-            assert by_name["model.language_model.layers.0.linear_attn.in_proj_qkv.weight_scale_inv"]["fused_splits"] == [2, 2, 4]
+            _require(ce["shape"] == [4, 1024] and ce["global_shape"] == [4, 2048], 'ce["shape"] == [4, 1024] and ce["global_shape"] == [4, 2048]')
+            _require(ce["shard_mode"] == "fused3" and ce["shard_axis"] == 1 and ce["fused_splits"] == [256, 256, 512], 'ce["shard_mode"] == "fused3" and ce["shard_axis"] == 1 and ce["fused_splits"] == [256, 256, 512]')
+            _require(by_name["model.language_model.layers.0.linear_attn.in_proj_qkv.weight_scale_inv"]["fused_splits"] == [2, 2, 4], 'by_name["model.language_model.layers.0.linear_attn.in_proj_qkv.weight_scale_inv"]["fused_spli...')
 
     print(
         f"SELF_TEST_FASTPACK_OK ocp_shifted=3/24 rem_exp15=0 quant_dense_min_cos={q_info['worst_block_cosine']:.6f} "

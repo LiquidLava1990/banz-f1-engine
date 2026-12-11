@@ -635,7 +635,7 @@ impl MixedStepBudgetPlanner {
                 water_fill(&fresh_indices, &mut alloc, &mut budget_left);
             }
 
-            for (mut prompt, chunk_toks) in selected.into_iter().zip(alloc.into_iter()) {
+            for (mut prompt, chunk_toks) in selected.into_iter().zip(alloc) {
                 if chunk_toks == 0 {
                     remaining_queue.push_back(prompt);
                     continue;
@@ -1395,7 +1395,7 @@ impl DisaggPdRouter {
     /// Standard 8-card Gaudi 2 HLS-2 P/D split:
     /// - Prefill Pool: Node A TP4 (modules `[4, 5, 6, 7]`)
     /// - Decode Pool:  Node B TP4 (modules `[0, 1, 2, 3]`)
-    /// connected via 2.1 Tbps Scale-Up RoCEv2 NIC fabric.
+    ///   connected via 2.1 Tbps Scale-Up RoCEv2 NIC fabric.
     pub fn new_hls2_tp4_split(kv_pages_per_pool: usize) -> Self {
         let mut router = Self::new();
         router.add_pool(PdPoolNode {
@@ -1544,13 +1544,13 @@ impl DisaggPdRouter {
             .kv_free_pages
             .saturating_sub(needed_pages);
 
-        if let Some(h) = prefix_hash {
-            if self.prefix_to_prefill_pool.insert(h, prefill_idx).is_none() {
-                self.prefix_affinity_order.push_back(h);
-                while self.prefix_affinity_order.len() > self.max_prefix_affinity_entries {
-                    if let Some(old) = self.prefix_affinity_order.pop_front() {
-                        self.prefix_to_prefill_pool.remove(&old);
-                    }
+        if let Some(h) = prefix_hash
+            && self.prefix_to_prefill_pool.insert(h, prefill_idx).is_none()
+        {
+            self.prefix_affinity_order.push_back(h);
+            while self.prefix_affinity_order.len() > self.max_prefix_affinity_entries {
+                if let Some(old) = self.prefix_affinity_order.pop_front() {
+                    self.prefix_to_prefill_pool.remove(&old);
                 }
             }
         }
@@ -2057,7 +2057,7 @@ impl ContinuousBatchScheduler {
             self.planner.plan_step(now_ms, &[])
         } else {
             // Pure decode step (temporarily stash waiting queue so planner leaves prefill untouched).
-            let stashed: VecDeque<PiggybackPrompt> = self.planner.waiting.drain(..).collect();
+            let stashed = std::mem::take(&mut self.planner.waiting);
             let p = self.planner.plan_step(now_ms, &decode_slots_in);
             self.planner.waiting = stashed;
             p

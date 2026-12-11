@@ -418,7 +418,7 @@
         "async_cached_ccb": { "type": "boolean", "default": true },
         "warm_tpc_icache": { "type": "boolean", "default": true },
         "barrier_collapse": { "type": "boolean", "default": true },
-        "b2b_no_fence": { "type": "boolean", "default": true },
+        "b2b_no_fence": { "type": "boolean", "default": false },
         "ecb_cmd_sfg": { "type": "boolean", "default": true },
         "high_priority_stream": { "type": "boolean", "default": true },
         "raw_fence_spin": { "type": "boolean", "default": true },

@@ -1643,7 +1643,7 @@ bool DirectRoceCard::ring_doorbell_batch(const int* qp_indices,
     auto flush_wc_doorbells = [&]() noexcept {
         if (!wrote_any_mmio) return;
         // Flush write-combining BAR fill buffers after the doorbell burst so the last
-        // doorbell cannot linger and cause latency spikes or timeouts (Opus 2A P2-7).
+        // doorbell cannot linger and cause latency spikes or timeouts.
         std::atomic_thread_fence(std::memory_order_release);
 #if defined(__x86_64__) || defined(_M_X64)
         _mm_sfence();
@@ -1668,7 +1668,7 @@ bool DirectRoceCard::ring_doorbell_batch(const int* qp_indices,
                 const uint32_t used = (max_entries + ps.fifo_pi - ci_entries) & (max_entries - 1u);
                 if ((max_entries - used) > (1u + kG2DbFifoExtraGuard)) break;
                 // Push any earlier doorbell in this batch out of the WC fill buffer BEFORE
-                // spinning so the NIC observes it and can advance `ci_entries` (Opus P2-a).
+                // spinning so the NIC observes it and can advance `ci_entries`.
                 flush_wc_doorbells();
                 if (immediate_expire) {
                     if (err_msg) *err_msg = "Timed out waiting for NIC user DB FIFO credit";
@@ -1695,7 +1695,7 @@ bool DirectRoceCard::ring_doorbell_batch(const int* qp_indices,
 
         uint8_t* db_ptr = static_cast<uint8_t*>(ps.fifo_regs_cpu) + ps.fifo_regs_offset;
         if ((reinterpret_cast<uintptr_t>(db_ptr) & 7u) == 0u) {
-            // Single atomic 64-bit volatile store prevents WC splitting/reordering (Opus 2A P2-7).
+            // Single atomic 64-bit volatile store prevents WC splitting/reordering.
             static_assert(std::endian::native == std::endian::little,
                           "DirectRoceNic 64-bit doorbell pack assumes little-endian");
             uint64_t db64 = 0ULL;
@@ -3618,7 +3618,7 @@ bool build_roce_reduce_tpc_params(RoceReduceKernelKind kernel_kind,
         if (err_msg) *err_msg = "Invalid DeterministicReduceDesc world_size/local_rank";
         return false;
     }
-    // Clamp numel and tiles*128 to signed INT32_MAX to prevent int5 TPC coordinate overflow (Opus #40 P2-2).
+    // Clamp numel and tiles*128 to signed INT32_MAX to prevent int5 TPC coordinate overflow.
     constexpr size_t kMaxTpcCoord = static_cast<size_t>(std::numeric_limits<int32_t>::max());
     if (desc.numel == 0u || desc.numel > kMaxTpcCoord) {
         if (err_msg) *err_msg = "DeterministicReduceDesc numel must be in [1, INT32_MAX]";
@@ -3839,7 +3839,7 @@ bool build_deterministic_ar_schedule(DeterministicArAlgorithm algo,
         out.num_pre_reduce_phases = 1u;
         // Runtime `det_chunk_direct_mesh` always RDMA-WRITEs directly from `src_va`
         // (overlapping any optional local `self_copy` behind wire TX), so `src_slot`
-        // is unconditionally `kG2InvalidDetSlot` (Opus #40 P2-3).
+        // is unconditionally `kG2InvalidDetSlot`.
         for (uint32_t r = 0u; r < world_size; ++r) {
             for (uint32_t p = 0u; p < world_size; ++p) {
                 if (r == p) continue;
@@ -4771,7 +4771,7 @@ bool RoceOrShmCollective::poll_link_checked(uint32_t rank,
     DirectRoceCard* my_rc = roce_cards_[rank];
     const uint32_t nic = peer_nics_[rank][peer][link_idx];
     const DirectRoceQpState* qs = my_rc->qp_state(peer_qps_[rank][peer][link_idx]);
-    // Fail closed if local QP metadata is missing or qp_num == 0 (Opus #40b N-a).
+    // Fail closed if local QP metadata is missing or qp_num == 0.
     if (!qs || qs->qp_num == 0u) {
         if (err_msg) {
             *err_msg = "Invalid/zero local qp_num on nic=" + std::to_string(nic) +
@@ -4979,13 +4979,13 @@ bool RoceOrShmCollective::det_chunk_direct_mesh(uint32_t rank,
         ok = my_rc->poll_cq_batch_spin_checked(
             poll_nics, poll_specs, n_links, remaining_phase_ms(xfer_deadline), err_msg);
         if (!ok) {
-            // Drain any remaining already-landed CQEs on this rank; exit barrier latches poison (Opus 2A P2-8).
+            // Drain any remaining already-landed CQEs on this rank; exit barrier latches poison.
             (void)drain_rank_cqs_nonblocking(rank);
         }
     }
 
     // Wait for overlapped async self-copy completion before local TPC reduce (and also drain an
-    // already-launched local self-copy on CQE poll failure so avoidable writes quiesce; Opus #40b N-b).
+    // already-launched local self-copy on CQE poll failure so avoidable writes quiesce).
     const bool need_red_deadline = launched_self_copy || (wait_fn != nullptr && static_cast<bool>(*wait_fn));
     const SteadyTimePoint red_deadline = need_red_deadline ? make_phase_deadline(timeout_ms) : SteadyTimePoint{};
     if (launched_self_copy) {
@@ -5160,7 +5160,7 @@ bool RoceOrShmCollective::det_chunk_scatter_gather(uint32_t rank,
         if (!ok) (void)drain_rank_cqs_nonblocking(rank);
     }
 
-    // Drain an already-launched local self-copy even if CQE poll failed (Opus #40b N-b).
+    // Drain an already-launched local self-copy even if CQE poll failed.
     const bool need_red_deadline = launched_self_copy || (wait_fn != nullptr && static_cast<bool>(*wait_fn));
     const SteadyTimePoint red_deadline = need_red_deadline ? make_phase_deadline(timeout_ms) : SteadyTimePoint{};
     if (launched_self_copy) {
@@ -5315,7 +5315,7 @@ bool RoceOrShmCollective::det_chunk_recursive_doubling(uint32_t rank,
     if (ok && stage_local_self_slot_) {
         const auto cp_deadline = make_phase_deadline(timeout_ms);
         ok = invoke_copy_safe(rank, roce_peer_rx_va(rank, rank), src_va, chunk_bytes, err_msg);
-        // MUST wait for self-copy completion BEFORE step 0 RDMA reads `rx_slot[rank]` (Opus #40 P1-3)!
+        // MUST wait for self-copy completion BEFORE step 0 RDMA reads `rx_slot[rank]`!
         if (ok) {
             ok = invoke_wait_safe(wait_fn, rank, cp_deadline, err_msg);
         }
@@ -5406,7 +5406,7 @@ bool RoceOrShmCollective::det_chunk_ring_allgather(uint32_t rank,
     if (ok && stage_local_self_slot_) {
         const auto cp_deadline = make_phase_deadline(timeout_ms);
         ok = invoke_copy_safe(rank, roce_peer_rx_va(rank, rank), src_va, chunk_bytes, err_msg);
-        // MUST wait for self-copy completion BEFORE step 0 RDMA reads `rx_slot[rank]` (Opus #40 P1-3)!
+        // MUST wait for self-copy completion BEFORE step 0 RDMA reads `rx_slot[rank]`!
         if (ok) {
             ok = invoke_wait_safe(wait_fn, rank, cp_deadline, err_msg);
         }
@@ -5543,7 +5543,7 @@ bool RoceOrShmCollective::allreduce_device_bf16_deterministic_rank(
         return true;
     }
 
-    // Fast fail-closed if prior deterministic call poisoned the CQ/barrier state (Opus #40 P1-2).
+    // Fast fail-closed if prior deterministic call poisoned the CQ/barrier state.
     if (det_poisoned_.load(std::memory_order_acquire)) {
         if (err_msg) {
             *err_msg = "Deterministic RoCE collective poisoned by prior failure/timeout; "
@@ -5564,7 +5564,7 @@ bool RoceOrShmCollective::allreduce_device_bf16_deterministic_rank(
     }
 
     // Unified cross-rank fingerprint consensus barrier BEFORE any rank-local early return or
-    // algorithm selection (closes Opus #40 P1-1, P1-3, P2-1).
+    // algorithm selection (closes).
     const bool overflow = (numel > (std::numeric_limits<size_t>::max() / sizeof(uint16_t)));
     const size_t total_bytes = overflow ? 0u : (numel * sizeof(uint16_t));
     const uint64_t eff_dst_va = all_dst_hbm_vas_opt ? all_dst_hbm_vas_opt[rank] : dst_hbm_va;
@@ -5854,7 +5854,7 @@ bool RoceOrShmCollective::allreduce_device_bf16_rank(uint32_t rank,
 
     // Pass-6 P6-17 opt-in deterministic fixed-order RDMA path (never silently degrades to
     // unordered HW BF16 ADD!). Routes through unified consensus so ranks never split between
-    // FastArShm and returning false (Opus #40 P1-1 / P1-2 / P2-1).
+    // FastArShm and returning false.
     if (deterministic_fixed_order_) {
         if (!(timeout_ms > 0.0) || !std::isfinite(timeout_ms)) {
             if (err_msg) *err_msg = "timeout_ms must be finite and > 0";
@@ -5939,7 +5939,7 @@ bool RoceOrShmCollective::allreduce_device_bf16_rank(uint32_t rank,
     const uint16_t red_cfg = g2_encode_nic_reduction(G2NicReductionDt::kBf16, G2NicReductionOp::kAdd);
     auto fail_hw_add = [&](const char* fallback_msg) -> bool {
         // Drain ready CQEs on this rank, latch poison, and abort `roce_bar_` immediately so
-        // peer TP4 ranks waiting on Stage 1 or Stage 4 never hang (Opus 5.5 P1 + 2A P2-8).
+        // peer TP4 ranks waiting on Stage 1 or Stage 4 never hang.
         (void)drain_rank_cqs_nonblocking(rank);
         det_poisoned_.store(true, std::memory_order_release);
         roce_bar_.abort();

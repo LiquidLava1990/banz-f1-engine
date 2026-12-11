@@ -1260,14 +1260,14 @@ inline constexpr uint32_t kCrossoverT_Qwen4_SramBf16Deq     = 192u; // 77.2 vs 7
 inline constexpr uint32_t kCrossoverT_Glm53_PerExpertFp8    = 1u;   // 2.42 vs 4.45 ms at T=1 (55.35 vs 600.79 ms at T=512)
 inline constexpr uint32_t kCrossoverT_Glm53_SplitK128Fp8    = 64u;  // 103.73 vs 109.63 ms at T=64 (exact cos=0.9990)
 inline constexpr uint32_t kCrossoverT_Glm53_SramBf16Deq     = 128u; // 179.24 vs 184.81 ms at T=128; 197.7 vs 600.8 ms at T=512 (cos=0.99999)
-inline constexpr uint32_t kMinConfigurableMoeMmeTokens      = 32u;  // Wave-12 Item #3 floor for --lever moe_mme_min_tokens
-inline constexpr uint32_t kMaxConfigurableMoeMmeTokens      = 256u; // Wave-12 Item #3 ceiling for --lever moe_mme_min_tokens
+inline constexpr uint32_t kMinConfigurableMoeMmeTokens      = 32u;  // floor for --lever moe_mme_min_tokens
+inline constexpr uint32_t kMaxConfigurableMoeMmeTokens      = 256u; // ceiling for --lever moe_mme_min_tokens
 
 inline bool should_use_mme_moe(ModelFamily fam, uint32_t num_tokens, BlockScaleMode mode,
                                bool lossy_oracle_verified = false,
                                uint32_t min_tokens_override = 0u) noexcept {
     if (mode == BlockScaleMode::kPerExpertFp8 || mode == BlockScaleMode::kPerNBlock128Fp8) {
-        // Opus audit P1 gate (OPUS_VET_P3_MOE_MME.md): block lossy rescaled FP8 unless caller
+        // audit P1 gate (OPUS_VET_P3_MOE_MME.md): block lossy rescaled FP8 unless caller
         // explicitly certifies full-model oracle/C840 verification passed.
         if (!lossy_oracle_verified) return false;
         return num_tokens >= (fam == ModelFamily::kQwen4_35B_TP1

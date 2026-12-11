@@ -77,7 +77,7 @@
 //   - Deg-5 (default, 0 BF16 ULP, max_rel = 2.26e-7, live Card 5: 25.02 us = 1.20x vs unfused)
 //   - Deg-4 (PF_FLAG_EXP2_DEG4, 1 BF16 ULP, max_rel = 6.98e-6, live Card 5: 23.65 us = 1.27x)
 //   - Deg-3 Estrin (PF_FLAG_EXP2_DEG3_ESTRIN, 1 BF16 ULP, max_rel = 1.99e-4, 21.99 us = 1.36x)
-// Scope note (Opus #39 P2-6/P2-7): PF_FLAG_EXP2_DEG4 and PF_FLAG_EXP2_DEG3_ESTRIN apply strictly
+// Scope note: PF_FLAG_EXP2_DEG4 and PF_FLAG_EXP2_DEG3_ESTRIN apply strictly
 // to the Mode 2 BF16 fast 256-aligned prefix `[0, c_val & ~255)`; tail `[c_p2, c_vpad)` and FP8
 // paths always use exact Deg-5. Fused `v_f32_mac_b` is ABI-compatible (FP32 numerics re-baselined).
 #define PF_E2_C1             6.9314718056e-01f

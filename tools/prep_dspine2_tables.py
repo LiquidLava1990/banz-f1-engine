@@ -50,7 +50,13 @@ HEADER_BYTES = 256
 TPC_DT_BF16 = 6
 
 
-def read_safetensors_header(path: str):
+def _require(cond: object, msg: object = "invariant check failed") -> None:
+    """Enforce a runtime invariant unconditionally (never stripped by python -O)."""
+    if not cond:
+        raise ValueError(str(msg))
+
+
+def read_safetensors_header(path: str) -> tuple[int, dict]:
     with open(path, "rb") as f:
         hdr_len = struct.unpack("<Q", f.read(8))[0]
         hdr = json.loads(f.read(hdr_len))
@@ -161,21 +167,21 @@ def verify_against_oracle(
     oracle_dir: str,
     out_path: str,
     lm_head: torch.Tensor,
-):
+) -> None:
     print(f"[VERIFY] Checking serialized {out_path} against oracle {oracle_dir}...", flush=True)
     with open(out_path, "rb") as f:
         hb = f.read(HEADER_BYTES)
         magic, ver, vocab, msg_r, tr_c, dt_code, flags, tg_off, tg_nb, tsv_off, tsv_nb, tg_crc, tsv_crc, sc_f, eps_f = struct.unpack(
             "<8sIIIIIIQQQQIIff", hb[:80]
         )
-        assert magic == MAGIC and ver == VERSION and dt_code == TPC_DT_BF16
-        assert vocab == 154880 and msg_r == 512 and tr_c == 1024
+        _require(magic == MAGIC and ver == VERSION and dt_code == TPC_DT_BF16, "Invalid DSpine2 table header")
+        _require(vocab == 154880 and msg_r == 512 and tr_c == 1024, "Unexpected DSpine2 table dimensions")
         f.seek(tg_off)
         tg_raw = f.read(tg_nb)
         f.seek(tsv_off)
         tsv_raw = f.read(tsv_nb)
-    assert (zlib.crc32(tg_raw) & 0xFFFFFFFF) == tg_crc, "TG CRC32 mismatch"
-    assert (zlib.crc32(tsv_raw) & 0xFFFFFFFF) == tsv_crc, "TSV CRC32 mismatch"
+    _require((zlib.crc32(tg_raw) & 0xFFFFFFFF) == tg_crc, "TG CRC32 mismatch")
+    _require((zlib.crc32(tsv_raw) & 0xFFFFFFFF) == tsv_crc, "TSV CRC32 mismatch")
 
     tg_bf16 = torch.from_numpy(np.frombuffer(tg_raw, dtype=np.uint16).copy()).view(torch.bfloat16).reshape(vocab, msg_r)
     tsv_bf16 = torch.from_numpy(np.frombuffer(tsv_raw, dtype=np.uint16).copy()).view(torch.bfloat16).reshape(vocab, 2 * msg_r)
@@ -356,7 +362,7 @@ def verify_against_oracle(
     print(f"[PASS] DSpine2 TG/TSV BF16 tables verified {match_bf16}/{total_edges} exact argmax!", flush=True)
 
 
-def main():
+def main() -> None:
     ap = argparse.ArgumentParser(description="Build precomputed DSpine2 TG/TSV BF16 tables.")
     ap.add_argument("--pack-dir", default="/data/packs/glm53_flash_tp4")
     ap.add_argument("--dspine-dir", default="/data/models/GLM-5.3-Flash-DSpine")
@@ -383,14 +389,14 @@ def main():
 
     vocab, tr_c = transfer_codes.shape
     h_dim, msg_r = writes4.shape
-    assert pred_gate.shape == (msg_r, tr_c), f"Bad pred_gate shape {pred_gate.shape}"
-    assert msg_w.shape == (msg_r, tr_c), f"Bad msg_w shape {msg_w.shape}"
-    assert norm_w.shape == (h_dim,), f"Bad norm_w shape {norm_w.shape}"
+    _require(pred_gate.shape == (msg_r, tr_c), f"Bad pred_gate shape {pred_gate.shape}")
+    _require(msg_w.shape == (msg_r, tr_c), f"Bad msg_w shape {msg_w.shape}")
+    _require(norm_w.shape == (h_dim,), f"Bad norm_w shape {norm_w.shape}")
     sqrt_c = float(math.sqrt(float(tr_c)))
 
     print(f"[INFO] Loading sharded lm_head.weight (world_size={args.world_size}) from {args.pack_dir}...", flush=True)
     lm_head = load_lm_head_from_bnzw(args.pack_dir, args.world_size)
-    assert lm_head.shape == (vocab, h_dim), f"lm_head shape {lm_head.shape} != {(vocab, h_dim)}"
+    _require(lm_head.shape == (vocab, h_dim), f"lm_head shape {lm_head.shape} != {(vocab, h_dim)}")
 
     # Fold norm.weight into writes4 so TG[v] = lm_head[v] @ (norm_w[:, None] * writes4)
     nw_writes4 = (norm_w.unsqueeze(1) * writes4).contiguous()  # [4096, 512]
@@ -400,7 +406,7 @@ def main():
     tsv_bytes = vocab * (2 * msg_r) * 2
     tg_offset = HEADER_BYTES
     tsv_offset = HEADER_BYTES + tg_bytes
-    assert (tg_offset % 256) == 0 and (tsv_offset % 256) == 0
+    _require((tg_offset % 256) == 0 and (tsv_offset % 256) == 0, "Table offsets must be 256B-aligned")
 
     tmp_out = args.out + ".tmp"
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)

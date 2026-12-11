@@ -336,7 +336,7 @@ GeStatus DirectScalRuntime::init() {
         return fail(GE_ERR_NO_DEVICE, "init: " + oerr);
     }
 
-    // Opus A P0-2: query live SRAM base AND usable size from the opened DirectScalCard.
+    // query live SRAM base AND usable size from the opened DirectScalCard.
     const std::optional<SramWindow> win = query_sram_window(*card);
     if (!win.has_value() || !win->valid() || win->bytes <= kSramReservedBottom) {
         card->close();
@@ -345,7 +345,7 @@ GeStatus DirectScalRuntime::init() {
                         std::to_string(module_id));
     }
 
-    // Opus A P0-4: wire cross-rank AbortCoordinator + background `scal_bg_workV2` poller (5 ms).
+    // wire cross-rank AbortCoordinator + background `scal_bg_workV2` poller (5 ms).
     auto ac = std::make_unique<AbortCoordinator>();
     const char* shm_env = std::getenv("BANZ_ABORT_SHM_NAME");
     if (cfg_.world_size > 1u && non_empty_cstr(shm_env)) {

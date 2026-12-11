@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: Apache-2.0
-#![forbid(unsafe_code)]
 //! Bounded, clean-room, iterative compressed-edge Radix Prefix Tree (`P6-18`, `P6-23`).
 //!
 //! Provides exact token-by-token longest-prefix matching (zero hash-collision false hits)
@@ -604,7 +603,7 @@ impl RadixPrefixTree {
         })
     }
 
-    /// Generation-fenced checkpoint removal (`Fable G6`): no-op if `generation != self.generation`,
+    /// Generation-fenced checkpoint removal: no-op if `generation != self.generation`,
     /// preventing a stale runner generation's `checkpoint_evicted` event from pruning a newly
     /// spawned generation's checkpoint ID.
     pub fn remove_checkpoint_for_gen(

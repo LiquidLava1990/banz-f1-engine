@@ -66,7 +66,7 @@ static inline float64 slim_bcast_dg_var(float64 v, int dg) {
   return v_f32_sel_less_i32_b((int64)dg, 2, lo, hi);
 }
 
-// Dual-block (8-row) interleaved 4-way horizontal reduction (Opus 3B #3 win!):
+// Dual-block (8-row) interleaved 4-way horizontal reduction:
 // hides 4-cycle VPU RAW latency across every step while preserving 0-ULP FP32 sum order!
 static inline float128 slim_red4_pair(float64 a0, float64 a1, float64 a2, float64 a3,
                                       float64 b0, float64 b1, float64 b2, float64 b3,

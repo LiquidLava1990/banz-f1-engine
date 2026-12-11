@@ -308,7 +308,7 @@ void test_direct_roce_batch_doorbell_and_cq_optimizations() {
                                      0x01021000u | uint32_t(i), true, &err));
     }
 
-    // 1. Single-sfence ring_doorbell_batch fires all 9 distinct QPs with atomic 64-bit store (Opus 2A P2-7).
+    // 1. Single-sfence ring_doorbell_batch fires all 9 distinct QPs with atomic 64-bit store.
     REQUIRE(card.ring_doorbell_batch(qps, 9u, 500.0, &err));
     REQUIRE(fired_nics.size() == 9u);
     for (int i = 0; i < 9; ++i) {
@@ -435,7 +435,7 @@ void test_direct_roce_batch_doorbell_and_cq_optimizations() {
         std::chrono::steady_clock::now() - ta0).count();
     REQUIRE(!waiter_res.load() && bar.aborted() && abort_ms < 250.0);
 
-    // 7. Opus P2-a: mid-batch credit-spin WC flush on same-port back-to-back doorbells.
+    // 7. mid-batch credit-spin WC flush on same-port back-to-back doorbells.
     {
         banz::DirectRoceCard wc_card;
         int wqp = -1;
@@ -593,7 +593,7 @@ void test_synthetic_tp4_det_ar_barriers_and_microbench() {
         for (uint32_t r = 0u; r < kW; ++r) REQUIRE(out_bufs[r] == expected);
     }
 
-    // Opus 2A P2-8: thread-safe per-rank drain_rank_cqs_nonblocking drains ONLY target rank
+    // thread-safe per-rank drain_rank_cqs_nonblocking drains ONLY target rank
     // without touching sibling ranks' pending CQEs or resetting poison state.
     {
         const uint32_t r0_nic = coll.peer_hw_nic(0u, 1u, 0u);
@@ -672,7 +672,7 @@ void test_synthetic_tp4_det_ar_barriers_and_microbench() {
                 "per_link=%.1f us/tok -> batched=%.1f us/tok (%.2fx, sfences 810->180 w/ WC flush, ci_mmio 1620->810, det_bars 270->180)\n",
                 seq_us_per_tok, bat_us_per_tok, seq_us_per_tok / std::max(0.1, bat_us_per_tok));
 
-    // Opus 5.5 P1: HW BF16 ADD failure abort test (no peer hang on Stage 1 or Stage 4!).
+    // .5 P1: HW BF16 ADD failure abort test (no peer hang on Stage 1 or Stage 4!).
     {
         banz::RoceCollectiveConfig hcfg{};
         hcfg.roce_scratch_bytes        = 64u * 1024u;
@@ -828,7 +828,7 @@ void test_qman_doorbell_3probe_builders_and_safety_gates() {
     REQUIRE(build_arc_doorbell_ccb(p1, 0u, 35u, 256u, /*allow_unvalidated=*/true, ccb, &err));
     REQUIRE(!ccb.empty() && (ccb.size() % 256u) == 0u);
     REQUIRE(p1.is_consumed());
-    // Re-emitting or appending onto a consumed plan MUST fail closed (Opus 2A P2-9)!
+    // Re-emitting or appending onto a consumed plan MUST fail closed!
     std::vector<uint8_t> replay_ccb;
     REQUIRE(!build_arc_doorbell_ccb(p1, 0u, 35u, 256u, /*allow_unvalidated=*/true, replay_ccb, &err));
     REQUIRE(!build_tpc0_qman_doorbell_ecb(p1, 24u, /*allow_unvalidated=*/true, ecb, &err));

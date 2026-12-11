@@ -76,7 +76,7 @@ enum EdmaOperandType : uint32_t {
 inline constexpr uint32_t kEdmaCommitTensorWrCompEn = 0x00000001u;
 inline constexpr uint32_t kEdmaCommitLinearWrCompEn = 0x80000001u; // (1u << 31) | (1u << 0)
 
-// Feature gate (Opus A P1-6): 5-EDMA SRAM ping-pong remains OFF until a live 2-engine
+// Feature gate: 5-EDMA SRAM ping-pong remains OFF until a live 2-engine
 // silicon gate validates `edma_tensor_t::box_offset` unit semantics (bytes vs elements).
 inline constexpr bool kEdmaPingPongSiliconValidated = false;
 
@@ -224,7 +224,7 @@ struct MoeDispatchExpertOp {
     uint8_t  patch_addr_bytes   = static_cast<uint8_t>(sizeof(MmeWdPatchCtxt)); // 12B default (8B ptr + 4B fp8_bias)
 };
 
-// Explicit logical slot -> physical expert ID mapping entry (Opus A P1-5).
+// Explicit logical slot -> physical expert ID mapping entry.
 struct ExpertSlotMapping {
     uint16_t slot               = 0u;                         // 0..31 within mapping bank
     uint16_t physical_expert_id = kInvalidExpertMappingEntry; // 0xFFFF = cold / skipped
@@ -239,7 +239,7 @@ public:
     // Helper: create a 32-entry mapping table initialized to all cold (0xFFFF).
     static ExpertMappingTable make_cold_table() noexcept;
 
-    // Preferred helper (Opus A P1-5): populate a 32-entry mapping table from explicit
+    // Preferred helper: populate a 32-entry mapping table from explicit
     // `(slot, physical_expert_id)` pairs so DMA_HBM_TENSOR_ADDR fetches expert-indexed weights.
     static ExpertMappingTable make_table_from_pairs(const ExpertSlotMapping* mappings,
                                                     size_t count) noexcept;
@@ -255,7 +255,7 @@ public:
                                                      size_t count) noexcept;
 
     // Build a no-op MME WD context that waits on the router TPC virtual SOB (`kVirtSobBitTpc`)
-    // before `SCHED_DMA_V2(DMA_EXPERT_MAPPING_TABLE)` executes (Opus A P1-5 race guard).
+    // before `SCHED_DMA_V2(DMA_EXPERT_MAPPING_TABLE)` executes.
     static MmeWdCtxt make_router_wait_mme_wd_ctxt(uint8_t  tpc_sob_offset,
                                                   uint16_t tpc_threshold_div32) noexcept;
 
@@ -273,7 +273,7 @@ public:
 
     // Emit SCHED_DMA_V2 (DMA_EXPERT_MAPPING_TABLE) to DMA a 32-entry table (64B)
     // from HBM/SRAM into engine ARC DCCM `expert_mapping_ctxt[bank_index * 32]`.
-    // Note (Opus A P1-5): `emit_moe_layer_dispatch` inserts an explicit preceding
+    // Note: `emit_moe_layer_dispatch` inserts an explicit preceding
     // `WD_FENCE_AND_EXE` virtual-SOB wait (`kVirtSobBitTpc`) before this DMA so it
     // cannot race the router TPC even if `wait_for_eng` only waits on local engine idle.
     void emit_load_expert_mapping_table(uint8_t  addr_index,
@@ -399,7 +399,7 @@ struct PipelineStageOp {
     const char*    label    = "";
 };
 
-// Calibrated against Gate 1A live Gaudi 2 receipt (Opus A P1-7):
+// Calibrated against Gate 1A live Gaudi 2 receipt:
 //   - Default 4 KiB PMMU host mappings (`0xfff0_0000..0xfff0_8000`): 11.2 GB/s H2D, 12.0 GB/s D2H.
 //   - 2 MiB hugepage PMMU mappings (`MAP_HUGETLB`): use `SplitHalfHardwareModel::hugepage_2m()` (~22 GB/s).
 struct SplitHalfHardwareModel {
@@ -466,7 +466,7 @@ public:
     const SplitHalfLatencyEstimate& estimate() const noexcept { return estimate_; }
 
     // Emit Direct-SCAL PDMA D2H / H2D batch commands for a chosen half (0 or 1).
-    // NOTE (Opus A P1-7):
+    // NOTE:
     //   - `half0` and `half1` MUST be separate contiguous [R, H/2] MME output tensors.
     //   - Pass `wait_mme_fence = true` ONLY when a SCAL SO monitor has been programmed to
     //     increment `pdma_rx0`'s `fenceCounterAddress` for `fence_id`; otherwise pass `false`
@@ -523,7 +523,7 @@ struct EdmaPagedKvSpec {
     uint16_t sig_inc_value      = 1u;
 };
 
-// Exact per-engine linear byte-slice layout for EDMA0..EDMA4 (Opus A P1-6).
+// Exact per-engine linear byte-slice layout for EDMA0..EDMA4.
 // Guarantees disjoint coverage with `offset[4] + size[4] == total_bytes` (zero overrun into Bank B).
 struct EdmaLinearSlicePlan {
     uint64_t total_bytes = 0u;
@@ -537,7 +537,7 @@ struct EdmaLinearSlicePlan {
 // (`SCAL_EDMA_COMPUTE_GROUP`) work-distribution contexts and 256B Dynamic ECB chunks
 // to stream Layer L+1 weights or paged INT4 KV blocks from HBM -> SRAM while MME
 // computes Layer L.
-// FEATURE FLAG (Opus A P1-6): Keep disabled on live Phase 1 serving until
+// FEATURE FLAG: Keep disabled on live Phase 1 serving until
 // `kEdmaPingPongSiliconValidated` is verified by a 2-engine silicon gate confirming
 // `edma_tensor_t::box_offset` unit semantics.
 class EdmaSramPingPong {
@@ -581,7 +581,7 @@ public:
     // Append concurrent Layer L+1 EDMA prefetch + Layer L MME compute dispatches
     // to a Compute Scheduler CCB stream.
     // Sets `single_dynamic_chunk = 1` ONLY when the corresponding dynamic ECB list is <= 256 B
-    // (Opus A P1-5: prevents silent truncation of multi-chunk MoE lists).
+    // .
     static void emit_layer_overlap_dispatch(CommandStreamBuilder& ccb,
                                             uint32_t edma_dyn_ecb_core_addr,
                                             uint16_t edma_static_ecb_chunks,

@@ -40,7 +40,7 @@
 //   Non-finite lanes (NaN / +-Inf) are sanitized to 0.0f before reductions and conversion.
 //   Zero rows emit exact row_scale = 1e-12f and 0x00 FP8 bytes.
 //
-// Gaudi 2 Silicon & Opus Audit Guarantees:
+// Gaudi 2 Silicon & Guarantees:
 //   - `.text` < 24,576 B (24 KiB L1 I-cache sweet spot); `.rodata == 0 B`.
 //   - `.tpc_metadata[4] == 0x00` (ZERO SFU LUTs; pure-VPU `tpc_math_safe.h` only).
 //   - 16 KiB static VLM (`g_row_buf[64]`); caller MUST set `small_vlm = 0`.
@@ -63,7 +63,7 @@
 //   4. Grid: `dim0 = R`, `dim1 = B` (1 for 2D tensors).
 //
 // Compile:
-//   /opt/habanalabs/bin/tpc-clang -march=gaudi2 -O2 -Wall -Wextra -Werror -I/workspace/kernels/src -I/workspace/kernels/common -c banz_decode_slim_swiglu_f8.c
+//   /opt/habanalabs/bin/tpc-clang -march=gaudi2 -O2 -Wall -Wextra -Werror -Ikernels/src -Ikernels/common -c kernels/src/banz_decode_slim_swiglu_f8.c
 
 #if !defined(BANZ_HOST_VALIDATOR)
 

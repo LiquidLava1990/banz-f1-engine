@@ -4,6 +4,7 @@
 #include "banz/speed_levers.hpp"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fstream>
 #include <set>
@@ -103,8 +104,9 @@ void test_catalog_integrity_and_counts() {
             ++gated_cnt;
             CHECK(d.default_value == "false", "HwFaultGated lever defaults OFF");
             CHECK(!d.gate_reason.empty(), "HwFaultGated lever carries gate_reason");
-            CHECK(d.name == "dynamic_edma_wd_ctxt" || d.name == "qwen4_swz_f8",
-                  "only dynamic_edma_wd_ctxt and qwen4_swz_f8 are HwFaultGated");
+            CHECK(d.name == "dynamic_edma_wd_ctxt" || d.name == "qwen4_swz_f8" ||
+                      d.name == "b2b_no_fence",
+                  "only dynamic_edma_wd_ctxt, qwen4_swz_f8, and b2b_no_fence are HwFaultGated");
         }
     }
 
@@ -120,9 +122,9 @@ void test_catalog_integrity_and_counts() {
 
     CHECK(bool_cnt == 71u, "71 bool levers");
     CHECK(enum_cnt == 7u, "7 enum levers");
-    CHECK(safe_cnt == 64u, "64 safe levers");
+    CHECK(safe_cnt == 63u, "63 safe levers");
     CHECK(exp_cnt == 12u, "12 experimental levers");
-    CHECK(gated_cnt == 2u, "2 HwFaultGated levers");
+    CHECK(gated_cnt == 3u, "3 HwFaultGated levers");
     CHECK(defaults.overridden_count() == 0u, "0 overridden by default");
     CHECK(defaults.validate(LeverApplyOptions::strict_production()).ok(),
           "defaults pass strict production validation");
@@ -282,6 +284,13 @@ void test_hw_fault_gated_edma_fail_closed() {
     l_qmut.qwen4_swz_f8 = true;
     CHECK(l_qmut.validate(LeverApplyOptions::permissive()).status == LeverStatus::HwFaultGated,
           "validate() catches direct qwen4_swz_f8 mutation");
+    auto b2b_res = l.set("b2b_no_fence", "on", LeverSource::Cli, LeverApplyOptions::permissive());
+    CHECK(b2b_res.status == LeverStatus::HwFaultGated, "b2b_no_fence=on returns HwFaultGated");
+    CHECK(!l.b2b_no_fence, "b2b_no_fence remains false");
+    SpeedLevers l_b2bmut;
+    l_b2bmut.b2b_no_fence = true;
+    CHECK(l_b2bmut.validate(LeverApplyOptions::permissive()).status == LeverStatus::HwFaultGated,
+          "validate() catches direct b2b_no_fence mutation");
 
     auto csv_res = l.parse_overrides("raw_fence_spin=off,dynamic_edma_wd_ctxt=true");
     CHECK(csv_res.status == LeverStatus::HwFaultGated, "parse_overrides returns HwFaultGated");
@@ -518,19 +527,25 @@ void test_json_parsing_errors_and_real_repo_specs() {
     CHECK(l.merge_model_spec_json(deep).status == LeverStatus::JsonParseError,
           "excessive JSON nesting rejected");
 
-    // If executed from repo root (Windows or Linux host/container), load real shipped JSON specs.
-    auto read_first = [&](const char* a, const char* b, const char* c, const char* d) {
-        std::string s = read_text_file(a);
-        if (s.empty()) s = read_text_file(b);
-        if (s.empty()) s = read_text_file(c);
-        if (s.empty()) s = read_text_file(d);
-        return s;
+    // If executed from repo root or build dir, load real shipped JSON specs.
+    auto read_shipped_spec = [&](const char* fname) {
+        std::vector<std::string> prefixes;
+        if (const char* env_root = std::getenv("BANZ_REPO_ROOT"); env_root && env_root[0] != '\0') {
+            prefixes.push_back(std::string(env_root) + "/models/");
+        }
+#ifdef BANZ_REPO_ROOT
+        prefixes.push_back(std::string(BANZ_REPO_ROOT) + "/models/");
+#endif
+        prefixes.push_back("models/");
+        prefixes.push_back("../models/");
+        prefixes.push_back("../../models/");
+        for (const auto& prefix : prefixes) {
+            std::string s = read_text_file((prefix + fname).c_str());
+            if (!s.empty()) return s;
+        }
+        return std::string{};
     };
-    const std::string qwen_json = read_first(
-        "/workspace/models/qwen4_35b_a3b.json",
-        "/workspace/models/qwen4_35b_a3b.json",
-        "models/qwen4_35b_a3b.json",
-        "/workspace/models/qwen4_35b_a3b.json");
+    const std::string qwen_json = read_shipped_spec("qwen4_35b_a3b.json");
     if (!qwen_json.empty()) {
         SpeedLevers q;
         auto qr = q.merge_model_spec_json(qwen_json, LeverApplyOptions::strict_production());
@@ -544,11 +559,7 @@ void test_json_parsing_errors_and_real_repo_specs() {
         CHECK(q.qo_side_fwht, "Qwen4 qo_side_fwht == true");
         CHECK(!q.hugepages_dma, "Qwen4 hugepages_dma == false");
     }
-    const std::string glm_json = read_first(
-        "/workspace/models/glm53_flash.json",
-        "/workspace/models/glm53_flash.json",
-        "models/glm53_flash.json",
-        "/workspace/models/glm53_flash.json");
+    const std::string glm_json = read_shipped_spec("glm53_flash.json");
     if (!glm_json.empty()) {
         SpeedLevers g;
         auto gr = g.merge_model_spec_json(glm_json, LeverApplyOptions::strict_production());
@@ -597,8 +608,8 @@ void test_json_serialization_and_roundtrip() {
     CHECK(contains(full, "\"model_id\":\"glm-5.3-flash\""), "model_id exported");
     CHECK(contains(full, "\"resolved_reasoning_effort\":\"max\""), "resolved effort exported");
     CHECK(contains(full, "\"wire_value\":\"max\""), "wire_value exported on reasoning_effort");
-    CHECK(contains(full, "\"safe\":64,\"experimental\":12,\"experimental_enabled\":3,"
-                         "\"hw_fault_gated\":2,\"overridden\":10"),
+    CHECK(contains(full, "\"safe\":63,\"experimental\":12,\"experimental_enabled\":3,"
+                         "\"hw_fault_gated\":3,\"overridden\":10"),
           "summary counts exact");
     CHECK(contains(full, "SILICON_GATES_PASS3_RECEIPT.md"),
           "gate_reason cites SILICON_GATES_PASS3_RECEIPT.md");
@@ -888,7 +899,7 @@ void test_pass5_12_levers_and_all_shipped_specs() {
     CHECK(l.merge_levers_json(R"({"fp6_weight_unpack": true})").status == LeverStatus::InvalidValue,
           "bool value rejected for fp6_weight_unpack enum");
 
-    // 3b) Opus #32 P1-1: sub4_weight_unpack is Experimental (full FP8 weights policy lock).
+    // 3b) sub4_weight_unpack is Experimental (full FP8 weights policy lock).
     CHECK(l.set("sub4_weight_unpack", "off", LeverSource::Cli, LeverApplyOptions::strict_production()).ok(),
           "sub4_weight_unpack=off permitted in strict mode");
     for (const char* sub4_mode : {"int4", "mxfp4", "nvfp4"}) {
@@ -944,11 +955,20 @@ void test_pass5_12_levers_and_all_shipped_specs() {
         "glm53_flash.json",        "mimo_v26_flash.json",  "minimax_m3.json",
         "qwen_engram.json",        "qwen4_35b_a3b.json",
     };
+    std::vector<std::string> model_prefixes;
+    if (const char* env_root = std::getenv("BANZ_REPO_ROOT"); env_root && env_root[0] != '\0') {
+        model_prefixes.push_back(std::string(env_root) + "/models/");
+    }
+#ifdef BANZ_REPO_ROOT
+    model_prefixes.push_back(std::string(BANZ_REPO_ROOT) + "/models/");
+#endif
+    model_prefixes.push_back("models/");
+    model_prefixes.push_back("../models/");
+    model_prefixes.push_back("../../models/");
     for (const char* fname : specs) {
         std::string content;
-        for (const char* prefix : {"/workspace/models/", "/workspace/models/",
-                                   "models/", "/workspace/models/"}) {
-            content = read_text_file((std::string(prefix) + fname).c_str());
+        for (const auto& prefix : model_prefixes) {
+            content = read_text_file((prefix + fname).c_str());
             if (!content.empty()) break;
         }
         if (!content.empty()) {

@@ -28,7 +28,7 @@
 //       and 4B base-address alignment), accumulated across 256 output columns via native
 //       `v_f8_mac_acc32_b`!
 //
-// Block-scale, layout & descriptor contracts (Opus vet P1-1, P1-5..P1-8, P2-7..P2-9):
+// Block-scale, layout & descriptor contracts:
 //   - WEIGHT LAYOUT (P1-8): expects `N`-FASTEST transposed tensors:
 //       * `w_fp8`    : [N, K, E] (dim0 = N fastest, dim1 = K, dim2 = E)
 //       * `w_scales` : [ceil(N/128), ceil(K/128), E] (dim0 = N/128 fastest)

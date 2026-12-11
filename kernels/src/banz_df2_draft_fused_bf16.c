@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Banz F1 Engine: Clean-Room Pure-VPU Fused DFlash2 / DSpine2 Draft Block Kernels
-// (`kernels/src/banz_df2_draft_fused_bf16.c` - Fable Wave 6).
+// (`kernels/src/banz_df2_draft_fused_bf16.c` -).
 //
 // Ultra-compact (< 24 KiB .text, 0 VRF spills, 0 SFU LUTs) 0-ULP bit-exact fused
 // TPC kernel eliminating 20 ARC barriers across Qwen4-35B-A3B's 5-layer DFlash2
@@ -65,16 +65,16 @@
 // Host Precondition Asserts:
 //   1. Set `small_vlm = 0` on Direct-SCAL descriptor (16 KiB static VLM `g_saved[64]`, 0 LUTs).
 //   2. Mode 0: `head_dim == 128` strictly on Q/K/V and K/V caches; `T <= ring_blocks * block_tokens`
-//      when `SINGLE_SEQ` and `ring_blocks > 0` (also enforced in-kernel, overflow-safe, Opus C2).
+//      when `SINGLE_SEQ` and `ring_blocks > 0` (also enforced in-kernel, overflow-safe).
 //      Tokens with `pos < 0 || pos >= max_pos` are skipped entirely (neither Q nor K/V cache written).
 //      Set `l0cd = 0` on `positions`, `block_table`, `seq_ids`, `q_norm_w`, `k_norm_w`.
 //   3. Mode 1: `0 < D <= 8192 && (D % 128) == 0`; `base_k` dim1 must be `2` or `>= 4` (`3` rejected).
-//      `residual_out` and `norm_out` MUST NOT alias `x_in` when `block_size > 1` (Opus C1).
+//      `residual_out` and `norm_out` MUST NOT alias `x_in` when `block_size > 1`.
 //      `residual_out` MAY alias `residual`.
 //
 // Compile:
 //   /opt/habanalabs/bin/tpc-clang -march=gaudi2 -O2 -Wall -Wextra -Werror \
-//       -I/workspace/kernels/src -I/workspace/kernels/common \
+//       -Ikernels/src -Ikernels/common \
 //       -c banz_df2_draft_fused_bf16.c -o banz_df2_draft_fused_bf16.o
 
 // Self-contained pure-VPU math (0 SFU LUTs; exact 0-ULP match to `tpc_math_safe.h`).
@@ -282,7 +282,7 @@ static inline void df2f_run_mode0(tensor q_in,
     bad |= (DF2F_DIM(v_cache, 3) < num_blocks);
   }
   if (bad) return;
-  // Overflow-safe Opus C2 ring-capacity guard (`T > ring_blocks * block_tokens` <=> `(T-1)/bt >= rb`).
+  // Overflow-safe 2 ring-capacity guard (`T > ring_blocks * block_tokens` <=> `(T-1)/bt >= rb`).
   if (single_seq && ring_blocks > 0) {
     const unsigned int cap_lb = ((unsigned int)(T - 1)) / ((unsigned int)block_tokens);
     if (cap_lb >= (unsigned int)ring_blocks) return;

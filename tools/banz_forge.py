@@ -66,6 +66,20 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_SCHEMA_PATH = REPO_ROOT / "models" / "schema.json"
 DEFAULT_KERNELS_DIR = REPO_ROOT / "kernels" / "src"
 
+_SSH_REMOTE_RE = re.compile(r"^([A-Za-z0-9._-]+@[A-Za-z0-9._-]+):(/.*)$")
+_LAYER_IDX_RE = re.compile(r"layers\.(\d+)\.")
+_LING_FAMILY_RE = re.compile(r"(?:^|[\s_.-])(?:ling|bailing)(?:$|[\s_0-9.-]|for|moe|flash)")
+_LAYERS_NUM_RE = re.compile(r"\.layers\.\d+\.")
+_BLOCKS_NUM_RE = re.compile(r"\.blocks\.\d+\.")
+_EXPERTS_NUM_RE = re.compile(r"\.experts\.\d+\.")
+_NON_IDENT_RE = re.compile(r"[^a-zA-Z0-9_]+")
+_IN_PROJ_RE = re.compile(r"(?:^|\.)in_proj_[a-z0-9_]+(?:\.|$)")
+_OUT_QKV_PROJ_RE = re.compile(r"(?:^|\.)(?:out_proj|q_proj|k_proj|v_proj|o_proj)(?:\.|$)")
+_NON_ALNUM_RE = re.compile(r"[^a-zA-Z0-9]+")
+_NON_SAFE_VAL_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_NON_UPPER_ALNUM_RE = re.compile(r"[^A-Z0-9]+")
+_LOWER_IDENT_RE = re.compile(r"[a-z0-9_]+")
+
 MME_BATCH_ROWS: Tuple[int, ...] = (1, 8, 16, 32, 64, 128, 512)
 # Exact 18 zero-padding M buckets (11 decode rows + 7 prefill ridge chunks, verified on Qwen4 TP1).
 MME_BATCH_ROWS_EXACT_18: Tuple[int, ...] = (
@@ -81,8 +95,36 @@ MME_BATCH_ROWS_P7: Tuple[int, ...] = (
 )
 SHORTLIST_VOCAB_SIZE: int = 32768
 CANONICAL_KV_BLOCK_TOKENS: int = 128
-# 75 Wave-6 promoted ELFs + 3 Wave-7/8 + 1 Wave-10 (`banz_prmoe_expert_major_f8_bf16.c`) = 79 `.c` sources on disk.
-ELF_CATALOG_TOTAL: int = 79
+# 76 mapped `.c` sources + 4 `NOGO_COMPANION_KERNELS` = 80 `.c` sources on disk in `kernels/src/`
+# (+ 5 Wave 12/15/16/20 standalone Direct-SCAL LUT-free kernels in `tpc_kernels/` = 85/85 total).
+ELF_CATALOG_TOTAL: int = 80
+ELF_CATALOG_TOTAL_W16: int = 85
+ELF_CATALOG_TOTAL_W20: int = 85
+DEFAULT_TPC_KERNELS_DIR = REPO_ROOT / "tpc_kernels"
+
+# standalone Direct-SCAL LUT-free TPC-C kernels (`tpc_kernels/*.c`, ELFs #81..#85 -> 85/85 total).
+WAVE16_TPC_KERNELS: Dict[str, Tuple[str, str]] = {
+    "device_topk64": (
+        "banz_topk64_bf16.c",
+        "24-TPC two-phase on-device Top-64 BF16 logit extractor (384 B/row D2H, ELF #81)",
+    ),
+    "wave_mme_patch_ecb": (
+        "banz_patch_mme_ecb.c",
+        "24-TPC on-card MME ECB dynamic expert base-address & NULL_DESC patcher (ELF #82)",
+    ),
+    "device_apply_penalties": (
+        "banz_apply_penalties_bf16.c",
+        "24-TPC on-card BF16 repetition/frequency/presence penalty masking before Top-64 (ELF #83)",
+    ),
+    "wave_mme_moe_gu_scale_swiglu": (
+        "banz_moe_gu_scale_swiglu_f8_bf16.c",
+        "24-TPC LUT-free fused MoE gate+up dequant scale + SwiGLU + dynamic FP8 quant for fw_v1.2a op9 (ELF #84)",
+    ),
+    "wave_mme_moe_dn_scale_scatter": (
+        "banz_moe_dn_scale_scatter_bf16.c",
+        "24-TPC LUT-free fused MoE down-proj BF16 dequant scale + weighted scatter-add for fw_v1.2a op9 (ELF #85)",
+    ),
+}
 
 # Read-only schema-v1 enum compatibility allowlist (avoids breaking validation before
 # `models/schema.json` adds post-Pass-5 enums in Wave 8).
@@ -222,7 +264,16 @@ CANONICAL_LEVERS_76: FrozenSet[str] = frozenset({
     "warm_tpc_icache",
 })
 
-# Canonical 12 levers tagged `LeverSafety::Experimental` in `speed_levers.{cpp,rs}`
+# experimental levers (default OFF until silicon-verified; gated by --allow-experimental).
+# Note: `device_penalty_mask` (Qwen4) and `dsa_ecb_ptr_swap` (GLM-5.3 / DSA) were silicon-promoted Safe in Wave 18.
+# `wave_mme_arc_op9` opts into cleared custom MME ARC fw_v1.2a ABI v4 single-CCB unbroken op9 + ELFs #84/#85.
+WAVE16_EXPERIMENTAL_LEVERS: FrozenSet[str] = frozenset({
+    "edma_sram_prefetch",
+    "wave_mme_arc_op9",
+    "wave_mme_fp8_moe",
+})
+
+# Canonical 12 levers tagged `LeverSafety::Experimental` in `speed_levers.{cpp,rs}` + 4 experimental levers
 # (Wave 9 promoted `prefix_prefill_skip`, `direct_scaleup_nic`, `mme_prefill_flash_attn` -> Safe).
 CANONICAL_EXPERIMENTAL_LEVERS: FrozenSet[str] = frozenset({
     "chained_step_ecb", "diag_k_scale_eq", "edma5_sram_prefetch",
@@ -230,9 +281,9 @@ CANONICAL_EXPERIMENTAL_LEVERS: FrozenSet[str] = frozenset({
     "mme_prefill_flash_fp8", "native_mtp_draft",
     "prmoe_expert_dedup", "sram_hot_expert_pin",
     "sub4_weight_unpack", "two_lane_directwave",
-})
+}) | WAVE16_EXPERIMENTAL_LEVERS
 
-# Keys present in Qwen4 `set_kv` that unconditionally `return false` ([Opus #41b N-5]).
+# Keys present in Qwen4 `set_kv` that unconditionally `return false`.
 ALWAYS_REJECTED_QWEN4_LEVERS: FrozenSet[str] = frozenset({
     "flash_exp2_poly", "mme_attn_fast_f8",
 })
@@ -240,26 +291,29 @@ ALWAYS_REJECTED_QWEN4_LEVERS: FrozenSet[str] = frozenset({
 # Exact per-runner accepted `--lever` key sets (canonical 76 via delegation + direct `set_kv`/`parse_kv`,
 # excluding keys that unconditionally return false). Cross-checked verbatim against C++ in pytest!
 ACCEPTED_LEVERS_QWEN4_TP1: FrozenSet[str] = CANONICAL_LEVERS_76 | frozenset({
-    "c5_causal_ver_suf", "c5_fast_f8_interior", "c5_shared_m64_verify",
-    "c5_tok_major_vec_sc", "cached_ccb", "depth2_enqueue", "df2_draft_fused_kernel",
+    "async_host_pipeline", "async_step_ring", "async_step_ring_depth",
+    "batch_prefill_serve", "c5_causal_ver_suf", "c5_fast_f8_interior", "c5_shared_m64_verify",
+    "c5_tok_major_vec_sc", "cached_ccb", "depth2_enqueue", "device_penalty_mask", "device_topk_sample",
+    "df2_draft_fused_kernel",
     "df2_draft_fused_norm", "df2_early_ov_fused", "df2_fast_draft",
-    "df2_topk_merge_oncard", "dflash2_tap", "down_split", "enable_epoch_snapshot",
+    "df2_topk_merge_oncard", "dflash2_block_size", "dflash2_tap", "down_split", "edma_sram_prefetch", "enable_epoch_snapshot",
     "fast_fp8_dequant", "force_mme_moe_oracle", "fp8_hw", "fused_gdn_norm_sig",
     "fused_moe_epilogue", "fused_qsa_norm_rope", "fused_swiglu_f8", "fwht_kv",
-    "gdn_slim_split_v2", "gpu_sampler", "hc_pre_mix_t8", "incr_kv_deq",
+    "gdn_slim_split_v2", "gpu_sampler", "hc_pre_mix_t8", "hugepage_prefix_cache", "incr_kv_deq",
     "index_share_for_mtp_iteration", "int4_kv_swizzled", "kv_deq_idx",
     "kv_qpatch_coalesce", "kv_quant_idx", "lm_head_fp8", "mme_moe_scale_mode",
     "mme_prefill_flash_resident", "mme_prefill_flash_sm1p", "moe_ecb_template_patch",
     "moe_scale_mode", "mtp_conf_threshold", "mtp_draft_k", "no_soset_churn",
     "pchain_autosig", "pchain_dep_waits", "pchain_max_bars", "pchain_preload",
-    "pchain_timeout_ms", "ple_overlap", "prefill_chunk", "prefill_chunk_2048",
-    "prefill_fa_bf16_shadow", "prefill_fused_ops", "prefill_pool_trim", "prepared_chain", "prmoe_f8mac",
+    "pchain_timeout_ms", "perslot_spec_ctrl", "ple_overlap", "prefill_chunk", "prefill_chunk_2048",
+    "prefill_fa_bf16_shadow", "prefill_fused_ops", "prefill_interleave_slice",
+    "prefill_pool_trim", "prepared_chain", "prmoe_f8mac",
     "prmoe_f8mac_dedup_t8", "prmoe_f8mac_grp", "prmoe_f8mac_reg2_t8",
-    "prmoe_gu_swiglu_fp8", "prmoe_ksplit", "pure3bit", "qwen4_gdn_mega",
+    "prmoe_gu_swiglu_fp8", "prmoe_ksplit", "pure3bit", "qman_mme_tpc_overlap", "qwen4_gdn_mega",
     "qwen4_gdn_mega_v8", "qwen4_gdn_mega_v8_v2", "roce_deterministic", "skip_crc",
     "slim_splitkv_short", "slim_swiglu", "spec_sampled_verify", "sram_hot_pin",
     "sram_scratch", "swz_f8", "system_prefix_checkpoint", "verify_sched_overlap",
-    "warm_icache", "wy_chunk_size", "wy_min_t", "wy_prefill",
+    "warm_icache", "wave_mme_arc_op9", "wave_mme_fp8_moe", "wy_chunk_size", "wy_min_t", "wy_prefill",
 })
 
 ACCEPTED_LEVERS_QWEN4_TP: FrozenSet[str] = CANONICAL_LEVERS_76 | frozenset({
@@ -278,30 +332,33 @@ ACCEPTED_LEVERS_QWEN4_TP: FrozenSet[str] = CANONICAL_LEVERS_76 | frozenset({
 })
 
 ACCEPTED_LEVERS_GLM53: FrozenSet[str] = CANONICAL_LEVERS_76 | frozenset({
-    "ar_deq_overlap", "batch16_qabs_oabs_mme", "batch_mla_absorb",
+    "ar_deq_overlap", "async_host_pipeline", "batch16_qabs_oabs_mme", "batch_mla_absorb",
     "batch_prefill_serve", "cache_drafter_batch", "cache_roce_det_launch",
     "cached_ccb", "clear_thinking", "cross_layer_mme_tpc_overlap", "det_roce_ar",
-    "device_route_sort", "device_route_sort_dn", "df2_draft_fused_kernel",
-    "dsa_cache_macro", "dsa_dbl_buf", "dsa_mme_prefill", "dsa_mme_skip_empty",
-    "dsa_sram_bf16_attn", "dsa_sram_indexer", "enable_epoch_snapshot",
+    "device_penalty_mask", "device_roce_doorbell",
+    "device_route_sort", "device_route_sort_dn", "device_topk_sample", "df2_draft_fused_kernel",
+    "dsa_cache_macro", "dsa_dbl_buf", "dsa_ecb_ptr_swap", "dsa_mme_prefill", "dsa_mme_skip_empty",
+    "dsa_sram_bf16_attn", "dsa_sram_indexer", "dual_stream_sob_probe", "enable_epoch_snapshot",
     "epoch_snapshot", "fast_conv_commit", "fast_fp8_deq_mode1", "flash_exp2_mode",
     "fold_moe_sh_gu_deq", "fused_kda_onorm", "fused_kvq_scatter",
     "fused_mhc_post_ms", "fused_mla_tr", "fused_swiglu_f8", "fwht_kv",
     "gen_dsa_sparse", "glm_down_24box", "glm_down_24box_verify", "h2d_coalesce",
+    "hugepage_prefix_cache",
     "index_share_for_mtp", "index_share_for_mtp_iteration", "index_share_verify",
     "kda_slim_split_v2", "kda_vlm_fast", "kda_wy_delta_hilo", "kda_wy_f32_aux",
     "kda_wy_f32_io", "kda_wy_hilo_fp32",
     "kda_wy_shared_tmpl", "kv_seq_shard", "lm_head_fp8", "lossy_oracle_verified",
-    "mhc_ms_multi_tpc", "mhc_sink_norm_f8", "mla_attn_box1", "mme_moe_scale_mode",
-    "moe_ecb_template_patch", "moe_mla_overlap", "moe_verify_pin_tpc",
+    "mhc_ms_multi_tpc", "mhc_sink_norm_f8", "mixed_prefill_decode", "mixed_prefill_decode_df2",
+    "mla_attn_box1", "mme_moe_scale_mode",
+    "moe_ecb_template_patch", "moe_mla_overlap", "moe_mme_min_tokens", "moe_verify_pin_tpc",
     "mtp_conf_threshold", "mtp_draft_k", "oncard_verify_max_batch",
-    "pchain_dep_waits", "prefill_interleave_slice", "prefill_seg_cache",
+    "pchain_dep_waits", "perslot_spec_ctrl", "prefill_interleave_slice", "prefill_seg_cache",
     "prepared_chain", "prmoe_1box", "prmoe_expert_major", "prmoe_f8mac", "prmoe_f8mac_grp",
-    "prmoe_gu_swiglu_fp8", "prmoe_reg2_t8", "roce_min_bytes",
+    "prmoe_gu_swiglu_fp8", "prmoe_reg2_t8", "qman_mme_tpc_overlap", "roce_min_bytes",
     "roce_skip_redundant_votes", "roce_zero_copy_post",
     "sampled_spec_verify", "skip_crc", "slim_splitkv_short", "slim_swiglu",
     "split_half_ar", "split_half_min_bytes", "sram_hot_act", "sram_scratch",
-    "system_prefix_checkpoint", "uniform_tail_verify", "warm_icache", "wy_chunk",
+    "system_prefix_checkpoint", "uniform_tail_verify", "warm_icache", "wave_mme_arc_op9", "wave_mme_fp8_moe", "wy_chunk",
     "wy_chunk_size", "wy_prewarm",
 })
 
@@ -508,7 +565,7 @@ def parse_remote_spec(path_str: str, ssh_host: Optional[str] = None) -> Tuple[Op
             raise ValueError(f"Invalid ssh:// URI: {path_str}")
         return rest[:slash], rest[slash:]
     # Detect `user@host:/abs/path` (avoid Windows drive letters like C:\...)
-    m = re.match(r"^([A-Za-z0-9._-]+@[A-Za-z0-9._-]+):(/.*)$", path_str)
+    m = _SSH_REMOTE_RE.match(path_str)
     if m:
         return m.group(1), m.group(2)
     return None, path_str
@@ -647,7 +704,7 @@ def _detect_engram(root_cfg: Dict[str, Any], text_cfg: Dict[str, Any], weight_ke
     if not layers and all_host_keys:
         found_layers: Set[int] = set()
         for k in all_host_keys:
-            m = re.search(r"layers\.(\d+)\.", k)
+            m = _LAYER_IDX_RE.search(k)
             if m:
                 found_layers.add(int(m.group(1)))
         layers = sorted(found_layers)
@@ -782,7 +839,7 @@ def detect_arch_family(root_cfg: Dict[str, Any], text_cfg: Dict[str, Any]) -> st
         return "ernie5_5_flash"
     if "mimo" in hay:
         return "mimo_v2_flash"
-    if re.search(r"(?:^|[\s_.-])(?:ling|bailing)(?:$|[\s_0-9.-]|for|moe|flash)", hay):
+    if _LING_FAMILY_RE.search(hay):
         return "ling"
     if any(tok in hay for tok in ("step3", "step_3", "step-3")):
         return "step3"
@@ -1579,10 +1636,9 @@ def validate_spec_against_schema(spec: Dict[str, Any], schema_path: Path = DEFAU
         if "const" in sch and val != sch["const"]:
             errors.append(f"{path}: expected const {sch['const']!r}, got {val!r}")
             return
-        if "enum" in sch and val not in sch["enum"]:
-            if val not in SCHEMA_ENUM_COMPAT.get(path, ()):
-                errors.append(f"{path}: value {val!r} not in enum {sch['enum']}")
-                return
+        if "enum" in sch and val not in sch["enum"] and val not in SCHEMA_ENUM_COMPAT.get(path, ()):
+            errors.append(f"{path}: value {val!r} not in enum {sch['enum']}")
+            return
         stype = sch.get("type")
         if stype == "object":
             if not isinstance(val, dict):
@@ -1807,6 +1863,47 @@ def get_75_elf_inventory(kernels_dir: Path = DEFAULT_KERNELS_DIR) -> Dict[str, A
         "unaccounted_c_files": sorted(c_set - mapped_files - nogo_files),
         "pending_prereq_count": len(PENDING_KERNEL_PREREQS),
     }
+
+
+def get_85_elf_inventory(
+    kernels_dir: Path = DEFAULT_KERNELS_DIR,
+    tpc_kernels_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Audit full 85-kernel LUT-free catalog (`kernels/src/*.c` 80 sources + `tpc_kernels/*.c` 5 Wave 12/15/16/20 sources)."""
+    base = get_75_elf_inventory(kernels_dir=kernels_dir)
+    tk_dir = tpc_kernels_dir if tpc_kernels_dir is not None else (kernels_dir.parent.parent / "tpc_kernels")
+    tk_c_files = sorted(p.name for p in tk_dir.glob("*.c") if p.is_file()) if tk_dir.is_dir() else []
+    tk_set = set(tk_c_files)
+    w16_mapped = {kf for kf, _ in WAVE16_TPC_KERNELS.values()}
+    total_on_disk = int(base["c_source_count"]) + len(tk_c_files)
+    complete_85 = (
+        total_on_disk == ELF_CATALOG_TOTAL_W20
+        and len(base["unaccounted_c_files"]) == 0
+        and (int(base["mapped_on_disk_count"]) + int(base["nogo_companion_on_disk_count"]) == ELF_CATALOG_TOTAL)
+        and len(w16_mapped - tk_set) == 0
+        and len(tk_set - w16_mapped) == 0
+    )
+    return {
+        **base,
+        "tpc_kernels_dir": str(tk_dir),
+        "expected_elf_total_w16": ELF_CATALOG_TOTAL_W16,
+        "expected_elf_total_w20": ELF_CATALOG_TOTAL_W20,
+        "wave16_c_source_count": len(tk_c_files),
+        "wave16_mapped_on_disk_count": len(w16_mapped & tk_set),
+        "wave16_missing": sorted(w16_mapped - tk_set),
+        "wave16_unaccounted": sorted(tk_set - w16_mapped),
+        "total_c_source_count": total_on_disk,
+        "catalog_83_complete": complete_85,
+        "catalog_85_complete": complete_85,
+    }
+
+
+def get_83_elf_inventory(
+    kernels_dir: Path = DEFAULT_KERNELS_DIR,
+    tpc_kernels_dir: Optional[Path] = None,
+) -> Dict[str, Any]:
+    """Compatibility alias for `get_85_elf_inventory` (full 85/85 LUT-free TPC ELF catalog)."""
+    return get_85_elf_inventory(kernels_dir=kernels_dir, tpc_kernels_dir=tpc_kernels_dir)
 
 
 def compute_kernel_gap_diff(spec: Dict[str, Any], kernels_dir: Path = DEFAULT_KERNELS_DIR) -> Dict[str, Any]:
@@ -2254,13 +2351,13 @@ def _bnzw_dtype_to_mme(dt: str) -> Optional[str]:
 
 
 def _role_from_tensor_name(name: str) -> str:
-    s = re.sub(r"\.layers\.\d+\.", ".layers.L.", name)
-    s = re.sub(r"\.experts\.\d+\.", ".experts.E.", s)
+    s = _LAYERS_NUM_RE.sub(".layers.L.", name)
+    s = _EXPERTS_NUM_RE.sub(".experts.E.", s)
     s = s.removesuffix(".weight")
     for pfx in ("model.language_model.", "language_model.model.", "model."):
         if s.startswith(pfx):
             s = s[len(pfx):]
-    return re.sub(r"[^a-zA-Z0-9_]+", "_", s).strip("_") or "gemm"
+    return _NON_IDENT_RE.sub("_", s).strip("_") or "gemm"
 
 
 def build_mme_plan_from_bnzw_manifest(
@@ -2630,8 +2727,8 @@ def _oracle_is_dense_bf16_gemm(name: str, dtype: str, shape: Sequence[int], exis
     if low == "lm_head.weight" or low.endswith(".lm_head.weight"):
         return "lm_head"
     if (
-        re.search(r"(?:^|\.)in_proj_[a-z0-9_]+(?:\.|$)", low)
-        or re.search(r"(?:^|\.)(?:out_proj|q_proj|k_proj|v_proj|o_proj)(?:\.|$)", low)
+        _IN_PROJ_RE.search(low)
+        or _OUT_QKV_PROJ_RE.search(low)
         or "shared_expert." in low
         or "shared_experts." in low
         or "input_mix_weight_" in low
@@ -2649,9 +2746,9 @@ def _oracle_classify_norm_mean(mean: float) -> str:
 
 
 def _oracle_pattern_key(name: str) -> str:
-    s = re.sub(r"\.layers\.\d+\.", ".layers.L.", name)
-    s = re.sub(r"\.blocks\.\d+\.", ".blocks.B.", s)
-    s = re.sub(r"\.experts\.\d+\.", ".experts.E.", s)
+    s = _LAYERS_NUM_RE.sub(".layers.L.", name)
+    s = _BLOCKS_NUM_RE.sub(".blocks.B.", s)
+    s = _EXPERTS_NUM_RE.sub(".experts.E.", s)
     return s
 
 
@@ -3218,13 +3315,13 @@ def print_oracle_report(rep: Dict[str, Any]) -> None:
 
 def _slugify_model_id(model_id: str) -> str:
     """Convert arbitrary `model_id` into a safe filesystem/shell identifier (display/paths only)."""
-    s = re.sub(r"[^a-zA-Z0-9]+", "_", str(model_id or "model")).strip("_").lower()
+    s = _NON_ALNUM_RE.sub("_", str(model_id or "model")).strip("_").lower()
     return s or "model"
 
 
 def _sanitize_comment_token(val: Any) -> str:
     """Strip everything outside `[A-Za-z0-9._-]` so shell comment lines cannot be injected."""
-    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "", str(val if val is not None else ""))
+    cleaned = _NON_SAFE_VAL_RE.sub("", str(val if val is not None else ""))
     return cleaned or "unknown"
 
 
@@ -3237,10 +3334,10 @@ def _fmt_lever_cli_val(val: Any) -> str:
 def _select_runner_binary_hint(is_mla: bool, is_kda: bool, tp: int) -> str:
     """Select closest existing Banz F1 runner binary path purely from architecture & TP degree."""
     if is_mla or is_kda:
-        return "/workspace/build/bin/banz_glm53_runner"
+        return "/opt/banz-f1/build/bin/banz_glm53_runner"
     if tp <= 1:
-        return "/workspace/build/bin/banz_qwen4_runner"
-    return "/workspace/build/bin/banz_qwen4_tp_runner"
+        return "/opt/banz-f1/build/bin/banz_qwen4_runner"
+    return "/opt/banz-f1/build/bin/banz_qwen4_tp_runner"
 
 
 def _accepted_levers_for_runner(runner_bin: str) -> FrozenSet[str]:
@@ -3423,7 +3520,7 @@ def recommend_lever_profile(
         "async_cached_ccb": True,
         "warm_tpc_icache": True,
         "barrier_collapse": True,
-        "b2b_no_fence": True,
+        "b2b_no_fence": False,
         "ecb_cmd_sfg": True,
         "high_priority_stream": True,
         "raw_fence_spin": True,
@@ -3496,7 +3593,7 @@ def recommend_lever_profile(
         "warm_icache": True,
         "sram_scratch": True,
         "barrier_collapse": True,
-        "b2b_no_fence": True,
+        "b2b_no_fence": False,
         "raw_fence_spin": True,
         "depth2_enqueue": True,
         "decode_compact_elfs": True,
@@ -3679,6 +3776,8 @@ def recommend_lever_profile(
         "prefill_chunk": 2048,
         "lm_head_fp8": use_lm_head_fp8,
         "clear_thinking": False,
+        "device_topk_sample": True,
+        "device_penalty_mask": False,
         "fused_hc_pre_mix": False,
         "static_qman_5edma": False,
         "dynamic_edma_wd_ctxt": False,
@@ -3831,6 +3930,112 @@ def recommend_lever_profile(
             tp4_runner["mtp_draft_k"] = 2
             tp4_runner["mtp_conf_threshold"] = 0.0
 
+    # model-agnostic upgrades (safe promoted defaults ON; experimental silicon-gated levers OFF by default)
+    sram_usable_bytes = 50_329_600  # 48 MiB Gaudi 2 usable SRAM minus SCAL guard
+    num_layers_val = int(arch.get("num_hidden_layers") or dims.get("num_hidden_layers") or 32)
+    hidden_val = int(arch.get("hidden_size") or dims.get("hidden_size") or 2048)
+    est_pin_bytes = 65_536 + num_layers_val * hidden_val * 8
+    est_decode_ovl_bytes = min(20_971_520, max(8_388_608, hidden_val * 64 * 16 * 8))
+    est_sram_tail_bytes = max(0, sram_usable_bytes - est_pin_bytes - est_decode_ovl_bytes)
+    sram_tail_eligible = est_sram_tail_bytes >= (4 * 1024 * 1024)  # >= 2x2 MiB non-aliasing ping-pong banks
+
+    moe_w_dtype = str(moe.get("expert_weight_dtype") or "F8_E4M3").upper()
+    wave_mme_eligible = bool(is_moe and any(tok in moe_w_dtype for tok in ("F8", "FP8", "FP4", "MXFP4", "E4M3", "E2M1")))
+    dsa_swap_eligible = bool(has_sparse_idx and (is_mla or "dsa" in (sparse_kind or "").lower()))
+
+    tp1_runner["device_topk_sample"] = True
+    tp1_runner["device_penalty_mask"] = True
+    if wave_mme_eligible:
+        tp1_runner["wave_mme_fp8_moe"] = False
+        tp4_runner["wave_mme_fp8_moe"] = False
+        tp1_runner["wave_mme_arc_op9"] = False
+        tp4_runner["wave_mme_arc_op9"] = False
+    if dsa_swap_eligible:
+        tp4_runner["dsa_ecb_ptr_swap"] = True
+    if sram_tail_eligible:
+        tp1_runner["edma_sram_prefetch"] = False
+
+    wave16_lever_plan: Dict[str, Any] = {
+        "device_topk_sample": {
+            "recommended": True,
+            "default": True,
+            "safety": "safe",
+            "kernel": "tpc_kernels/banz_topk64_bf16.c",
+            "reason": "Model-agnostic 24-TPC on-device Top-64 extractor (384 B/row D2H vs full vocab).",
+        },
+        "device_penalty_mask": {
+            "recommended": True,
+            "default": True,
+            "safety": "safe",
+            "kernel": "tpc_kernels/banz_apply_penalties_bf16.c",
+            "reason": "Silicon-proven model-agnostic 24-TPC on-card CoW repetition/frequency/presence penalty masking before Top-64 (default ON on TP1/unified; opt-in on TP4 until TP4 silicon proof).",
+        },
+        "wave_mme_fp8_moe": {
+            "eligible": wave_mme_eligible,
+            "recommended": False,
+            "default": False,
+            "safety": "experimental",
+            "dispatch_mode": "single_ccb_sched_fence" if wave_mme_eligible else "none",
+            "kernel": "tpc_kernels/banz_patch_mme_ecb.c",
+            "reason": (
+                "Path A single-CCB Scheduler-ARC fence candidate for Sparse MoE FP8/MXFP4 (opt-in default OFF until silicon proof passes)."
+                if wave_mme_eligible
+                else "Not applicable (dense FFN or non-FP8/MXFP4 experts)."
+            ),
+        },
+        "wave_mme_arc_op9": {
+            "eligible": wave_mme_eligible,
+            "recommended": False,
+            "default": False,
+            "safety": "experimental",
+            "arc_fw": "fw_v1.2a" if wave_mme_eligible else "none",
+            "arc_abi_version": 4 if wave_mme_eligible else 0,
+            "fw_sha256_prefix": "2f00029d" if wave_mme_eligible else "",
+            "kernels": (
+                [
+                    "tpc_kernels/banz_patch_mme_ecb.c",
+                    "tpc_kernels/banz_moe_gu_scale_swiglu_f8_bf16.c",
+                    "tpc_kernels/banz_moe_dn_scale_scatter_bf16.c",
+                ]
+                if wave_mme_eligible
+                else []
+            ),
+            "reason": (
+                "Opus-cleared custom MME ARC fw_v1.2a ABI v4 unbroken op9 + LUT-free ELFs #84/#85 (opt-in default OFF; authenticates eng_mme_cmpt.bin)."
+                if wave_mme_eligible
+                else "Not applicable (dense FFN or non-FP8/MXFP4 experts)."
+            ),
+        },
+        "dsa_ecb_ptr_swap": {
+            "eligible": dsa_swap_eligible,
+            "recommended": dsa_swap_eligible,
+            "default": dsa_swap_eligible,
+            "safety": "safe",
+            "working_set_budget_mib": 52 if dsa_swap_eligible else 0,
+            "max_entries": 16 if dsa_swap_eligible else 0,
+            "max_chain_img_mib": 4 if dsa_swap_eligible else 0,
+            "reason": (
+                "Silicon-proven working-set-admitted zero-copy dirty-span DSA ECB pointer swap (4/4 bit-exact, +10.1%..+13.4%, default ON for DSA/MLA)."
+                if dsa_swap_eligible
+                else "Not applicable (no DSA/MLA sparse attention indexer)."
+            ),
+        },
+        "edma_sram_prefetch": {
+            "eligible": sram_tail_eligible,
+            "recommended": False,
+            "default": False,
+            "safety": "experimental",
+            "sram_usable_bytes": sram_usable_bytes,
+            "min_ping_pong_tail_bytes": 4 * 1024 * 1024,
+            "estimated_tail_bytes": est_sram_tail_bytes,
+            "reason": (
+                "Non-aliasing 5-EDMA ping-pong SRAM tail ring prefetch candidate (opt-in default OFF until silicon-verified)."
+                if sram_tail_eligible
+                else "Insufficient free SRAM tail (< 4 MiB) for non-aliasing 2x2 MiB ping-pong ring."
+            ),
+        },
+    }
+
     # Filter every emitted runner bag against the EXACT accepted `set_kv`/`parse_kv` table
     # of its target runner binary (prevents startup aborts on unknown or disabled levers!).
     tp1_runner_bin = _select_runner_binary_hint(is_mla, is_kda, 1)
@@ -3846,7 +4051,7 @@ def recommend_lever_profile(
         if k in active_runner and active_runner[k] not in (False, "off", "0", None)
     )
     requires_allow_exp = bool(enabled_experimental_levers)
-    runner_accepts_allow_exp_flag = (Path(runner_bin).name == "banz_glm53_runner")
+    runner_accepts_allow_exp_flag = (Path(runner_bin).name in ("banz_glm53_runner", "banz_qwen4_runner"))
     if enabled_experimental_levers:
         joined_exp = ", ".join(f"{k}={_fmt_lever_cli_val(active_runner[k])}" for k in enabled_experimental_levers)
         if runner_accepts_allow_exp_flag:
@@ -3881,7 +4086,7 @@ def recommend_lever_profile(
     model_id = str(spec.get("model_id", "forged_model"))
     slug = _slugify_model_id(model_id)
     topo = f"TP{eff_tp}"
-    mme_plan_hint = f"/workspace/build/mme_caches/{slug}_mme_tp{eff_tp}_p7.bzf1"
+    mme_plan_hint = f"/opt/banz-f1/build/mme_caches/{slug}_mme_tp{eff_tp}_p7.bzf1"
 
     # Schema-v1 `auto_profile_lookup` snippet compatible with Rust `AutoProfileLookup`
     # (`schema_version=1`, `format="banz_auto_profile_lookup"`, `0 <= k <= 16`, `256 <= chunk <= 8192`).
@@ -4018,6 +4223,10 @@ def recommend_lever_profile(
             else "34 zero-padding M buckets (1..4096) covering unit decode, B=1..16 x K=8 verify, and prefill chunks."
         ),
         "elf_catalog_total": ELF_CATALOG_TOTAL,
+        "elf_catalog_total_w16": ELF_CATALOG_TOTAL_W16,
+        "elf_catalog_total_w20": ELF_CATALOG_TOTAL_W20,
+        "wave16_kernel_catalog": {op: fn for op, (fn, _) in WAVE16_TPC_KERNELS.items()},
+        "wave16_lever_plan": wave16_lever_plan,
         "policy_locks": policy_locks,
         "env_locks": env_locks,
         "levers": levers,
@@ -4050,11 +4259,20 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
     runner_name = Path(runner_bin).name
     accepted = _accepted_levers_for_runner(runner_bin)
     active = _filter_runner_levers(plan["runner_levers"], accepted)
-    upper_slug = re.sub(r"[^A-Z0-9]+", "_", slug.upper()).strip("_") or "MODEL"
+    upper_slug = _NON_UPPER_ALNUM_RE.sub("_", slug.upper()).strip("_") or "MODEL"
     max_pos = int(traits.get("max_position_embeddings") or 131072)
     default_kv = min(max_pos, 262144 if tp >= 4 else 131072)
-    # Safe default pins to Node A (modules 4..7); Node B (0..3) requires explicit opt-in + BANZ_ALLOW_NODE_B=1.
-    default_mods = ",".join(str(4 + i) for i in range(min(tp, 4))) if tp <= 4 else "0,1,2,3,4,5,6,7"
+    allow_mod6 = os.environ.get("BANZ_ALLOW_MODULE_6", "") == "1"
+    if allow_mod6:
+        default_mods = ",".join(str(4 + i) for i in range(min(tp, 4))) if tp <= 4 else "0,1,2,3,4,5,6,7"
+    else:
+        safe_node_a = [4, 5, 7]
+        if tp <= len(safe_node_a):
+            default_mods = ",".join(str(m) for m in safe_node_a[:tp])
+        else:
+            # TP4/TP8: require explicit BANZ_<MODEL>_MODULES while Module 6 is reserved
+            # (never auto-select Node B 0,1,2,3 or a truncated 7-module TP8 list).
+            default_mods = ""
 
     # P1-1: Strictly sanitize all spec-derived fields placed in shell comments (`[A-Za-z0-9._-]`).
     safe_model_id = _sanitize_comment_token(plan.get("model_id", slug))
@@ -4080,7 +4298,7 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
         f"moe={bool(traits.get('moe_enabled'))} mhc={bool(traits.get('residual_mhc'))} drafter={safe_drafter}",
         "# Pure architecture-driven defaults; permanent locks: INT4 KV, full FP8 weights, reasoning_effort=high.",
         "set -euo pipefail",
-        'export LD_LIBRARY_PATH="/workspace/build/cmake:/usr/lib/habanalabs:${LD_LIBRARY_PATH:-}"',
+        'export LD_LIBRARY_PATH="/opt/banz-f1/build/cmake:/usr/lib/habanalabs:${LD_LIBRARY_PATH:-}"',
         "export SCAL_DISABLE_HOST_WAIT_LOG=1",
         'export BANZ_PREFIX_CACHE_MIB="${BANZ_PREFIX_CACHE_MIB:-4096}"',
         "# NO-GO env lock: keep host 4-way striped sampler (BANZ_GLM53_DEVICE_SAMPLER=1 proven slower).",
@@ -4091,13 +4309,25 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
     if runner_name == "banz_qwen4_runner":
         lines.extend([
             f'MOD="${{BANZ_{upper_slug}_MODULE:-4}}"',
+            'if [ "${MOD}" = "6" ] && [ "${BANZ_ALLOW_MODULE_6:-0}" != "1" ]; then',
+            '  echo "[SAFETY ABORT] Module 6 (reserved module) is blocked; set BANZ_ALLOW_MODULE_6=1 to override." >&2',
+            '  exit 2',
+            'fi',
             f'MAX_SEQ="${{BANZ_{upper_slug}_MAX_SEQ:-{default_kv}}}"',
             f'MAX_BATCH="${{BANZ_{upper_slug}_MAX_BATCH:-16}}"',
         ])
     elif runner_name == "banz_qwen4_tp_runner":
         lines.extend([
-            "# Default pins to Node A (4..7). For Node B (0..3), set BANZ_<MODEL>_MODULES=0,1,2,3 and BANZ_ALLOW_NODE_B=1.",
+            "# Default avoids Module 6 unless BANZ_ALLOW_MODULE_6=1. Set BANZ_<MODEL>_MODULES explicitly for TP4/TP8.",
             f'MODULES="${{BANZ_{upper_slug}_MODULES:-{default_mods}}}"',
+            'if [ -z "${MODULES}" ]; then',
+            f'  echo "[SAFETY ABORT] TP{tp} requires explicit BANZ_{upper_slug}_MODULES while Module 6 is reserved (or set BANZ_ALLOW_MODULE_6=1)." >&2',
+            '  exit 2',
+            'fi',
+            'if [[ ",${MODULES}," == *",6,"* ]] && [ "${BANZ_ALLOW_MODULE_6:-0}" != "1" ]; then',
+            '  echo "[SAFETY ABORT] Module 6 (reserved module) is blocked; set BANZ_ALLOW_MODULE_6=1 to override." >&2',
+            '  exit 2',
+            'fi',
             'export BANZ_ALLOWED_MODULES="${MODULES}"',
             'export HABANA_VISIBLE_MODULES="${MODULES}"',
             f'MAX_SEQ="${{BANZ_{upper_slug}_MAX_SEQ:-{default_kv}}}"',
@@ -4107,14 +4337,26 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
         if tp == 1:
             lines.extend([
                 f'MOD="${{BANZ_{upper_slug}_MODULE:-4}}"',
+                'if [ "${MOD}" = "6" ] && [ "${BANZ_ALLOW_MODULE_6:-0}" != "1" ]; then',
+                '  echo "[SAFETY ABORT] Module 6 (reserved module) is blocked; set BANZ_ALLOW_MODULE_6=1 to override." >&2',
+                '  exit 2',
+                'fi',
                 f'KV_TOKS="${{BANZ_{upper_slug}_KV_TOKENS:-{default_kv}}}"',
                 f'MAX_SEQS="${{BANZ_{upper_slug}_MAX_SEQS:-16}}"',
                 f'MAX_SPEC_SEQS="${{BANZ_{upper_slug}_MAX_SPEC_SEQS:-16}}"',
             ])
         else:
             lines.extend([
-                "# Default pins to Node A (4..7). For Node B (0..3), set BANZ_<MODEL>_MODULES=0,1,2,3 and BANZ_ALLOW_NODE_B=1.",
+                "# Default avoids Module 6 unless BANZ_ALLOW_MODULE_6=1. Set BANZ_<MODEL>_MODULES explicitly for TP4/TP8.",
                 f'MODULES="${{BANZ_{upper_slug}_MODULES:-{default_mods}}}"',
+                'if [ -z "${MODULES}" ]; then',
+                f'  echo "[SAFETY ABORT] TP{tp} requires explicit BANZ_{upper_slug}_MODULES while Module 6 is reserved (or set BANZ_ALLOW_MODULE_6=1)." >&2',
+                '  exit 2',
+                'fi',
+                'if [[ ",${MODULES}," == *",6,"* ]] && [ "${BANZ_ALLOW_MODULE_6:-0}" != "1" ]; then',
+                '  echo "[SAFETY ABORT] Module 6 (reserved module) is blocked; set BANZ_ALLOW_MODULE_6=1 to override." >&2',
+                '  exit 2',
+                'fi',
                 'export BANZ_ALLOWED_MODULES="${MODULES}"',
                 'export HABANA_VISIBLE_MODULES="${MODULES}"',
                 f'KV_TOKS="${{BANZ_{upper_slug}_KV_TOKENS:-{default_kv}}}"',
@@ -4150,15 +4392,15 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
     if runner_name == "banz_qwen4_runner":
         cmd_args.extend([
             '  --module "${MOD}"',
-            f"  --model-spec /workspace/models/{slug}.json",
+            f"  --model-spec /opt/banz-f1/models/{slug}.json",
             f"  --pack /data/packs/{slug}_tp1_g2fp8_nfast",
-            f"  --mme-fp8 /workspace/build/mme_caches/{slug}_mme_tp1_allfp8_p7.bzf1",
+            f"  --mme-fp8 /opt/banz-f1/build/mme_caches/{slug}_mme_tp1_allfp8_p7.bzf1",
             f"  --mme-moe-cache {plan['mme_plan_hint']}",
             f"  --mme-wy-cache {plan['mme_plan_hint']}",
             f"  --mme-flash-cache {plan['mme_plan_hint']}",
-            "  --mme-flash-elf /workspace/build/tpc_elfs/banz_mme_prefill_flash_bf16.o",
-            "  --tpc-dir /workspace/build/tpc_elfs",
-            "  --qwen4-tpc-dir /workspace/build/tpc_elfs",
+            "  --mme-flash-elf /opt/banz-f1/build/tpc_elfs/banz_mme_prefill_flash_bf16.o",
+            "  --tpc-dir /opt/banz-f1/build/tpc_elfs",
+            "  --qwen4-tpc-dir /opt/banz-f1/build/tpc_elfs",
             "  --moe-scale-mode sram_bf16",
             "  --skip-crc",
             '  --max-seq "${MAX_SEQ}"',
@@ -4170,16 +4412,16 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
         cmd_args.extend([
             f"  --tp {tp}",
             '  --modules "${MODULES}"',
-            f"  --model-spec /workspace/models/{slug}.json",
+            f"  --model-spec /opt/banz-f1/models/{slug}.json",
             f"  --pack /data/packs/{slug}_tp{tp}_g2fp8_nfast",
             f"  --mme-cache {plan['mme_plan_hint']}",
             f"  --mme-moe-cache {plan['mme_plan_hint']}",
             f"  --mme-wy-cache {plan['mme_plan_hint']}",
             f"  --mme-flash-cache {plan['mme_plan_hint']}",
-            "  --mme-flash-elf /workspace/build/tpc_elfs/banz_mme_prefill_flash_bf16.o",
-            "  --roce-reduce-elf /workspace/build/tpc_elfs/banz_roce_reduce_bf16.o",
-            "  --tpc-dir /workspace/build/tpc_elfs",
-            "  --qwen4-tpc-dir /workspace/build/tpc_elfs",
+            "  --mme-flash-elf /opt/banz-f1/build/tpc_elfs/banz_mme_prefill_flash_bf16.o",
+            "  --roce-reduce-elf /opt/banz-f1/build/tpc_elfs/banz_roce_reduce_bf16.o",
+            "  --tpc-dir /opt/banz-f1/build/tpc_elfs",
+            "  --qwen4-tpc-dir /opt/banz-f1/build/tpc_elfs",
             "  --moe-scale-mode sram_bf16",
             '  --max-seq "${MAX_SEQ}"',
             "  --max-m 2048",
@@ -4193,12 +4435,12 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
             '  --modules "${MODULES}"' if tp > 1 else '  --modules "${MOD}"',
             f"  --pack-dir /data/packs/{slug}_tp{tp}",
             f"  --mme-cache {plan['mme_plan_hint']}",
-            "  --tpc-dir /workspace/build/tpc_elfs",
+            "  --tpc-dir /opt/banz-f1/build/tpc_elfs",
         ])
         if tp >= 2:
-            cmd_args.append("  --roce-reduce-elf /workspace/build/tpc_elfs/banz_roce_reduce_bf16.o")
+            cmd_args.append("  --roce-reduce-elf /opt/banz-f1/build/tpc_elfs/banz_roce_reduce_bf16.o")
         cmd_args.extend([
-            f"  --model-spec /workspace/models/{slug}.json",
+            f"  --model-spec /opt/banz-f1/models/{slug}.json",
             '  --kv-tokens "${KV_TOKS}"',
             '  --max-seqs "${MAX_SEQS}"',
             '  --max-spec-seqs "${MAX_SPEC_SEQS}"',
@@ -4214,16 +4456,16 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
         k for k, meta in RUNNER_SCOPED_NOGO_LEVERS.items()
         if runner_name in (meta.get("locked_off_runners") or ())
     }
-    locked_keys = sorted(k for k in active.keys() if k in nogo_keys)
-    promoted_keys = sorted(k for k in active.keys() if k not in nogo_keys and k != "drafter_mode")
+    locked_keys = sorted(k for k in active if k in nogo_keys)
+    promoted_keys = sorted(k for k in active if k not in nogo_keys and k != "drafter_mode")
 
     if "drafter_mode" in active:
         cmd_args.append('  --lever drafter_mode="${DRAFTER}"')
     for k in locked_keys:
-        if re.fullmatch(r"[a-z0-9_]+", k):
+        if _LOWER_IDENT_RE.fullmatch(k):
             cmd_args.append(f"  --lever {k}={_fmt_lever_cli_val(active[k])}")
     for k in promoted_keys:
-        if re.fullmatch(r"[a-z0-9_]+", k):
+        if _LOWER_IDENT_RE.fullmatch(k):
             cmd_args.append(f"  --lever {k}={_fmt_lever_cli_val(active[k])}")
 
     # Permanent policy guard flags + resolved `lm_head_fp8_143` (always filtered via `accepted`).
@@ -4673,7 +4915,7 @@ def compute_fp4_weight_plan(spec: Dict[str, Any], tp: int = 4) -> Dict[str, Any]
                 return int(val)
         return default
 
-    # [W12-Audit P1-5] Prefer schema-v1 keys (`architecture.*`, `dimensions.ffn.moe.*`,
+    # Prefer schema-v1 keys (`architecture.*`, `dimensions.ffn.moe.*`,
     # `layer_schedule.ffn_moe_layers`), falling back to legacy flat keys only when absent.
     n_layers = _first_int(
         (arch.get("num_hidden_layers"), dims.get("num_layers"), spec.get("num_hidden_layers")),
@@ -4788,7 +5030,7 @@ def pack_safetensors_dir_fp4(
     for st_path in st_files:
         hdr, data_base = _oracle_read_st_header(st_path)
         with st_path.open("rb") as fh:
-            for tname in sorted(k for k in hdr.keys() if k != "__metadata__"):
+            for tname in sorted(k for k in hdr if k != "__metadata__"):
                 if max_tensors > 0 and len(packed_entries) >= max_tensors:
                     break
                 meta = hdr[tname]
@@ -5381,6 +5623,74 @@ def run_self_test(kernels_dir: Path = DEFAULT_KERNELS_DIR, schema_path: Path = D
     if not lever_plan_ok:
         failures += 1
         print(f"    inv={inv}")
+
+    # LF catalog + model-agnostic lever-plan self-test
+    inv85 = get_85_elf_inventory(kernels_dir=kernels_dir)
+    glm_spec = json.loads((REPO_ROOT / "models" / "glm53_flash.json").read_text(encoding="utf-8"))
+    glm_plan = recommend_lever_profile(glm_spec, tp=4, kernels_dir=kernels_dir)
+    w16_q4 = q4_plan.get("wave16_lever_plan") or {}
+    w16_glm = glm_plan.get("wave16_lever_plan") or {}
+    w16_mm = recommend_lever_profile(mm_lit_spec, tp=1, kernels_dir=kernels_dir).get("wave16_lever_plan") or {}
+    w16_ok = (
+        inv85["wave16_missing"] == []
+        and inv85["wave16_unaccounted"] == []
+        and inv85["wave16_mapped_on_disk_count"] == 5
+        and inv85["total_c_source_count"] == ELF_CATALOG_TOTAL_W20
+        and inv85["catalog_85_complete"] is True
+        and w16_q4.get("device_topk_sample", {}).get("recommended") is True
+        and w16_q4.get("device_penalty_mask", {}).get("recommended") is True
+        and w16_q4.get("device_penalty_mask", {}).get("default") is True
+        and w16_q4.get("wave_mme_fp8_moe", {}).get("eligible") is True
+        and w16_q4.get("wave_mme_fp8_moe", {}).get("dispatch_mode") == "single_ccb_sched_fence"
+        and w16_q4.get("wave_mme_fp8_moe", {}).get("default") is False
+        and w16_q4.get("wave_mme_arc_op9", {}).get("eligible") is True
+        and w16_q4.get("wave_mme_arc_op9", {}).get("arc_fw") == "fw_v1.2a"
+        and w16_q4.get("wave_mme_arc_op9", {}).get("arc_abi_version") == 4
+        and w16_q4.get("wave_mme_arc_op9", {}).get("default") is False
+        and w16_q4.get("edma_sram_prefetch", {}).get("eligible") is True
+        and w16_q4.get("edma_sram_prefetch", {}).get("default") is False
+        and w16_glm.get("device_topk_sample", {}).get("recommended") is True
+        and w16_glm.get("device_penalty_mask", {}).get("recommended") is True
+        and w16_glm.get("device_penalty_mask", {}).get("default") is True
+        and w16_glm.get("wave_mme_fp8_moe", {}).get("eligible") is True
+        and w16_glm.get("wave_mme_arc_op9", {}).get("eligible") is True
+        and w16_glm.get("wave_mme_arc_op9", {}).get("arc_fw") == "fw_v1.2a"
+        and w16_glm.get("wave_mme_arc_op9", {}).get("default") is False
+        and w16_glm.get("dsa_ecb_ptr_swap", {}).get("eligible") is True
+        and w16_glm.get("dsa_ecb_ptr_swap", {}).get("default") is True
+        and w16_mm.get("device_topk_sample", {}).get("recommended") is True
+        and w16_mm.get("device_penalty_mask", {}).get("recommended") is True
+        and q4_plan["levers"].get("b2b_no_fence") is False
+        and q4_plan["tp1_runner_levers"].get("b2b_no_fence") is False
+        and q4_plan["tp1_runner_levers"].get("device_topk_sample") is True
+        and q4_plan["tp1_runner_levers"].get("device_penalty_mask") is True
+        and q4_plan["tp1_runner_levers"].get("wave_mme_fp8_moe") is False
+        and q4_plan["tp1_runner_levers"].get("wave_mme_arc_op9") is False
+        and q4_plan["tp1_runner_levers"].get("edma_sram_prefetch") is False
+        and glm_plan["tp4_runner_levers"].get("device_topk_sample") is True
+        and glm_plan["tp4_runner_levers"].get("device_penalty_mask") is False
+        and glm_plan["tp4_runner_levers"].get("wave_mme_fp8_moe") is False
+        and glm_plan["tp4_runner_levers"].get("wave_mme_arc_op9") is False
+        and glm_plan["tp4_runner_levers"].get("dsa_ecb_ptr_swap") is True
+        and WAVE16_EXPERIMENTAL_LEVERS.issubset(CANONICAL_EXPERIMENTAL_LEVERS)
+        and "BANZ_ALLOW_MODULE_6" in render_deploy_wrapper_sh(q4_spec, q4_plan)
+        and "BANZ_ALLOW_MODULE_6" in render_deploy_wrapper_sh(glm_spec, glm_plan)
+        and 'MODULES="${BANZ_' in render_deploy_wrapper_sh(glm_spec, glm_plan)
+        and ':-}"' in render_deploy_wrapper_sh(glm_spec, glm_plan)
+        and ':-0,1,2,3}' not in render_deploy_wrapper_sh(glm_spec, glm_plan)
+        and ':-0,1,2,3,4,5,7}' not in render_deploy_wrapper_sh(
+            glm_spec, recommend_lever_profile(glm_spec, tp=8, kernels_dir=kernels_dir)
+        )
+    )
+    print(
+        f"  [{'PASS' if w16_ok else 'FAIL'}] wave20_85_elf_and_lever_plan  "
+        f"elfs={inv85['total_c_source_count']}/{ELF_CATALOG_TOTAL_W20} "
+        f"q4_wave_mme={w16_q4.get('wave_mme_fp8_moe', {}).get('dispatch_mode')} "
+        f"arc_fw={w16_q4.get('wave_mme_arc_op9', {}).get('arc_fw')} "
+        f"glm_dsa_swap={w16_glm.get('dsa_ecb_ptr_swap', {}).get('eligible')}"
+    )
+    if not w16_ok:
+        failures += 1
 
     # Item #15 MXFP4 pack/unpack & SRAM FP8 validation self-test
     fp4_ref = [float((i % 15) - 7) * 0.25 for i in range(256 * 2)]

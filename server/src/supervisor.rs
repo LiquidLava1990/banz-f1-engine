@@ -143,9 +143,7 @@ impl HostTopology {
 
     /// Maps a Gaudi 2 module ID (`0..=7`) to its local PCIe root NUMA node.
     pub fn numa_node_for_module(&self, module_id: u32) -> usize {
-        if self.numa_cores.len() <= 1 {
-            0
-        } else if module_id < 4 {
+        if self.numa_cores.len() <= 1 || module_id < 4 {
             0
         } else {
             1 % self.numa_cores.len()

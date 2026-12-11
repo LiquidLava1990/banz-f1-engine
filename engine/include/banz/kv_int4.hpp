@@ -41,7 +41,7 @@ struct KvPageEntry {
 };
 
 // Explicit physical-slot movement plan returned by `PagedInt4KvPool::alloc_or_touch`
-// so callers can order D2H/H2D PDMA streams safely without slot aliasing races (Opus A P1-8).
+// so callers can order D2H/H2D PDMA streams safely without slot aliasing races.
 // When `bounce_required == true` (1-for-1 exchange when both HBM and Host-RAM are full,
 // where `victim_new_host == in_old_host` and `victim_old_hbm == in_new_hbm`), callers MUST
 // stage D2H(victim -> bounce) -> wait -> H2D(in -> HBM) -> wait -> copy(bounce -> host slot).
@@ -95,7 +95,7 @@ public:
     // Releases a single logical block from HBM or Host-RAM back to its tier free list.
     bool free_block(uint64_t key) noexcept;
 
-    // Atomic speculative rollback (Opus A P1-8): frees all blocks for `seq_id` with
+    // Atomic speculative rollback: frees all blocks for `seq_id` with
     // `block_idx >= keep_blocks` across both HBM and Host-RAM tiers. Fails atomically
     // (returns false, frees 0 blocks, records `out_pinned_conflicts`) if ANY block in
     // range has `pin_count > 0`, never silently leaving stale entries valid.

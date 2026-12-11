@@ -93,6 +93,21 @@ static inline bool contains_u32(const std::vector<uint32_t>& v, uint32_t x) noex
     return std::find(v.begin(), v.end(), x) != v.end();
 }
 
+static inline bool check_unified_module_safety_guard(
+    uint32_t module_id,
+    const char* allow_mod6_env,
+    std::string* out_err) {
+    if (module_id == 6u) {
+        if (!allow_mod6_env || std::strcmp(allow_mod6_env, "1") != 0) {
+            if (out_err) {
+                *out_err = "Module 6 (reserved module) is blocked unless BANZ_ALLOW_MODULE_6=1";
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
 static inline std::string json_escape(std::string_view s) {
     std::string out;
     out.reserve(s.size() + 8);
@@ -1330,6 +1345,27 @@ struct Fp4WeightPlan {
     std::string error;
 };
 
+struct Wave16LeverPlan {
+    bool        device_topk_sample          = true;   // Safe default ON for all models (banz_topk64_bf16.o)
+    bool        device_penalty_mask         = true;   // [Wave 18 Promoted] Safe default ON for all models (banz_apply_penalties_bf16.o; fails closed to host if ELF absent)
+    bool        device_penalty_mask_explicit = false; // True if user explicitly passed `device_penalty_mask=...`
+    bool        wave_mme_fp8_moe            = false;  // Opt-in experimental default OFF (Path A single_ccb_sched_fence for FP8/FP4 MoE)
+    bool        wave_mme_arc_op9            = false;  // [Wave 20] Opt-in experimental default OFF (fw_v1.2a ABI v4 unbroken op9 + ELFs #84/#85)
+    bool        dsa_ecb_ptr_swap            = false;  // [Wave 18 Promoted] Enabled by default when dsa_swap_eligible (MLA/DSA sparse models)
+    bool        edma_sram_prefetch          = false;  // Opt-in experimental default OFF until silicon proof passes
+    bool        wave_mme_eligible           = false;
+    std::string wave_mme_dispatch_mode      = "none"; // "single_ccb_sched_fence" | "none"
+    std::string wave_mme_arc_fw             = "none"; // "fw_v1.2a" | "none"
+    uint32_t    wave_mme_arc_abi_version    = 0u;     // 4 when wave_mme_eligible, else 0
+    bool        dsa_swap_eligible           = false;
+    uint32_t    dsa_swap_budget_mib         = 0u;
+    bool        edma_prefetch_eligible      = false;
+    uint64_t    edma_estimated_tail_bytes   = 0ULL;
+    uint32_t    penalty_vocab_shard         = 0u;
+    uint32_t    penalty_cacheline_box_rows  = 1u;
+    bool        penalty_elf_present         = false;
+};
+
 struct ExecutionPlan {
     UnifiedModelSpec          spec{};
     RunnerConfig              cfg{};
@@ -1345,6 +1381,7 @@ struct ExecutionPlan {
     PackBindingSummary        pack{};
     MmePlanSummary            mme{};
     Fp4WeightPlan             fp4{};
+    Wave16LeverPlan           wave16{};
     banz::SpeedLevers         levers{};
     bool                      levers_ok = true;
     std::string               levers_error;
@@ -2581,9 +2618,110 @@ static void plan_mme_shapes(ExecutionPlan& plan) {
 // Step 6: Speed Levers Resolution
 // ============================================================================
 
+static bool parse_wave16_bool_val(std::string_view raw, bool& out) noexcept {
+    const std::string low = to_lower_ascii(raw);
+    if (low == "1" || low == "true" || low == "on" || low == "yes")  { out = true;  return true; }
+    if (low == "0" || low == "false" || low == "off" || low == "no") { out = false; return true; }
+    return false;
+}
+
+static uint32_t gcd_u32(uint32_t a, uint32_t b) noexcept {
+    while (b != 0u) { const uint32_t t = a % b; a = b; b = t; }
+    return a;
+}
+
+static void plan_wave16_model_eligibility(ExecutionPlan& plan) {
+    const auto& s = plan.spec;
+    auto& w = plan.wave16;
+    const uint32_t tp = std::max(1u, plan.tp);
+
+    // 1) Penalty masking shard + 256B cache-line safe row packing
+    w.penalty_vocab_shard = (s.vocab_size > 0u) ? div_ceil_u32(s.vocab_size, tp) : 0u;
+    if (w.penalty_vocab_shard > 0u) {
+        const uint32_t g = gcd_u32(w.penalty_vocab_shard, 128u);
+        w.penalty_cacheline_box_rows = (g > 0u) ? (128u / g) : 128u;
+    } else {
+        w.penalty_cacheline_box_rows = 1u;
+    }
+
+    // 2) Wave MME FP8/MXFP4 Path A (`single_ccb_sched_fence`) eligibility for Sparse MoE models
+    const std::string elow = to_lower_ascii(s.ffn.moe.expert_weight_dtype);
+    const std::string qlow = to_lower_ascii(s.hf_quantization);
+    const bool fp8_or_fp4_moe =
+        s.ffn.moe.enabled &&
+        (elow.find("f8") != std::string::npos || elow.find("fp8") != std::string::npos ||
+         elow.find("fp4") != std::string::npos || elow.find("mxfp4") != std::string::npos ||
+         elow.find("e4m3") != std::string::npos || elow.find("e2m1") != std::string::npos ||
+         qlow.find("fp8") != std::string::npos || qlow.find("fp4") != std::string::npos);
+    w.wave_mme_eligible        = fp8_or_fp4_moe;
+    w.wave_mme_dispatch_mode   = fp8_or_fp4_moe ? "single_ccb_sched_fence" : "none";
+    w.wave_mme_arc_fw          = fp8_or_fp4_moe ? "fw_v1.2a" : "none";
+    w.wave_mme_arc_abi_version = fp8_or_fp4_moe ? 4u : 0u;
+
+    // 3) DSA/MLA working-set-admitted ECB pointer-swap eligibility
+    const std::string alow = to_lower_ascii(s.attention.kind);
+    const std::string slow = to_lower_ascii(s.attention.sparse_indexer_kind);
+    w.dsa_swap_eligible   = s.attention.sparse_indexer_enabled &&
+                            (alow.find("mla") != std::string::npos ||
+                             alow.find("dsa") != std::string::npos ||
+                             slow.find("dsa") != std::string::npos);
+    w.dsa_ecb_ptr_swap    = w.dsa_swap_eligible;
+    w.dsa_swap_budget_mib = w.dsa_swap_eligible ? 52u : 0u;
+
+    // 4) Non-aliasing 5-EDMA SRAM tail ring prefetch eligibility (>= 4 MiB tail = 2x2 MiB banks)
+    constexpr uint64_t kSramUsable = 50329600ULL;
+    const uint64_t est_pin = 65536ULL + uint64_t(std::max(1u, s.num_hidden_layers)) *
+                                        uint64_t(std::max(256u, s.hidden_size)) * 8ULL;
+    const uint64_t est_ovl = std::min<uint64_t>(
+        20971520ULL,
+        std::max<uint64_t>(8388608ULL, uint64_t(std::max(256u, s.hidden_size)) * 64ULL * 16ULL * 8ULL));
+    w.edma_estimated_tail_bytes = (kSramUsable > (est_pin + est_ovl))
+                                      ? (kSramUsable - est_pin - est_ovl)
+                                      : 0ULL;
+    w.edma_prefetch_eligible = (w.edma_estimated_tail_bytes >= (4ULL * kMiB));
+}
+
+static void attach_wave16_elfs(ExecutionPlan& plan) {
+    auto add_elf = [&](const std::string& name) {
+        if (std::find(plan.required_elfs.begin(), plan.required_elfs.end(), name) == plan.required_elfs.end()) {
+            plan.required_elfs.push_back(name);
+            std::sort(plan.required_elfs.begin(), plan.required_elfs.end());
+        }
+    };
+    const bool has_tpc_dir = !plan.cfg.tpc_dir.empty();
+    // Never claim an ELF exists on disk when `tpc_dir` is empty!
+    const bool tk_exists = has_tpc_dir &&
+                           fs::exists(fs::path(plan.cfg.tpc_dir) / "banz_topk64_bf16.o");
+    const bool pen_exists = has_tpc_dir &&
+                            fs::exists(fs::path(plan.cfg.tpc_dir) / "banz_apply_penalties_bf16.o");
+    plan.wave16.penalty_elf_present = pen_exists;
+    if (plan.wave16.device_topk_sample && (!has_tpc_dir || tk_exists)) {
+        add_elf("banz_topk64_bf16");
+    }
+    if (plan.wave16.device_penalty_mask) {
+        if (!has_tpc_dir || pen_exists || plan.wave16.device_penalty_mask_explicit) {
+            add_elf("banz_apply_penalties_bf16");
+        } else {
+            // Fail closed to host fallback when tpc_dir is provided, banz_apply_penalties_bf16.o is absent, and not explicitly forced
+            plan.wave16.device_penalty_mask = false;
+        }
+    }
+    if (plan.wave16.wave_mme_fp8_moe) {
+        add_elf("banz_patch_mme_ecb");
+    }
+    if (plan.wave16.wave_mme_arc_op9) {
+        add_elf("banz_patch_mme_ecb");
+        add_elf("banz_moe_gu_scale_swiglu_f8_bf16");
+        add_elf("banz_moe_dn_scale_scatter_bf16");
+    }
+}
+
 static void resolve_speed_levers(ExecutionPlan& plan) {
     plan.levers = banz::SpeedLevers{};
     plan.levers.model_id = plan.spec.model_id;
+    plan.wave16 = Wave16LeverPlan{};
+    plan_wave16_model_eligibility(plan);
+
     const auto opts = plan.cfg.allow_experimental
                           ? banz::LeverApplyOptions::permissive()
                           : banz::LeverApplyOptions::strict_production();
@@ -2599,13 +2737,84 @@ static void resolve_speed_levers(ExecutionPlan& plan) {
         }
     }
 
-    for (const auto& ov : plan.cfg.lever_overrides) {
-        const auto res = plan.levers.parse_overrides(ov, banz::LeverSource::Cli, opts);
-        if (!res.ok()) {
+    auto apply_wave16_kv = [&](const std::string& key, const std::string& val, bool& handled) -> bool {
+        handled = false;
+        const std::string k = to_lower_ascii(key);
+        if (k != "device_topk_sample" && k != "device_penalty_mask" &&
+            k != "wave_mme_fp8_moe" && k != "wave_mme_arc_op9" &&
+            k != "dsa_ecb_ptr_swap" &&
+            k != "edma_sram_prefetch" && k != "edma5_sram_prefetch") {
+            return true;
+        }
+        handled = true;
+        bool bv = false;
+        if (!parse_wave16_bool_val(val, bv)) {
             plan.levers_ok    = false;
-            plan.levers_error = res.error;
-            plan.failures.push_back("SpeedLevers CLI override failed (" + ov + "): " + res.error);
-            return;
+            plan.levers_error = "Invalid boolean value for Wave 16 lever '" + k + "': " + val;
+            plan.failures.push_back(plan.levers_error);
+            return false;
+        }
+        if (k == "device_topk_sample") {
+            plan.wave16.device_topk_sample = bv;
+            return true;
+        }
+        if (k == "device_penalty_mask") {
+            plan.wave16.device_penalty_mask          = bv;
+            plan.wave16.device_penalty_mask_explicit = true;
+            return true;
+        }
+        if (k == "dsa_ecb_ptr_swap") {
+            plan.wave16.dsa_ecb_ptr_swap = bv;
+            return true;
+        }
+        if (bv && !plan.cfg.allow_experimental) {
+            plan.levers_ok    = false;
+            plan.levers_error = "Experimental Wave 16 lever '" + k + "' requires --allow-experimental";
+            plan.failures.push_back(plan.levers_error);
+            return false;
+        }
+        if (k == "wave_mme_fp8_moe") {
+            plan.wave16.wave_mme_fp8_moe = bv;
+        } else if (k == "wave_mme_arc_op9") {
+            plan.wave16.wave_mme_arc_op9 = bv;
+        } else if (k == "edma_sram_prefetch" || k == "edma5_sram_prefetch") {
+            plan.wave16.edma_sram_prefetch = bv;
+        }
+        return true;
+    };
+
+    for (const auto& ov : plan.cfg.lever_overrides) {
+        std::string remaining;
+        size_t pos = 0u;
+        while (pos <= ov.size()) {
+            const size_t comma = ov.find(',', pos);
+            const std::string tok = (comma == std::string::npos)
+                                        ? ov.substr(pos)
+                                        : ov.substr(pos, comma - pos);
+            if (!tok.empty()) {
+                const size_t eq = tok.find('=');
+                bool handled = false;
+                if (eq != std::string::npos) {
+                    const std::string k = tok.substr(0u, eq);
+                    const std::string v = tok.substr(eq + 1u);
+                    if (!apply_wave16_kv(k, v, handled)) return;
+                }
+                if (!handled) {
+                    if (!remaining.empty()) remaining.push_back(',');
+                    remaining += tok;
+                }
+            }
+            if (comma == std::string::npos) break;
+            pos = comma + 1u;
+        }
+        if (!remaining.empty()) {
+            const auto res = plan.levers.parse_overrides(remaining, banz::LeverSource::Cli, opts);
+            if (!res.ok()) {
+                plan.levers_ok    = false;
+                plan.levers_error = res.error;
+                plan.failures.push_back("SpeedLevers CLI override failed (" + remaining + "): " + res.error);
+                return;
+            }
         }
     }
 
@@ -2730,6 +2939,7 @@ static bool build_execution_plan(const UnifiedModelSpec& spec,
     plan_hbm_budget(plan);
     compile_execution_graph(plan);
     validate_fp4_weight_path(plan);
+    attach_wave16_elfs(plan);
     validate_tpc_elfs(plan);
     plan_mme_shapes(plan);
 
@@ -2944,6 +3154,27 @@ static std::string emit_plan_json(const ExecutionPlan& p) {
     o << "    \"error\": \"" << json_escape(p.levers_error) << "\"\n";
     o << "  },\n";
 
+    // Model-Agnostic Upgrades Summary
+    o << "  \"wave16_levers\": {\n";
+    o << "    \"device_topk_sample\": " << (p.wave16.device_topk_sample ? "true" : "false") << ",\n";
+    o << "    \"device_penalty_mask\": " << (p.wave16.device_penalty_mask ? "true" : "false") << ",\n";
+    o << "    \"penalty_elf_present\": " << (p.wave16.penalty_elf_present ? "true" : "false") << ",\n";
+    o << "    \"penalty_vocab_shard\": " << p.wave16.penalty_vocab_shard << ",\n";
+    o << "    \"penalty_cacheline_box_rows\": " << p.wave16.penalty_cacheline_box_rows << ",\n";
+    o << "    \"wave_mme_fp8_moe\": " << (p.wave16.wave_mme_fp8_moe ? "true" : "false") << ",\n";
+    o << "    \"wave_mme_arc_op9\": " << (p.wave16.wave_mme_arc_op9 ? "true" : "false") << ",\n";
+    o << "    \"wave_mme_eligible\": " << (p.wave16.wave_mme_eligible ? "true" : "false") << ",\n";
+    o << "    \"wave_mme_dispatch_mode\": \"" << json_escape(p.wave16.wave_mme_dispatch_mode) << "\",\n";
+    o << "    \"wave_mme_arc_fw\": \"" << json_escape(p.wave16.wave_mme_arc_fw) << "\",\n";
+    o << "    \"wave_mme_arc_abi_version\": " << p.wave16.wave_mme_arc_abi_version << ",\n";
+    o << "    \"dsa_ecb_ptr_swap\": " << (p.wave16.dsa_ecb_ptr_swap ? "true" : "false") << ",\n";
+    o << "    \"dsa_swap_eligible\": " << (p.wave16.dsa_swap_eligible ? "true" : "false") << ",\n";
+    o << "    \"dsa_swap_budget_mib\": " << p.wave16.dsa_swap_budget_mib << ",\n";
+    o << "    \"edma_sram_prefetch\": " << (p.wave16.edma_sram_prefetch ? "true" : "false") << ",\n";
+    o << "    \"edma_prefetch_eligible\": " << (p.wave16.edma_prefetch_eligible ? "true" : "false") << ",\n";
+    o << "    \"edma_estimated_tail_bytes\": " << p.wave16.edma_estimated_tail_bytes << "\n";
+    o << "  },\n";
+
     // FP4 / MXFP4 -> SRAM FP8 Weight Path Summary (Item #15)
     o << "  \"fp4_weight_path\": {\n";
     o << "    \"active\": " << (p.fp4.active ? "true" : "false") << ",\n";
@@ -3017,7 +3248,14 @@ static int cmd_list_levers(bool as_json) {
               << ",\"allowed\":\"" << json_escape(info.allowed_values_csv ? info.allowed_values_csv : "") << "\""
               << ",\"description\":\"" << json_escape(info.description ? info.description : "") << "\"}";
         }
-        o << "]}\n";
+        o << "],\"wave16_levers\":["
+          << "{\"name\":\"device_topk_sample\",\"safety\":\"safe\",\"default\":\"true\",\"kernel\":\"banz_topk64_bf16.o\"},"
+          << "{\"name\":\"device_penalty_mask\",\"safety\":\"safe\",\"default\":\"true\",\"kernel\":\"banz_apply_penalties_bf16.o\"},"
+          << "{\"name\":\"wave_mme_fp8_moe\",\"safety\":\"experimental\",\"default\":\"false\",\"dispatch_mode\":\"single_ccb_sched_fence\",\"kernel\":\"banz_patch_mme_ecb.o\"},"
+          << "{\"name\":\"wave_mme_arc_op9\",\"safety\":\"experimental\",\"default\":\"false\",\"arc_fw\":\"fw_v1.2a\",\"arc_abi_version\":4,\"kernels\":[\"banz_patch_mme_ecb.o\",\"banz_moe_gu_scale_swiglu_f8_bf16.o\",\"banz_moe_dn_scale_scatter_bf16.o\"]},"
+          << "{\"name\":\"dsa_ecb_ptr_swap\",\"safety\":\"safe\",\"default\":\"true\",\"working_set_budget_mib\":52},"
+          << "{\"name\":\"edma_sram_prefetch\",\"safety\":\"experimental\",\"default\":\"false\",\"min_tail_mib\":4}"
+          << "]}\n";
         std::cout << o.str();
         return 0;
     }
@@ -3344,6 +3582,99 @@ static int cmd_selftest(const std::string& tpc_dir, bool as_json) {
                "bpe=" + fmt_f64(plan.fp4.effective_bits_per_w, 3) +
                ",vs_fp8=" + fmt_f64(plan.fp4.compression_vs_fp8, 2) + "x,bad_k_rejected=" +
                (ok_reject ? "true" : "false"));
+    }
+
+    // 8. Model-agnostic lever parser, fail-closed experimental gates & eligibility
+    {
+        UnifiedModelSpec s{};
+        s.model_id = "selftest_wave16_mla_dsa_moe";
+        s.hf_quantization = "fp8";
+        s.hidden_size = 4096u; s.num_hidden_layers = 45u; s.vocab_size = 154880u; s.max_position_embeddings = 262144u;
+        s.attention.kind = "MLA_DSA"; s.attention.num_attention_heads = 32u; s.attention.num_key_value_heads = 32u;
+        s.attention.kv_lora_rank = 512u; s.attention.qk_nope_head_dim = 128u; s.attention.v_head_dim = 128u;
+        s.attention.sparse_indexer_enabled = true; s.attention.sparse_indexer_kind = "dsa_lightning";
+        s.ffn.moe.enabled = true; s.ffn.moe.n_routed_experts = 288u; s.ffn.moe.num_experts_per_tok = 8u;
+        s.ffn.moe.prefill_num_experts_per_tok = 8u; s.ffn.moe.decode_num_experts_per_tok = 8u;
+        s.ffn.moe.moe_intermediate_size = 2048u; s.ffn.moe.expert_weight_dtype = "F8_E4M3";
+        s.layer_schedule.attention_layers = {0u, 1u};
+        s.layer_schedule.ffn_moe_layers   = {0u, 1u};
+        s.default_tp = 4u;
+
+        RunnerConfig cfg_def{};
+        cfg_def.tp = 4u; cfg_def.tpc_dir = tpc_dir;
+        ExecutionPlan p_def{};
+        const bool pen_on_disk = !tpc_dir.empty() &&
+                                 fs::exists(fs::path(tpc_dir) / "banz_apply_penalties_bf16.o");
+        const bool expected_pen_def = tpc_dir.empty() || pen_on_disk;
+        const bool ok_def = build_execution_plan(s, cfg_def, p_def) &&
+                            !p_def.levers.b2b_no_fence &&
+                            p_def.wave16.device_topk_sample &&
+                            (p_def.wave16.device_penalty_mask == expected_pen_def) &&
+                            !p_def.wave16.wave_mme_fp8_moe &&
+                            !p_def.wave16.wave_mme_arc_op9 &&
+                            p_def.wave16.dsa_ecb_ptr_swap &&
+                            !p_def.wave16.edma_sram_prefetch &&
+                            p_def.wave16.wave_mme_eligible &&
+                            p_def.wave16.wave_mme_dispatch_mode == "single_ccb_sched_fence" &&
+                            p_def.wave16.wave_mme_arc_fw == "fw_v1.2a" &&
+                            p_def.wave16.wave_mme_arc_abi_version == 4u &&
+                            p_def.wave16.dsa_swap_eligible &&
+                            p_def.wave16.dsa_swap_budget_mib == 52u &&
+                            p_def.wave16.penalty_vocab_shard == 38720u &&
+                            p_def.wave16.penalty_cacheline_box_rows == 2u;
+
+        // Experimental levers (wave_mme_fp8_moe, edma_sram_prefetch) MUST fail closed without --allow-experimental;
+        // HwFaultGated b2b_no_fence=on MUST ALWAYS fail closed even with --allow-experimental!
+        RunnerConfig cfg_bad = cfg_def;
+        cfg_bad.lever_overrides.push_back("wave_mme_fp8_moe=on");
+        ExecutionPlan p_bad{};
+        RunnerConfig cfg_bad_op9 = cfg_def;
+        cfg_bad_op9.lever_overrides.push_back("wave_mme_arc_op9=on");
+        ExecutionPlan p_bad_op9{};
+        RunnerConfig cfg_bad_edma = cfg_def;
+        cfg_bad_edma.lever_overrides.push_back("edma_sram_prefetch=on");
+        ExecutionPlan p_bad_edma{};
+        RunnerConfig cfg_bad_b2b = cfg_def;
+        cfg_bad_b2b.allow_experimental = true;
+        cfg_bad_b2b.lever_overrides.push_back("b2b_no_fence=on");
+        ExecutionPlan p_bad_b2b{};
+        const bool ok_reject_exp = !build_execution_plan(s, cfg_bad, p_bad) && !p_bad.levers_ok &&
+                                   !build_execution_plan(s, cfg_bad_op9, p_bad_op9) && !p_bad_op9.levers_ok &&
+                                   !build_execution_plan(s, cfg_bad_edma, p_bad_edma) && !p_bad_edma.levers_ok &&
+                                   !build_execution_plan(s, cfg_bad_b2b, p_bad_b2b) && !p_bad_b2b.levers_ok;
+
+        // Card 6 safety guard (BANZ_ALLOW_MODULE_6) check
+        std::string m6err;
+        const bool ok_card6 = !check_unified_module_safety_guard(6u, "", &m6err) &&
+                              !check_unified_module_safety_guard(6u, "0", &m6err) &&
+                              check_unified_module_safety_guard(6u, "1", &m6err) &&
+                              check_unified_module_safety_guard(5u, "", &m6err);
+
+        // Experimental levers succeed with --allow-experimental; safe levers toggle freely
+        RunnerConfig cfg_exp = cfg_def;
+        cfg_exp.allow_experimental = true;
+        cfg_exp.lever_overrides.push_back("wave_mme_fp8_moe=on,wave_mme_arc_op9=on,dsa_ecb_ptr_swap=on,edma_sram_prefetch=on,device_penalty_mask=on");
+        ExecutionPlan p_exp{};
+        const bool ok_exp = build_execution_plan(s, cfg_exp, p_exp) &&
+                            p_exp.wave16.wave_mme_fp8_moe &&
+                            p_exp.wave16.wave_mme_arc_op9 &&
+                            p_exp.wave16.dsa_ecb_ptr_swap &&
+                            p_exp.wave16.edma_sram_prefetch &&
+                            p_exp.wave16.device_penalty_mask &&
+                            p_exp.wave16.device_penalty_mask_explicit &&
+                            (std::find(p_exp.required_elfs.begin(), p_exp.required_elfs.end(),
+                                       "banz_apply_penalties_bf16") != p_exp.required_elfs.end()) &&
+                            (std::find(p_exp.required_elfs.begin(), p_exp.required_elfs.end(),
+                                       "banz_patch_mme_ecb") != p_exp.required_elfs.end()) &&
+                            (std::find(p_exp.required_elfs.begin(), p_exp.required_elfs.end(),
+                                       "banz_moe_gu_scale_swiglu_f8_bf16") != p_exp.required_elfs.end()) &&
+                            (std::find(p_exp.required_elfs.begin(), p_exp.required_elfs.end(),
+                                       "banz_moe_dn_scale_scatter_bf16") != p_exp.required_elfs.end());
+
+        record("wave16_model_agnostic_levers_and_gates", ok_def && ok_reject_exp && ok_card6 && ok_exp,
+               "wave_mme=" + p_def.wave16.wave_mme_dispatch_mode +
+               ",dsa_mib=" + std::to_string(p_def.wave16.dsa_swap_budget_mib) +
+               ",pen_box=" + std::to_string(p_def.wave16.penalty_cacheline_box_rows));
     }
 
     size_t passed = 0u;

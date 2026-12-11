@@ -225,7 +225,7 @@ def test_g10_family_detection_before_llama_fallback() -> None:
 def test_r47_root_enforcement() -> None:
     bad_win = [
         Path("C:/Windows/Temp/synth"),
-        Path("/workspace/synth"),
+        Path("/opt/banz-f1/synth"),
         Path("C:/banz-scratch/default/Temporary"),
         Path("C:/banz-scratch/default/Temporary/../escape"),
         Path("C:/ProgramData/synth"),
@@ -235,7 +235,7 @@ def test_r47_root_enforcement() -> None:
             lab.assert_r47_root(p, posix_override=False)
     bad_posix = [
         Path("/tmp/w11_synth_lab"),
-        Path("/workspace/synth"),
+        Path("/opt/banz-f1/synth"),
         Path("/var/tmp/banz-scratch"),
         Path("/var/tmp/banz-scratch/default/../../etc"),
         Path("relative/path"),
@@ -322,3 +322,42 @@ def test_zero_network_imports_and_file_hygiene() -> None:
         assert b"\r" not in raw, f"CR byte found in {path}"
         text = raw.decode("utf-8")
         assert "\u2014" not in text and "\u2013" not in text, f"Em/en dash found in {path}"
+
+
+def test_wave16_83_elf_catalog_and_all_10_preset_lever_plans() -> None:
+    inv85 = bf.get_85_elf_inventory()
+    assert inv85["expected_elf_total_w20"] == 85
+    assert inv85["wave16_missing"] == []
+    assert inv85["wave16_unaccounted"] == []
+    assert inv85["wave16_mapped_on_disk_count"] == 5
+    assert inv85["total_c_source_count"] == 85
+    assert inv85["catalog_85_complete"] is True
+    assert inv85["catalog_83_complete"] is True
+
+    # Verify model-agnostic Wave 16 lever-plan across all 10 synthetic frontier models (6 presets + variants)
+    checked = 0
+    for pid in lab.PRESET_ORDER:
+        p = TOOLS_DIR / "synth_presets" / f"{pid}.json"
+        doc = json.loads(p.read_text(encoding="utf-8"))
+        specs = [doc]
+        for v in (doc.get("variants") or []):
+            merged = json.loads(json.dumps(doc))
+            merged.pop("variants", None)
+            merged.update(v)
+            specs.append(merged)
+        for sp in specs:
+            tp = int((sp.get("sharding") or {}).get("default_tp") or 1)
+            plan = bf.recommend_lever_profile(sp, tp=tp)
+            w16 = plan["wave16_lever_plan"]
+            assert w16["device_topk_sample"]["recommended"] is True
+            assert w16["device_penalty_mask"]["recommended"] is True
+            assert w16["device_penalty_mask"]["default"] is True
+            assert w16["wave_mme_fp8_moe"]["default"] is False
+            assert w16["dsa_ecb_ptr_swap"]["default"] is bool(w16["dsa_ecb_ptr_swap"]["eligible"])
+            assert w16["edma_sram_prefetch"]["default"] is False
+            moe_on = bool(((sp.get("dimensions") or {}).get("ffn") or {}).get("moe", {}).get("enabled", False))
+            if moe_on:
+                assert w16["wave_mme_fp8_moe"]["eligible"] is True
+                assert w16["wave_mme_fp8_moe"]["dispatch_mode"] == "single_ccb_sched_fence"
+            checked += 1
+    assert checked >= 10

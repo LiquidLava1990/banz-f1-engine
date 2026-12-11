@@ -64,7 +64,7 @@ static inline ushort128 quant_tile_linear(const bfloat128 b0,
   const float128 fm = convert_bfloat128_to_float128(bmax, SW_LINEAR);
   const float64 amax_v = banz_reduce_max_f32_nolut(v_f32_max_b(fm.v1, fm.v2), m4, m2, m1);
 
-  // Opus Track B P1-1 (Gate B): round scale to exact BF16 RHNE before storing so `dequant`
+  // (Gate B): round scale to exact BF16 RHNE before storing so `dequant`
   // (`bf16(q * bf16(s))`) hits 0 inv_mis (0.00%) and matches the exact reciprocal used below.
   const float64 scale_bf = banz_round_scale_bf16_local(amax_v * inv_7);
   const float64 scale_v = v_f32_sel_grt_f32_b(scale_bf, 0.0f, scale_bf, 1.0f);
@@ -102,7 +102,7 @@ static inline ushort128 quant_tile_swizzled(const bfloat128 b0,
   const float128 fm = convert_bfloat128_to_float128(bmax, SW_LINEAR);
   const float64 amax_v = banz_reduce_max_f32_nolut(v_f32_max_b(fm.v1, fm.v2), m4, m2, m1);
 
-  // Opus Track B P1-1 (Gate B): round scale to exact BF16 RHNE before storing so `dequant`
+  // (Gate B): round scale to exact BF16 RHNE before storing so `dequant`
   // (`bf16(q * bf16(s))`) hits 0 inv_mis (0.00%) and matches the exact reciprocal used below.
   const float64 scale_bf = banz_round_scale_bf16_local(amax_v * inv_7);
   const float64 scale_v = v_f32_sel_grt_f32_b(scale_bf, 0.0f, scale_bf, 1.0f);

@@ -23,7 +23,7 @@ inline constexpr uint64_t kTpcSmallVlmBytes       = 16ULL * 1024ULL;       // 16
 inline constexpr uint32_t kMaxWorldSize           = 8u;                    // TP1..TP8
 inline constexpr uint32_t kFastArMaxRows          = 128u;                  // Covers C8x16(TP4) and C16x8(TP8)
 inline constexpr uint64_t kFastArMaxBytesPerRank  = 512ULL * 1024;         // >512 KiB/rank falls back to HCCL
-// Split-Half MME + FastArShm layout contract (Opus A P1-7):
+// Split-Half MME + FastArShm layout contract:
 //   `SplitHalfAllReducePlan` requires MME to emit TWO SEPARATE contiguous [R, H/2] output
 //   tensors placed sequentially in memory: half 0 at `dev_base` (`half0_bytes`) and half 1
 //   at `dev_base + half0_bytes` (`half1_bytes`). Splitting a single strided row-major [R, H]

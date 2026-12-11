@@ -4,10 +4,12 @@
 #include "banz/mme_cache.hpp"
 #include "banz/native_mme_desc.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -323,7 +325,7 @@ void test_basic_contracts() {
         EXPECT_EQ(pdec.base_cout0, va_c);
         EXPECT_EQ(pdec.sync_obj[1], sob);
     }
-    // [W12-Audit P0-3] Verify Small2x1_Bgemm4x covers full 65..128 rows without row skipping!
+    // Verify Small2x1_Bgemm4x covers full 65..128 rows without dropping rows!
     {
         for (uint32_t m_test : {72u, 96u, 128u}) {
             ge::MmeShapeKey k{m_test, 512u, 128u, ge::MmeDType::BF16, 0u, 1u, ge::MmeDType::BF16, 1u};
@@ -355,7 +357,7 @@ void test_basic_contracts() {
         EXPECT_EQ(d1.tensor_c.start_offset[0], static_cast<int32_t>(128u * 128u));
     }
 
-    // [W12-Audit P0-3] Explicit fail-closed guards for unverified transpose / FP8 interleave modes.
+    // Explicit fail-closed guards for unverified transpose / FP8 interleave modes.
     {
         // 1. trans_a != 0 on Sym2x2_H and Tall1x4 must fail closed.
         ge::NativeMmeOptions o_h{}; o_h.geometry = ge::MmeGeometry::Sym2x2_H;
@@ -395,15 +397,294 @@ void test_basic_contracts() {
     std::printf("  [PASS] All 7 explicit geometries, Small2x1 65..128 coverage, fail-closed guards, SRAM/HBM patching & validation OK\n");
 }
 
+// Minimal FIPS 180-4 SHA-256 implementation for deterministic, zero-dependency
+// bit-exact verification of 182-dword Gaudi 2 MME hardware descriptors on CPU-only CI.
+class Sha256 {
+public:
+    void update(const void* data, size_t len) {
+        const auto* p = static_cast<const uint8_t*>(data);
+        total_bits_ += static_cast<uint64_t>(len) * 8u;
+        while (len > 0u) {
+            const size_t take = std::min(len, size_t{64u} - buf_len_);
+            std::memcpy(buf_ + buf_len_, p, take);
+            buf_len_ += take;
+            p += take;
+            len -= take;
+            if (buf_len_ == 64u) {
+                compress(buf_);
+                buf_len_ = 0u;
+            }
+        }
+    }
+
+    std::string final_hex() {
+        const uint64_t bits = total_bits_;
+        const uint8_t pad = 0x80u;
+        update(&pad, 1u);
+        const uint8_t zero = 0u;
+        while (buf_len_ != 56u) {
+            update(&zero, 1u);
+        }
+        uint8_t len_be[8]{};
+        for (int i = 0; i < 8; ++i) {
+            len_be[i] = static_cast<uint8_t>((bits >> (56 - i * 8)) & 0xFFu);
+        }
+        update(len_be, 8u);
+        char out[65]{};
+        for (int i = 0; i < 8; ++i) {
+            std::snprintf(out + i * 8, 9u, "%08x", h_[i]);
+        }
+        return std::string(out, 64u);
+    }
+
+private:
+    static constexpr uint32_t rotr(uint32_t x, uint32_t n) noexcept {
+        return (x >> n) | (x << (32u - n));
+    }
+
+    void compress(const uint8_t b[64]) {
+        static constexpr std::array<uint32_t, 64> kRoundConst = {
+            0x428a2f98u, 0x71374491u, 0xb5c0fbcfu, 0xe9b5dba5u, 0x3956c25bu, 0x59f111f1u, 0x923f82a4u, 0xab1c5ed5u,
+            0xd807aa98u, 0x12835b01u, 0x243185beu, 0x550c7dc3u, 0x72be5d74u, 0x80deb1feu, 0x9bdc06a7u, 0xc19bf174u,
+            0xe49b69c1u, 0xefbe4786u, 0x0fc19dc6u, 0x240ca1ccu, 0x2de92c6fu, 0x4a7484aau, 0x5cb0a9dcu, 0x76f988dau,
+            0x983e5152u, 0xa831c66du, 0xb00327c8u, 0xbf597fc7u, 0xc6e00bf3u, 0xd5a79147u, 0x06ca6351u, 0x14292967u,
+            0x27b70a85u, 0x2e1b2138u, 0x4d2c6dfcu, 0x53380d13u, 0x650a7354u, 0x766a0abbu, 0x81c2c92eu, 0x92722c85u,
+            0xa2bfe8a1u, 0xa81a664bu, 0xc24b8b70u, 0xc76c51a3u, 0xd192e819u, 0xd6990624u, 0xf40e3585u, 0x106aa070u,
+            0x19a4c116u, 0x1e376c08u, 0x2748774cu, 0x34b0bcb5u, 0x391c0cb3u, 0x4ed8aa4au, 0x5b9cca4fu, 0x682e6ff3u,
+            0x748f82eeu, 0x78a5636fu, 0x84c87814u, 0x8cc70208u, 0x90befffau, 0xa4506cebu, 0xbef9a3f7u, 0xc67178f2u,
+        };
+        uint32_t w[64]{};
+        for (size_t i = 0; i < 16u; ++i) {
+            w[i] = (static_cast<uint32_t>(b[i * 4u]) << 24u) |
+                   (static_cast<uint32_t>(b[i * 4u + 1u]) << 16u) |
+                   (static_cast<uint32_t>(b[i * 4u + 2u]) << 8u) |
+                   static_cast<uint32_t>(b[i * 4u + 3u]);
+        }
+        for (size_t i = 16u; i < 64u; ++i) {
+            const uint32_t s0 = rotr(w[i - 15u], 7u) ^ rotr(w[i - 15u], 18u) ^ (w[i - 15u] >> 3u);
+            const uint32_t s1 = rotr(w[i - 2u], 17u) ^ rotr(w[i - 2u], 19u) ^ (w[i - 2u] >> 10u);
+            w[i] = w[i - 16u] + s0 + w[i - 7u] + s1;
+        }
+        uint32_t a = h_[0], bb = h_[1], c = h_[2], d = h_[3];
+        uint32_t e = h_[4], f = h_[5], g = h_[6], hh = h_[7];
+        for (size_t i = 0; i < 64u; ++i) {
+            const uint32_t s1 = rotr(e, 6u) ^ rotr(e, 11u) ^ rotr(e, 25u);
+            const uint32_t ch = (e & f) ^ ((~e) & g);
+            const uint32_t t1 = hh + s1 + ch + kRoundConst[i] + w[i];
+            const uint32_t s0 = rotr(a, 2u) ^ rotr(a, 13u) ^ rotr(a, 22u);
+            const uint32_t maj = (a & bb) ^ (a & c) ^ (bb & c);
+            const uint32_t t2 = s0 + maj;
+            hh = g; g = f; f = e; e = d + t1;
+            d = c; c = bb; bb = a; a = t1 + t2;
+        }
+        h_[0] += a; h_[1] += bb; h_[2] += c; h_[3] += d;
+        h_[4] += e; h_[5] += f; h_[6] += g; h_[7] += hh;
+    }
+
+    uint32_t h_[8] = {
+        0x6a09e667u, 0xbb67ae85u, 0x3c6ef372u, 0xa54ff53au,
+        0x510e527fu, 0x9b05688cu, 0x1f83d9abu, 0x5be0cd19u,
+    };
+    uint8_t buf_[64]{};
+    size_t buf_len_ = 0u;
+    uint64_t total_bits_ = 0u;
+};
+
+std::string sha256_mme_descriptors(const ge::MmeDescriptorTemplate& tmpl) {
+    Sha256 sha;
+    for (const auto& d : tmpl.descs) {
+        const uint8_t hdr[4] = {
+            static_cast<uint8_t>(d.activation & 0xFFu),
+            static_cast<uint8_t>((d.activation >> 8u) & 0xFFu),
+            static_cast<uint8_t>(d.engine_id & 0xFFu),
+            static_cast<uint8_t>((d.engine_id >> 8u) & 0xFFu),
+        };
+        sha.update(hdr, sizeof(hdr));
+        for (uint32_t w : d.dwords) {
+            const uint8_t le[4] = {
+                static_cast<uint8_t>(w & 0xFFu),
+                static_cast<uint8_t>((w >> 8u) & 0xFFu),
+                static_cast<uint8_t>((w >> 16u) & 0xFFu),
+                static_cast<uint8_t>((w >> 24u) & 0xFFu),
+            };
+            sha.update(le, sizeof(le));
+        }
+    }
+    return sha.final_hex();
+}
+
+struct GoldenHwShape {
+    const char* source_cache;
+    ge::MmeShapeKey key;
+    ge::MmeGeometry geometry;
+    uint32_t num_activations;
+    size_t num_descs;
+    std::array<uint32_t, 6> dw8_13; // brains[8..9], header[10..11], eu[12..13] of desc[0]
+    const char* sha256_all_descs;   // SHA-256 over every (act, eng, 182 dwords) from real .bzf1
+};
+
+// 16 real hardware golden reference shapes extracted directly from Gaudi 2 .bzf1 caches
+// (glm53_mme_tp4_p7.bzf1 & qwen4_mme_tp1_allfp8_p6.bzf1), spanning all 7 hardware geometries,
+// BF16 / FP8_143 / FP32 dtypes, BF16 / FP32 outputs, trans_b={0,1}, Decode, Prefill, and BGEMM.
+void test_embedded_golden_hardware_parity() {
+    std::printf("\n=== Test 2: Embedded 16-Shape Real-Hardware 182-Dword Golden Parity (Zero-Skip CI) ===\n");
+
+    // Verify FIPS 180-4 SHA-256 vector ("abc") so the digest primitive itself is self-checked.
+    {
+        Sha256 sanity;
+        sanity.update("abc", 3u);
+        EXPECT_TRUE(sanity.final_hex() ==
+                    "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+    }
+
+    static const std::array<GoldenHwShape, 16> kGolden16 = {{
+        {"glm53_mme_tp4_p7",
+         {1, 2048, 8192, ge::MmeDType::FP8_143, 0, 1, ge::MmeDType::BF16, 1},
+         ge::MmeGeometry::Wide4x1, 2u, 4u,
+         {0xc0c0c0c1u, 0x00c2c0c0u, 0x9c7e0803u, 0x01020000u, 0x10759c3fu, 0x10359cbfu},
+         "59e9895e34d001478f20314ae02f91b5891d2fc7644ce1085dba352bd0593ab6"},
+        {"glm53_mme_tp4_p7",
+         {1, 2048, 12288, ge::MmeDType::BF16, 0, 1, ge::MmeDType::BF16, 1},
+         ge::MmeGeometry::Wide4x1, 3u, 6u,
+         {0xc0c0c0c1u, 0x00c2c0c0u, 0x997e0803u, 0x01020000u, 0x10759c3fu, 0x10359cbfu},
+         "1017ad322b5639a1961393c689bb6bf77d653f16203a8f30b14696b2b312ac35"},
+        {"glm53_mme_tp4_p7",
+         {18, 4096, 16384, ge::MmeDType::BF16, 0, 1, ge::MmeDType::BF16, 1},
+         ge::MmeGeometry::Wide4x1, 8u, 16u,
+         {0x0000c0c1u, 0x00c2c0c0u, 0x993e0803u, 0x01020000u, 0x10759c3fu, 0x10359cbfu},
+         "bf44e42a78a62534cc80e29170f2495eae01ee6319bd01b5ec72303ec129aadd"},
+        {"glm53_mme_tp4_p7",
+         {16, 16384, 512, ge::MmeDType::FP8_143, 0, 0, ge::MmeDType::FP32, 1},
+         ge::MmeGeometry::Sym2x2_W, 1u, 2u,
+         {0xc0c0c0c0u, 0x00c2c0c0u, 0xac6c8801u, 0x01020000u, 0x6f8d807du, 0x6b0fc07du},
+         "7e4d123a93e34ebee6c9397bf9808f63c0ac1edb527d0088ff84dc2133d6a91c"},
+        {"glm53_mme_tp4_p7",
+         {2048, 4096, 512, ge::MmeDType::BF16, 0, 0, ge::MmeDType::FP32, 1},
+         ge::MmeGeometry::Sym2x2_W, 4u, 8u,
+         {0x0000c2c0u, 0x00c2c0c0u, 0xa92c8801u, 0x01020000u, 0x6f8d807du, 0x6b0fc07du},
+         "46a41825b03a22ebbabd07c980cc336ce3325b49d9fcf5e4012a095324a34155"},
+        {"glm53_mme_tp4_p7",
+         {4096, 4096, 256, ge::MmeDType::BF16, 0, 1, ge::MmeDType::BF16, 1},
+         ge::MmeGeometry::Sym2x2_H, 4u, 8u,
+         {0x0000c2c0u, 0x00c2c0c0u, 0x992c8803u, 0x01020000u, 0x6f8d807du, 0x6b0fc07du},
+         "8b3e78bcd28990a472c621f3a7ec7a9a45579cc39134f23b129863e408440be5"},
+        {"glm53_mme_tp4_p7",
+         {2048, 512, 128, ge::MmeDType::BF16, 0, 1, ge::MmeDType::FP32, 1},
+         ge::MmeGeometry::Tall1x4, 1u, 2u,
+         {0xc0c0c2c0u, 0x00c6c0c0u, 0xa961f003u, 0x01020400u, 0x114a0e3fu, 0x110a0ebfu},
+         "35dea9b7f496b6421406773f6616c03a8898e5680c4d68650905e0e5f1a36730"},
+        {"glm53_mme_tp4_p7",
+         {64, 64, 128, ge::MmeDType::BF16, 0, 0, ge::MmeDType::FP32, 1024},
+         ge::MmeGeometry::Small2x1_Bgemm4x, 1u, 2u,
+         {0xc0c0c0c0u, 0x00c2c0c0u, 0xa96c8801u, 0x01020400u, 0x000d801du, 0x000d801du},
+         "0cdfcf253b9bcdacf5ef2d303fb4453995c3e6736c6f22e57c4611f95bfd67f4"},
+        {"glm53_mme_tp4_p7",
+         {256, 512, 256, ge::MmeDType::BF16, 0, 1, ge::MmeDType::BF16, 12},
+         ge::MmeGeometry::Sym2x2_Bgemm2x, 1u, 2u,
+         {0xc0c0c0c0u, 0x00c2c0c0u, 0x996c8803u, 0x01020000u, 0x6f8d807du, 0x6b0fc07du},
+         "bd8423bd443225d13c3fd3dec9acdeb0cbf00b697f3f9d3a15b732422cb1c3bc"},
+        {"glm53_mme_tp4_p7",
+         {64, 256, 512, ge::MmeDType::BF16, 0, 0, ge::MmeDType::BF16, 12},
+         ge::MmeGeometry::Wide4x1, 1u, 2u,
+         {0xc0c0c0c0u, 0x00c2c0c0u, 0x997e0801u, 0x01020000u, 0x10759c3fu, 0x10359cbfu},
+         "130eb91149cecc285047aae8990ecbc88c2e22fb0b6a478fa338ef45fff61c67"},
+        {"qwen4_mme_tp1_allfp8_p6",
+         {1, 2048, 512, ge::MmeDType::BF16, 0, 1, ge::MmeDType::BF16, 1},
+         ge::MmeGeometry::Sym2x2_W, 1u, 2u,
+         {0xc0c0c0c0u, 0x00c2c0c0u, 0x996c8803u, 0x01020000u, 0x6f8d807du, 0x6b0fc07du},
+         "bff87631d901d3c51eabffe120295bfe6be8daecebbe2250a954cc0039ff8c45"},
+        {"qwen4_mme_tp1_allfp8_p6",
+         {1, 2048, 512, ge::MmeDType::FP8_143, 0, 1, ge::MmeDType::BF16, 1},
+         ge::MmeGeometry::Sym2x2_W, 1u, 2u,
+         {0xc0c0c0c0u, 0x00c2c0c0u, 0x9c6c8803u, 0x01020000u, 0x6f8d807du, 0x6b0fc07du},
+         "fb35f7c9ee2389028a45ccd7e567891e7f73c06bbcd794c4370beeab1627a023"},
+        {"qwen4_mme_tp1_allfp8_p6",
+         {1, 2048, 256, ge::MmeDType::FP32, 0, 1, ge::MmeDType::FP32, 1},
+         ge::MmeGeometry::Sym2x2_Bgemm2x, 1u, 2u,
+         {0xc0c0c0c0u, 0x00c2c0c0u, 0xaa6c8803u, 0x01020000u, 0x6f8d807du, 0x6b0fc07du},
+         "cddfd2d38acfc1b0feb5ff22a4c3e43674ce27e6f0f3f0f25449cb380ff494f8"},
+        {"qwen4_mme_tp1_allfp8_p6",
+         {160, 2048, 1, ge::MmeDType::BF16, 0, 1, ge::MmeDType::BF16, 1},
+         ge::MmeGeometry::Tall1x2, 1u, 2u,
+         {0xc0c0c0c0u, 0x00c6c0c0u, 0x9961f003u, 0x01020400u, 0x000a0e1fu, 0x000a0e1fu},
+         "deb694d8aa310a1b545c326f4194ae5f6090b1c54814bcf7c05620bb605bdb15"},
+        {"qwen4_mme_tp1_allfp8_p6",
+         {1024, 2048, 640, ge::MmeDType::FP8_143, 0, 1, ge::MmeDType::BF16, 1},
+         ge::MmeGeometry::Tall1x4, 1u, 2u,
+         {0xc0c0c0c1u, 0x00c6c0c0u, 0x9c61f003u, 0x01020400u, 0x114a0e3fu, 0x110a0ebfu},
+         "ec2a118ef665c8f29690ab7c630ea2d180d9105e9a0fc0e0e56e0ed67ffb156b"},
+        {"qwen4_mme_tp1_allfp8_p6",
+         {72, 256, 8192, ge::MmeDType::FP8_143, 0, 1, ge::MmeDType::BF16, 1},
+         ge::MmeGeometry::Wide4x1, 2u, 4u,
+         {0xc0c0c0c1u, 0x00c2c0c0u, 0x9c7e0803u, 0x01020000u, 0x10759c3fu, 0x10359cbfu},
+         "ee30f8a7a48341bd8d87c193e4db16765debe42adbeac79c1ae704bbfdd42074"},
+    }};
+
+    size_t matched_shapes = 0u;
+    size_t total_descs_verified = 0u;
+    for (const auto& g : kGolden16) {
+        auto comp = ge::compile_gaudi2_mme_descriptor(g.key);
+        EXPECT_TRUE(comp.ok);
+        if (!comp.ok) continue;
+        std::string verr;
+        EXPECT_TRUE(ge::validate_gaudi2_mme_desc(comp.tmpl, &verr));
+        EXPECT_EQ(static_cast<uint32_t>(comp.selected_geometry),
+                  static_cast<uint32_t>(g.geometry));
+        EXPECT_EQ(comp.num_activations, g.num_activations);
+        EXPECT_EQ(comp.tmpl.descs.size(), g.num_descs);
+        if (comp.tmpl.descs.empty()) continue;
+
+        for (size_t reg = 0u; reg < g.dw8_13.size(); ++reg) {
+            EXPECT_EQ(comp.tmpl.descs[0].dwords[8u + reg], g.dw8_13[reg]);
+        }
+
+        const std::string got_sha = sha256_mme_descriptors(comp.tmpl);
+        if (got_sha != g.sha256_all_descs) {
+            std::fprintf(
+                stderr,
+                "[FAIL] Golden 182-dword SHA-256 mismatch for %s M=%u K=%u N=%u B=%u dt=%u->%u tb=%u:\n"
+                "       got=%s\n       exp=%s\n",
+                g.source_cache, g.key.m, g.key.k, g.key.n, g.key.batch,
+                static_cast<unsigned>(g.key.dtype), static_cast<unsigned>(g.key.out_dtype),
+                static_cast<unsigned>(g.key.trans_b), got_sha.c_str(), g.sha256_all_descs);
+            ++g_failures;
+        } else {
+            ++matched_shapes;
+            total_descs_verified += comp.tmpl.descs.size();
+        }
+    }
+
+    // Negative tamper check: flipping 1 bit in a synthesized 182-dword descriptor MUST break the SHA-256.
+    {
+        auto comp = ge::compile_gaudi2_mme_descriptor(kGolden16[0].key);
+        EXPECT_TRUE(comp.ok && !comp.tmpl.descs.empty());
+        if (comp.ok && !comp.tmpl.descs.empty()) {
+            comp.tmpl.descs[0].dwords[10] ^= 1u;
+            EXPECT_TRUE(sha256_mme_descriptors(comp.tmpl) != kGolden16[0].sha256_all_descs);
+        }
+    }
+
+    EXPECT_EQ(matched_shapes, kGolden16.size());
+    std::printf(
+        "  [PASS] Embedded golden hardware parity: %zu/%zu shapes bit-exact (%zu x 182-dword descriptors, %zu total dwords verified via SHA-256)\n",
+        matched_shapes, kGolden16.size(), total_descs_verified,
+        total_descs_verified * ge::kGaudi2MmeDescDwords);
+}
+
 void test_bzf1_parity(const std::string& cache_path, const char* tag, bool dump_diffs = false) {
     if (!fs::exists(cache_path)) {
-        std::printf("[SKIP] Cache not found at %s\n", cache_path.c_str());
+        std::fprintf(stderr, "[FAIL] Requested .bzf1 cache not found: %s\n", cache_path.c_str());
+        ++g_failures;
         return;
     }
 
     std::vector<Bzf1Entry> entries;
-    EXPECT_TRUE(load_all_bzf1_entries(cache_path, entries));
-    std::printf("\n=== Test 2 (%s): Loaded %zu real shapes from %s ===\n",
+    if (!load_all_bzf1_entries(cache_path, entries) || entries.empty()) {
+        std::fprintf(stderr, "[FAIL] Failed to parse .bzf1 cache (or empty): %s\n", cache_path.c_str());
+        ++g_failures;
+        return;
+    }
+    std::printf("\n=== Test 4 (%s): Loaded %zu real shapes from %s ===\n",
                 tag, entries.size(), cache_path.c_str());
 
     FieldMatchStats all_st{};
@@ -490,7 +771,11 @@ void test_bzf1_parity(const std::string& cache_path, const char* tag, bool dump_
 void test_novel_shapes_and_cache_fallback(const std::string& cache_path) {
     std::printf("\n=== Test 3: Novel Shapes NOT in .bzf1 & lookup_or_synthesize() ===\n");
     ge::MmeDescriptorCache cache;
-    const bool loaded = fs::exists(cache_path) && cache.load_binary(cache_path);
+    bool loaded = false;
+    if (!cache_path.empty()) {
+        loaded = cache.load_binary(cache_path);
+        EXPECT_TRUE(loaded);
+    }
     const size_t initial_size = cache.size();
 
     // Novel shapes guaranteed NOT in glm53_mme_tp4_p7.bzf1 (plus arbitrary M=48,96,384,768,1536 x K=4096 x N=4096
@@ -584,22 +869,38 @@ void test_novel_shapes_and_cache_fallback(const std::string& cache_path) {
 } // namespace
 
 int main(int argc, char** argv) {
-    std::string glm53_path = "/workspace/build/mme_caches/glm53_mme_tp4_p7.bzf1";
-    std::string qwen4_path = "/workspace/build/mme_caches/qwen4_mme_tp1_p6.bzf1";
     bool verbose = false;
-    std::vector<std::string> pos;
+    std::vector<std::string> bzf1_paths;
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
-        if (a == "--verbose") verbose = true;
-        else pos.push_back(a);
+        if (a == "--verbose") {
+            verbose = true;
+        } else if (a == "--bzf1") {
+            if (i + 1 >= argc) {
+                std::fprintf(stderr, "[FAIL] --bzf1 requires a file path argument\n");
+                return 1;
+            }
+            bzf1_paths.emplace_back(argv[++i]);
+        } else if (a.rfind("--bzf1=", 0u) == 0u) {
+            const std::string p = a.substr(7u);
+            if (p.empty()) {
+                std::fprintf(stderr, "[FAIL] --bzf1= requires a non-empty file path\n");
+                return 1;
+            }
+            bzf1_paths.push_back(p);
+        } else {
+            bzf1_paths.push_back(a);
+        }
     }
-    if (pos.size() >= 1u) glm53_path = pos[0];
-    if (pos.size() >= 2u) qwen4_path = pos[1];
 
     test_basic_contracts();
-    test_bzf1_parity(glm53_path, "GLM53_TP4_P7", verbose);
-    test_bzf1_parity(qwen4_path, "QWEN4_TP1_P6", verbose);
-    test_novel_shapes_and_cache_fallback(glm53_path);
+    test_embedded_golden_hardware_parity();
+    test_novel_shapes_and_cache_fallback(bzf1_paths.empty() ? std::string{} : bzf1_paths.front());
+
+    for (size_t idx = 0u; idx < bzf1_paths.size(); ++idx) {
+        const std::string tag = "BZF1_" + std::to_string(idx);
+        test_bzf1_parity(bzf1_paths[idx], tag.c_str(), verbose);
+    }
 
     if (g_failures != 0) {
         std::fprintf(stderr, "\n=== TEST_BANZ_NATIVE_MME_DESC FAILED (%d failures) ===\n", g_failures);

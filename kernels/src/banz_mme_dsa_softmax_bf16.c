@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Banz F1 Engine: Clean-Room Gaudi 2 TPC-C Bitmask-Sparse DSA Online Softmax Kernel
-// (`kernels/src/banz_mme_dsa_softmax_bf16.c` - Fable Wave 5 GLM-5.3 Prefill Accelerator).
+// (`kernels/src/banz_mme_dsa_softmax_bf16.c` - GLM-5.3 Prefill Accelerator).
 //
 // Ultra-compact (< 24 KiB .text under stock -O2, zero VRF spills) standalone Mode-2 drop-in
 // replacement for `banz_mme_prefill_flash_bf16.c` when exact top-K DSA 1-bit-per-token sparse

@@ -90,7 +90,7 @@ void CommandStreamBuilder::emit_nop_padding_bytes(size_t pad_bytes) {
 
 void CommandStreamBuilder::append_raw(const void* data, size_t len) {
     if (len == 0u) return;
-    // Enforce SCAL `command_alignment` rule (Opus A P1-1): no scheduler command may
+    // Enforce SCAL `command_alignment` rule: no scheduler command may
     // straddle a `cmd_align_` FW buffer boundary. Pad with SCHED NOP first if needed.
     if (cmd_align_ >= sizeof(SchedCmdNop) && len <= cmd_align_) {
         const size_t rem = buf_.size() % cmd_align_;

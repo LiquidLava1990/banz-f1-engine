@@ -2,11 +2,11 @@
 //! Host-RAM KV + Recurrent State LRU Offload Cache & Per-Request Paged 128-Token KV Allocator.
 //!
 //! Clean-room Apache-2.0, zero `unsafe`:
-//! 1. [`HostKvOffloadCache`]: Byte-budgeted (`--host-kv-cache-gib`, default `0` off, up to `1024` GiB)
+//! 1. [`HostKvOffloadCache`][]: Byte-budgeted (`--host-kv-cache-gib`, default `0` off, up to `1024` GiB)
 //!    LRU store keyed by `(model_id, prefix_block_hash)` holding compressed `<= 4.0`-bit KV blocks
 //!    AND `4,096`-token-aligned recurrent `KDA`/`GDN` + `conv1d` state snapshots, with exact token
 //!    verification and atomic hit/miss/eviction metrics for `/metrics`, `/health`, and `/v1/engine/status`.
-//! 2. [`PagedKvBlockAllocator`]: Per-request physical 128-token (`KV_GRAIN_TOKENS`) paged KV block
+//! 2. [`PagedKvBlockAllocator`][]: Per-request physical 128-token (`KV_GRAIN_TOKENS`) paged KV block
 //!    allocator with reference-counted prefix-hash block sharing, exact token equality verification,
 //!    distinct per-request recurrent state slots, LRU reclamation of unreferenced warm blocks, and
 //!    spill/eviction hooks into [`HostKvOffloadCache`] when free HBM dips below `--min-free-hbm-gib`.

@@ -233,30 +233,12 @@ fn is_glm_spec(spec: &ModelSpec) -> bool {
 impl ReasoningPolicy {
     /// Returns the canonical owner-locked default [`ReasoningPolicy`] for `spec`.
     pub fn for_spec(spec: &ModelSpec) -> Self {
-        if is_qwen4_spec(spec) {
-            Self {
-                default_effort: ReasoningEffortLevel::High,
-                force_thinking: false,
-                force_action: ForceThinkingAction::Reject,
-                preserve_thinking: true,
-                clear_thinking: false,
-            }
-        } else if is_glm_spec(spec) {
-            Self {
-                default_effort: ReasoningEffortLevel::High,
-                force_thinking: false,
-                force_action: ForceThinkingAction::Reject,
-                preserve_thinking: true,
-                clear_thinking: false,
-            }
-        } else {
-            Self {
-                default_effort: ReasoningEffortLevel::High,
-                force_thinking: false,
-                force_action: ForceThinkingAction::Reject,
-                preserve_thinking: false,
-                clear_thinking: false,
-            }
+        Self {
+            default_effort: ReasoningEffortLevel::High,
+            force_thinking: false,
+            force_action: ForceThinkingAction::Reject,
+            preserve_thinking: is_qwen4_spec(spec) || is_glm_spec(spec),
+            clear_thinking: false,
         }
     }
 
@@ -855,8 +837,7 @@ pub fn resolve_speed_levers(cfg: &ServerConfig, spec: &ModelSpec) -> Result<Spee
     Ok(levers)
 }
 
-/// Attempts a zero-weight host-side N-gram suffix draft when [`PromptLookupDrafter`] is active
-/// (Opus W7 P1-2 control-plane wiring for `GE_DRAFTER_PROMPT_LOOKUP = 6`).
+/// Attempts a zero-weight host-side N-gram suffix draft when [`PromptLookupDrafter`] is active.
 pub fn try_prompt_lookup_draft(
     drafter: Option<&mut PromptLookupDrafter>,
     context_tail: &[u32],
@@ -973,13 +954,16 @@ impl ServerEngramLayout {
 pub enum PromptTokenizer {
     HuggingFace {
         tokenizer: Arc<Tokenizer>,
-        encoder: TokenizerEncoder,
+        encoder: Box<TokenizerEncoder>,
         source: String,
     },
     DeterministicFallback {
         vocab_size: u32,
     },
 }
+
+/// Encoded prompt token IDs paired with `[start_tok, end_tok)` span offsets.
+pub type PromptSpanOffsets = (Vec<u32>, Vec<(usize, usize)>);
 
 impl PromptTokenizer {
     /// Loads a real HF `tokenizer.json` from `cfg.tokenizer_path` or `cfg.model_dir/tokenizer.json`.
@@ -1025,7 +1009,7 @@ impl PromptTokenizer {
             .map_err(|e| format!("failed to initialize resin-recipe TokenizerEncoder: {e}"))?;
         Ok(Self::HuggingFace {
             tokenizer: arc_tok,
-            encoder,
+            encoder: Box::new(encoder),
             source: path.display().to_string(),
         })
     }
@@ -1039,7 +1023,7 @@ impl PromptTokenizer {
             .map_err(|e| format!("failed to initialize resin-recipe TokenizerEncoder: {e}"))?;
         Ok(Self::HuggingFace {
             tokenizer: arc_tok,
-            encoder,
+            encoder: Box::new(encoder),
             source: source_label.into(),
         })
     }
@@ -1090,7 +1074,7 @@ impl PromptTokenizer {
     pub fn encode_prompt_with_span_offsets(
         &self,
         prompt: &Prompt,
-    ) -> Result<(Vec<u32>, Vec<(usize, usize)>), String> {
+    ) -> Result<PromptSpanOffsets, String> {
         match self {
             Self::HuggingFace { encoder, .. } => {
                 let mut ids = Vec::new();
@@ -1345,26 +1329,17 @@ pub fn resolve_eos_token_ids(
     for &id in &cfg.eos_token_ids {
         ids.insert(id);
     }
-    if is_qwen4_spec(spec) {
-        let spec_only_stale_qwen23 = !spec.eos_token_ids.is_empty()
-            && spec
+    let use_qwen4_canonical_eos = is_qwen4_spec(spec)
+        && (spec.eos_token_ids.is_empty()
+            || spec
                 .eos_token_ids
                 .iter()
-                .all(|id| STALE_QWEN23_EOS_TOKEN_IDS.contains(id));
-        if spec.eos_token_ids.is_empty() || spec_only_stale_qwen23 {
-            // Replace missing or stale Qwen2/3 [151645, 151643] with canonical Qwen4 [248046, 248044].
-            for id in QWEN4_CANONICAL_EOS_TOKEN_IDS {
-                ids.insert(id);
-            }
-        } else {
-            for &id in &spec.eos_token_ids {
-                ids.insert(id);
-            }
-        }
+                .all(|id| STALE_QWEN23_EOS_TOKEN_IDS.contains(id)));
+    if use_qwen4_canonical_eos {
+        // Replace missing or stale Qwen2/3 [151645, 151643] with canonical Qwen4 [248046, 248044].
+        ids.extend(QWEN4_CANONICAL_EOS_TOKEN_IDS);
     } else {
-        for &id in &spec.eos_token_ids {
-            ids.insert(id);
-        }
+        ids.extend(spec.eos_token_ids.iter().copied());
     }
     if let Some(diff) = &spec.diffusion {
         for eos in diff.all_eos_token_ids() {
@@ -2396,7 +2371,7 @@ pub fn build_http_app_with_tokenizer(
     let levers = Arc::new(resolve_speed_levers(cfg, &spec)?);
     let reasoning_policy = ReasoningPolicy::from_server_config_and_levers(cfg, &spec, &levers)?;
 
-    // Opus W7 P1-2 & W8 P1: PromptLookup is a zero-weight host-side Rust drafter (no checkpoint
+    // PromptLookup is a zero-weight host-side Rust drafter (no checkpoint
     // weights required). Explicitly requesting drafter_mode=prompt_lookup re-arms Autoregressive
     // or Speculative specs to GE_DRAFTER_PROMPT_LOOKUP (6), while rejecting incompatible
     // BlockDiffusion specs; status flag derives strictly from the armed decode_loop.
@@ -2564,7 +2539,7 @@ pub fn build_http_app_with_tokenizer(
         cfg.radix_prefix_max_entries,
         cfg.radix_prefix_max_bytes,
     )));
-    // Fable Wave 1 G6: immediately prune `radix_prefix` whenever the runner proactively emits
+    // immediately prune `radix_prefix` whenever the runner proactively emits
     // `{"event":"checkpoint_evicted",...}` on internal LRU drop, preventing phantom hits and
     // stale `evict_slot` errors. Strictly generation-fenced and non-blocking.
     if let Some(ref bridge) = runner_bridge {
@@ -3152,7 +3127,7 @@ fn levers_to_json_value(levers: &SpeedLevers) -> Value {
 
 /// Returns ONLY per-request speed-lever overrides that actually differ from immutable
 /// `base_levers` (designed for per-request lever-scoped runners such as `banz_glm53_runner`;
-/// verify Qwen4 runner scoping before enabling `--allow-request-levers`, Opus #33c NIT 1).
+/// verify Qwen4 runner scoping before enabling `--allow-request-levers`).
 /// Returns `Err` fail-closed when `allow_request_levers == false` (P1-4), and `Ok(Value::Null)`
 /// (omitted from wire JSONL) when the request omits `"levers"` or matches `base_levers` ([A-P1-2]).
 fn extract_request_lever_overrides(
@@ -4138,7 +4113,6 @@ async fn handle_runner_job(
         if let Some(raw_tok) = ev.tok {
             let tok_u32 = raw_tok as u32;
             if eos_token_ids.contains(&tok_u32) {
-                hit_eos = true;
                 telemetry.eos_token_halts.fetch_add(1, Ordering::Relaxed);
                 if !ev.done {
                     await_trailing_done = true;
@@ -4149,10 +4123,7 @@ async fn handle_runner_job(
         }
 
         if let Some(tc) = ev.tool_call {
-            if disable_tools {
-                // P2-3: suppress emitting tool_use when tool_choice is "none".
-                output_tokens += 1;
-            } else {
+            if !disable_tools {
                 if !sent_first_token {
                     sent_first_token = true;
                     ttft_ms = start.elapsed().as_secs_f64() * 1000.0;
@@ -4207,8 +4178,9 @@ async fn handle_runner_job(
                     stream.cancel();
                     break;
                 }
-                output_tokens += 1;
             }
+            // P2-3: still count suppressed tool_use tokens when tool_choice is "none".
+            output_tokens += 1;
         } else {
             // Note: live banz_glm53_runner emits `"text":""` alongside `"tok": id`; treat empty
             // string as absent so the HF incremental stream decoder runs on every token!
@@ -4521,25 +4493,25 @@ async fn handle_runner_job(
         const TRAILING_DONE_GRACE: Duration = Duration::from_millis(500);
         let grace_deadline = tokio::time::Instant::now() + TRAILING_DONE_GRACE;
         let mut got_trailing_done = false;
-        loop {
+        'trailing_done: {
             let rem = grace_deadline.saturating_duration_since(tokio::time::Instant::now());
             if rem.is_zero() {
-                break;
+                break 'trailing_done;
             }
             let next_trail = tokio::select! {
                 biased;
                 () = job.events.closed() => {
                     cancelled_by_client = true;
-                    break;
+                    break 'trailing_done;
                 }
                 res = tokio::time::timeout(rem, stream.recv()) => match res {
                     Ok(opt) => opt,
-                    Err(_) => break,
+                    Err(_) => break 'trailing_done,
                 }
             };
             let Some(tev) = next_trail else {
                 got_trailing_done = true;
-                break;
+                break 'trailing_done;
             };
             if let Some(ck_id) = tev
                 .stats
@@ -4556,7 +4528,7 @@ async fn handle_runner_job(
                 // any checkpoint carried on the trailing error frame without indexing it.
                 runner_saved_checkpoint_id = None;
                 got_trailing_done = true;
-                break;
+                break 'trailing_done;
             }
             if tev.done {
                 if let Some(ref st) = tev.stats {
@@ -4604,10 +4576,7 @@ async fn handle_runner_job(
                     }
                 }
                 got_trailing_done = true;
-                break;
             }
-            // Runner streamed an extra non-terminal token past EOS / `max_out`: cancel immediately.
-            break;
         }
         if !got_trailing_done {
             stream.cancel();
@@ -4875,7 +4844,7 @@ async fn handle_runner_job(
                     .saturating_mul(estimate_model_kv_bytes_per_token(&spec))
                     .max(256)
             });
-            // Fable Wave 1 Opus P1-1: Check `was_checkpoint_evicted_for_gen` strictly INSIDE the
+            // Check `was_checkpoint_evicted_for_gen` strictly INSIDE the
             // `radix_prefix` mutex! Because the stdout thread inserts into `recent_runner_evictions`
             // and releases that mutex BEFORE invoking the callback that acquires `radix_prefix`,
             // lock order is strictly acyclic (`radix_prefix` -> `recent_runner_evictions`) and a
@@ -4929,8 +4898,6 @@ async fn handle_runner_job(
         FinishReason::Stop
     } else if hit_length || had_incomplete_tool || output_tokens >= max_out {
         FinishReason::Length
-    } else if hit_eos {
-        FinishReason::Stop
     } else {
         FinishReason::Stop
     };
@@ -6968,7 +6935,7 @@ pub fn compute_sys_ckpt_ends(
                     {
                         let span_ids = &prompt_tokens[stok..etok];
                         let lcp = common_prefix_len(&prefix_ids, span_ids);
-                        let unstable = bpe_boundary_unstable_tokens(encoder, span_prefix);
+                        let unstable = bpe_boundary_unstable_tokens(encoder.as_ref(), span_prefix);
                         let stable = lcp.min(prefix_ids.len().saturating_sub(unstable));
                         if stable > 0 && span_ids[..stable] == prefix_ids[..stable] {
                             ckpt2_cand = Some(stok + stable);
@@ -8451,10 +8418,10 @@ mod tests {
         assert_eq!(levers_json["levers"].as_array().unwrap().len(), 78);
         assert_eq!(levers_json["model_id"], "glm-5.3-flash");
         assert_eq!(levers_json["resolved_reasoning_effort"], "max");
-        assert_eq!(levers_json["summary"]["safe"], 64);
+        assert_eq!(levers_json["summary"]["safe"], 63);
         assert_eq!(levers_json["summary"]["experimental"], 12);
         assert_eq!(levers_json["summary"]["experimental_enabled"], 0);
-        assert_eq!(levers_json["summary"]["hw_fault_gated"], 2);
+        assert_eq!(levers_json["summary"]["hw_fault_gated"], 3);
 
         let (st, status_body) = send_request(
             glm_bundle.router,
@@ -9929,7 +9896,7 @@ for raw in sys.stdin:
 
     #[tokio::test]
     async fn stalled_http_sse_client_times_out_while_sibling_finishes_and_runner_survives() {
-        // Adversarial Opus #33 P0-1 end-to-end HTTP test: one SSE client opens a stream and
+        // Adversarial end-to-end HTTP test: one SSE client opens a stream and
         // NEVER pulls its body (and does not drop the Response!). The server's bounded
         // client_send_timeout + non-blocking try_send must cancel ONLY the stalled client
         // while a sibling request completes 200 OK with zero watchdog kills or restarts.
@@ -10068,7 +10035,7 @@ for raw in sys.stdin:
 
     #[tokio::test]
     async fn truncated_tool_call_at_max_tokens_reports_length_and_enforces_p1_4_p2_guards() {
-        // Adversarial Opus #33 P1-3 + P1-4 + P2-3 + P2-5 + P2-8 + P2-12 test.
+        // Adversarial test.
         let reg = ModelRegistry::with_builtin_presets();
 
         // P2-8: empty api_key rejected fail-closed at app construction.
@@ -10634,14 +10601,12 @@ for raw in sys.stdin:
         // 8) P2-12 + NIT 8 + P2-11: `--force-thinking reject` cannot be bypassed with an alternate
         //    `"model"` string; uppercase `Authorization: BEARER` works; AutoProfileLookup drives live
         //    telemetry fields (`last_auto_profile_k`, `last_auto_profile_chunk`)!
-        let scratch_dir = std::path::Path::new("/var/tmp/banz-scratch/default/p6_dev");
-        let actual_lookup_path = if scratch_dir.is_dir() {
-            scratch_dir.join(format!("test_lookup_{}.json", std::process::id()))
-        } else {
-            let win_tmp = std::path::Path::new("C:/banz-scratch/default/Temporary");
-            let _ = std::fs::create_dir_all(win_tmp);
-            win_tmp.join(format!("test_lookup_{}.json", std::process::id()))
-        };
+        let scratch_dir = std::env::var_os("BANZ_TEST_SCRATCH_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let _ = std::fs::create_dir_all(&scratch_dir);
+        let actual_lookup_path =
+            scratch_dir.join(format!("test_lookup_{}.json", std::process::id()));
         std::fs::write(
             &actual_lookup_path,
             r#"{
@@ -10788,7 +10753,7 @@ for raw in sys.stdin:
         //    `<think>` reasoning prose on static runners!) and emits clean `tool_use`.
         // 2) `error` frames carrying `checkpoint_id` (both nested `stats.checkpoint_id=909` and
         //    flat top-level `checkpoint_id=910`) evict automatically via `RunnerCheckpointGuard`
-        //    (Opus Audit #38c NIT-38c-a).
+        //    .
         let script = r#"
 import json, sys, threading
 mu = threading.Lock()
@@ -10973,7 +10938,7 @@ def handle_req(msg):
     if seed == 401:
         # TP2 S4B regression pin: EOS token (`248046`, done=false) followed by separate trailing
         # `done` frame carrying bit-63 checkpoint_id = 9223372036854775809 (`(1<<63)+1`)!
-        emit({"event": "token", "req_id": rid, "tok": 10, "text": "Paris", "is_thinking": False})
+        emit({"event": "token", "req_id": rid, "tok": 10, "text": "LRU-radix", "is_thinking": False})
         emit({"event": "token", "req_id": rid, "tok": 248046, "text": "", "is_thinking": False})
         time.sleep(0.02)
         emit({
@@ -11106,7 +11071,7 @@ for raw in sys.stdin:
         assert_eq!(snap16.requests_cancelled, 0, "trailing done must avoid premature cancel: {snap16:?}");
         assert_eq!(snap16.late_checkpoint_evictions, 0, "no spurious late eviction on normal completion: {snap16:?}");
         assert!(snap16.requests_completed >= 17, "expected boot + 16 completed: {snap16:?}");
-        assert!(app.telemetry.radix_prefix.lock().unwrap().len() >= 1, "checkpoints must be indexed!");
+        assert!(!app.telemetry.radix_prefix.lock().unwrap().is_empty(), "checkpoints must be indexed!");
 
         // 2) Fire C=8 where 2 requests cancel early on `stop` string and emit late checkpoints + non-fatal evict errors.
         let mut futs8 = Vec::new();
@@ -11164,7 +11129,7 @@ for raw in sys.stdin:
                         "model": "qwen4_35b_a3b",
                         "max_tokens": 64,
                         "seed": 401,
-                        "messages": [{"role": "user", "content": "What is the capital of France shared prefix?"}]
+                        "messages": [{"role": "user", "content": "Summarize the KV cache eviction policy for shared prefix checkpoints"}]
                     })
                     .to_string(),
                 ))
@@ -11174,7 +11139,7 @@ for raw in sys.stdin:
         assert_eq!(st_r1, StatusCode::OK, "EOS R1 failed: {body_r1}");
         let vr1: Value = serde_json::from_str(&body_r1).unwrap();
         assert_eq!(vr1["choices"][0]["finish_reason"], "stop");
-        assert_eq!(vr1["choices"][0]["message"]["content"], "Paris");
+        assert_eq!(vr1["choices"][0]["message"]["content"], "LRU-radix");
         assert_eq!(
             bridge.snapshot().late_checkpoint_evictions,
             ev_before_eos,
@@ -11198,7 +11163,7 @@ for raw in sys.stdin:
                         "model": "qwen4_35b_a3b",
                         "max_tokens": 64,
                         "seed": 402,
-                        "messages": [{"role": "user", "content": "What is the capital of France shared prefix?"}]
+                        "messages": [{"role": "user", "content": "Summarize the KV cache eviction policy for shared prefix checkpoints"}]
                     })
                     .to_string(),
                 ))
@@ -11249,7 +11214,7 @@ for raw in sys.stdin:
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn fable_w1_checkpoint_evicted_prunes_radix_stats_and_temp_zero() {
-        // Verifies Fable Wave 1 items:
+        // Verifies items:
         // 1) `temperature: 0` on OpenAI & Anthropic propagates exact `temperature == 0.0`,
         //    `seed == None`, `top_k == 0`, `top_p == 1.0`, `min_p == 0.0`, zero penalties,
         //    zero `vocab_bitmask` (never forcing runner `need_full_sample`), while omitted
@@ -11558,7 +11523,7 @@ for raw in sys.stdin:
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
     async fn fable_w1_p1_1_eviction_during_radix_lock_prevents_dead_entry() {
-        // Opus audit P1-1 regression pin: runner sends `done(checkpoint_id=C)` FIRST, then sends
+        // audit P1-1 regression pin: runner sends `done(checkpoint_id=C)` FIRST, then sends
         // `checkpoint_evicted(checkpoint_id=C)` while `radix_prefix` is held (forcing the request
         // task to stall right before entering the radix-locked insert closure while the eviction
         // is already recorded in `recent_runner_evictions`). Once `radix_prefix` is released, the
@@ -12093,7 +12058,7 @@ for line in sys.stdin:
         let encoder = TokenizerEncoder::new(Arc::clone(&hf_tok)).expect("build encoder");
         let ptok = PromptTokenizer::HuggingFace {
             tokenizer: hf_tok,
-            encoder,
+            encoder: Box::new(encoder),
             source: "<mem>".to_owned(),
         };
 
@@ -12190,7 +12155,7 @@ for line in sys.stdin:
         assert_eq!(cra, crb);
         assert_eq!(ira[..cra[1]], irb[..crb[1]]);
 
-        // Opus vet P1-1 regression pin: 3-byte UTF-8 char (`U+2500`) straddling byte 96 (`window.len()/2`)
+        // vet P1-1 regression pin: 3-byte UTF-8 char (`U+2500`) straddling byte 96 (`window.len/2`)
         // AND 4-byte emoji (`U+1F680`) straddling the 192-byte window start must NEVER panic!
         let box_ch = "\u{2500}"; // 3 UTF-8 bytes
         let mut s192 = "a".repeat(95);
@@ -12199,18 +12164,18 @@ for line in sys.stdin:
         assert_eq!(s192.len(), 192);
         assert!(!s192.is_char_boundary(s192.len() / 2));
         let mut s_long = "x".repeat(50);
-        s_long.push_str("\u{1F680}"); // 4 UTF-8 bytes
+        s_long.push('\u{1F680}'); // 4 UTF-8 bytes
         s_long.push_str(&s192);
         if let PromptTokenizer::HuggingFace { ref encoder, .. } = ptok {
-            let _ = bpe_boundary_unstable_tokens(encoder, &s192);
-            let _ = bpe_boundary_unstable_tokens(encoder, &s_long);
+            let _ = bpe_boundary_unstable_tokens(encoder.as_ref(), &s192);
+            let _ = bpe_boundary_unstable_tokens(encoder.as_ref(), &s_long);
             // Also test every single byte alignment 0..=4 across `U+2500` with a newline present.
             for pad in 0..=4usize {
                 let mut varied = "a".repeat(92 + pad);
                 varied.push_str(box_ch);
                 varied.push('\n');
                 varied.push_str(&"c".repeat(96 - pad));
-                let _ = bpe_boundary_unstable_tokens(encoder, &varied);
+                let _ = bpe_boundary_unstable_tokens(encoder.as_ref(), &varied);
             }
         }
         // Full compute_sys_ckpt_ends path with multibyte UTF-8 box-drawing line right at mid-window.

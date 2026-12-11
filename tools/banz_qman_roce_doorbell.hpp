@@ -40,7 +40,7 @@
 //          (c) Static credit invariant verified: mandatory `kG2DbFifoExtraGuard = 1`
 //              and wave cap `<= 61` entries for a 64-entry (512 B) user DB FIFO
 //              (NEVER interleave host `ring_doorbell()` on the same `usr_fifo_num`).
-//        - Node B TP4 multi-link safety policy: W15-A proved Node B 4-card full-mesh
+//        - Node B TP4 multi-link safety policy: proved Node B 4-card full-mesh
 //          100% PASS with 0/8 ECC & 0 RAZWI (`kQmanDoorbellNodeBSiliconValidated = true`,
 //          gated strictly behind explicit `BANZ_ALLOW_NODE_B=1`, `kG2DbFifoExtraGuard = 1`,
 //          and wave cap `<= 61`), while `kQmanDoorbellSiliconValidated` remains `false`
@@ -77,7 +77,7 @@ namespace banz::qman_roce {
 
 // Node A Cards 4-5 passed 3/3 silicon validation (`arc_lbw_write` 8.65-17.8us,
 // `qman_msg_long` 8.52us, 0/8 ECC, 0 RAZWI, mandatory `kG2DbFifoExtraGuard = 1` &
-// wave cap <= 61). W15-A additionally proved Node B 4-card full-mesh 100% PASS
+// wave cap <= 61). additionally proved Node B 4-card full-mesh 100% PASS
 // (0/8 ECC, 0 RAZWI), gated behind explicit `BANZ_ALLOW_NODE_B=1` + `kG2DbFifoExtraGuard = 1`
 // + wave cap <= 61 (`kQmanDoorbellNodeBSiliconValidated = true`). Keep default global
 // `kQmanDoorbellSiliconValidated = false` fail-closed for un-gated callers!
@@ -433,7 +433,7 @@ constexpr uint32_t db_fifo_free_credits(uint32_t max_entries,
 // Derives unvalidated Gaudi 2 NIC UMR doorbell 64-bit LBW and 32-bit LBU addresses.
 // Enforces Node A isolation (modules 4,5,6,7 ONLY; live GLM-5.3 production runs on Node B
 // 0,1,2,3 which remains hard-refused until isolated Node A probes pass and owner explicitly
-// authorizes a gated Node B roll-out; Opus Deep Audit 2A P2-9), 1-based `usr_fifo_num` in
+// authorizes a gated Node B roll-out), 1-based `usr_fifo_num` in
 // [1..30], 8-byte alignment, and optional strict sub-offset parity (`0x00` odd, `0x80` even).
 inline bool derive_nic_db_fifo_lbw_addr(uint32_t local_module,
                                         uint32_t hw_nic,
@@ -618,7 +618,7 @@ inline std::array<ge::SchedCmdLbwWrite, 2> build_sched_lbw_pair(
     return cmds;
 }
 
-// NEVER-CACHE / SINGLE-SHOT CONTRACT (Opus Deep Audit 2A P2-9):
+// NEVER-CACHE / SINGLE-SHOT CONTRACT:
 //   `QmanRoceDoorbellPlan` snapshots live per-QP `wqe_pi` and per-port `fifo_pi` / `fifo_ci`
 //   at build time. Serialized `MSG_LONG` / `SchedCmdLbwWrite` bytes MUST NEVER be cached or
 //   replayed across steps (replaying would ring a stale `wqe_pi` and desync `fifo_pi`).
@@ -772,7 +772,7 @@ public:
     }
 
     // Convenience helper consuming live `DirectRocePortState` and `DirectRoceQpState` directly.
-    // WARNING (Opus 2A P2-9): Captures transient `ps.fifo_pi` and `qs.pi` (`wqe_pi`) at call time.
+    // WARNING: Captures transient `ps.fifo_pi` and `qs.pi` (`wqe_pi`) at call time.
     // The emitted packets are strictly single-use and MUST NEVER be cached or replayed across calls!
     bool add_from_states(uint32_t local_module,
                          const DirectRocePortState& ps,
@@ -1073,7 +1073,7 @@ inline StepOverlapSummary estimate_step_overlap_summary(
 }
 
 // ============================================================================
-// Wave-12 Item #1: Strict Per-Probe Timeout Guards & Register/SOB Verifiers
+// Strict Per-Probe Timeout Guards & Register/SOB Verifiers
 // Guarantees isolated Node A silicon probes can NEVER hang a card and verifies
 // exact 2x32-bit UMR doorbell ordering (dw0 at +0 before dw1 commit at +4).
 // ============================================================================
@@ -1143,7 +1143,7 @@ public:
 
     [[nodiscard]] static double clamp_remaining_timeout_ms(double rem_ms,
                                                            double per_probe_ms) noexcept {
-        // [W12-Audit P2-2] Never return 0.0 when expired (0 can mean infinite wait in wait APIs).
+        // Never return 0.0 when expired (0 can mean infinite wait in wait APIs).
         if (!std::isfinite(rem_ms) || rem_ms <= 0.0) return -1.0;
         const double cap = std::clamp(std::isfinite(per_probe_ms) ? per_probe_ms : kDefaultProbeTimeoutMs,
                                       kMinProbeTimeoutMs, kMaxProbeTimeoutMs);

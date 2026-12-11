@@ -2745,7 +2745,9 @@ impl AutoProfileLookup {
 
         // 2) Nearest verified `(ctx_rank_diff, users_diff, family_only_penalty, prefer_higher_users)`
         //    for same `(model or family, topology, cards)`. Entries with unknown `ctx` labels are skipped.
-        let mut nearest: Option<((usize, usize, bool, bool), &String, &AutoProfileEntry)> = None;
+        type NearestProfileCandidate<'a> =
+            ((usize, usize, bool, bool), &'a String, &'a AutoProfileEntry);
+        let mut nearest: Option<NearestProfileCandidate<'_>> = None;
         for (key, entry) in &self.decode_entries {
             let Some(e_rank) = ctx_bucket_rank(&entry.ctx) else {
                 continue;
@@ -2804,7 +2806,8 @@ impl AutoProfileLookup {
         let q_mode = if warm_cache { "warm" } else { "cold" };
         let q_users = active_users.max(1);
 
-        let mut best: Option<((usize, usize, usize, usize), usize, AutoProfileSource)> = None;
+        type BestProfileMatch = ((usize, usize, usize, usize), usize, AutoProfileSource);
+        let mut best: Option<BestProfileMatch> = None;
         for (_, entry) in &self.prefill_entries {
             let Some(raw_chunk) = entry.chunk.filter(|&c| c > 0) else {
                 continue;
@@ -3148,7 +3151,7 @@ mod tests {
 
     #[test]
     fn test_adaptive_chunker_padded_bucket_never_exceeds_mixed_cap_p1_t3_1() {
-        // Exact Opus vet regression: max_mixed_step_tokens = Some(732), decode_rows = 32 -> free = 700.
+        // Exact vet regression: max_mixed_step_tokens = Some(732), decode_rows = 32 -> free = 700.
         // Default tier table caps C=32 at 256 -> padded 256, total 288 <= 732.
         let default_732 = AdaptivePrefillChunker::new(AdaptiveChunkerConfig {
             max_mixed_step_tokens: Some(732),
@@ -3769,8 +3772,10 @@ mod tests {
         assert_eq!(near.chunk, 1024);
 
         // Unmatched topology falls back cleanly to built-in adaptive heuristic.
-        let mut lv = SpeedLevers::default();
-        lv.adaptive_spec_depth = true;
+        let lv = SpeedLevers {
+            adaptive_spec_depth: true,
+            ..SpeedLevers::default()
+        };
         let fb = table.resolve_decode_profile("qwen4_35b_a3b", "tp2", 2, 2, 32_768, Some(&lv));
         assert_eq!(fb.source, AutoProfileSource::HeuristicFallback);
         assert_eq!(fb.k, 7);

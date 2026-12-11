@@ -45,7 +45,7 @@
 //     emits `m_part = -inf (0xFF800000u)`, `l_part = 0.0f`, `out_part = 0.0f` (zero NaN in mode 2!).
 //   - 16.0 KiB total static VLM (4 KiB Q + 8 KiB O + 2 KiB K/V i8 + 2 KiB K/V scales) + 156 B SLM.
 //
-// Opus Direct-SCAL Safety Gates:
+// irect-SCAL Safety Gates:
 //   - Compiled with:
 //       /opt/habanalabs/bin/tpc-clang -march=gaudi2 -O2 -Wall -Wextra -Werror \
 //           -Isrc -Icommon -c banz_splitkv_int4_attn_bf16.c -o banz_splitkv_int4_attn_bf16.o

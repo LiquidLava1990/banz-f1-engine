@@ -2,7 +2,7 @@
 // Banz F1 Engine: Clean-Room Gaudi 2 TPC-C Compact Single-Pass Online Softmax Kernel
 // (`kernels/src/banz_mme_prefill_flash_sm1p_bf16.c`).
 //
-// Fable Wave 2 compact (< 28 KiB .text, ~2.4x smaller than 65,056 B full kernel, zero inner spills)
+// compact (< 28 KiB.text, ~2.4x smaller than 65,056 B full kernel, zero inner spills)
 // Mode-2 BF16 companion to `banz_mme_prefill_flash_bf16.c` (which stays untouched at 65,056 B).
 //
 // Drop-in 8-tensor + 12-SRF ABI matching Mode 2 BF16 of `banz_mme_prefill_flash_bf16.c`,

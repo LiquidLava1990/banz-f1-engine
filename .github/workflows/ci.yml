@@ -12,7 +12,7 @@ permissions:
 
 jobs:
   cpp-compiler-ctest:
-    name: C++20 Compiler, CTest & Runners (Ubuntu 24.04)
+    name: C++20 Compiler, 13 CTests & Runners (Ubuntu 24.04)
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -21,7 +21,7 @@ jobs:
       - name: Install build toolchain
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build g++
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ python3-pytest
 
       - name: Configure CMake (Release / Ninja)
         run: cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
@@ -29,10 +29,10 @@ jobs:
       - name: Build compiler library and test targets
         run: cmake --build build -j "$(nproc)"
 
-      - name: Run all 12 CPU CTest suites
+      - name: Run all 13 CPU CTest suites
         run: ctest --test-dir build --output-on-failure -V
 
-      - name: Compile standalone C++20 model runners
+      - name: Compile standalone C++20 model runners and unit test binaries
         run: |
           mkdir -p build/bin
           for runner in banz_unified_runner banz_glm53_runner banz_qwen4_runner; do
@@ -44,13 +44,26 @@ jobs:
               -lbanz_f1 -ldl -lpthread -lrt \
               -o "build/bin/${runner}"
           done
+          g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic \
+            -Iengine/include -Itools tests/test_banz_wave_mme_moe.cpp \
+            -Lbuild '-Wl,-rpath,$ORIGIN' -lbanz_f1 -ldl -lpthread -lrt \
+            -o build/test_banz_wave_mme_moe
+          g++ -std=c++20 -O2 -Wall -Wextra -Wpedantic -Werror \
+            -Iengine/include -Itools tests/test_banz_device_penalty.cpp \
+            -Lbuild '-Wl,-rpath,$ORIGIN' -lbanz_f1 -ldl -lpthread -lrt \
+            -o build/test_banz_device_penalty
           ls -lh build/bin/
+
+      - name: Run banz_unified_runner pytest suite
+        env:
+          BANZ_UNIFIED_RUNNER_BIN: build/bin/banz_unified_runner
+        run: pytest tools/test_banz_unified_runner.py -v
 
       - name: Verify offline MME descriptor catalog
         run: ./build/banz_dump_mme --list
 
   rust-server-tests:
-    name: Rust OpenAI/Anthropic Server Tests (Ubuntu 24.04)
+    name: Rust OpenAI/Anthropic Server & Clippy (Ubuntu 24.04)
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -59,7 +72,7 @@ jobs:
       - name: Install C++ build toolchain for libbanz_f1
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends cmake ninja-build g++
+          sudo apt-get install -y --no-install-recommends cmake ninja-build g++ python3-pytest
 
       - name: Build libbanz_f1 shared library
         run: |
@@ -68,17 +81,22 @@ jobs:
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: server
 
+      - name: Run Cargo clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets --manifest-path server/Cargo.toml -- -D warnings
+
       - name: Run Cargo workspace tests
         run: cargo test --workspace --manifest-path server/Cargo.toml
 
-  python-forge-and-synth-lab:
-    name: Python Forge & Synthetic Model Lab (Ubuntu 24.04)
+  python-forge-and-fidelity-eval:
+    name: Python Forge, Fidelity Eval & Router Tests (Ubuntu 24.04)
     runs-on: ubuntu-24.04
     steps:
       - name: Checkout repository
@@ -94,8 +112,17 @@ jobs:
           python -m pip install --upgrade pip
           python -m pip install pytest numpy
 
-      - name: Run banz_forge self-test
-        run: python3 tools/banz_forge.py --self-test
+      - name: Run banz_forge, banz_autotune, and banz_codegen_tpc self-tests
+        run: |
+          python3 tools/banz_forge.py --self-test
+          python3 tools/banz_autotune.py --self-test
+          python3 tools/banz_codegen_tpc.py --self-test
 
-      - name: Run Synthetic Model Lab pytest suite
-        run: pytest tools/test_banz_synth_model_lab.py -v
+      - name: Run Python pytest suites (Synth Lab, Fidelity Eval, Forge, VUART, DP4 Router)
+        run: |
+          pytest \
+            tools/test_banz_synth_model_lab.py \
+            tools/test_banz_fidelity_eval.py \
+            tools/test_banz_forge.py \
+            tools/test_banz_vuart_watch.py \
+            tools/test_dp4_router.py -v

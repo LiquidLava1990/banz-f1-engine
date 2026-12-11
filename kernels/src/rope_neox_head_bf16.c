@@ -25,7 +25,7 @@
 //         SRF 2 (rotary_dim):   must be 64 (fails safely / no-op otherwise)
 //         grid: [num_heads, num_tokens]
 //
-//   1 = paged_kv_scatter_bf16 (100% backward-compatible + Opus Qwen4 P1-2 multi-seq 2D support!):
+//   1 = paged_kv_scatter_bf16 (100% backward-compatible + Qwen4 P1-2 multi-seq 2D support!):
 //         Scatters BF16 KV `[head_dim, num_kv_heads, num_tokens]` into paged cache
 //         `[head_dim, block_tokens, num_kv_heads, num_blocks]` at logical `positions[t]`.
 //         Tensor 0 (input):     BF16  [head_dim, num_kv_heads, num_tokens]
@@ -36,7 +36,7 @@
 //                               (0 = legacy single-seq `seq_id = 0`; e.g. 1 for decode, 1+K for verify)
 //         grid: [num_kv_heads, num_tokens]
 //
-//   2 = paged_kv_scatter_packed_bf16 (Opus Qwen4 P1-2 packed 1D multi-seq fast path):
+//   2 = paged_kv_scatter_packed_bf16:
 //         Same tensors as mode 1 with 1D `positions[t]` encoding `(seq_id << 20) | (pos & 0xFFFFF)`
 //         (supports `pos` in `[0, 1_048_575]` for full Qwen4 1M context and `seq_id` in `[0, 2_047]`;
 //          negative entries skipped as padding).
