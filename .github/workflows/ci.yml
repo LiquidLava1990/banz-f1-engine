@@ -120,6 +120,8 @@ jobs:
 
       - name: Run Python pytest suites (Synth Lab, Fidelity Eval, Forge, VUART, DP4 Router)
         run: |
+          sudo mkdir -p "/mnt/data2/Deletable Test/gemini"
+          sudo chown -R "$USER:$USER" "/mnt/data2"
           pytest \
             tools/test_banz_synth_model_lab.py \
             tools/test_banz_fidelity_eval.py \
