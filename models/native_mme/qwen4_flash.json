@@ -1,0 +1,4 @@
+[
+{"m":128,"k":128,"n":256,"batch":1,"dtype":"BF16","out_dtype":"FP32","trans_a":0,"trans_b":0,"native_geometry":6,"compact_tail":0},
+{"m":128,"k":256,"n":128,"batch":1,"dtype":"BF16","out_dtype":"FP32","trans_a":0,"trans_b":1,"native_geometry":5,"compact_tail":0}
+]
