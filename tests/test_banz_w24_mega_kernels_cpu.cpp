@@ -1255,10 +1255,17 @@ int main(int argc, char** argv) {
   std::printf("=== Wave 24 Lane M2 CPU Golden & ELF Hygiene Verification Suite ===\n");
   std::printf("Staged ELF directory: %s\n\n", tpc_dir.c_str());
 
-  // 1. Staged ELF + ASM Hardware Hygiene Gates
-  verify_staged_elf(tpc_dir, "banz_qwen4_mega_post_f8_bf16",   7);
-  verify_staged_elf(tpc_dir, "banz_topk64_fast_bf16",          7);
-  verify_staged_elf(tpc_dir, "banz_moe_router_topk_fast_bf16", 8);
+  // 1. Staged ELF + ASM Hardware Hygiene Gates (when compiled TPC ELF directory is present)
+  {
+    std::ifstream probe(tpc_dir + "/banz_qwen4_mega_post_f8_bf16.o", std::ios::binary);
+    if (probe.good()) {
+      verify_staged_elf(tpc_dir, "banz_qwen4_mega_post_f8_bf16",   7);
+      verify_staged_elf(tpc_dir, "banz_topk64_fast_bf16",          7);
+      verify_staged_elf(tpc_dir, "banz_moe_router_topk_fast_bf16", 8);
+    } else {
+      std::printf("[SKIP] Staged TPC ELF dir not present on CPU-only host: %s\n", tpc_dir.c_str());
+    }
+  }
 
   // 2. Kernel 1 Golden Tests
   test_kernel1_qwen4_mega_post();
