@@ -5477,12 +5477,14 @@ def run_self_test(kernels_dir: Path = DEFAULT_KERNELS_DIR, schema_path: Path = D
         failures += 1
         print(f"  [FAIL] qwen4_inspect_heuristics errs={q4_errs}")
 
-    # Oracle subcommand self-test (writes tiny synthetic safetensors strictly under R47 Temporary folder).
-    oracle_tmp = (
-        Path("C:/AI Test/Gemini Test/Temporary/worker_b1/forge_oracle_st")
-        if os.name == "nt"
-        else Path("/mnt/data2/Deletable Test/gemini/worker_b1/forge_oracle_st")
-    )
+    # Oracle subcommand self-test (writes tiny synthetic safetensors under R47 Temporary folder when present, else CI tempdir).
+    if os.name == "nt":
+        oracle_tmp = Path("C:/AI Test/Gemini Test/Temporary/worker_b1/forge_oracle_st")
+    elif Path("/mnt/data2/Deletable Test").exists():
+        oracle_tmp = Path("/mnt/data2/Deletable Test/gemini/worker_b1/forge_oracle_st")
+    else:
+        import tempfile as _tf
+        oracle_tmp = Path(_tf.gettempdir()) / "banz_forge_oracle_st"
     oracle_tmp.mkdir(parents=True, exist_ok=True)
 
     def _pack_bf16(vals: Sequence[float]) -> bytes:
