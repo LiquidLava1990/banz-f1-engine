@@ -1553,6 +1553,26 @@ impl ModelSpec {
         dry_run_cpu_only: bool,
         per_rank_weight_bytes: Option<u64>,
     ) -> Result<GeEngineConfig, ModelSpecError> {
+        self.to_ge_engine_config_with_max_batch(
+            world_size,
+            rank,
+            dry_run_cpu_only,
+            per_rank_weight_bytes,
+            None,
+        )
+    }
+
+    /// Same as [`Self::to_ge_engine_config_with_weight_bytes`] with an optional explicit
+    /// `max_batch_seqs` override (`R4-01`: e.g. `32`/`64` on TP1 or `16`/`24` on TP4).
+    /// When `None`, preserves the existing defaults (`64` on TP8, `32` otherwise).
+    pub fn to_ge_engine_config_with_max_batch(
+        &self,
+        world_size: u32,
+        rank: u32,
+        dry_run_cpu_only: bool,
+        per_rank_weight_bytes: Option<u64>,
+        max_batch_seqs: Option<u32>,
+    ) -> Result<GeEngineConfig, ModelSpecError> {
         self.validate_for_tp(world_size)?;
         if rank >= world_size {
             return Err(ModelSpecError::InvalidRank { rank, world_size });
@@ -1583,10 +1603,20 @@ impl ModelSpec {
         };
         let kv_hbm_blocks = self.estimate_kv_hbm_blocks(world_size, per_rank_weight_bytes);
         let kv_host_blocks = kv_hbm_blocks.clamp(512, 65_536);
+        let resolved_max_batch = match max_batch_seqs {
+            Some(n) => n.clamp(1, crate::ffi::GE_MAX_BATCH_SEQS),
+            None => {
+                if world_size == 8 {
+                    crate::ffi::GE_MAX_BATCH_SEQS
+                } else {
+                    crate::ffi::GE_DEFAULT_MAX_BATCH_SEQS
+                }
+            }
+        };
         Ok(GeEngineConfig {
             world_size,
             rank,
-            max_batch_seqs: if world_size == 8 { 64 } else { 32 },
+            max_batch_seqs: resolved_max_batch,
             max_draft_k,
             kv_block_tokens: self.sharding.kv_block_tokens,
             kv_hbm_blocks,

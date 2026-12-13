@@ -5,7 +5,7 @@
   "hf_reference": {
     "model_type": "mimo_v2_flash",
     "architectures": ["MiMoV2FlashForCausalLM"],
-    "checkpoint_hint": "/data/models/MiMo-V2.6-Flash",
+    "checkpoint_hint": "/mnt/fastmodels/MiMo-V2.6-Flash",
     "quantization": "mxfp4_experts_fp8_dense",
     "multimodal_vision": false
   },

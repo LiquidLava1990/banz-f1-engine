@@ -6,40 +6,38 @@ All throughput, latency, context-scaling, roofline, and fidelity numbers below w
 
 ## 1. Served Context & Bare-Metal Silicon Roofline Summary
 
-| Subsystem / Model | Gaudi 2 Target / Ceiling | Banz F1 Silicon Measurement | Notes |
+| Subsystem / Model | Gaudi 2 Target / Ceiling | Banz F1 Silicon Measurement (v1.2.0) | Notes |
 | :--- | :--- | :--- | :--- |
-| **Qwen4-35B-A3B (FP8) Served Context** | 1x Intel Gaudi 2 (TP1) | **`131K` served context** | `20/20 (100.0%)` fidelity (`12/12` NIAH 4K-64K + `8/8` Suite A) |
-| **GLM-5.3-Flash (FP8) Served Context** | 4x Intel Gaudi 2 (TP4) | **`256K` served context** | `6/6` verbatim 32K & 64K NIAH (`12/12` localization 4K-64K) + `8/8` Suite A |
-| **Zero-Firmware Single-Chain Wave MME** | `2.45 TB/s` HBM2E peak | **`2,248.7 GB/s` (`91.8%` HBM2E roof)** | Measured on 42-layer GLM MoE shapes via single-chain Wave MME |
-| **Volatile Custom MME ARC ABI v4 (`fw_v1.2a`)** | `~11 KB` user-space volatile ARC | **`10,485,760/10,485,760` (`10.49M/10.49M`) bit-exact** (`TELEM=0`), **`1,576 GB/s`** DFlash2 `T=8 U=64` | `CQ_CTL_CI_4`-gated burst-DMA + stride math, `0/8` volatile ECC, zero persistent firmware changes |
-| **Single-CCB `PreparedChain` Dispatch** | `1` outer barrier ideal | **`256 B` CCB, `outer_bar=1`, `fences=0`** (`< 0.05 ms/step`) | Supports `ChainOpKind::kWaveMmeOp9`; `447/447` Wave MME unit tests + `13/13` CTest suites (`-Werror` clean) |
+| **Qwen4-35B-A3B (FP8) Served Context** | 1x Intel Gaudi 2 (TP1) | **`131K` served context** (`xhigh` thinking) | `8/8` Suite A + `9/9` NIAH live `xhigh` (`20/20` full 4K-64K gate) |
+| **GLM-5.3-Flash (FP8) Served Context** | 4x Intel Gaudi 2 (TP4) | **`256K` served context** (`high` thinking) | `6/6` verbatim 32K & 64K NIAH (`12/12` 4K-64K) + `8/8` Suite A |
+| **Isolated Wave MME Microbenchmark** | `2.45 TB/s` HBM2E peak | **`2,248.7 - 2,273 GB/s` (`91.8% - 99.4%` HBM2E roof)** | Isolated single-ECB `FP8_143` MoE weights (`EB=0`, microbenchmark only; E2E decode is `32.5% - 40.4%`) |
+| **End-to-End Hardware Engine Utilization** | `0` idle bubbles | **`0-Engine Idle = 0.30 ms (4.0%)`** at Qwen4 `B=1` | Real 50 MHz `DEVICE_TICK` trace (`3,574` ticks); `12.5%` simultaneous `MME||TPC` overlap |
+| **Single-CCB `PreparedChain` v2 DAG** | `1` outer barrier ideal | **`256 B` CCB, `outer_bar=1`, `fences=0`** (`< 0.05 ms/step`) | `auto_sram_activations` + `qman_delta_compaction` + `mme_b2b_no_eb` (`508-746` EBs elided bit-exact) |
 | **Native 182-Dword MME Descriptor Compiler** | Bit-exact 182-dword HW | **`16/16` embedded golden shapes `100%` bit-exact** | Covers all 7 Gaudi 2 MME geometries, zero skipped tests, zero `libSynapse.so` |
-| **LUT-Free Gaudi 2 TPC-C Kernels** | `64 KiB` I-cache, `0` LUT | **`85/85` ELFs** (`meta4=0x00`, `.rodata=0`, `0` spills) | 80 in `kernels/src/` + 5 in `tpc_kernels/` (incl. on-card penalty masking & 2 fused MoE ELFs) |
-| **On-Card CoW Penalty Masking** | Zero host logit readback | **`2.30x` (`B=8`) / `2.85x` (`B=16`)** on Qwen4; **`+14.3% to +17.7%`** on GLM TP4 | `372,389/372,389` unit checks (`tests/test_banz_device_penalty.cpp`), bit-exact `>8192` fallback |
+| **LUT-Free Gaudi 2 TPC-C Kernels** | `64 KiB` I-cache, `0` LUT | **`95+` ELFs** (`meta4=0x00`, `.rodata=0`, `0` spills) | Includes `gdn_mega_24tpc`, `kda_mega`, `mhc_24tpc`, on-card penalty masking, and `steer_project` |
 
 ---
 
-## 2. Concurrency Scaling (`B=1/C=1`, `C=4`, `B=8/C=8`, `C=12`, `B=16`)
+## 2. Concurrency Scaling (`B=1/C=1`, `B=8`, `B=16`, `B=32`)
 
 ### Qwen4-35B-A3B (1x Intel Gaudi 2 TP1, FP8, `131K` Context)
 
-| Concurrency | Mode / Configuration | Unpenalized Decode / Wall | Penalized (`device_penalty_mask=on`, Default) | Speedup / Recovery Notes |
+| Concurrency | Mode / Configuration | Measured Throughput (v1.2.0) | Real E2E HBM2E % | Speedup vs v1.1.0 / Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| **`B=1` (Bare `K=0`)** | Fused TPC PR-MoE | **`118.0 tok/s`** (`8.48 ms/tok`) | - | Single-stream non-spec default |
-| **`B=1` (Bare `K=0`, `fw_v1.2a`)** | 1-CCB custom MME ARC `fw_v1.2a` + fused TPC + SRAM | **`111.0 tok/s`** | - | Single-CCB custom MME ARC path |
-| **`B=1` (DFlash2 `K=8`)** | Speculative decode (default `K=8`) | **`345.9 tok/s`** (`2.89 ms/tok`, `AL=6.29`) | - | Default speculative decode |
-| **`B=1` (DFlash2 `K=12`)** | Speculative peak (structured outputs) | **`490.3 tok/s`** (`+22.7%`, `AL=11.04`, `60/60` lossless) | - | Opt-in `auto 8<->12` yields **`+3.3%` mean** |
-| **`B=8`** | Concurrent batched decode | **`474.9 dec / 310.7 wall tok/s`** | **`439.4 dec / 296.9 wall tok/s`** | **`2.30x`** faster vs host penalty fallback |
-| **`B=16`** | Concurrent batched decode | **`633.1 dec / 394.1 wall tok/s`** | **`555.1 dec / 362.5-364.4 wall tok/s`** | **`2.85x`** faster vs host penalty fallback (**`98.6-99.1%`** recovery) |
+| **`B=1` (Bare `K=0`)** | Fused TPC PR-MoE + `pchain_v2_dag` + `mme_b2b_no_eb` | **`140.2 tok/s`** (`7.13 ms/tok`) | **`32.5%`** | **`+18.8%`** vs v1.1.0 (`118.0 tok/s`), 100% bit-exact |
+| **`B=1` (DFlash2 `K=8`)** | Live `xhigh` thinking (`<think>` / post-think JSON) | **`185 / 324 tok/s`** (`16.27 ms/cycle`) | - | **`-11%` faster cycle** vs v1.1.0 (`18.2 ms`); `490.3 tok/s` non-think `K=12` peak |
+| **`B=8` (Bare `K=0`)** | Concurrent batched decode | **`659 tok/s`** (`12.14 ms/step`) | **`40.4%`** | **`+38.8%`** vs v1.1.0 (`474.9 tok/s`) |
+| **`B=16` (Bare `K=0`)** | Concurrent batched decode | **`875 tok/s`** (`18.28 ms/step`) | **`38.6%`** | **`+38.2%`** vs v1.1.0 (`633.1 tok/s`) |
+| **`B=32` (Bare `K=0`)** | Concurrent batched decode | **`1,070 tok/s`** (`29.89 ms/step`) | **`33.7%`** | Single-card TP1 (`3x` cards live behind DP4 router) |
 
 ### GLM-5.3-Flash (4x Intel Gaudi 2 TP4, FP8, `256K` Context)
 
-| Concurrency | Production Default | Opt-In `wave_mme_arc_op9=on` (`fw_v1.2a` + 2 Fused TPC ELFs + 48 MiB SRAM) | Penalized Non-Spec (`device_penalty_mask=on`) | Notes |
+| Concurrency | Mode / Configuration | Measured Throughput (v1.2.0) | AllReduce Latency | Speedup / Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| **`B=1 / C=1`** | **`104.9 wall / 117.1 gen tok/s`** mean (DFlash2; **`184.6 tok/s`** math) | **`-36.9%` `B=1` TTFT** | **`53.1 tok/s`** (`+14.3% to +17.7%` band) | `100%` TP4 deterministic |
-| **`C=4`** | `114.9 agg tok/s` | **`146.5 agg tok/s` (`+27.5%`)** | - | `-84` ops/step, `0` extra weight HBM |
-| **`C=8`** | `163.7 agg tok/s` | **`237.9 agg tok/s` (`+45.4%`)** | **`190.3 tok/s`** (`+14.3% to +17.7%` band) | `100%` TP4 deterministic |
-| **`C=12`** | `175.2 agg tok/s` | **`256.9 agg tok/s` (`+46.6%`)** | **`206.0 tok/s`** (`+14.3% to +17.7%` band, `90%` recovery) | **`8/8 (100.0%)`** Suite A fidelity in **`7.40s`**; bit-exact `>8192` fallback |
+| **`B=1` (Bare `K=0`)** | `op9` + `shm_mapped_ar` + `cache_shared_bf16` | **`75.2 tok/s`** (`13.29 ms/step`) | **`0.42 ms` (`-75%`)** | **`+34.4%`** vs `17.86 ms` baseline (`70.1 tok/s` lossless TPC) |
+| **`B=1` (DFlash2 `K=8`)** | Live HTTP `high` thinking (structured JSON) | **`191 tok/s`** post-think (`180` wall) | - | **`+31%`** vs `146 tok/s` prior live build |
+| **`B=16` (Bare, Prod)** | `op9_dedup` + `shm_mapped_ar` + Shared MLP\|\|MoE | **`413.9 tok/s`** (`38.65 ms/step`) | **`1.14 ms` (`-80%`)** | **`+45.3%`** vs `56.15 ms` baseline (`33.7%` E2E HBM2E) |
+| **`B=16` (Bare, `compact_v5`)** | `compact_v5` + `op9` v5 (`fw_v1.2b`, `c2`) + QMAN/B2B | **`454.6 tok/s`** (`35.20 ms`, p99 `35.31`) | **`0.89 ms` (`-61%`)** | **`+10.3%`** over prod; bypasses spare-TPC binning skew |
 
 ---
 

@@ -322,6 +322,50 @@ void main(tensor logits,
     // Iterative deterministic Top-K selection (lowest-index tie breaking)
     float64 out_w = 0.0f;
     int64 out_id = -1;
+#ifdef BANZ_ROUTER_REGISTER_PICK
+    // Hold up to five 64-expert chunks across successive picks. The scoring
+    // and final normalization stay shared with the general path.
+    if (exec_mode == 0 && num_chunks >= 4 && num_chunks <= 5 && top_k == 8) {
+      float64 a = choice_vlm[0], b = choice_vlm[1], c = choice_vlm[2], d = choice_vlm[3];
+      float64 e = num_chunks == 5 ? choice_vlm[4] : (float64)neg_inf;
+      const float64 wa = weight_vlm[0], wb = weight_vlm[1], wc = weight_vlm[2], wd = weight_vlm[3];
+      const float64 we = num_chunks == 5 ? weight_vlm[4] : (float64)0.0f;
+      #pragma clang loop unroll(disable)
+      for (int k = 0; k < 8; ++k) {
+        float64 best = neg_inf;
+        int64 id = 0x7fffffff;
+#define CONSIDER_CHUNK(V, OFFSET) do { \
+          id = v_i32_sel_grt_f32_b(V, best, lane + OFFSET, id); \
+          best = v_f32_sel_grt_f32_b(V, best, V, best); \
+        } while (0)
+        CONSIDER_CHUNK(a, 0);
+        CONSIDER_CHUNK(b, 64);
+        CONSIDER_CHUNK(c, 128);
+        CONSIDER_CHUNK(d, 192);
+        CONSIDER_CHUNK(e, 256);
+#undef CONSIDER_CHUNK
+        const float64 score = v_f32_reduce_max(best);
+        const int64 winner = v_i32_reduce_min(v_i32_sel_eq_f32_b(best, score, id, 0x7fffffff));
+        const int64 picked = v_i32_sel_less_i32_b(winner, num_experts, winner, -1);
+        float64 weight = v_f32_sel_eq_i32_b(picked, -1, 0.0f, score);
+        if (has_bias) {
+          float64 w = v_f32_sel_eq_i32_b(lane, picked, wa, 0.0f);
+          w = v_f32_sel_eq_i32_b(lane + 64, picked, wb, w);
+          w = v_f32_sel_eq_i32_b(lane + 128, picked, wc, w);
+          w = v_f32_sel_eq_i32_b(lane + 192, picked, wd, w);
+          w = v_f32_sel_eq_i32_b(lane + 256, picked, we, w);
+          weight = v_f32_reduce_add(w);
+        }
+        a = v_f32_sel_eq_i32_b(lane, picked, neg_inf, a);
+        b = v_f32_sel_eq_i32_b(lane + 64, picked, neg_inf, b);
+        c = v_f32_sel_eq_i32_b(lane + 128, picked, neg_inf, c);
+        d = v_f32_sel_eq_i32_b(lane + 192, picked, neg_inf, d);
+        e = v_f32_sel_eq_i32_b(lane + 256, picked, neg_inf, e);
+        out_w = v_f32_sel_eq_i32_b(lane, k, weight, out_w);
+        out_id = v_i32_sel_eq_i32_b(lane, k, picked, out_id);
+      }
+    } else
+#endif
     for (int k = 0; k < top_k; ++k) {
       float64 best_val = neg_inf;
       int64 best_idx = 0x7fffffff;
@@ -366,6 +410,17 @@ void main(tensor logits,
       out_w = out_w * routed_scale;
     }
 
+#ifdef BANZ_TEST_FIXED_ROUTE_STRIDE
+#if BANZ_TEST_FIXED_ROUTE_STRIDE != 0 && BANZ_TEST_FIXED_ROUTE_STRIDE != 8
+#error "Test routing supports shared or disjoint top-8 only"
+#endif
+    // Test images only. Preserve the router work but replace its output.
+    // The disjoint case requires eight different experts for every row.
+    if (exec_mode == 0 && num_experts >= 8 * num_rows && top_k == 8 && num_rows <= 32) {
+      out_id = lane + (row * BANZ_TEST_FIXED_ROUTE_STRIDE);
+      out_w = (float64)0.125f;
+    }
+#endif
     const int5 out_pos = {0, row, 0, 0, 0};
     v_i32_st_tnsr_partial(out_pos, topk_ids, out_id, out_cnt, 0);
     v_f32_st_tnsr_partial(out_pos, topk_weights, out_w, out_cnt, 0);

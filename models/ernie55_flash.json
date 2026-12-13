@@ -5,7 +5,7 @@
   "hf_reference": {
     "model_type": "ernie5_5_flash",
     "architectures": ["Ernie55FlashForCausalLM", "Ernie55FlashForConditionalGeneration"],
-    "checkpoint_hint": "/data/models/ERNIE-5.5-Flash-MXFP4",
+    "checkpoint_hint": "/mnt/fastmodels/ERNIE-5.5-Flash-MXFP4",
     "quantization": "mxfp4_w4a8_experts_fp8_dense",
     "multimodal_vision": true
   },

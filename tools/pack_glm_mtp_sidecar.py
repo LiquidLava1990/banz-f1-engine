@@ -3,8 +3,8 @@
 """Clean-room standalone TP4 `.bnzw` v2 packer & verifier for GLM-5.3-Flash native 1-layer MTP sidecar.
 
 Packs ONLY `model.language_model.layers.45.*` (1,760 full-precision FP8/BF16/F32 tensors, zero mHC weights)
-from `/data/models/GLM-5.3-Flash-FP8` into a standalone sidecar directory:
-  `/data/packs/glm53_flash_tp4_mtp_l45/`
+from `/mnt/fastmodels/GLM-5.3-Flash-FP8` into a standalone sidecar directory:
+  `/mnt/fastmodels/banz-packs/glm53_flash_tp4_mtp_l45/`
     - `mtp_l45_rank0.bnzw` .. `mtp_l45_rank3.bnzw`
     - `manifest.json`
 
@@ -43,10 +43,10 @@ if str(_TOOLS_DIR) not in sys.path:
 
 import banz_pack as bp  # noqa: E402
 
-DEFAULT_MODEL_DIR = "/data/models/GLM-5.3-Flash-FP8"
-DEFAULT_SPEC_PATH = "/opt/banz-f1/models/glm53_flash.json"
-DEFAULT_REF_PACK_DIR = "/data/packs/glm53_flash_tp4"
-DEFAULT_OUT_DIR = "/data/packs/glm53_flash_tp4_mtp_l45"
+DEFAULT_MODEL_DIR = "/mnt/fastmodels/GLM-5.3-Flash-FP8"
+DEFAULT_SPEC_PATH = "/mnt/fastmodels/banz-f1/models/glm53_flash.json"
+DEFAULT_REF_PACK_DIR = "/mnt/fastmodels/banz-packs/glm53_flash_tp4"
+DEFAULT_OUT_DIR = "/mnt/fastmodels/banz-packs/glm53_flash_tp4_mtp_l45"
 DEFAULT_PREFIX = "model.language_model.layers.45."
 DEFAULT_FILE_PREFIX = "mtp_l45_rank"
 DEFAULT_TP = 4
@@ -1101,8 +1101,8 @@ def run_self_test(work_dir: Path) -> int:
 
 def default_selftest_dir() -> Path:
     if os.name == "nt":
-        return Path("C:/banz-scratch/default/Temporary/mtp_l45_selftest")
-    return Path("/var/tmp/banz-scratch/default/mtp_l45_selftest")
+        return Path("C:/AI Test/Gemini Test/Temporary/mtp_l45_selftest")
+    return Path("/mnt/data2/Deletable Test/gemini/mtp_l45_selftest")
 
 
 def main() -> int:

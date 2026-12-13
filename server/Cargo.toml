@@ -17,7 +17,7 @@ serde = { version = "1", features = ["derive"] }
 name = "banz-f1-server"
 version = "0.1.0"
 edition = "2024"
-license = "AGPL-3.0-or-later"
+license = "Apache-2.0"
 
 [lib]
 name = "banz_f1_server"

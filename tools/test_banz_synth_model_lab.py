@@ -39,6 +39,7 @@ FORBIDDEN_NET_MODULES = frozenset({
 WAVE11_OWNED_FILES: tuple[Path, ...] = (
     REPO_ROOT / "models" / "schema.json",
     TOOLS_DIR / "banz_forge.py",
+    TOOLS_DIR / "test_banz_forge_auto_levers.py",
     TOOLS_DIR / "banz_synth_model_lab.py",
     TOOLS_DIR / "test_banz_synth_model_lab.py",
     *(TOOLS_DIR / "synth_presets" / f"{pid}.json" for pid in lab.PRESET_ORDER),
@@ -47,9 +48,9 @@ WAVE11_OWNED_FILES: tuple[Path, ...] = (
 
 def _r47_case_dir(tag: str) -> Path:
     base = (
-        Path("C:/banz-scratch/default/Temporary/w11_lab_unit")
+        Path("C:/AI Test/Gemini Test/Temporary/w11_lab_unit")
         if os.name == "nt"
-        else Path("/var/tmp/banz-scratch/default/w11_lab_unit")
+        else Path("/mnt/data2/Deletable Test/gemini/w11_lab_unit")
     )
     return base / f"{tag}_{uuid.uuid4().hex[:8]}"
 
@@ -224,27 +225,27 @@ def test_g10_family_detection_before_llama_fallback() -> None:
 def test_r47_root_enforcement() -> None:
     bad_win = [
         Path("C:/Windows/Temp/synth"),
-        Path("/opt/banz-f1/synth"),
-        Path("C:/banz-scratch/default/Temporary"),
-        Path("C:/banz-scratch/default/Temporary/../escape"),
-        Path("C:/ProgramData/synth"),
+        Path("C:/Gaudi/banz-f1/synth"),
+        Path("C:/AI Test/Gemini Test/Temporary"),
+        Path("C:/AI Test/Gemini Test/Temporary/../escape"),
+        Path("C:/Users/Public/synth"),
     ]
     for p in bad_win:
         with pytest.raises(ValueError):
             lab.assert_r47_root(p, posix_override=False)
     bad_posix = [
         Path("/tmp/w11_synth_lab"),
-        Path("/opt/banz-f1/synth"),
-        Path("/var/tmp/banz-scratch"),
-        Path("/var/tmp/banz-scratch/default/../../etc"),
+        Path("/mnt/fastmodels/banz-f1/synth"),
+        Path("/mnt/data2/Deletable Test"),
+        Path("/mnt/data2/Deletable Test/gemini/../../etc"),
         Path("relative/path"),
     ]
     for p in bad_posix:
         with pytest.raises(ValueError):
             lab.assert_r47_root(p, posix_override=True)
-    lab.assert_r47_root(PurePosixPath("/var/tmp/banz-scratch/default/ok_case"), posix_override=True)
+    lab.assert_r47_root(PurePosixPath("/mnt/data2/Deletable Test/gemini/ok_case"), posix_override=True)
     if os.name == "nt":
-        lab.assert_r47_root(Path("C:/banz-scratch/default/Temporary/ok_case"), posix_override=False)
+        lab.assert_r47_root(Path("C:/AI Test/Gemini Test/Temporary/ok_case"), posix_override=False)
     rc_bad, _, err_bad = _run_cli(["run", "--families", "all", "--root", str(REPO_ROOT / "bad_out")])
     assert rc_bad == 2
     assert "R47" in err_bad or "Refusing" in err_bad
@@ -325,11 +326,11 @@ def test_zero_network_imports_and_file_hygiene() -> None:
 
 def test_wave16_83_elf_catalog_and_all_10_preset_lever_plans() -> None:
     inv85 = bf.get_85_elf_inventory()
-    assert inv85["expected_elf_total_w20"] == 85
+    assert inv85["expected_elf_total_w20"] == 98
     assert inv85["wave16_missing"] == []
     assert inv85["wave16_unaccounted"] == []
-    assert inv85["wave16_mapped_on_disk_count"] == 5
-    assert inv85["total_c_source_count"] == 85
+    assert inv85["wave16_mapped_on_disk_count"] == 7
+    assert inv85["total_c_source_count"] == 98
     assert inv85["catalog_85_complete"] is True
     assert inv85["catalog_83_complete"] is True
 

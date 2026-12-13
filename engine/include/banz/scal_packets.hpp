@@ -93,8 +93,12 @@ inline constexpr uint16_t kRegTpcSyncObjMessage  = 0xBADCu; // QM_SYNC_OBJECT_ME
 inline constexpr uint16_t kRegTpcSyncObjAddr     = 0xBAE0u; // QM_SYNC_OBJECT_ADDR
 inline constexpr uint16_t kRegTpcNonTensorBase   = 0xBAE4u; // 53 DW (26 QW + 1 WREG_32 @ 0xBBB4)
 inline constexpr uint16_t kRegTpcNonTensorLast   = 0xBBB4u;
-inline constexpr uint16_t kRegTpcCmd             = 0xBD94u; // icache/dcache/lcache/tcache invalidate
+inline constexpr uint16_t kRegTpcCmd             = 0xBD94u; // icache/dcache/lcache/tcache invalidate + prefetch
 inline constexpr uint16_t kRegTpcExecute         = 0xBD98u; // TPC_EXECUTE (bit 0 = launch)
+inline constexpr uint16_t kRegTpcIcacheBaseLo    = 0xBDA0u; // ICACHE_BASE_ADDERESS_LOW (unsecured, gaudi2_security.c:1559)
+inline constexpr uint16_t kRegTpcIcacheBaseHi    = 0xBDA4u; // ICACHE_BASE_ADDERESS_HIGH (unsecured, gaudi2_security.c:1560)
+inline constexpr uint32_t kTpcCmdIcachePref64Kb  = 0x10u;   // TPC_CMD bit 4: ICACHE_PREFETCH_64KB
+inline constexpr uint32_t kTpcCmdIcachePref32Kb  = 0x20u;   // TPC_CMD bit 5: ICACHE_PREFETCH_32KB
 inline constexpr uint32_t kMmeCommitAllMask      = 0x000003FFu; // AGU_IN[4:0]|EU|AP|AGU_COUT[8:7]|COPY_AND_INC
 
 #pragma pack(push, 4)
@@ -470,7 +474,7 @@ BlockTpcNonTensorDesc make_tpc_non_tensor_desc(
     uint8_t wr_rate_limit_rst_token = kTpcDefaultWrRateLimitRstToken,
     uint8_t rd_rate_limit_rst_token = kTpcDefaultRdRateLimitRstToken) noexcept;
 
-// Optional hardware PDMA H2D in-flight reduction configuration (Silicon Win #13 /).
+// Optional hardware PDMA H2D in-flight reduction configuration (Silicon Win #13 / Opus A P1-7).
 // Note: PDMA reduction is valid ONLY for H2D (`kPdmaHost2Dev`). Intel HCL uses `has_payload=1`
 // with SOB addressing (unproven with `signal_to_cg=1` on `pdma_tx0`).
 struct PdmaReductionOpt {

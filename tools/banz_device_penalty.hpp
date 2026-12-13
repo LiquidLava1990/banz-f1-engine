@@ -133,7 +133,7 @@ struct PenaltyParams {
     // Sanitize parameters and precompute `inv_rep = 1.0f / rep`.
     // Optional `logit_scale > 0` supports unscaled FP8 LM-head logits (`val_true = raw * scale`):
     // repetition penalty is scale-invariant, while additive freq/pres scale by `1.0f / logit_scale`.
-    // Fail-closed: any non-finite/non-positive rep or scale-division overflow
+    // [Opus W16 P2-17] Fail-closed: any non-finite/non-positive rep or scale-division overflow
     // sets `out.valid = false` instead of silently zeroing the penalty!
     SanitizedPenaltyParams sanitize(float logit_scale = 1.0f) const noexcept {
         SanitizedPenaltyParams out{};
@@ -412,7 +412,7 @@ struct SlotTokenView {
     size_t                    num_tokens  = 0u;
     PenaltyParams             params{};
     float                     logit_scale = 1.0f;
-    // Optional incremental O(1)-update tracker; when non-null, `pack_penalty_batch`
+    // [Opus W16 P1-9] Optional incremental O(1)-update tracker; when non-null, `pack_penalty_batch`
     // exports its deduplicated `(ids, counts)` directly in O(unique) instead of rescanning `tokens`!
     const SlotPenaltyTracker* tracker     = nullptr;
 };
@@ -495,7 +495,7 @@ inline bool pack_penalty_batch(const SlotTokenView* slots,
         const auto sp = slots[r].params.sanitize(slots[r].logit_scale);
         if (!sp.valid) {
             out = PackedPenaltyBatch{};
-            return false; // Fail closed to host path on invalid/overflowing penalty params
+            return false; // [Opus W16 P2-17] Fail closed to host path on invalid/overflowing penalty params
         }
         out.slot_params[static_cast<size_t>(r) * 4u + 0u] = sp.rep;
         out.slot_params[static_cast<size_t>(r) * 4u + 1u] = sp.inv_rep;
@@ -732,7 +732,7 @@ inline bool validate_apply_penalties_params(const ge::TpcLaunchParams& p,
             return false;
         }
     }
-    // 256 B cache-line disjointness requires logits base VA 256-byte aligned.
+    // [Opus W16 P2-20] 256 B cache-line disjointness requires logits base VA 256-byte aligned.
     if ((va_of(p.tensors[0]) % 256ULL) != 0ULL) {
         if (err) *err = "apply_penalties: logits_va must be 256-byte aligned (cache-line disjointness)";
         return false;

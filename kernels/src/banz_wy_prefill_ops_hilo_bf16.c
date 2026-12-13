@@ -5,13 +5,18 @@
 // Hi+Lo BF16 Inter-Chunk State Split (`kWyFlagHiloFp32 = 4`, ~16-17 bit effective
 // mantissa: 8 hi + 1 residual sign + 8 lo) and Wave-7 FP32 MME Read Mode
 // (`kWyFlagF32Io = 8` for FP32 WH/WH_lo/O_inter/O_inter_lo, `kWyFlagF32Aux = 16`
-// for optional FP32 U/O_intra/O_intra_lo), and Wave-10 Delta Hi+Lo residual split
+// for optional FP32 U/O_intra/O_intra_lo), Wave-10 Delta Hi+Lo residual split
 // (`kWyFlagDeltaHilo = 32` for Mode 4 `delta_lo` write, Mode 5 FP32 `dH_lo` add,
-// and Mode 6 `o_intra_lo` add; see `W10_WY_PARITY_RCA_AND_SPEC.md` Section 3 P2).
+// and Mode 6 `o_intra_lo` add), and Wave-22 Full Hi+Lo C=16 KDA Precision Mode
+// (`kWyFlagFullHilo = 64`: minimax pivot `m = 0.5*(G[0]+G[15])`, double-banked hi+lo
+// BF16 prep outputs, FP32 KK/QK 3-term reduction + hi+lo A_qk/T_inv in Mode 1,
+// Stage-3 3-term W_hi/W_lo + U_f32 reduction in Mode 7, and Stage-4/5 WH_wl, dH_kl,
+// O_inter_ql, O_intra_al cross-terms; drops C=16 error ~400x from ~4e-3 to <1e-5!).
 //
 // Standalone sibling of `banz_wy_prefill_ops_bf16.c` (leaves stock ELF untouched!).
-// When `(flags & 60) == 0`, every mode 0..6 is 0-ULP bit-identical to stock.
-// When `(flags & 32) == 0`, every mode 0..6 is 0-ULP bit-identical to Wave-7/8.
+// When `(flags & 124) == 0`, every mode 0..6 is 0-ULP bit-identical to stock.
+// When `(flags & 96) == 0`, every mode 0..6 is 0-ULP bit-identical to Wave-7/8.
+// When `(flags & 64) == 0`, every mode 0..6 is 0-ULP bit-identical to Wave-10.
 //
 // Chunk sizes: C in {16, 64}, head dims K == 128, V == 128.
 // VLM footprint: 144 * 256 B = 36 KiB static VLM (requires small_vlm = 0 -> 80 KiB Large-VLM).
@@ -57,12 +62,17 @@
 //       p0=HV, p1=start, p2=seq_end, p3=n_chunks. Grid: dim0=HV, dim1=N_c.
 //       Host MUST bind kTpcDtFp32 descriptors for FP32 inputs.
 //
+//   7 = wy_sum3_hilo_f32: All-chunk parallel Stage-3 reduction for Wave-22 full_hilo:
+//       W_hi, W_lo = bf16_hilo(t0 + t1 + t2), U_f32 = t3 + t4 + t5 (all FP32 inputs [128, rows]).
+//       t0=W_hh, t1=W_lh, t2=W_hl, t3=U_hh, t4=U_lh, t5=U_hl,
+//       t6=W_hi (BF16), t7=W_lo (BF16), t8=U_f32 (FP32). p0=rows, flags=0. Grid: dim0=rows.
+//
 // Shared ABI: 15 tensors (t0..t14), 9 SRFs (mode, C, p0, p1, p2, p3, flags, f0, f1).
-// Hi+Lo residual formula (Modes 3 & 5):
+// Hi+Lo residual formula (Modes 1, 2, 3, 4, 5, 7):
 //   bhi = bf16_rhne(n); fhi = fp32(bhi);
 //   blo = isfinite(fhi) ? bf16_rhne(n - fhi) : 0.0bf (avoids Inf - Inf -> NaN on overflow).
 //
-// Hardware hygiene: .text < 44 KiB (45,056 B), .rodata == 0, meta[4] == 0x00, 0 SFU LUTs,
+// Hardware hygiene: .text < 64 KiB (65,536 B), .rodata == 0, meta[4] == 0x00, 0 SFU LUTs,
 // 0 SW_L0CS on stores, 0 SW_LANE_*, explicit 0 offsets on *_partial, 0 inner-loop spills.
 //
 // Compile:
@@ -75,8 +85,11 @@
 #define WY_FLAG_F32_IO     8
 #define WY_FLAG_F32_AUX    16
 #define WY_FLAG_DELTA_HILO 32
-#define WY_M5_FLAG_MASK    (7 | WY_FLAG_DELTA_HILO)
-#define WY_M46_FLAG_MASK   (WY_FLAG_HILO_FP32 | WY_FLAG_F32_IO | WY_FLAG_F32_AUX | WY_FLAG_DELTA_HILO)
+#define WY_FLAG_FULL_HILO  64
+#define WY_M02_FLAG_MASK   (2 | WY_FLAG_FULL_HILO)
+#define WY_M1_FLAG_MASK    (1 | WY_FLAG_FULL_HILO)
+#define WY_M5_FLAG_MASK    (7 | WY_FLAG_DELTA_HILO | WY_FLAG_FULL_HILO)
+#define WY_M46_FLAG_MASK   (WY_FLAG_HILO_FP32 | WY_FLAG_F32_IO | WY_FLAG_F32_AUX | WY_FLAG_DELTA_HILO | WY_FLAG_FULL_HILO)
 
 static inline float128 wy_ld_128_opt_f32(tensor t, int5 sp, int is_f32) {
   if (is_f32 != 0) {
@@ -153,6 +166,47 @@ static inline void wy_st_bf128_hilo(tensor t_hi,
   }
 }
 
+static inline void wy_st_bf128_hilo_bank(tensor t,
+                                         int5 pos,
+                                         int lo_dim2_off,
+                                         float64 v0,
+                                         float64 v1,
+                                         int write_lo,
+                                         float64 zf) {
+  const bfloat128 bhi =
+      convert_float128_to_bfloat128((float128){v0, v1}, SW_LINEAR | SW_RHNE);
+  v_bf16_st_tnsr(pos, t, bhi, 0);
+  if (write_lo != 0) {
+    const float128 fhi = convert_bfloat128_to_float128(bhi, SW_LINEAR);
+    const float64 lo0 = v_f32_sel_less_u32_b(
+        (uint64)fhi.v1 & 0x7FFFFFFFu, 0x7F800000u, v0 - fhi.v1, zf);
+    const float64 lo1 = v_f32_sel_less_u32_b(
+        (uint64)fhi.v2 & 0x7FFFFFFFu, 0x7F800000u, v1 - fhi.v2, zf);
+    pos[2] += lo_dim2_off;
+    wy_st_bf128(t, pos, lo0, lo1);
+  }
+}
+
+static inline void wy_st_bf_part_hilo_bank(tensor t,
+                                           int5 pos,
+                                           int lo_dim2_off,
+                                           float64 v,
+                                           char c_m1,
+                                           int write_lo,
+                                           float64 zf) {
+  const bfloat128 bhi =
+      convert_float128_to_bfloat128((float128){v, zf}, SW_LINEAR | SW_RHNE);
+  v_bf16_st_tnsr_partial(pos, t, bhi, c_m1, 0, 0);
+  if (write_lo != 0) {
+    const float64 fhi = convert_bfloat128_to_float128(bhi, SW_LINEAR).v1;
+    const float64 lo = v_f32_sel_less_u32_b(
+        (uint64)fhi & 0x7FFFFFFFu, 0x7F800000u, v - fhi, zf);
+    pos[2] += lo_dim2_off;
+    v_bf16_st_tnsr_partial(pos, t,
+        convert_float128_to_bfloat128((float128){lo, zf}, SW_LINEAR | SW_RHNE), c_m1, 0, 0);
+  }
+}
+
 void main(tensor t0,  tensor t1,  tensor t2,  tensor t3,  tensor t4,
           tensor t5,  tensor t6,  tensor t7,  tensor t8,  tensor t9,
           tensor t10, tensor t11, tensor t12, tensor t13, tensor t14,
@@ -171,14 +225,28 @@ void main(tensor t0,  tensor t1,  tensor t2,  tensor t3,  tensor t4,
     const int HV = (int)get_dim_size(t2, 1);
     const int start = p0, seq_end = p1, n_chunks = p2, fuse_gating = p3;
     const int gqa = (H > 0) ? (HV / H) : 1;
-    const int bad = (int)(C != 16) * (int)(C != 64) + (int)(H <= 0) + (int)(HV <= 0) +
-                    (int)(gqa * H != HV) + (int)(seq_end > (int)get_dim_size(t0, 2));
-    if (bad != 0) return;
     const int is_safe = is_kda * (int)(f1 < 0.0f);
     const int mid_mode = is_kda * ((flags >> 1) & 1) * (int)(C == 16);
+    const int full_hilo = ((flags & WY_FLAG_FULL_HILO) != 0) ? 1 : 0;
+    const int b_ch_tot = n_chunks * HV;
+    int bad = (int)(C != 16) * (int)(C != 64) + (int)(H <= 0) + (int)(HV <= 0) +
+              (int)(n_chunks <= 0) + (int)(gqa * H != HV) +
+              (int)(seq_end > (int)get_dim_size(t0, 2)) +
+              (int)((flags & ~WY_M02_FLAG_MASK) != 0) +
+              full_hilo * (int)(mid_mode == 0);
+    if (full_hilo != 0) {
+      const int req_d2 = 2 * b_ch_tot;
+      bad += (int)((int)get_dim_size(t7, 2) < req_d2) +
+             (int)((int)get_dim_size(t8, 2) < req_d2) +
+             (int)((int)get_dim_size(t9, 2) < req_d2) +
+             (int)((int)get_dim_size(t10, 2) < req_d2) +
+             (int)((int)get_dim_size(t11, 2) < req_d2) +
+             (int)((int)get_dim_size(t12, 2) < req_d2) +
+             (int)((int)get_dim_size(t13, 2) < req_d2);
+    }
+    if (bad != 0) return;
     const int hv_end = s_i32_min(end[0], HV);
     const int c_end = s_i32_min(end[1], n_chunks);
-    const int b_ch_tot = n_chunks * HV;
     const char c_m1 = (char)(C - 1);
 
     #pragma clang loop unroll(disable)
@@ -328,7 +396,10 @@ void main(tensor t0,  tensor t1,  tensor t2,  tensor t3,  tensor t4,
               bv  = v_f32_ld_g(gen_addr((int5){i, b_ch_tot + ch, 0, 0, 0}, t14));
             }
             const float64 ge0 = g_wy_vlm[138], ge1 = g_wy_vlm[139];
-            const float64 m0  = g_wy_vlm[14],  m1v = g_wy_vlm[15];
+            // Wave-22 full_hilo uses minimax pivot 0.5*(G[0]+G[15]) (<= 37.5 max |G[i]-m|);
+            // legacy mid_mode preserves G[7] for 0-ULP Wave-10 parity when flags&64 == 0.
+            const float64 m0  = (full_hilo != 0) ? (0.5f * (g_wy_vlm[0] + ge0)) : g_wy_vlm[14];
+            const float64 m1v = (full_hilo != 0) ? (0.5f * (g_wy_vlm[1] + ge1)) : g_wy_vlm[15];
             g_wy_vlm[128] = gi0;       g_wy_vlm[129] = ge0 - gi0;
             g_wy_vlm[130] = (is_kda == 0) ? ge0 : gi1;
             g_wy_vlm[131] = ge1 - gi1;
@@ -353,20 +424,23 @@ void main(tensor t0,  tensor t1,  tensor t2,  tensor t3,  tensor t4,
             eg1 = (is_kda != 0) ? g_wy_vlm[130] : eg0;
             ee1 = (is_kda != 0) ? g_wy_vlm[131] : ee0;
           }
-          wy_st_bf128(t9,  (int5){0, i, ch, 0, 0}, q0 * eg0,        q1 * eg1);
-          wy_st_bf128(t10, (int5){0, i, ch, 0, 0}, k0 * (eg0 * bv), k1 * (eg1 * bv));
-          wy_st_bf128(t11, (int5){0, i, ch, 0, 0}, vf.v1 * bv,      vf.v2 * bv);
-          wy_st_bf128(t12, (int5){0, i, ch, 0, 0}, k0 * ee0,        k1 * ee1);
+          const int valid_mid = (int)(mid_mode != 0) * (int)(t < seq_end);
+          wy_st_bf128_hilo_bank(t9,  (int5){0, i, ch, 0, 0}, b_ch_tot, q0 * eg0,        q1 * eg1,        full_hilo, zf);
+          wy_st_bf128_hilo_bank(t10, (int5){0, i, ch, 0, 0}, b_ch_tot, k0 * (eg0 * bv), k1 * (eg1 * bv), full_hilo, zf);
+          wy_st_bf128_hilo_bank(t11, (int5){0, i, ch, 0, 0}, b_ch_tot, vf.v1 * bv,      vf.v2 * bv,      full_hilo, zf);
+          wy_st_bf128_hilo_bank(t12, (int5){0, i, ch, 0, 0}, b_ch_tot, k0 * ee0,        k1 * ee1,        full_hilo, zf);
           if (write_qk != 0) {
-            const float64 mq0 = (mid_mode != 0) ? (q0 * g_wy_vlm[132]) : q0;
-            const float64 mq1 = (mid_mode != 0) ? (q1 * g_wy_vlm[133]) : q1;
-            const float64 mk0 = (mid_mode != 0) ? (k0 * (g_wy_vlm[132] * bv)) : k0;
-            const float64 mk1 = (mid_mode != 0) ? (k1 * (g_wy_vlm[133] * bv)) : k1;
-            wy_st_bf128(t7, (int5){0, i, ch_qk, 0, 0}, mq0, mq1);
-            wy_st_bf128(t8, (int5){0, i, ch_qk, 0, 0}, mk0, mk1);
+            const float64 mq0 = (valid_mid != 0) ? (q0 * g_wy_vlm[132]) : q0;
+            const float64 mq1 = (valid_mid != 0) ? (q1 * g_wy_vlm[133]) : q1;
+            const float64 mk0 = (valid_mid != 0) ? (k0 * (g_wy_vlm[132] * bv)) : k0;
+            const float64 mk1 = (valid_mid != 0) ? (k1 * (g_wy_vlm[133] * bv)) : k1;
+            wy_st_bf128_hilo_bank(t7, (int5){0, i, ch_qk, 0, 0}, b_ch_tot, mq0, mq1, full_hilo, zf);
+            wy_st_bf128_hilo_bank(t8, (int5){0, i, ch_qk, 0, 0}, b_ch_tot, mk0, mk1, full_hilo, zf);
           }
           if (mid_mode != 0) {
-            wy_st_bf128(t13, (int5){0, i, ch, 0, 0}, k0 * g_wy_vlm[134], k1 * g_wy_vlm[135]);
+            const float64 mr0 = (valid_mid != 0) ? (k0 * g_wy_vlm[134]) : zf;
+            const float64 mr1 = (valid_mid != 0) ? (k1 * g_wy_vlm[135]) : zf;
+            wy_st_bf128_hilo_bank(t13, (int5){0, i, ch, 0, 0}, b_ch_tot, mr0, mr1, full_hilo, zf);
           }
         }
       }
@@ -377,10 +451,24 @@ void main(tensor t0,  tensor t1,  tensor t2,  tensor t3,  tensor t4,
   if (mode == 1) {
     const int HV = p0, H = p1, n_chunks = p2, is_kda = p3;
     const int gqa = (H > 0) ? (HV / H) : 1;
-    if ((int)(C != 16) * (int)(C != 64) + (int)(HV <= 0) + (int)(H <= 0) + (int)(gqa * H != HV)) return;
     const int skip_inv = flags & 1;
+    const int full_hilo = ((flags & WY_FLAG_FULL_HILO) != 0) ? 1 : 0;
+    const int b_ch_tot = n_chunks * HV;
+    int bad1 = (int)(C != 16) * (int)(C != 64) + (int)(HV <= 0) + (int)(H <= 0) +
+               (int)(n_chunks <= 0) + (int)(gqa * H != HV) +
+               (int)((flags & ~WY_M1_FLAG_MASK) != 0) +
+               full_hilo * ((int)(is_kda == 0) + (int)(skip_inv != 0));
+    if (full_hilo != 0) {
+      bad1 += (int)((int)get_dim_size(t4, 2) < 2 * b_ch_tot) +
+              (int)((int)get_dim_size(t5, 2) < 2 * b_ch_tot) +
+              (int)((int)get_dim_size(t6, 0) < C) + (int)((int)get_dim_size(t6, 2) < b_ch_tot) +
+              (int)((int)get_dim_size(t7, 0) < C) + (int)((int)get_dim_size(t7, 2) < b_ch_tot) +
+              (int)((int)get_dim_size(t8, 0) < C) + (int)((int)get_dim_size(t8, 2) < b_ch_tot) +
+              (int)((int)get_dim_size(t9, 0) < C) + (int)((int)get_dim_size(t9, 2) < b_ch_tot);
+    }
+    if (bad1 != 0) return;
     const char c_m1 = (char)(C - 1);
-    const int ch_end = s_i32_min(end[0], n_chunks * HV);
+    const int ch_end = s_i32_min(end[0], b_ch_tot);
     const float64 one_f = (float64)1.0f;
 
     #pragma clang loop unroll(disable)
@@ -396,10 +484,21 @@ void main(tensor t0,  tensor t1,  tensor t2,  tensor t3,  tensor t4,
 
       #pragma clang loop unroll(disable)
       for (int i = 0; i < C; ++i) {
-        float64 qk_r = convert_bfloat128_to_float128(
-            v_bf16_ld_tnsr_partial_b((int5){0, i, ch_in, 0, 0}, t1, c_m1, 0, SW_L0CS), SW_LINEAR).v1;
-        float64 kk_r = convert_bfloat128_to_float128(
-            v_bf16_ld_tnsr_partial_b((int5){0, i, ch_in, 0, 0}, t0, c_m1, 0, SW_L0CS), SW_LINEAR).v1;
+        float64 qk_r, kk_r;
+        if (full_hilo != 0) {
+          const int5 rp = {0, i, ch_in, 0, 0};
+          kk_r = v_f32_ld_tnsr_partial_b(rp, t0, c_m1, 0, SW_L0CS) +
+                 v_f32_ld_tnsr_partial_b(rp, t6, c_m1, 0, SW_L0CS) +
+                 v_f32_ld_tnsr_partial_b(rp, t7, c_m1, 0, SW_L0CS);
+          qk_r = v_f32_ld_tnsr_partial_b(rp, t1, c_m1, 0, SW_L0CS) +
+                 v_f32_ld_tnsr_partial_b(rp, t8, c_m1, 0, SW_L0CS) +
+                 v_f32_ld_tnsr_partial_b(rp, t9, c_m1, 0, SW_L0CS);
+        } else {
+          qk_r = convert_bfloat128_to_float128(
+              v_bf16_ld_tnsr_partial_b((int5){0, i, ch_in, 0, 0}, t1, c_m1, 0, SW_L0CS), SW_LINEAR).v1;
+          kk_r = convert_bfloat128_to_float128(
+              v_bf16_ld_tnsr_partial_b((int5){0, i, ch_in, 0, 0}, t0, c_m1, 0, SW_L0CS), SW_LINEAR).v1;
+        }
         if (is_kda == 0) {
           const float gi = s_f32_ld_g(gen_addr((int5){i, ch, 0, 0, 0}, t2));
           const float bi = s_f32_ld_g(gen_addr((int5){i, ch, 0, 0, 0}, t3));
@@ -409,8 +508,7 @@ void main(tensor t0,  tensor t1,  tensor t2,  tensor t3,  tensor t4,
         }
         const float64 qk_m = v_f32_sel_less_i32_b(col, i + 1, qk_r, zf);
         const float64 ai   = v_f32_sel_less_i32_b(col, i,     kk_r, zf);
-        v_bf16_st_tnsr_partial((int5){0, i, ch, 0, 0}, t4,
-            convert_float128_to_bfloat128((float128){qk_m, zf}, SW_LINEAR | SW_RHNE), c_m1, 0, 0);
+        wy_st_bf_part_hilo_bank(t4, (int5){0, i, ch, 0, 0}, b_ch_tot, qk_m, c_m1, full_hilo, zf);
 
         float64 out_v = ai;
         if (skip_inv == 0) {
@@ -440,8 +538,7 @@ void main(tensor t0,  tensor t1,  tensor t2,  tensor t3,  tensor t4,
           g_wy_vlm[i] = ui;
           out_v = ui;
         }
-        v_bf16_st_tnsr_partial((int5){0, i, ch, 0, 0}, t5,
-            convert_float128_to_bfloat128((float128){out_v, zf}, SW_LINEAR | SW_RHNE), c_m1, 0, 0);
+        wy_st_bf_part_hilo_bank(t5, (int5){0, i, ch, 0, 0}, b_ch_tot, out_v, c_m1, full_hilo, zf);
       }
     }
     return;
@@ -452,6 +549,7 @@ void main(tensor t0,  tensor t1,  tensor t2,  tensor t3,  tensor t4,
     const int write_bf  = ((flags & 1) == 0) ? 1 : 0;
     const int write_lo  = (int)(write_bf != 0) * (int)((flags & WY_FLAG_HILO_FP32) != 0);
     const int add_dh_lo = (int)(mode == 5) * (int)((flags & WY_FLAG_DELTA_HILO) != 0);
+    const int add_dh_kl = (int)(mode == 5) * (int)((flags & WY_FLAG_FULL_HILO) != 0);
     const int m35_mask  = (mode == 5) ? WY_M5_FLAG_MASK : 7;
     const int in_slot   = (mode == 3) ? p1 : 0;
     const int out_slot  = (mode == 3) ? 0 : p3;
@@ -490,7 +588,11 @@ void main(tensor t0,  tensor t1,  tensor t2,  tensor t3,  tensor t4,
           (int)((int)get_dim_size(t2, 1) < ch_req) +
           add_dh_lo * ((int)((int)get_dim_size(t6, 0) < 128) +
                        (int)((int)get_dim_size(t6, 1) < 128) +
-                       (int)((int)get_dim_size(t6, 2) < HV))) {
+                       (int)((int)get_dim_size(t6, 2) < HV)) +
+          add_dh_kl * ((int)(add_dh_lo == 0) +
+                       (int)((int)get_dim_size(t7, 0) < 128) +
+                       (int)((int)get_dim_size(t7, 1) < 128) +
+                       (int)((int)get_dim_size(t7, 2) < HV))) {
         return;
       }
     }
@@ -528,6 +630,10 @@ void main(tensor t0,  tensor t1,  tensor t2,  tensor t3,  tensor t4,
             n0 = n0 + v_f32_ld_tnsr_b((int5){0,  vr, hv, 0, 0}, t6, SW_L0CS);
             n1 = n1 + v_f32_ld_tnsr_b((int5){64, vr, hv, 0, 0}, t6, SW_L0CS);
           }
+          if (add_dh_kl != 0) {
+            n0 = n0 + v_f32_ld_tnsr_b((int5){0,  vr, hv, 0, 0}, t7, SW_L0CS);
+            n1 = n1 + v_f32_ld_tnsr_b((int5){64, vr, hv, 0, 0}, t7, SW_L0CS);
+          }
         }
         v_f32_st_tnsr((int5){0,  vr, hv, out_slot, 0}, t3, n0, 0);
         v_f32_st_tnsr((int5){64, vr, hv, out_slot, 0}, t3, n1, 0);
@@ -545,12 +651,17 @@ void main(tensor t0,  tensor t1,  tensor t2,  tensor t3,  tensor t4,
     const int use_f32_io     = ((flags & WY_FLAG_F32_IO)     != 0) ? 1 : 0;
     const int use_f32_aux    = ((flags & WY_FLAG_F32_AUX)    != 0) ? 1 : 0;
     const int use_delta_hilo = ((flags & WY_FLAG_DELTA_HILO) != 0) ? 1 : 0;
+    const int use_full_hilo  = ((flags & WY_FLAG_FULL_HILO)  != 0) ? 1 : 0;
     const int bad0 = (int)((flags & ~WY_M46_FLAG_MASK) != 0) + (int)(p0 <= 0) +
                      (int)((int)get_dim_size(t0, 0) < 128) +
                      (int)((int)get_dim_size(t1, 0) < 128) +
                      (int)((int)get_dim_size(t2, 0) < 128) +
                      use_lo * (int)((int)get_dim_size(t3, 0) < 128) +
-                     use_delta_hilo * (int)((int)get_dim_size(t4, 0) < 128);
+                     use_delta_hilo * (int)((int)get_dim_size(t4, 0) < 128) +
+                     use_full_hilo * ((int)(use_lo == 0) + (int)(use_f32_io == 0) +
+                                      (int)(use_f32_aux == 0) + (int)(use_delta_hilo == 0) +
+                                      (int)((int)get_dim_size(t5, 0) < 128) +
+                                      is_add * (int)((int)get_dim_size(t6, 0) < 128));
     if (bad0 != 0) return;
     if (is_add != 0) {
       if ((int)(C <= 0) + (int)(p1 < 0) + (int)(p2 < 0) + (int)(p3 <= 0)) return;
@@ -567,14 +678,19 @@ void main(tensor t0,  tensor t1,  tensor t2,  tensor t3,  tensor t4,
                        use_lo * ((int)((int)get_dim_size(t3, 1) < C) +
                                  (int)((int)get_dim_size(t3, 2) < b_ch)) +
                        use_delta_hilo * ((int)((int)get_dim_size(t4, 1) < C) +
-                                         (int)((int)get_dim_size(t4, 2) < b_ch));
+                                         (int)((int)get_dim_size(t4, 2) < b_ch)) +
+                       use_full_hilo * ((int)((int)get_dim_size(t5, 1) < C) +
+                                        (int)((int)get_dim_size(t5, 2) < b_ch) +
+                                        (int)((int)get_dim_size(t6, 1) < C) +
+                                        (int)((int)get_dim_size(t6, 2) < b_ch));
       if (bad6 != 0) return;
     } else {
       const int bad4 = (int)((int)get_dim_size(t0, 1) < p0) +
                        (int)((int)get_dim_size(t1, 1) < p0) +
                        (int)((int)get_dim_size(t2, 1) < p0) +
                        use_lo * (int)((int)get_dim_size(t3, 1) < p0) +
-                       use_delta_hilo * (int)((int)get_dim_size(t4, 1) < p0);
+                       use_delta_hilo * (int)((int)get_dim_size(t4, 1) < p0) +
+                       use_full_hilo * (int)((int)get_dim_size(t5, 1) < p0);
       if (bad4 != 0) return;
     }
 
@@ -613,9 +729,59 @@ void main(tensor t0,  tensor t1,  tensor t2,  tensor t3,  tensor t4,
             r0 = r0 + ilo.v1;
             r1 = r1 + ilo.v2;
           }
+          if (use_full_hilo != 0) {
+            const float128 x5 = wy_ld_128_opt_f32(t5, sp, 1);
+            r0 = v_f32_mac_b(x5.v1, sgn, r0, 0);
+            r1 = v_f32_mac_b(x5.v2, sgn, r1, 0);
+            if (is_add != 0) {
+              const float128 x6 = wy_ld_128_opt_f32(t6, sp, 1);
+              r0 = r0 + x6.v1;
+              r1 = r1 + x6.v2;
+            }
+          }
           wy_st_bf128_hilo(t2, t4, dp, r0, r1, (int)(is_add == 0) * use_delta_hilo, zf);
         }
       }
+    }
+    return;
+  }
+
+  if (mode == 7) {
+    // Stage-3 parallel reduction for Wave-22 full_hilo:
+    //   t6(W_hi), t7(W_lo) = bf16_hilo(t0 + t1 + t2), t8(U_f32) = t3 + t4 + t5.
+    const int rows = p0;
+    const int bad7 = (int)(flags != 0) + (int)(rows <= 0) +
+                     (int)((int)get_dim_size(t0, 0) < 128) + (int)((int)get_dim_size(t0, 1) < rows) +
+                     (int)((int)get_dim_size(t1, 0) < 128) + (int)((int)get_dim_size(t1, 1) < rows) +
+                     (int)((int)get_dim_size(t2, 0) < 128) + (int)((int)get_dim_size(t2, 1) < rows) +
+                     (int)((int)get_dim_size(t3, 0) < 128) + (int)((int)get_dim_size(t3, 1) < rows) +
+                     (int)((int)get_dim_size(t4, 0) < 128) + (int)((int)get_dim_size(t4, 1) < rows) +
+                     (int)((int)get_dim_size(t5, 0) < 128) + (int)((int)get_dim_size(t5, 1) < rows) +
+                     (int)((int)get_dim_size(t6, 0) < 128) + (int)((int)get_dim_size(t6, 1) < rows) +
+                     (int)((int)get_dim_size(t7, 0) < 128) + (int)((int)get_dim_size(t7, 1) < rows) +
+                     (int)((int)get_dim_size(t8, 0) < 128) + (int)((int)get_dim_size(t8, 1) < rows);
+    if (bad7 != 0) return;
+    const int r_beg = s_i32_max(beg[0], 0);
+    const int r_end = s_i32_min(end[0], rows);
+    #pragma clang loop unroll(disable)
+    for (int x = r_beg; x < r_end; ++x) {
+      const int5 p_lo = {0,  x, 0, 0, 0};
+      const int5 p_hi = {64, x, 0, 0, 0};
+      const float64 w0 = v_f32_ld_tnsr_b(p_lo, t0, SW_L0CS) +
+                         v_f32_ld_tnsr_b(p_lo, t1, SW_L0CS) +
+                         v_f32_ld_tnsr_b(p_lo, t2, SW_L0CS);
+      const float64 w1 = v_f32_ld_tnsr_b(p_hi, t0, SW_L0CS) +
+                         v_f32_ld_tnsr_b(p_hi, t1, SW_L0CS) +
+                         v_f32_ld_tnsr_b(p_hi, t2, SW_L0CS);
+      wy_st_bf128_hilo(t6, t7, p_lo, w0, w1, 1, zf);
+      const float64 u0 = v_f32_ld_tnsr_b(p_lo, t3, SW_L0CS) +
+                         v_f32_ld_tnsr_b(p_lo, t4, SW_L0CS) +
+                         v_f32_ld_tnsr_b(p_lo, t5, SW_L0CS);
+      const float64 u1 = v_f32_ld_tnsr_b(p_hi, t3, SW_L0CS) +
+                         v_f32_ld_tnsr_b(p_hi, t4, SW_L0CS) +
+                         v_f32_ld_tnsr_b(p_hi, t5, SW_L0CS);
+      v_f32_st_tnsr(p_lo, t8, u0, 0);
+      v_f32_st_tnsr(p_hi, t8, u1, 0);
     }
   }
 }

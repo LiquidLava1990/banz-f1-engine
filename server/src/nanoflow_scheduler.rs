@@ -1738,6 +1738,10 @@ impl Default for DisaggPdRouter {
 pub struct ContinuousBatchConfig {
     pub world_size: u32,
     pub allow_burst: bool,
+    /// Optional explicit `--max-batch` override (`R4-01`: e.g. `32`/`64` on TP1, `16`/`24` on TP4).
+    /// When `None`, the locked TP-tier default burst limit is preserved unchanged.
+    #[serde(default)]
+    pub max_batch_override: Option<usize>,
     pub nanoflow_mixed_step: bool,
     pub adaptive_curve_k: bool,
     pub prefix_prefill_skip: bool,
@@ -1752,6 +1756,7 @@ impl ContinuousBatchConfig {
         Self {
             world_size,
             allow_burst: true,
+            max_batch_override: None,
             nanoflow_mixed_step: true,
             adaptive_curve_k: true,
             prefix_prefill_skip: false,
@@ -1772,7 +1777,9 @@ impl ContinuousBatchConfig {
     }
 
     pub fn tier_preset(&self) -> TpTierConcurrencyPreset {
-        self.tp_tier().preset()
+        self.tp_tier()
+            .preset_with_max_batch(self.max_batch_override)
+            .unwrap_or_else(|_| self.tp_tier().preset())
     }
 
     pub fn max_active_concurrency(&self) -> usize {

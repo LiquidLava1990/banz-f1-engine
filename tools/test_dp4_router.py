@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Comprehensive unit & live localhost multi-backend SSE tests for `banz_dp4_router.py`."""
+"""Comprehensive unit & live localhost multi-backend SSE tests for `banz_dp4_router.py`
+plus live subprocess `--binary` verification tests for `check_default_profile.py` (P0-2).
+
+Run with R47 scratch basetemp, e.g.:
+  pytest tools/test_dp4_router.py --basetemp="C:/AI Test/Gemini Test/Temporary/p7_dp4_test"
+"""
 from __future__ import annotations
 
 import asyncio
@@ -8,6 +13,7 @@ import contextlib
 import hashlib
 import json
 import os
+import socket
 import stat
 import sys
 import time
@@ -22,6 +28,7 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 import banz_dp4_router as dp4
+import check_default_profile as cdp
 
 
 # ---------------------------------------------------------------------------
@@ -99,7 +106,7 @@ def test_prefix_hash_openai_and_anthropic_multiturn_stability():
 
 
 def test_p1_1_large_20kb_claude_code_system_prompt_distinct_sessions_and_affinity():
-    """20 KB identical system prompt + different first user turns MUST NOT collide."""
+    """Opus #44d P1-1: 20 KB identical system prompt + different first user turns MUST NOT collide."""
     sys_20k = ("You are Claude Code running on Banz F1 Gaudi 2. " * 450)[:20480]
     assert len(sys_20k) == 20480
     tools = [{"name": "Bash"}, {"name": "Read"}, {"name": "Edit"}, {"name": "Grep"}]
@@ -183,7 +190,7 @@ def test_p1_1_large_20kb_claude_code_system_prompt_distinct_sessions_and_affinit
 
 
 def test_p1_3_claude_code_20kb_system_reminder_block_in_first_user_turn():
-    """20 KB `<system-reminder>` block 0 in first user turn MUST NOT collide."""
+    """Opus #44d-2 P1-3: 20 KB `<system-reminder>` block 0 in first user turn MUST NOT collide."""
     sys_20k = ("You are Claude Code on Intel Gaudi 2 Banz F1. " * 460)[:20480]
     reminder_20k = (
         "<system-reminder>\n"
@@ -315,12 +322,12 @@ def test_p1_3_claude_code_20kb_system_reminder_block_in_first_user_turn():
 
 
 def test_p1_4_and_p2_n6_responses_api_and_multi_user_leading_turn():
-    """`/v1/responses` (`instructions` + `input`) and multi-message leading turns."""
+    """Opus #44d-3 P1-4 + P2-N6: `/v1/responses` (`instructions` + `input`) and multi-message leading turns."""
     instr_20k = ("You are Codex CLI running on Intel Gaudi 2 Banz F1. " * 430)[:20480]
     assert len(instr_20k) == 20480
     env_ctx = (
         "<environment_context>\n"
-        + ("cwd=/opt/banz-f1 shell=bash shared_repo_state=true\n" * 200)
+        + ("cwd=/mnt/fastmodels/banz-f1 shell=bash shared_repo_state=true\n" * 200)
         + "</environment_context>"
     )
     tools = [
@@ -562,7 +569,7 @@ def test_scheduler_prefix_sticky_slack_least_busy_rr_and_lru_ttl():
     b_a1, hit1 = st.acquire_backend("alpha")
     assert b_a1.index == 2 and hit1 is True  # inflight[2]=1, others=0
 
-    # 2) fix + warm card busy (inflight=1) while idle healthy cards
+    # 2) Fable Q4 fix + Opus P2-1 / P2-8: warm card busy (inflight=1) while idle healthy cards
     #    exist (min_inflight=0) -> MUST spill to idle cards so every concurrent burst keeps B=1
     #    DFlash2 speed, AND calling `record_prefix(..., preserve_existing_healthy=q4_spill)` on
     #    2xx completion MUST NOT overwrite the original live warm card (backend 2)!
@@ -605,7 +612,7 @@ def test_scheduler_prefix_sticky_slack_least_busy_rr_and_lru_ttl():
 
 
 def test_q4_sticky_does_not_colocate_over_idle_unless_overridden():
-    """explicit override flag & single-healthy-card saturation edge cases."""
+    """Fable Wave 1 Q4: explicit override flag & single-healthy-card saturation edge cases."""
     backends = (
         "http://127.0.0.1:18284",
         "http://127.0.0.1:18285",
@@ -669,7 +676,7 @@ def test_q4_sticky_does_not_colocate_over_idle_unless_overridden():
     for ox in (o1, o2, o3):
         st_ovr.release_backend(ox)
 
-    # failover check: if original warm card becomes unhealthy before the Q4 spill
+    # Opus P2-1 failover check: if original warm card becomes unhealthy before the Q4 spill
     # responds 2xx, `preserve_existing_healthy=True` MUST remap to the new healthy card!
     st_fo = dp4.Dp4RouterState(dp4.RouterConfig(backends=backends, initial_healthy=True))
     st_fo.record_prefix("long_sess", 2)
@@ -1251,7 +1258,7 @@ def test_live_dp4_router_sse_sticky_failover_abort_and_metrics():
                     sname = line.split("{", 1)[0].split(" ", 1)[0]
                     assert sname == current_family, f"sample {sname} under family {current_family}"
 
-            # 10b) admin /v1/engine/* blocked with 403, unknown routes 404.
+            # 10b) Opus #44d P2-12: admin /v1/engine/* blocked with 403, unknown routes 404.
             st_adm, _, _ = await _raw_http_request(router.bound_port, "GET", "/v1/engine/levers")
             assert st_adm == 403
             st_adm2, _, _ = await _raw_http_request(router.bound_port, "GET", "/v1/engine/status")
@@ -1259,7 +1266,7 @@ def test_live_dp4_router_sse_sticky_failover_abort_and_metrics():
             st_unk, _, _ = await _raw_http_request(router.bound_port, "GET", "/secret/admin")
             assert st_unk == 404
 
-            # 10c) Latin-1 superscript CL, whitespace before ':', non-final TE.
+            # 10c) Opus #44d P2-8 & P2-15: Latin-1 superscript CL, whitespace before ':', non-final TE.
             for bad_raw in (
                 b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: \xb2\r\n\r\n",
                 b"GET /v1/models HTTP/1.1\r\nHost: x\r\nX-Bad : 1\r\n\r\n",
@@ -1274,7 +1281,7 @@ def test_live_dp4_router_sse_sticky_failover_abort_and_metrics():
                 with contextlib.suppress(Exception):
                     await bw.wait_closed()
 
-            # 10d) Expect: 100-continue stripped upstream + interim 1xx skipped!
+            # 10d) Opus #44d P2-10: Expect: 100-continue stripped upstream + interim 1xx skipped!
             exp_body = json.dumps(
                 {
                     "model": "qwen4-35b-a3b",
@@ -1312,7 +1319,7 @@ def test_live_dp4_router_sse_sticky_failover_abort_and_metrics():
                 with contextlib.suppress(Exception):
                     await ew.wait_closed()
 
-            # 10e) upstream dual TE+CL strips Content-Length before forwarding.
+            # 10e) Opus #44d P2-15: upstream dual TE+CL strips Content-Length before forwarding.
             st_d, hdr_d, raw_d = await _raw_http_request(
                 router.bound_port,
                 "POST",
@@ -1322,7 +1329,7 @@ def test_live_dp4_router_sse_sticky_failover_abort_and_metrics():
             )
             assert st_d == 200 and "content-length" not in hdr_d and json.loads(raw_d) == {"ok": True}
 
-            # 10f) pre-first-byte retry on backend 503 when sibling card is healthy.
+            # 10f) Opus #44d P2-16: pre-first-byte retry on backend 503 when sibling card is healthy.
             fo_before = router.state.failovers_total
             st_503_retry, _, _ = await _raw_http_request(
                 router.bound_port,
@@ -1362,8 +1369,156 @@ def test_live_dp4_router_sse_sticky_failover_abort_and_metrics():
     asyncio.run(_run())
 
 
+# ---------------------------------------------------------------------------
+# P0-2 check_default_profile.py --binary subprocess verification tests
+# ---------------------------------------------------------------------------
+
+
+def _write_fake_runner_exe(tmp_path: Path, name: str, py_body: str) -> Path:
+    py_file = tmp_path / f"{name}.py"
+    py_file.write_text(py_body, encoding="utf-8", newline="\n")
+    if os.name == "nt":
+        wrapper = tmp_path / f"{name}.cmd"
+        wrapper.write_text(
+            f'@echo off\r\n"{sys.executable}" "{py_file}" %*\r\n',
+            encoding="utf-8",
+        )
+        return wrapper
+    wrapper = tmp_path / name
+    wrapper.write_text(
+        f'#!/bin/sh\nexec "{sys.executable}" "{py_file}" "$@"\n',
+        encoding="utf-8",
+        newline="\n",
+    )
+    wrapper.chmod(wrapper.stat().st_mode | stat.S_IXUSR)
+    return wrapper
+
+
+def test_check_default_profile_binary_verification_and_p0_2_catch(tmp_path: Path):
+    spec_path = REPO_ROOT / "models" / "qwen4_35b_a3b.json"
+
+    # Verify updated qwen4_35b_a3b.json has P0-2 & Wave 2 #8 keys cleanly set.
+    doc = json.loads(spec_path.read_text(encoding="utf-8"))
+    assert doc["levers"]["prmoe_swz_f8"] is False
+    assert doc["runner_levers"]["swz_f8"] is False
+    assert doc["runner_levers"]["prmoe_f8mac"] is True
+    assert doc["runner_levers"]["prepared_chain"] is True
+    assert doc["runner_levers"]["mme_prefill_flash_attn"] is True
+    assert doc["runner_levers"]["roce_deterministic"] is True
+
+    # 1) Good TP runner binary matching print_all_levers table + extensions passes 100%.
+    good_exe = _write_fake_runner_exe(
+        tmp_path,
+        "banz_qwen4_tp_runner_good",
+        """
+import json, sys
+assert "--list-levers" in sys.argv and "--model-spec" in sys.argv
+sp = sys.argv[sys.argv.index("--model-spec") + 1]
+doc = json.load(open(sp, encoding="utf-8"))
+assert doc["levers"]["prmoe_swz_f8"] is False
+print("=== banz_qwen4_tp_runner: 76 Canonical Speed Levers (ABI v1) ===")
+print("ID  NAME                         CATEGORY     DEFAULT    VALUE      SOURCE      SAFETY")
+print("2   chained_step_ecb             runtime      false      true       model_spec  experimental")
+print("8   prmoe_swz_f8                 kernels      true       false      model_spec  safe")
+print("10  prmoe_fp8_act                kernels      true       true       model_spec  safe")
+print("11  fused_hc_post_norm           kernels      true       true       model_spec  safe")
+print("18  dynamic_edma_wd_ctxt         memory       false      false      model_spec  hw_fault_gated")
+print("22  enforce_4bit_kv_policy       kv           true       true       model_spec  safe")
+print("23  sub4_weight_unpack           mme          off        off        model_spec  experimental")
+print("24  fp6_weight_unpack            mme          off        off        model_spec  experimental")
+print("30  preserve_thinking            runtime      true       true       model_spec  safe")
+print("31  reasoning_effort             runtime      high       high       model_spec  safe")
+print("40  splitkv_int4_inline          kernels      true       true       model_spec  safe")
+print("41  qo_side_fwht                 kernels      true       true       model_spec  safe")
+print("45  decode_compact_elfs          kernels      true       true       model_spec  safe")
+print("60  adaptive_spec_depth          speculation  true       true       model_spec  safe")
+print("61  prompt_lookup_spec           speculation  true       true       model_spec  safe")
+print("64  mme_prefill_flash_attn       mme          false      true       model_spec  experimental")
+print("70  slim_decode_swiglu_elf       kernels      true       true       model_spec  safe")
+print("71  slim_decode_splitkv_short    kernels      true       true       model_spec  safe")
+print("")
+print("Qwen4 TP Pass-3 extensions: prmoe_f8mac=on enable_epoch_snapshot=on roce_deterministic=on")
+""",
+    )
+    good_checks = cdp.verify_runner_binary_levers(
+        good_exe, spec_path, "qwen4_35b_a3b", cdp.QWEN4_EXPECTED_LEVERS
+    )
+    assert good_checks and all(c.ok for c in good_checks), [c for c in good_checks if not c.ok]
+
+    # 2) Unfixed P0-2 binary (ignores runner_levers -> chained_step_ecb=false, flash=false, swz=true, f8mac=off) FAILS!
+    bad_exe = _write_fake_runner_exe(
+        tmp_path,
+        "banz_qwen4_runner_buggy",
+        """
+print("=== banz_qwen4_runner: 76 Canonical Speed Levers (ABI v1) ===")
+print("2   chained_step_ecb             runtime      false      false      default     experimental")
+print("8   prmoe_swz_f8                 kernels      true       true       default     safe")
+print("64  mme_prefill_flash_attn       mme          false      false      default     experimental")
+print("Qwen4 TP1 Pass-3 extensions: prmoe_f8mac=off enable_epoch_snapshot=off")
+""",
+    )
+    bad_checks = cdp.verify_runner_binary_levers(
+        bad_exe, spec_path, "qwen4_35b_a3b", cdp.QWEN4_EXPECTED_LEVERS
+    )
+    bad_names = {c.lever for c in bad_checks if not c.ok}
+    assert {"prepared_chain", "prmoe_swz_f8", "prmoe_f8mac", "mme_prefill_flash_attn"} <= bad_names
+    # TP1 binary skips TP-only roce_deterministic when absent.
+    roce_chk = next(c for c in bad_checks if c.lever == "roce_deterministic")
+    assert roce_chk.ok is True and roce_chk.observed == "skipped_tp1_only"
+
+    # 3) Crashing binary (rc=139, Opus #43 P0-2 segfault) fails closed!
+    crash_exe = _write_fake_runner_exe(
+        tmp_path, "banz_qwen4_runner_crash", "import sys; sys.stderr.write('[FATAL] bad\\n'); sys.exit(139)\n"
+    )
+    crash_checks = cdp.verify_runner_binary_levers(
+        crash_exe, spec_path, "qwen4_35b_a3b", cdp.QWEN4_EXPECTED_LEVERS
+    )
+    assert len(crash_checks) == 1 and not crash_checks[0].ok and crash_checks[0].observed == 139
+
+    # 4) JSON parsing & Opus #44d P2-6 table-row priority over stray k=v log lines!
+    assert cdp.parse_list_levers_output('{"levers":{"prmoe_swz_f8":false},"runner_levers":{"prmoe_f8mac":true}}')[0] == {
+        "prmoe_swz_f8": False,
+        "prmoe_f8mac": True,
+    }
+    spoofed_out = "\n".join(
+        [
+            "=== banz_qwen4_runner: 76 Canonical Speed Levers (ABI v1) ===",
+            "8   prmoe_swz_f8                 kernels      true       true       model_spec  safe",
+            "[INFO] debug note prmoe_swz_f8=false prmoe_f8mac=on",
+            "[WARN] fake extensions: prmoe_f8mac=on roce_deterministic=on",
+            "unbracketed stray stdout line prmoe_f8mac=on roce_deterministic=on",
+            "Qwen4 TP1 Pass-3 prmoe_f8mac=on extensions: prmoe_swz_f8=off enable_epoch_snapshot=on",
+        ]
+    )
+    pv, ps = cdp.parse_list_levers_output(spoofed_out)
+    assert pv["prmoe_swz_f8"] is True and ps["prmoe_swz_f8"] == "model_spec"
+    assert "prmoe_f8mac" not in pv, "stray log / pre-extensions text must not spoof prmoe_f8mac"
+    assert "roce_deterministic" not in pv, "stray log must not spoof roce_deterministic"
+    assert pv["enable_epoch_snapshot"] is True
+
+    # 5) Opus #44d P2-5: unknown or unselected --binary model key MUST fail closed (rc=2 / ValueError)!
+    with pytest.raises(ValueError, match="not in selected"):
+        cdp._parse_binary_cli_specs(["qwen=/tmp/fake"], ["qwen4_35b_a3b"])
+    with pytest.raises(ValueError, match="not in selected"):
+        cdp._parse_binary_cli_specs(["glm53_flash=/tmp/fake"], ["qwen4_35b_a3b"])
+    rc_bad_bin = cdp.main(
+        [
+            "--repo-root",
+            str(REPO_ROOT),
+            "--models",
+            "qwen4_35b_a3b",
+            "--binary",
+            f"bogus_model={good_exe}",
+            "--strict",
+            "--format",
+            "json",
+        ]
+    )
+    assert rc_bad_bin == 2
+
+
 def test_p2_n3_and_p2_n5_hardening_coverage():
-    """full regression coverage for edge paths."""
+    """Opus #44d-2 P2-N3 + P2-N5 + NITs 1-6: full regression coverage for edge paths."""
     # CLI numeric validation (NIT 4) and help text accuracy (NIT 1, NIT 2).
     assert dp4.main(["--max-connections", "0"]) == 2
     assert dp4.main(["--client-drain-timeout", "0"]) == 2
@@ -1430,7 +1585,7 @@ def test_p2_n3_and_p2_n5_hardening_coverage():
         res_hdr_431 = await dp4._read_headers_block(tiny_reader2, timeout_s=1.0)
         assert isinstance(res_hdr_431[0], int) and res_hdr_431[0] == 431
 
-        # 1b) > 256 chunk trailer lines without blank line returns 400!
+        # 1b) Opus #44d-3 NIT 6: > 256 chunk trailer lines without blank line returns 400!
         trailer_reader = asyncio.StreamReader()
         trailer_reader.feed_data(b"0\r\n" + (b"X-T: 1\r\n" * (dp4.MAX_HEADER_LINES + 4)))
         trailer_reader.feed_eof()
@@ -1783,7 +1938,7 @@ def test_p2_n3_and_p2_n5_hardening_coverage():
 
 
 def test_p0_2_api_key_auth_bearer_x_api_key_probes_and_bind_warning(monkeypatch):
-    """optional constant-time API key auth + non-loopback warning."""
+    """Opus Deep Audit #1 P0-2: optional constant-time API key auth + non-loopback warning."""
     secret = "banz-audit1-secret-token-99"
 
     # 1) Env / CLI resolution & control-char fail-closed validation.
@@ -1803,7 +1958,7 @@ def test_p0_2_api_key_auth_bearer_x_api_key_probes_and_bind_warning(monkeypatch)
     # 3) Non-loopback unauthenticated bind warning.
     for lo in ("127.0.0.1", "127.0.0.2", "::1", "[::1]", "localhost"):
         assert dp4.format_unauthenticated_bind_warning(lo, 18274) is None
-    for pub in ("0.0.0.0", "::", "203.0.113.10"):
+    for pub in ("0.0.0.0", "::", "100.73.124.39"):
         w = dp4.format_unauthenticated_bind_warning(pub, 18274)
         assert w is not None and "WARNING" in w and "BANZ_API_KEY" in w
 
@@ -2530,3 +2685,1010 @@ def test_w7_system_prefix_affinity():
                 await b.stop()
 
     asyncio.run(_run_live())
+
+
+def test_w23_r3_cold_spill_defaults_and_full_hit_colocate():
+    """W23-R3 Fix 1: 8 KiB spill default, sticky_slack=2 default, and full-hit colocate opt-in."""
+    backends = (
+        "http://127.0.0.1:18284",
+        "http://127.0.0.1:18285",
+        "http://127.0.0.1:18286",
+        "http://127.0.0.1:18287",
+    )
+    # 1) Verify updated defaults on constants, RouterConfig, and CLI parser.
+    assert dp4.DEFAULT_SPILL_MAX_BODY_BYTES == 8192
+    assert dp4.DEFAULT_STICKY_SLACK == 2
+    assert dp4.DEFAULT_PREFIX_LEADING_SYSTEM_BYTES == 8192
+    default_cfg = dp4.RouterConfig(backends=backends, initial_healthy=True)
+    assert default_cfg.spill_max_body_bytes == 8192
+    assert default_cfg.sticky_slack == 2
+    assert default_cfg.sticky_allow_colocate_over_idle is False
+    assert default_cfg.sticky_allow_colocate_over_idle_for_full_hit is False
+
+    ap = dp4.build_arg_parser()
+    parsed_def = ap.parse_args([])
+    assert parsed_def.spill_max_body_bytes == 8192
+    assert parsed_def.sticky_slack == 2
+    assert parsed_def.prefix_leading_system_bytes == 8192
+    assert parsed_def.sticky_allow_colocate_over_idle_for_full_hit is False
+    parsed_opt = ap.parse_args([
+        "--spill-max-body-bytes", "4096",
+        "--sticky-slack", "3",
+        "--prefix-leading-system-bytes", "4096",
+        "--sticky-allow-colocate-over-idle-for-full-hit",
+    ])
+    assert parsed_opt.spill_max_body_bytes == 4096
+    assert parsed_opt.sticky_slack == 3
+    assert parsed_opt.prefix_leading_system_bytes == 4096
+    assert parsed_opt.sticky_allow_colocate_over_idle_for_full_hit is True
+    assert dp4.main(["--prefix-leading-system-bytes", "-1"]) == 2
+
+    # 2) Warm <8K-token Auto-Team turn (~12 KiB - 24 KiB, previously spilled under 32 KiB threshold)
+    #    NOW sticks to warm card over idle backends up to sticky_slack=2 (inflight 0, 1, 2)!
+    st = dp4.Dp4RouterState(default_cfg)
+    assert st.status_payload()["spill_max_body_bytes"] == 8192
+    assert st.status_payload()["sticky_slack"] == 2
+    assert st.status_payload()["sticky_allow_colocate_over_idle_for_full_hit"] is False
+    st.record_prefix("autoteam-4k-turn", 2)
+
+    # Turn 1 (warm idle): hits card 2 (inflight=1, cards 0/1/3 idle).
+    p1 = st.acquire_backend("autoteam-4k-turn", body_bytes=12 * 1024)
+    assert p1 is not None and p1[0].index == 2 and p1[1] is True
+    # Turn 2 (16 KiB < 32 KiB, warm card inflight=1, idle cards exist): STICKS to card 2!
+    p2 = st.acquire_backend("autoteam-4k-turn", body_bytes=16 * 1024)
+    assert p2 is not None and p2[0].index == 2 and p2[1] is True
+    assert st.last_acquire_q4_spill is False and st.last_acquire_hit_kind == "full"
+    # Turn 3 (12 KiB, warm card inflight=2 <= min_inflight(0) + sticky_slack(2)): STICKS to card 2!
+    p3 = st.acquire_backend("autoteam-4k-turn", body_bytes=12 * 1024)
+    assert p3 is not None and p3[0].index == 2 and p3[1] is True
+    # Turn 4 (warm card inflight=3 > 0 + 2): cleanly overflows to an idle card.
+    p4 = st.acquire_backend("autoteam-4k-turn", body_bytes=12 * 1024)
+    assert p4 is not None and p4[0].index != 2 and p4[1] is False
+    for px in (p1, p2, p3, p4):
+        st.release_backend(px[0])
+
+    # 3) Opt-in sticky_allow_colocate_over_idle_for_full_hit=True lets even tiny (<8 KiB) full_hash
+    #    turns colocate over idle cards while tiny secondary system_hash turns still spill.
+    st_fh = dp4.Dp4RouterState(
+        dp4.RouterConfig(
+            backends=backends,
+            sticky_slack=2,
+            spill_max_body_bytes=8192,
+            sticky_allow_colocate_over_idle_for_full_hit=True,
+            initial_healthy=True,
+        )
+    )
+    assert st_fh.status_payload()["sticky_allow_colocate_over_idle_for_full_hit"] is True
+    st_fh.record_prefix("tiny-full", 1)
+    st_fh.record_system_prefix("tiny-sys", 1)
+    st_fh.backends[1].inflight = 1  # cards 0/2/3 idle
+
+    fh_pick = st_fh.acquire_backend("tiny-full", system_key="tiny-sys", body_bytes=512)
+    assert fh_pick is not None and fh_pick[0].index == 1 and fh_pick[1] is True
+    assert st_fh.last_acquire_hit_kind == "full"
+    st_fh.release_backend(fh_pick[0])
+
+    # New subagent (misses full_hash, matches system_hash) with tiny 512 B body still spills to idle!
+    sys_spill = st_fh.acquire_backend("other-full", system_key="tiny-sys", body_bytes=512)
+    assert sys_spill is not None and sys_spill[0].index != 1 and sys_spill[1] is False
+    st_fh.release_backend(sys_spill[0])
+    st_fh.backends[1].inflight = 0
+
+
+def test_w23_r3_provisional_affinity_pre_ttft_and_failure_rollback():
+    """W23-R3 Fix 2: Pre-TTFT provisional affinity coalesces concurrent bursts & rolls back on failure."""
+    backends = (
+        "http://127.0.0.1:18284",
+        "http://127.0.0.1:18285",
+        "http://127.0.0.1:18286",
+        "http://127.0.0.1:18287",
+    )
+    # 1) Pure state-machine test: concurrent bursts hit provisional affinity across all 3 tiers.
+    st = dp4.Dp4RouterState(dp4.RouterConfig(backends=backends, initial_healthy=True))
+    # Burst #1 arrives (cold miss) -> lands on card 0, registers provisional (F1, S1, L1).
+    b1, h1 = st.acquire_backend(
+        "F1", system_key="S1", leading_system_key="L1", body_bytes=16 * 1024
+    )
+    res1 = st.last_provisional_affinity
+    assert b1.index == 0 and h1 is False and res1 is not None and res1.active is True
+    assert len(st.prefix_lru) == 0 and len(st.system_prefix_lru) == 0
+
+    # Burst #2 (same full_hash) arrives BEFORE Burst #1 returns 200 -> hits provisional card 0!
+    b2, h2 = st.acquire_backend(
+        "F1", system_key="S1", leading_system_key="L1", body_bytes=16 * 1024
+    )
+    res2 = st.last_provisional_affinity
+    assert b2.index == 0 and h2 is True
+    assert st.last_acquire_hit_kind == "full" and st.last_acquire_was_provisional is True
+
+    # Burst #3 (different user turn F2, same system S1) arrives pre-TTFT -> hits provisional card 0!
+    b3, h3 = st.acquire_backend(
+        "F2", system_key="S1", leading_system_key="L1", body_bytes=16 * 1024
+    )
+    res3 = st.last_provisional_affinity
+    assert b3.index == 0 and h3 is True
+    assert st.last_acquire_hit_kind == "system" and st.last_acquire_was_provisional is True
+    assert st.provisional_affinity_hits_total == 2
+
+    # Release Burst #3 so card 0 has inflight=2 (<= 0 + sticky_slack=2), then test tertiary provisional!
+    st.rollback_provisional_affinity(res3)
+    st.release_backend(b3)
+    b4, h4 = st.acquire_backend(
+        "F3", system_key="S_OTHER", leading_system_key="L1", body_bytes=16 * 1024
+    )
+    res4 = st.last_provisional_affinity
+    assert b4.index == 0 and h4 is True
+    assert st.last_acquire_hit_kind == "leading_system" and st.last_acquire_was_provisional is True
+    assert st.provisional_affinity_hits_total == 3
+
+    # Rolling back Burst #1 while Burst #2 is still active keeps card 0 provisionally registered!
+    assert st.rollback_provisional_affinity(res1) is True
+    assert res1.active is False
+    assert "F1" in st._provisional_prefix and 0 in st._provisional_prefix["F1"]
+
+    # Confirming Burst #2 promotes into confirmed LRU; rolling back Burst #4 cleans up cleanly.
+    st.confirm_provisional_affinity(res2, preserve_existing_healthy=False)
+    st.rollback_provisional_affinity(res4)
+    st.release_backend(b1)
+    st.release_backend(b2)
+    st.release_backend(b4)
+    assert st.prefix_lru["F1"][0] == 0
+    assert 0 in st.system_prefix_lru["S1"]
+    assert 0 in st.leading_system_prefix_lru["L1"]
+    assert not st._provisional_prefix and not st._provisional_system_prefix
+
+    # 2) Pure failure rollback: single burst fails before 200 -> ZERO affinity left on failed card!
+    st_fail = dp4.Dp4RouterState(dp4.RouterConfig(backends=backends, initial_healthy=True))
+    bf1, hf1 = st_fail.acquire_backend(
+        "FAIL_F", system_key="FAIL_S", leading_system_key="FAIL_L", body_bytes=16 * 1024
+    )
+    res_f1 = st_fail.last_provisional_affinity
+    assert bf1.index == 0 and hf1 is False and res_f1 is not None
+    # Upstream fails pre-200 -> rollback + release!
+    assert st_fail.rollback_provisional_affinity(res_f1) is True
+    st_fail.release_backend(bf1)
+    assert st_fail.provisional_affinity_rollbacks_total == 1
+    assert not st_fail.prefix_lru and not st_fail.system_prefix_lru and not st_fail.leading_system_prefix_lru
+    assert not st_fail._provisional_prefix and not st_fail._provisional_system_prefix
+    # Next request MUST NOT stick to failed card 0 (routes cold RR to card 1!).
+    bf2, hf2 = st_fail.acquire_backend(
+        "FAIL_F", system_key="FAIL_S", leading_system_key="FAIL_L", body_bytes=16 * 1024
+    )
+    assert bf2.index == 1 and hf2 is False
+    st_fail.release_backend(bf2)
+
+    # 3) Live async HTTP test: pre-TTFT coalescing + pre-200 HTTP 500/503 rollback!
+    async def _run_live_provisional() -> None:
+        class GatedPrefillBackend:
+            def __init__(self, name: str) -> None:
+                self.name = name
+                self.server: asyncio.AbstractServer | None = None
+                self.port = 0
+                self.gate_prefill_req_seen = asyncio.Event()
+                self.release_prefill = asyncio.Event()
+                self.seen_count = 0
+
+            @property
+            def url(self) -> str:
+                return f"http://127.0.0.1:{self.port}"
+
+            async def start(self) -> None:
+                self.server = await asyncio.start_server(self._handle, "127.0.0.1", 0)
+                self.port = int(self.server.sockets[0].getsockname()[1])
+
+            async def stop(self) -> None:
+                if self.server is not None:
+                    self.server.close()
+                    with contextlib.suppress(Exception):
+                        await self.server.wait_closed()
+
+            async def _handle(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+                try:
+                    head = await dp4._read_headers_block(reader, 5.0)
+                    if isinstance(head[0], int):
+                        return
+                    sline, hdrs = head
+                    target = sline.decode("latin-1").strip().split(" ")[1].split("?", 1)[0]
+                    cl = 0
+                    for hk, hv in hdrs:
+                        if hk.lower() == "content-length":
+                            cl = int(hv)
+                    raw_body = await reader.readexactly(cl) if cl > 0 else b""
+                    if target in ("/ready", "/health"):
+                        await dp4._write_simple_response(writer, 200, b'{"status":"ready"}')
+                        return
+                    self.seen_count += 1
+                    doc = json.loads(raw_body) if raw_body else {}
+                    if doc.get("gate_before_headers"):
+                        self.gate_prefill_req_seen.set()
+                        await asyncio.wait_for(self.release_prefill.wait(), timeout=5.0)
+                    if doc.get("fail_status"):
+                        code = int(doc["fail_status"])
+                        await dp4._write_simple_response(
+                            writer, code, json.dumps({"card": self.name, "error": "boom"}).encode()
+                        )
+                        return
+                    out = json.dumps({"card": self.name}).encode("utf-8")
+                    await dp4._write_simple_response(writer, 200, out)
+                except (ConnectionError, OSError, asyncio.IncompleteReadError, asyncio.TimeoutError):
+                    pass
+                finally:
+                    writer.close()
+                    with contextlib.suppress(Exception):
+                        await writer.wait_closed()
+
+        mbs = [GatedPrefillBackend(f"pcard{i}") for i in range(4)]
+        for mb in mbs:
+            await mb.start()
+        rtr = dp4.BanzDp4Router(
+            dp4.RouterConfig(
+                host="127.0.0.1",
+                port=0,
+                backends=tuple(mb.url for mb in mbs),
+                health_interval_s=3600.0,
+                initial_healthy=True,
+                max_retries=1,
+            )
+        )
+        await rtr.start(run_initial_probe=False)
+        try:
+            shared_sys = ("You are an Auto-Team worker on Gaudi 2 Banz F1. " * 250)  # > 11 KiB
+            tools = [{"name": "Bash"}, {"name": "Read"}, {"name": "Edit"}]
+            burst1_body = json.dumps({
+                "gate_before_headers": True,
+                "system": shared_sys,
+                "tools": tools,
+                "messages": [{"role": "user", "content": "Subagent 1: audit router."}],
+            }).encode("utf-8")
+            burst2_body = json.dumps({
+                "system": shared_sys,
+                "tools": tools,
+                "messages": [{"role": "user", "content": "Subagent 2: write unit tests."}],
+            }).encode("utf-8")
+            assert len(burst1_body) >= 8192 and len(burst2_body) >= 8192
+
+            # Launch Burst #1 -> arrives on pcard0 and blocks BEFORE HTTP 200!
+            t1 = asyncio.create_task(
+                _raw_http_request(
+                    rtr.bound_port,
+                    "POST",
+                    "/v1/messages",
+                    burst1_body,
+                    headers={"Content-Type": "application/json"},
+                )
+            )
+            await asyncio.wait_for(mbs[0].gate_prefill_req_seen.wait(), timeout=3.0)
+            # Confirm pcard0 has NOT been confirmed in system_prefix_lru yet!
+            assert len(rtr.state.system_prefix_lru) == 0
+
+            # Launch Burst #2 WHILE Burst #1 is still prefilling -> MUST hit pcard0 provisionally!
+            st2, hdr2, raw2 = await _raw_http_request(
+                rtr.bound_port,
+                "POST",
+                "/v1/messages",
+                burst2_body,
+                headers={"Content-Type": "application/json"},
+            )
+            assert st2 == 200
+            assert json.loads(raw2)["card"] == "pcard0"
+            assert hdr2.get("x-banz-prefix-hit") == "1"
+            assert hdr2.get("x-banz-prefix-hit-kind") == "system"
+            assert rtr.state.provisional_affinity_hits_total == 1
+
+            # Release Burst #1 and confirm 200.
+            mbs[0].release_prefill.set()
+            st1, hdr1, raw1 = await asyncio.wait_for(t1, timeout=3.0)
+            assert st1 == 200 and json.loads(raw1)["card"] == "pcard0"
+            assert hdr1.get("x-banz-prefix-hit") == "0"
+
+            # Now test pre-200 HTTP 500 failure rollback: fresh system prompt fails on assigned card!
+            fail_sys = ("Distinct failing workflow system prompt for rollback check. " * 200)
+            fail_body = json.dumps({
+                "fail_status": 500,
+                "system": fail_sys,
+                "messages": [{"role": "user", "content": "Trigger upstream 500."}],
+            }).encode("utf-8")
+            ok_body = json.dumps({
+                "system": fail_sys,
+                "messages": [{"role": "user", "content": "Follow-up after failed turn."}],
+            }).encode("utf-8")
+            rb_before = rtr.state.provisional_affinity_rollbacks_total
+            st_f, _, raw_f = await _raw_http_request(
+                rtr.bound_port,
+                "POST",
+                "/v1/messages",
+                fail_body,
+                headers={"Content-Type": "application/json"},
+            )
+            assert st_f == 500
+            failed_card = json.loads(raw_f)["card"]
+            assert rtr.state.provisional_affinity_rollbacks_total == rb_before + 1
+            assert not rtr.state._provisional_prefix
+            assert not rtr.state._provisional_system_prefix
+            assert not rtr.state._provisional_leading_system_prefix
+
+            # Follow-up must NOT hit failed_card as a prefix hit (rolled back cleanly)!
+            st_ok, hdr_ok, raw_ok = await _raw_http_request(
+                rtr.bound_port,
+                "POST",
+                "/v1/messages",
+                ok_body,
+                headers={"Content-Type": "application/json"},
+            )
+            assert st_ok == 200
+            assert hdr_ok.get("x-banz-prefix-hit") == "0"
+            assert json.loads(raw_ok)["card"] != failed_card
+        finally:
+            await rtr.stop()
+            for mb in mbs:
+                await mb.stop()
+
+    asyncio.run(_run_live_provisional())
+
+
+def test_w23_r3_tertiary_leading_system_prefix_volatile_stripping():
+    """W23-R3 Fix 3: Stable leading-system-prefix tertiary hash strips <system-reminder> & timestamps."""
+    base_sys = (
+        "You are an expert Banz F1 Gaudi 2 systems engineer working in an Auto-Team swarm. "
+        "Always preserve clean-room Apache-2.0 hygiene and deterministic FP8 precision. "
+    ) * 60  # ~9.7 KiB (> 8 KiB cap)
+    assert len(base_sys.encode("utf-8")) > 8192
+
+    # 1) Anthropic /v1/messages: identical base system prompt + volatile <system-reminder>,
+    #    rotating billing header, ISO timestamps, prose dates, and different >8 KiB dynamic trailers!
+    req_a = json.dumps({
+        "system": [
+            {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1; cch=AAAA1111"},
+            {
+                "type": "text",
+                "text": (
+                    "Session started at 2026-12-11T16:04:28Z (Friday, December 11, 2026 16:04:28 UTC).\n"
+                    "<system-reminder>\nAgent ID: worker-1\nGit branch: feat/alpha\n</system-reminder>\n"
+                    + base_sys
+                    + "\nDynamic git status trailer for worker-1: modified foo.py\n"
+                ),
+            },
+            {
+                "type": "text",
+                "text": "<system-reminder>\nToday's date is 2026-12-11. Task #101.\n</system-reminder>",
+            },
+        ],
+        "tools": [{"name": "Bash"}, {"name": "Read"}, {"name": "Edit"}],
+        "messages": [{"role": "user", "content": "Worker 1: inspect kernel."}],
+    }).encode("utf-8")
+
+    req_b = json.dumps({
+        "system": [
+            {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1; cch=BBBB2222"},
+            {
+                "type": "text",
+                "text": (
+                    "Session started at 2026-12-12T09:31:44.512-05:00 (Saturday, December 12, 2026 09:31:44 EST).\n"
+                    "<SYSTEM-REMINDER type='turn'>\nAgent ID: worker-2\nGit branch: feat/beta\n</SYSTEM-REMINDER>\n"
+                    + base_sys
+                    + "\nCompletely different >8KiB trailer for worker-2: untracked bar.rs and baz.hpp\n"
+                ),
+            },
+            {
+                "type": "text",
+                "text": "<system-reminder>\nUnclosed trailing volatile block for worker-2 2026-12-12",
+            },
+        ],
+        "tools": [{"name": "Read"}, {"name": "Grep"}],  # different tool subset too!
+        "messages": [{"role": "user", "content": "Worker 2: profile throughput."}],
+    }).encode("utf-8")
+
+    # Different base system prompt MUST NOT collide!
+    other_sys = ("Completely unrelated marketing copywriter persona prompt. " * 180)
+    req_other = json.dumps({
+        "system": other_sys,
+        "messages": [{"role": "user", "content": "Write ad copy."}],
+    }).encode("utf-8")
+
+    fh_a, sh_a, lh_a = dp4.extract_all_prefix_hashes(req_a)
+    fh_b, sh_b, lh_b = dp4.extract_all_prefix_hashes(req_b)
+    fh_o, sh_o, lh_o = dp4.extract_all_prefix_hashes(req_other)
+
+    assert fh_a is not None and fh_b is not None and fh_a != fh_b
+    assert sh_a is not None and sh_b is not None and sh_a != sh_b
+    assert lh_a is not None and lh_b is not None and lh_a == lh_b, (
+        "Volatile <system-reminder>, timestamps, dates, and >8KiB trailers must yield identical leading_system_hash!"
+    )
+    assert lh_o is not None and lh_o != lh_a
+    assert len({fh_a, sh_a, lh_a}) == 3  # distinct domain separators
+
+    # Backwards-compatible 2-tuple wrapper still returns exact (full_hash, system_hash).
+    assert dp4.extract_prefix_hashes(req_a) == (fh_a, sh_a)
+    assert dp4.extract_prefix_hash(req_a) == fh_a
+    assert dp4.extract_all_prefix_hashes(req_a, max_prefix_bytes=0) == (None, None, None)
+    assert dp4.extract_all_prefix_hashes(req_a, max_leading_system_bytes=0)[2] is None
+
+    # OpenAI /v1/chat/completions & Responses /v1/responses produce the exact same leading_system_hash!
+    req_oai = json.dumps({
+        "messages": [
+            {
+                "role": "system",
+                "content": (
+                    "Session started at 2026-12-15 22:00:00 UTC (15 Dec 2026 22:00:00Z).\n"
+                    + base_sys
+                ),
+            },
+            {"role": "user", "content": "OpenAI turn."},
+        ]
+    }).encode("utf-8")
+    req_resp = json.dumps({
+        "instructions": "Session started at 2026-12-19 (Dec 19, 2026).\n" + base_sys,
+        "input": "Responses turn.",
+    }).encode("utf-8")
+    _, _, lh_oai = dp4.extract_all_prefix_hashes(req_oai)
+    _, _, lh_resp = dp4.extract_all_prefix_hashes(req_resp)
+    assert lh_oai == lh_a and lh_resp == lh_a
+
+    # Short prompt whose only bulk is a <system-reminder> MUST NOT emit leading_system_hash (< 512 B real text).
+    req_short_rem = json.dumps({
+        "system": "Short base.\n<system-reminder>\n" + ("volatile filler " * 100) + "\n</system-reminder>",
+        "messages": [{"role": "user", "content": "Hi"}],
+    }).encode("utf-8")
+    assert dp4.extract_all_prefix_hashes(req_short_rem)[2] is None
+
+    # 2) Live HTTP end-to-end verification: Agent 2 misses full_hash & system_hash,
+    #    hits Agent 1's warm card via tertiary `leading_system` affinity + exposes /health & /metrics!
+    async def _run_live_tertiary() -> None:
+        mbs = [MockBackend(f"tcard{i}", ready=True) for i in range(4)]
+        for mb in mbs:
+            await mb.start()
+        rtr = dp4.BanzDp4Router(
+            dp4.RouterConfig(
+                host="127.0.0.1",
+                port=0,
+                backends=tuple(mb.url for mb in mbs),
+                health_interval_s=3600.0,
+                initial_healthy=True,
+            )
+        )
+        await rtr.start(run_initial_probe=False)
+        try:
+            st1, hdr1, raw1 = await _raw_http_request(
+                rtr.bound_port,
+                "POST",
+                "/v1/messages",
+                req_a,
+                headers={"Content-Type": "application/json"},
+            )
+            assert st1 == 200
+            assert hdr1.get("x-banz-prefix-hit") == "0"
+            assert hdr1.get("x-banz-prefix-hit-kind") == "miss"
+            warm_card = json.loads(raw1)["card"]
+
+            # Agent 2 with different <system-reminder>, timestamp, tools, and user turn -> tertiary HIT!
+            st2, hdr2, raw2 = await _raw_http_request(
+                rtr.bound_port,
+                "POST",
+                "/v1/messages",
+                req_b,
+                headers={"Content-Type": "application/json"},
+            )
+            assert st2 == 200
+            assert json.loads(raw2)["card"] == warm_card
+            assert hdr2.get("x-banz-prefix-hit") == "1"
+            assert hdr2.get("x-banz-prefix-hit-kind") == "leading_system"
+
+            # Verify /health and /metrics expose tertiary metrics cleanly.
+            st_h, _, raw_h = await _raw_http_request(rtr.bound_port, "GET", "/health")
+            assert st_h == 200
+            hj = json.loads(raw_h)
+            assert hj["leading_system_prefix_hits_total"] == 1
+            assert hj["leading_system_prefix_cache_entries"] == 1
+            assert hj["prefix_hits_total"] == 1
+
+            st_m, _, raw_m = await _raw_http_request(rtr.bound_port, "GET", "/metrics")
+            assert st_m == 200
+            pm_txt = raw_m.decode("utf-8")
+            assert "banz_dp4_router_leading_system_prefix_hits_total 1" in pm_txt
+            assert "banz_dp4_router_leading_system_prefix_cache_entries 1" in pm_txt
+            assert "banz_dp4_router_provisional_affinity_hits_total" in pm_txt
+            assert "banz_dp4_router_provisional_affinity_rollbacks_total" in pm_txt
+        finally:
+            await rtr.stop()
+            for mb in mbs:
+                await mb.stop()
+
+    asyncio.run(_run_live_tertiary())
+
+
+def test_w23_r4_tcp_nodelay_on_client_and_upstream_sockets(monkeypatch: pytest.MonkeyPatch):
+    """W23-R4 Area 7: TCP_NODELAY=1 is enabled on BOTH accepted client sockets and upstream sockets."""
+    assert dp4.STREAM_READ_BYTES == 65536
+
+    # Direct unit test on raw TCP socket + None/non-socket guard.
+    raw_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 0)
+        assert raw_sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) == 0
+
+        class _SockWriter:
+            def __init__(self, s: Any) -> None:
+                self._s = s
+
+            def get_extra_info(self, name: str, default: Any = None) -> Any:
+                return self._s if name == "socket" else default
+
+        assert dp4._enable_tcp_nodelay(_SockWriter(raw_sock)) is True  # type: ignore[arg-type]
+        assert raw_sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY) == 1
+        assert dp4._enable_tcp_nodelay(_SockWriter(None)) is False  # type: ignore[arg-type]
+        assert dp4._enable_tcp_nodelay(_SockWriter(object())) is False  # type: ignore[arg-type]
+    finally:
+        raw_sock.close()
+
+    # Live proxy test: reset TCP_NODELAY=0 before router sets it on both client & upstream sockets,
+    # then assert both end up with TCP_NODELAY == 1.
+    async def _run() -> None:
+        mb = MockBackend("nodelay0", ready=True)
+        await mb.start()
+        rtr = dp4.BanzDp4Router(
+            dp4.RouterConfig(
+                host="127.0.0.1",
+                port=0,
+                backends=(mb.url,),
+                health_interval_s=3600.0,
+                initial_healthy=True,
+            )
+        )
+        observed: list[tuple[int, int]] = []
+        orig_enable = dp4._enable_tcp_nodelay
+
+        def _spy_enable(writer: asyncio.StreamWriter) -> bool:
+            sock = writer.get_extra_info("socket")
+            before = -1
+            if sock is not None:
+                with contextlib.suppress(OSError):
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 0)
+                    before = int(sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY))
+            res = orig_enable(writer)
+            after = -1
+            if sock is not None:
+                with contextlib.suppress(OSError):
+                    after = int(sock.getsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY))
+            observed.append((before, after))
+            return res
+
+        monkeypatch.setattr(dp4, "_enable_tcp_nodelay", _spy_enable)
+        await rtr.start(run_initial_probe=False)
+        try:
+            payload = json.dumps(
+                {"stream": True, "messages": [{"role": "user", "content": "nodelay check"}]}
+            ).encode("utf-8")
+            st, _, raw = await _raw_http_request(
+                rtr.bound_port,
+                "POST",
+                "/v1/chat/completions",
+                payload,
+                headers={"Content-Type": "application/json"},
+            )
+            assert st == 200
+            assert b"[DONE]" in raw
+            # Call 0 = client-accepted socket (_handle_client), Call 1 = upstream socket (_proxy_request).
+            assert len(observed) >= 2, f"expected >=2 TCP_NODELAY calls (client + upstream), got {observed}"
+            assert observed[0] == (0, 1), f"client socket TCP_NODELAY not enabled: {observed[0]}"
+            assert observed[1] == (0, 1), f"upstream socket TCP_NODELAY not enabled: {observed[1]}"
+        finally:
+            await rtr.stop()
+            await mb.stop()
+
+    asyncio.run(_run())
+
+
+def test_w23_r4_raw_sse_passthrough_bit_exact_drain_fastpath_and_timeouts(
+    monkeypatch: pytest.MonkeyPatch,
+):
+    """W23-R4 Area 7: bit-exact raw 64 KiB SSE pass-through, empty-buffer drain skip, and timeouts."""
+
+    async def _run() -> None:
+        # 1) Empty-buffer _drain_client fast path skips writer.drain(); non-empty / closing / timeout still drain.
+        class _BufTransport:
+            def __init__(self, buf_size: int = 0, closing: bool = False) -> None:
+                self.buf_size = buf_size
+                self.closing = closing
+                self.aborted = False
+
+            def get_write_buffer_size(self) -> int:
+                return self.buf_size
+
+            def is_closing(self) -> bool:
+                return self.closing
+
+            def abort(self) -> None:
+                self.aborted = True
+
+        class _CountingWriter:
+            def __init__(self, transport: _BufTransport, *, stall: bool = False, fail_drain: bool = False) -> None:
+                self.transport = transport
+                self.stall = stall
+                self.fail_drain = fail_drain
+                self.drain_calls = 0
+                self.chunks: list[bytes] = []
+
+            def write(self, data: bytes) -> None:
+                self.chunks.append(bytes(data))
+
+            async def drain(self) -> None:
+                self.drain_calls += 1
+                if self.fail_drain:
+                    raise ConnectionResetError("closed")
+                if self.stall:
+                    await asyncio.sleep(5.0)
+
+        w_empty = _CountingWriter(_BufTransport(buf_size=0, closing=False))
+        assert await dp4._drain_client(w_empty, 1.0) is True  # type: ignore[arg-type]
+        assert w_empty.drain_calls == 0, "empty write buffer must skip await writer.drain()!"
+
+        w_full = _CountingWriter(_BufTransport(buf_size=4096, closing=False))
+        assert await dp4._drain_client(w_full, 1.0) is True  # type: ignore[arg-type]
+        assert w_full.drain_calls == 1, "non-empty write buffer must await writer.drain()!"
+
+        w_stall = _CountingWriter(_BufTransport(buf_size=4096, closing=False), stall=True)
+        assert await dp4._drain_client(w_stall, 0.08) is False  # type: ignore[arg-type]
+        assert w_stall.drain_calls == 1 and w_stall.transport.aborted is True
+
+        w_closing = _CountingWriter(_BufTransport(buf_size=0, closing=True), fail_drain=True)
+        assert await dp4._drain_client(w_closing, 1.0) is False  # type: ignore[arg-type]
+        assert w_closing.drain_calls == 1, "closing transport must NOT skip drain!"
+
+        # 2) Bit-exact raw chunked SSE pass-through over live TCP (mixed-case hex, extensions,
+        #    UTF-8, >64 KiB single chunk, split chunk-size line, custom trailers).
+        big_sse_payload = (
+            b'data: {"delta":"' + (b"x" * 70000) + "漢字🚀".encode("utf-8") + b'"}\n\n'
+        )
+        wire_segments = [
+            b"1A;ext=keep\r\n" + (b"data: hello_mixed_hex_123\n") + b"\r\n",
+            b"0f\r\ndata: split_1\n\n\r\n1",  # intentionally splits next size line "10\r\n"
+            b"0\r\n0123456789abcdef\r\n",
+            f"{len(big_sse_payload):X}\r\n".encode("ascii") + big_sse_payload + b"\r\n",
+            b"0;done=1\r\nX-Stream-Trailer: sha256-ok\r\n\r\n",
+        ]
+        expected_wire = b"".join(wire_segments)
+
+        async def _raw_sse_upstream(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+            try:
+                head = await dp4._read_headers_block(r, timeout_s=2.0, strict_names=False)
+                if isinstance(head[0], int):
+                    return
+                _, hdrs = head
+                cl = sum(int(v) for k, v in hdrs if k.lower() == "content-length")
+                body = await r.readexactly(cl) if cl > 0 else b""
+                doc = json.loads(body) if body else {}
+                w.write(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: text/event-stream\r\n"
+                    b"Transfer-Encoding: chunked\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+                await w.drain()
+                if doc.get("stall_mid_stream"):
+                    w.write(b"10\r\ndata: first_tok\n\r\n")
+                    await w.drain()
+                    await asyncio.sleep(5.0)
+                    return
+                for seg in wire_segments:
+                    w.write(seg)
+                    await w.drain()
+                    await asyncio.sleep(0.005)
+            except (ConnectionError, OSError, asyncio.TimeoutError):
+                pass
+            finally:
+                w.close()
+                with contextlib.suppress(Exception):
+                    await w.wait_closed()
+
+        up_srv = await asyncio.start_server(_raw_sse_upstream, "127.0.0.1", 0)
+        up_port = int(up_srv.sockets[0].getsockname()[1])
+        rtr = dp4.BanzDp4Router(
+            dp4.RouterConfig(
+                host="127.0.0.1",
+                port=0,
+                backends=(f"http://127.0.0.1:{up_port}",),
+                health_interval_s=3600.0,
+                read_timeout_s=0.18,
+                initial_healthy=True,
+            )
+        )
+        await rtr.start(run_initial_probe=False)
+        try:
+            # Read raw TCP response without decoding chunked framing to verify bit-exact pass-through!
+            cr, cw = await asyncio.open_connection("127.0.0.1", rtr.bound_port)
+            try:
+                req_body = b'{"stream":true}'
+                cw.write(
+                    (
+                        "POST /v1/chat/completions HTTP/1.1\r\n"
+                        f"Host: 127.0.0.1:{rtr.bound_port}\r\n"
+                        "Content-Type: application/json\r\n"
+                        f"Content-Length: {len(req_body)}\r\n"
+                        "Connection: close\r\n\r\n"
+                    ).encode("latin-1")
+                    + req_body
+                )
+                await cw.drain()
+                raw_resp = await asyncio.wait_for(cr.read(), timeout=5.0)
+            finally:
+                cw.close()
+                with contextlib.suppress(Exception):
+                    await cw.wait_closed()
+
+            hdr_raw, body_raw = raw_resp.split(b"\r\n\r\n", 1)
+            assert hdr_raw.startswith(b"HTTP/1.1 200 OK")
+            assert b"transfer-encoding: chunked" in hdr_raw.lower()
+            assert body_raw == expected_wire, "raw chunked SSE framing must be preserved bit-exact!"
+
+            # 3) Zero asyncio.wait_for calls during normal Python 3.11+ _stream_chunked_body!
+            if hasattr(asyncio, "timeout"):
+                wait_for_calls = 0
+                orig_wait_for = asyncio.wait_for
+
+                def _spy_wait_for(*args: Any, **kwargs: Any) -> Any:
+                    nonlocal wait_for_calls
+                    wait_for_calls += 1
+                    return orig_wait_for(*args, **kwargs)
+
+                mem_reader = asyncio.StreamReader()
+                mem_reader.feed_data(expected_wire)
+                mem_reader.feed_eof()
+                mem_writer = _CountingWriter(_BufTransport(buf_size=0, closing=False))
+                never_abort = asyncio.create_task(asyncio.sleep(10.0))
+                try:
+                    monkeypatch.setattr(asyncio, "wait_for", _spy_wait_for)
+                    aborted = await rtr._stream_chunked_body(
+                        mem_reader,
+                        mem_writer,  # type: ignore[arg-type]
+                        never_abort,  # type: ignore[arg-type]
+                        rtr.state.backends[0],
+                    )
+                finally:
+                    monkeypatch.setattr(asyncio, "wait_for", orig_wait_for)
+                    never_abort.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await never_abort
+                assert aborted is False
+                assert b"".join(mem_writer.chunks) == expected_wire
+                assert wait_for_calls == 0, f"expected 0 asyncio.wait_for calls on Python 3.11+, got {wait_for_calls}"
+                assert mem_writer.drain_calls == 0
+
+            # 4) Timeout enforcement mid-stream works for BOTH asyncio.timeout() AND wait_for fallback!
+            for use_native_timeout in (True, False):
+                if use_native_timeout and not hasattr(asyncio, "timeout"):
+                    continue
+                monkeypatch.setattr(dp4, "_HAS_ASYNCIO_TIMEOUT", use_native_timeout)
+                errs_before = rtr.state.backends[0].errors_total
+                t0 = time.monotonic()
+                tr, tw = await asyncio.open_connection("127.0.0.1", rtr.bound_port)
+                try:
+                    stall_body = b'{"stream":true,"stall_mid_stream":true}'
+                    tw.write(
+                        (
+                            "POST /v1/chat/completions HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{rtr.bound_port}\r\n"
+                            "Content-Type: application/json\r\n"
+                            f"Content-Length: {len(stall_body)}\r\n"
+                            "Connection: close\r\n\r\n"
+                        ).encode("latin-1")
+                        + stall_body
+                    )
+                    await tw.drain()
+                    partial = await asyncio.wait_for(tr.read(), timeout=2.0)
+                finally:
+                    tw.close()
+                    with contextlib.suppress(Exception):
+                        await tw.wait_closed()
+                dt = time.monotonic() - t0
+                assert dt < 1.5, f"read_timeout_s failed to abort mid-stream (use_timeout={use_native_timeout}, dt={dt:.2f}s)"
+                assert b"first_tok" in partial
+                for _ in range(50):
+                    if rtr.state.backends[0].inflight == 0:
+                        break
+                    await asyncio.sleep(0.01)
+                assert rtr.state.backends[0].inflight == 0
+                assert rtr.state.backends[0].errors_total == errs_before + 1
+
+            # Also verify fixed-body & EOF-body read_timeout enforcement.
+            for mode in ("fixed", "eof"):
+                stalled_r = asyncio.StreamReader()
+                out_w = _CountingWriter(_BufTransport(buf_size=0, closing=False))
+                watch = asyncio.create_task(asyncio.sleep(10.0))
+                try:
+                    with pytest.raises(asyncio.TimeoutError):
+                        if mode == "fixed":
+                            await rtr._stream_fixed_body(
+                                stalled_r,
+                                out_w,  # type: ignore[arg-type]
+                                watch,  # type: ignore[arg-type]
+                                rtr.state.backends[0],
+                                1024,
+                            )
+                        else:
+                            await rtr._stream_eof_body(
+                                stalled_r,
+                                out_w,  # type: ignore[arg-type]
+                                watch,  # type: ignore[arg-type]
+                                rtr.state.backends[0],
+                            )
+                finally:
+                    watch.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await watch
+        finally:
+            await rtr.stop()
+            up_srv.close()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(up_srv.wait_closed(), timeout=0.5)
+
+    asyncio.run(_run())
+
+
+def test_w23_r4_high_concurrency_sse_stream_throughput_benchmark():
+    """W23-R4 Area 7 benchmark: 32 concurrent SSE streams (8,000 chunks) + live 16-stream TCP burst."""
+
+    async def _run() -> None:
+        # Part A: Pure router event-loop streaming benchmark (32 concurrent streams x 250 SSE chunks = 8,000 chunks).
+        sse_frame_body = (
+            b'data: {"id":"cmpl-w23r4","object":"chat.completion.chunk","choices":'
+            b'[{"index":0,"delta":{"content":" token_abc123"},"finish_reason":null}]}\n\n'
+        )
+        one_chunk = f"{len(sse_frame_body):x}\r\n".encode("ascii") + sse_frame_body + b"\r\n"
+        end_chunk = b"0\r\n\r\n"
+        num_streams = 32
+        chunks_per_stream = 250
+        expected_stream_bytes = len(one_chunk) * chunks_per_stream + len(end_chunk)
+
+        class _FastTransport:
+            def get_write_buffer_size(self) -> int:
+                return 0
+
+            def is_closing(self) -> bool:
+                return False
+
+        class _FastWriter:
+            def __init__(self) -> None:
+                self.transport = _FastTransport()
+                self.total_bytes = 0
+                self.write_calls = 0
+                self.drain_calls = 0
+
+            def write(self, data: bytes) -> None:
+                self.total_bytes += len(data)
+                self.write_calls += 1
+
+            async def drain(self) -> None:
+                self.drain_calls += 1
+
+        rtr = dp4.BanzDp4Router(
+            dp4.RouterConfig(
+                host="127.0.0.1",
+                port=0,
+                backends=("http://127.0.0.1:18284",),
+                initial_healthy=True,
+                read_timeout_s=10.0,
+            )
+        )
+        backend_state = rtr.state.backends[0]
+
+        async def _run_one_mem_stream() -> tuple[int, int, int]:
+            reader = asyncio.StreamReader(limit=1024 * 1024)
+            writer = _FastWriter()
+            watch = asyncio.create_task(asyncio.sleep(30.0))
+
+            async def _feeder() -> None:
+                for _ in range(chunks_per_stream):
+                    reader.feed_data(one_chunk)
+                    await asyncio.sleep(0)
+                reader.feed_data(end_chunk)
+                reader.feed_eof()
+
+            feed_task = asyncio.create_task(_feeder())
+            try:
+                aborted = await rtr._stream_chunked_body(
+                    reader,
+                    writer,  # type: ignore[arg-type]
+                    watch,  # type: ignore[arg-type]
+                    backend_state,
+                )
+                assert aborted is False
+                await feed_task
+                return writer.total_bytes, writer.write_calls, writer.drain_calls
+            finally:
+                watch.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await watch
+
+        t0 = time.perf_counter()
+        results = await asyncio.gather(*(_run_one_mem_stream() for _ in range(num_streams)))
+        dt = max(1e-6, time.perf_counter() - t0)
+        total_chunks = num_streams * chunks_per_stream
+        chunks_per_s = total_chunks / dt
+        for b_cnt, w_calls, d_calls in results:
+            assert b_cnt == expected_stream_bytes
+            assert w_calls <= chunks_per_stream + 1, "raw pass-through must issue <=1 write per chunk (zero split writes)"
+            assert d_calls == 0, "empty-buffer fast path must execute 0 drain() awaits"
+        assert chunks_per_s >= 15000.0, (
+            f"expected >=15,000 SSE chunks/s through 32 concurrent streams, measured {chunks_per_s:.0f}/s ({dt*1000:.1f} ms)"
+        )
+
+        # Part B: Live localhost TCP 16-stream x 64-chunk burst verifying zero framing corruption under concurrency.
+        live_chunks = 64
+        live_streams = 16
+        live_expected = one_chunk * live_chunks + end_chunk
+
+        async def _burst_backend(r: asyncio.StreamReader, w: asyncio.StreamWriter) -> None:
+            try:
+                dp4._enable_tcp_nodelay(w)
+                head = await dp4._read_headers_block(r, timeout_s=5.0, strict_names=False)
+                if isinstance(head[0], int):
+                    return
+                _, hdrs = head
+                cl = sum(int(v) for k, v in hdrs if k.lower() == "content-length")
+                if cl > 0:
+                    await r.readexactly(cl)
+                w.write(
+                    b"HTTP/1.1 200 OK\r\n"
+                    b"Content-Type: text/event-stream\r\n"
+                    b"Transfer-Encoding: chunked\r\n"
+                    b"Connection: close\r\n\r\n"
+                )
+                for _ in range(live_chunks):
+                    w.write(one_chunk)
+                w.write(end_chunk)
+                await w.drain()
+            except (ConnectionError, OSError, asyncio.TimeoutError):
+                pass
+            finally:
+                w.close()
+                with contextlib.suppress(Exception):
+                    await w.wait_closed()
+
+        srv = await asyncio.start_server(_burst_backend, "127.0.0.1", 0)
+        port = int(srv.sockets[0].getsockname()[1])
+        live_rtr = dp4.BanzDp4Router(
+            dp4.RouterConfig(
+                host="127.0.0.1",
+                port=0,
+                backends=(f"http://127.0.0.1:{port}",),
+                health_interval_s=3600.0,
+                initial_healthy=True,
+            )
+        )
+        await live_rtr.start(run_initial_probe=False)
+        try:
+            async def _fetch_raw(idx: int) -> bytes:
+                cr, cw = await asyncio.open_connection("127.0.0.1", live_rtr.bound_port)
+                try:
+                    body = json.dumps({"stream": True, "id": idx}).encode("utf-8")
+                    cw.write(
+                        (
+                            "POST /v1/chat/completions HTTP/1.1\r\n"
+                            f"Host: 127.0.0.1:{live_rtr.bound_port}\r\n"
+                            "Content-Type: application/json\r\n"
+                            f"Content-Length: {len(body)}\r\n"
+                            "Connection: close\r\n\r\n"
+                        ).encode("latin-1")
+                        + body
+                    )
+                    await cw.drain()
+                    raw = await asyncio.wait_for(cr.read(), timeout=10.0)
+                    _, payload = raw.split(b"\r\n\r\n", 1)
+                    return payload
+                finally:
+                    cw.close()
+                    with contextlib.suppress(Exception):
+                        await cw.wait_closed()
+
+            live_outs = await asyncio.gather(*(_fetch_raw(i) for i in range(live_streams)))
+            for out in live_outs:
+                assert out == live_expected
+            assert live_rtr.state.backends[0].inflight == 0
+        finally:
+            await live_rtr.stop()
+            srv.close()
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(srv.wait_closed(), timeout=0.5)
+
+    asyncio.run(_run())
+

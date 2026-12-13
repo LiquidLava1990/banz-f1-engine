@@ -1362,6 +1362,8 @@ void test_repass_a_c_r1_r2_code_hash_icache_and_hotswap_guards() {
     REQUIRE(!ge::kEdmaPingPongSiliconValidated);
     ge::TurboTuneParams default_tune{};
     REQUIRE(!default_tune.enable_edma_sram_ping_pong);
+    REQUIRE(!default_tune.b2b_exec_with_no_fence);
+    REQUIRE(ge::AutoTuneSweepSpec{}.b2b_no_fence_candidates == std::vector<bool>{false});
     banz::StepExecConfig default_exec_cfg{};
     REQUIRE(!default_exec_cfg.enable_sram_ping_pong);
     REQUIRE(default_exec_cfg.use_prepared_launches);
@@ -1370,6 +1372,15 @@ void test_repass_a_c_r1_r2_code_hash_icache_and_hotswap_guards() {
     const auto graph = compile_graph(spec, ge::TurboMode::Tier1Synthetic2Layer, 1u, 16u);
     REQUIRE(graph.verification().sram.ping_pong_bytes == 0ull);
     // Live SRAM window size propagation into `LayerGraph::compile`.
+    {
+        auto unsafe = ge::CompileOptions::for_cpu_dry_run(1u, 0u);
+        unsafe.tune.b2b_exec_with_no_fence = true;
+        ge::LayerGraph rejected{};
+        ge::CompileVerificationReport rep{};
+        REQUIRE(!ge::LayerGraph::compile(spec, unsafe, rejected, &rep));
+        REQUIRE(!rep.ok && !rep.errors.empty());
+        REQUIRE(rep.errors.front().find("b2b_exec_with_no_fence") != std::string::npos);
+    }
     {
         ge::CompileOptions custom_sram = ge::CompileOptions::for_cpu_dry_run(1u, 0u);
         custom_sram.mode            = ge::TurboMode::Tier1Synthetic2Layer;

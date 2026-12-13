@@ -823,7 +823,7 @@ struct OverlapSimulationResult {
 }
 
 // ============================================================================
-// 5. Live 5-EDMA Static QMAN Decode Prefetch (Non-Aliasing Tail SRAM,
+// 5. W16 Live 5-EDMA Static QMAN Decode Prefetch (Non-Aliasing Tail SRAM,
 //    256B-Aligned Striped 5-EDMA ECBs, Hardware SOB/MON Headroom & Verifiers)
 // ============================================================================
 
@@ -1524,7 +1524,7 @@ struct VerifiedEdmaEcbReport {
 // 5b. PreparedChain SOB/Monitor Headroom & Ping-Pong Producer-Consumer DAG Audit
 // ============================================================================
 
-// Disjoint sm=1 low-pool slot layout:
+// [Opus W16 P1-4] Disjoint sm=1 low-pool slot layout:
 //   - Slots 0..3: IsolatedSecondaryComputeStream / CrossStreamSobHandle
 //   - Slot  4:    Path A Wave MME Scheduler-ARC fence (`kDefaultWaveFenceSlotOffset = 4`)
 //   - Slots 5..:  5-EDMA SRAM prefetch SOBs (5..8) and MONs (5..11), strictly disjoint from 0..4!

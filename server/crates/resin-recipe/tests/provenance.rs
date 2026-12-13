@@ -459,3 +459,82 @@ fn invalid_byte_groups_preserve_the_exact_native_replacement_policy() {
         assert!(text.spans.iter().all(|s| s.source == (0..1)));
     }
 }
+
+#[test]
+fn r57_14_push_text_only_matches_traced_decoder_bit_exact_over_2000_tokens_with_o1_memory() {
+    let unit = "fn fast_detok(x: u32) -> &'static str { /* 日本語 中文 한국어 🦀🧠🚀✨ */ \"ok\\n\" }\n";
+    let mut payload = String::new();
+    while payload.len() < 2_400 {
+        payload.push_str(unit);
+    }
+    let token_stream = bytes(&payload);
+    assert!(
+        token_stream.len() >= 2_000,
+        "expected >=2000 byte-level tokens, got {}",
+        token_stream.len()
+    );
+
+    for fallback in [false, true] {
+        let tok = tokenizer(fallback, &[]);
+        let mut traced = TokenizerDecoder::new(tok.clone()).unwrap();
+        let mut fast = TokenizerDecoder::new_text_only(tok);
+
+        let mut traced_out = String::new();
+        let mut fast_out = String::new();
+        let mut max_buffered = 0usize;
+
+        for (step, &tid) in token_stream.iter().enumerate() {
+            let expected_piece = traced.push(&[tid], step as u32).unwrap().text;
+            let actual_piece = fast.push_text_only(tid).unwrap();
+            assert_eq!(
+                actual_piece, expected_piece,
+                "token-level mismatch at step {step} (fallback={fallback})"
+            );
+            traced_out.push_str(&expected_piece);
+            fast_out.push_str(&actual_piece);
+            max_buffered = max_buffered.max(fast.buffered_token_count());
+            assert!(
+                fast.buffered_token_count() <= 64,
+                "sliding buffer exceeded O(1) bound at step {step}: {}",
+                fast.buffered_token_count()
+            );
+        }
+
+        let expected_tail = traced.finish().unwrap().text;
+        let actual_tail = fast.finish_text_only().unwrap();
+        assert_eq!(actual_tail, expected_tail);
+        traced_out.push_str(&expected_tail);
+        fast_out.push_str(&actual_tail);
+
+        assert_eq!(fast_out, payload);
+        assert_eq!(fast_out, traced_out);
+        assert!(max_buffered <= 8, "single-token sliding buffer stayed tiny: {max_buffered}");
+        assert_eq!(fast.buffered_token_count(), 0);
+    }
+}
+
+#[test]
+fn r57_14_push_text_slice_only_compacts_oversized_batches_without_splitting_utf8() {
+    let mut payload = String::new();
+    for i in 0..80 {
+        payload.push_str(&format!("seg{i}:🦀日本語 "));
+    }
+    let token_stream = bytes(&payload);
+    assert!(token_stream.len() > 1_000);
+
+    for fallback in [false, true] {
+        let tok = tokenizer(fallback, &[]);
+        let mut fast = TokenizerDecoder::new_text_only(tok);
+        let mut collected = String::new();
+        for chunk in token_stream.chunks(128) {
+            collected.push_str(&fast.push_text_slice_only(chunk).unwrap());
+            assert!(
+                fast.buffered_token_count() <= 64,
+                "batch sliding window must compact to <=64 tokens, got {}",
+                fast.buffered_token_count()
+            );
+        }
+        collected.push_str(&fast.finish_text_only().unwrap());
+        assert_eq!(collected, payload);
+    }
+}

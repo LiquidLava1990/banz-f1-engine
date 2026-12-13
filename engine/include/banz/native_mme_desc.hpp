@@ -152,11 +152,56 @@ const char* mme_geometry_name(MmeGeometry geo) noexcept;
 // Selects the Gaudi 2 MME geometry matching Gaudi 2 EU/port/batch tiling rules.
 MmeGeometry select_gaudi2_mme_geometry(const MmeShapeKey& key) noexcept;
 
+// Wave 23 Exotic Lever 1A: Split-K `batch=2/4` BGEMM helper for narrow high-K projections.
+// Returns `4` (`Small2x1_Bgemm4x`, waking all 4 MME cores) when `N <= 128 && K >= 4096 && K % 4 == 0`
+// (and `M <= 128`), `2` (`Sym2x2_Bgemm2x`, waking Pair 1) when `N <= 256 && K >= 4096 && K % 2 == 0`
+// (and `M <= 256`), or `1` when ineligible.
+inline constexpr uint32_t splitk_bgemm_batch_factor(uint32_t k, uint32_t n, uint32_t m = 1u) noexcept {
+    if (n == 0u || k < 4096u || m == 0u) return 1u;
+    if (n <= 128u && m <= 128u && (k % 4u) == 0u) return 4u;
+    if (n <= 256u && m <= 256u && (k % 2u) == 0u) return 2u;
+    return 1u;
+}
+
+// Returns true iff `(K, N)` (and optional `M`, default 1) is eligible for Split-K `batch=2/4` BGEMM.
+inline constexpr bool can_use_splitk_bgemm(uint32_t k, uint32_t n, uint32_t m = 1u) noexcept {
+    return splitk_bgemm_batch_factor(k, n, m) > 1u;
+}
+
+// Converts an eligible 2D GEMM shape (`base.batch <= 1`) into its Split-K BGEMM shape
+// `[split_k, M, K / split_k, N]`. Returns `std::nullopt` if already batched or ineligible.
+inline std::optional<MmeShapeKey> make_splitk_bgemm_shape(const MmeShapeKey& base,
+                                                          uint32_t* out_split_k = nullptr) noexcept {
+    if (base.batch > 1u) {
+        if (out_split_k) *out_split_k = 1u;
+        return std::nullopt;
+    }
+    const uint32_t sk = splitk_bgemm_batch_factor(base.k, base.n, base.m);
+    if (sk <= 1u) {
+        if (out_split_k) *out_split_k = 1u;
+        return std::nullopt;
+    }
+    MmeShapeKey bg = base;
+    bg.k     = base.k / sk;
+    bg.batch = sk;
+    if (out_split_k) *out_split_k = sk;
+    return bg;
+}
+
 // Compiles a Gaudi 2 MME hardware descriptor template (all activations x engines 0..1)
 // cleanly from mathematical GEMM/BGEMM shape parameters.
 NativeMmeCompileResult compile_gaudi2_mme_descriptor(
     const MmeShapeKey& key,
     const NativeMmeOptions& opts = {});
+
+// Offline alternative for partial tiles, small batched attention and two-axis
+// scratch-buffer reuse in prefill. Validate against a golden before use.
+NativeMmeCompileResult compile_gaudi2_mme_compact_tail(
+    const MmeShapeKey& key, const NativeMmeOptions& opts = {});
+
+// Opt-in wide BF16 decode. Unrelated shapes retain the supplied layout policy.
+NativeMmeCompileResult compile_gaudi2_mme_wide_decode(
+    const MmeShapeKey& key, const NativeMmeOptions& opts, bool compact_tail);
 
 // Convenience wrapper returning std::optional<MmeDescriptorTemplate>.
 std::optional<MmeDescriptorTemplate> synthesize_gaudi2_mme_template(

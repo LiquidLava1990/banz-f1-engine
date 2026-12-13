@@ -342,6 +342,34 @@ void main(tensor logits,
       continue;
     }
 
+#ifdef BANZ_GREEDY_TOKEN_ONLY
+    // Separate token-only ELF. The runner selects it only for plain greedy
+    // decode. Reject incompatible dispatches with the invalid-token sentinel.
+    if (!do_sample && !use_penalties && !use_softcap) {
+      float64 hi0 = neg_inf, hi1 = neg_inf;
+      int64 ix0 = 2147483647, ix1 = 2147483647;
+      #pragma clang loop unroll(disable)
+      for (int v = 0; v < vocab_size; v += 128) {
+        const int valid = s_i32_min(128, vocab_size - v);
+        const float128 z = load_scaled_penalized_128(
+            logits, token_counts, row, 0, v, valid, 0, 1.0f,
+            (float64)1.0f, 0.0f, 0.0f, 1.0f, 0, 0.0f, (float64)1.0f, lanes, neg_inf);
+        ix0 = v_i32_sel_grt_f32_b(z.v1, hi0, lanes + v, ix0);
+        ix1 = v_i32_sel_grt_f32_b(z.v2, hi1, lanes + (v + 64), ix1);
+        hi0 = v_f32_sel_grt_f32_b(z.v1, hi0, z.v1, hi0);
+        hi1 = v_f32_sel_grt_f32_b(z.v2, hi1, z.v2, hi1);
+      }
+      const float64 peak = banz_reduce_max_f32_m(v_f32_max_b(hi0, hi1), m4, m2, m1);
+      const int64 i0 = v_i32_sel_eq_f32_b(hi0, peak, ix0, 2147483647);
+      const int64 i1 = v_i32_sel_eq_f32_b(hi1, peak, ix1, 2147483647);
+      const int64 tok = banz_reduce_min_i32_m(v_i32_min_b(i0, i1), m4, m2, m1);
+      v_i32_st_tnsr_partial((int5){row, 0, 0, 0, 0}, out_tokens,
+                            v_i32_sel_eq_i32_b(tok, 2147483647, -1, tok), 0, 0);
+      continue;
+    }
+    v_i32_st_tnsr_partial((int5){row, 0, 0, 0, 0}, out_tokens, (int64)-1, 0, 0);
+    continue;
+#endif
     const int seq = s_i32_ld_g(gen_addr((int5){row, 0, 0, 0, 0}, row_to_seq));
     const int row_use_penalties = (use_penalties != 0 && seq >= 0 && seq < max_seqs) ? 1 : 0;
 

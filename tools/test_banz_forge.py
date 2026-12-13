@@ -152,7 +152,7 @@ def test_fp4_weight_plan_600b_footprint() -> None:
 
 
 def test_fp4_weight_plan_schema_v1_real_specs() -> None:
-    """ Real schema-v1 specs (GLM-5.3, Qwen4) must produce multi-GiB FP4 plans, not 1.2 GiB fallback."""
+    """[W12-Audit P1-5] Real schema-v1 specs (GLM-5.3, Qwen4) must produce multi-GiB FP4 plans, not 1.2 GiB fallback."""
     models_dir = TOOLS_DIR.parent / "models"
     glm53_path = models_dir / "glm53_flash.json"
     qwen4_path = models_dir / "qwen4_35b_a3b.json"

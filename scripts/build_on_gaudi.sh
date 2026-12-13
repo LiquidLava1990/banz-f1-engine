@@ -9,10 +9,10 @@ set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SDK_IMAGE="${GAUDI_SDK_IMAGE:-habana-gaudi2-sdk:latest}"
 CPUSET="${BANZ_BUILD_CPUSET:-60-67}"
-SCRATCH_DIR="${BANZ_SCRATCH_DIR:-/var/tmp/banz-scratch}"
+SCRATCH_DIR="${BANZ_SCRATCH_DIR:-/mnt/data2/Deletable Test/gemini}"
 UID_GID="$(id -u):$(id -g)"
 
-echo "=== [1/5] Compiling all 85 LUT-free Banz F1 Gaudi 2 TPC-C kernels (kernels/src/*.c + tpc_kernels/*.c) ==="
+echo "=== [1/5] Compiling Banz F1 Gaudi 2 TPC-C kernels (kernels/src/*.c + tpc_kernels/*.c) ==="
 docker run --rm --cpuset-cpus="$CPUSET" --cpuset-mems=1 --cpus=8 --user "$UID_GID" --entrypoint bash \
   -v "$REPO_ROOT:$REPO_ROOT" \
   -w "$REPO_ROOT" \

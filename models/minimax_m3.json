@@ -5,7 +5,7 @@
   "hf_reference": {
     "model_type": "minimax_m3_vl",
     "architectures": ["MiniMaxM3SparseForConditionalGeneration", "MiniMaxM3SparseForCausalLM"],
-    "checkpoint_hint": "/data/models/MiniMax-M3-fp8-experts-AutoRound",
+    "checkpoint_hint": "/mnt/fastmodels/MiniMax-M3-fp8-experts-AutoRound",
     "quantization": "compressed_tensors_fp8_e4m3fnuz_experts_autoround",
     "multimodal_vision": true
   },

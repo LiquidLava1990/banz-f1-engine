@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Banz F1 Engine: CPU-Only Verification Suite for `chained_step_ecb` (Post-Vet Hardened).
+// Banz F1 Engine: CPU-Only Verification Suite for `chained_step_ecb` (Post-Opus-Vet Hardened).
 //
 // Covers:
 //   1. Unified T1/T3 extended prefill chunker (64..16384, tier caps, mixed-step cap, pad-up, snap=0 >16384).
@@ -17,6 +17,7 @@
 //  13. P1-T1-3 + P2-3 malformed-image integrity verifier hardening (div0, OOB, u32 wrap, SCHED_DMA_V2).
 
 #include "banz/chained_step_ecb.hpp"
+#include "banz/hw_direct_scal.hpp"
 
 #include <array>
 #include <cmath>
@@ -159,7 +160,7 @@ void test_unified_prefill_chunk_buckets() {
     REQUIRE(select_adaptive_chunk_size(65536u, 4u, 1024u, 16384u) == 1024u);
     REQUIRE(select_adaptive_chunk_size(65536u, 12u, 1024u, 16384u) == 512u);
 
-    // vet P1-T3-1 exact mixed-step cap examples: bucket MUST NEVER exceed free budget!
+    // Opus vet P1-T3-1 exact mixed-step cap examples: bucket MUST NEVER exceed free budget!
     {
         const auto c = select_adaptive_chunk(2000u, 32u, 0u, 16384u, /*max_mixed=*/732u);
         REQUIRE(!c.deferred && c.actual_tokens == 256u && c.bucket_tokens == 256u && c.pad_tokens == 0u);
@@ -180,7 +181,7 @@ void test_unified_prefill_chunk_buckets() {
         REQUIRE(plan_streaming_prefill_chunks(500u, 100u, 0u, 16384u, 150u).empty());
     }
 
-    // vet P1-T1-6: 1000 tokens -> 1 single 1024 bucket (NOT 5 launches!), 19 -> 64 bucket!
+    // Opus vet P1-T1-6: 1000 tokens -> 1 single 1024 bucket (NOT 5 launches!), 19 -> 64 bucket!
     {
         const auto c1000 = select_adaptive_chunk(1000u, 0u);
         REQUIRE(c1000.actual_tokens == 1000u && c1000.bucket_tokens == 1024u && c1000.pad_tokens == 24u);
@@ -975,7 +976,7 @@ void test_dual_stream_ab_and_gates() {
     static_assert(!DualStreamSobAllocator::can_dispatch_live_dual_stream(), "must be gated off");
 
     // Exact 32-signal TPC threshold unit checks
-    REQUIRE(!compute_tpc_vsob_threshold_units(24u, 1u).has_value());  // 24 < 32
+    REQUIRE(!compute_tpc_vsob_threshold_units(24u, 1u).has_value());  // 24 < 32 (Opus vet!)
     REQUIRE(!compute_tpc_vsob_threshold_units(24u, 2u).has_value());  // 48 % 32 != 0
     REQUIRE(!compute_tpc_vsob_threshold_units(0u, 32u).has_value());  // 0
     REQUIRE(compute_tpc_vsob_threshold_units(16u, 2u) == 1u);         // 32 / 32 = 1
@@ -1166,7 +1167,7 @@ void test_eight_edma_reclaim_zero_overlap_and_gates() {
         REQUIRE(p.offset[7] + p.size[7] == total);
     };
 
-    // Test 768 B + all 15 sizes in BOTH 5-EDMA & 8-EDMA!
+    // Test 768 B (Opus vet P1-T1-9 exact counterexample!) + all 15 sizes in BOTH 5-EDMA & 8-EDMA!
     const uint64_t sizes[] = {
         128ULL, 384ULL, 640ULL, 768ULL, 896ULL, 1024ULL, 1152ULL,
         13ULL * 128ULL, 97ULL * 128ULL, 1009ULL * 128ULL,
@@ -1296,7 +1297,7 @@ void test_mme_dual_output_and_tpc_helpers() {
     REQUIRE(!enable_mme_dual_output(dw, cmd, kC0, 0ULL) && dw == copy);
     REQUIRE(!enable_mme_dual_output(dw, cmd, 0ULL, kC1) && dw == copy);
 
-    // Pre-set storeEn1 descriptor & explicit 0x63FF/0x23FF/0x43FF rejected in
+    // Opus W7 P1-1: Pre-set storeEn1 descriptor & explicit 0x63FF/0x23FF/0x43FF rejected in
     // add_mme_op, finalize(), AND verify_ecb_image_integrity()!
     {
         std::string err;
@@ -1543,7 +1544,7 @@ void test_p1_t1_3_malformed_image_hardening() {
 }
 
 // ----------------------------------------------------------------------------
-// Test 14: elta Re-Vet N-2 Cross-Engine Producer Ordinal Wait Check
+// Test 14: Opus Delta Re-Vet N-2 Cross-Engine Producer Ordinal Wait Check
 // ----------------------------------------------------------------------------
 void test_n2_cross_engine_producer_ordinal_wait_check() {
     using namespace banz;
@@ -1684,7 +1685,36 @@ void test_n2_cross_engine_producer_ordinal_wait_check() {
 
 } // namespace
 
+static void test_route_balance() {
+    for (uint32_t x : {4u, 8u}) {
+        const uint32_t height = x == 4 ? 43 : 86;
+        for (uint8_t lane = 0; lane < 24; ++lane) {
+            for (uint32_t first = 0; first < 24; ++first) {
+                ge::TpcRowBalance plan{lane, static_cast<uint8_t>(x == 4 ? 44 : 89)};
+                std::array<uint32_t, 8> next{};
+                for (uint32_t i = 0; i < 24; ++i) {
+                    uint32_t base = (i / x) * height;
+                    uint32_t count = std::min(height, 256u - base);
+                    const bool changed = plan.slice(x, 256, height, 24, first, i, base, count);
+                    REQUIRE(changed == ((first + i) % x == lane % x));
+                    if ((first + i) % 24 == lane) REQUIRE(count == (x == 4 ? 36u : 78u));
+                    REQUIRE(base == next[i % x] && count > 0);
+                    next[i % x] += count;
+                }
+                for (uint32_t col = 0; col < x; ++col) REQUIRE(next[col] == 256);
+            }
+        }
+    }
+    uint32_t base = 9, count = 7;
+    ge::TpcRowBalance off{}, invalid{21, 60};
+    REQUIRE(!off.slice(4, 256, 43, 24, 0, 1, base, count));
+    REQUIRE(!invalid.slice(4, 256, 43, 24, 0, 1, base, count));
+    REQUIRE(!invalid.slice(4, 128, 43, 24, 0, 1, base, count));
+    REQUIRE(base == 9 && count == 7);
+}
+
 int main() {
+    RUN_TEST(test_route_balance);
     RUN_TEST(test_unified_prefill_chunk_buckets);
     RUN_TEST(test_qwen4_40_layer_single_doorbell_chain);
     RUN_TEST(test_glm53_45_layer_and_steady_state_ownership);
@@ -1699,6 +1729,6 @@ int main() {
     RUN_TEST(test_p2_1_and_p2_4_guards);
     RUN_TEST(test_p1_t1_3_malformed_image_hardening);
     RUN_TEST(test_n2_cross_engine_producer_ordinal_wait_check);
-    std::printf("\nALL %d/14 chained_step_ecb TESTS PASSED (0 failures)!\n", g_tests_passed);
+    std::printf("\nALL %d chained_step_ecb TESTS PASSED (0 failures)!\n", g_tests_passed);
     return 0;
 }

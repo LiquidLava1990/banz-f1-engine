@@ -67,6 +67,7 @@ struct WyConfig {
     bool      f32_io           = false;  // Wave 8 opt-in FP32 MME outputs for WH/WH_lo/O_inter/O_inter_lo (requires state_hilo_fp32)
     bool      f32_aux          = false;  // Wave 10 (P1): FP32 MME outputs for U (mode 4) & O_intra (mode 6) (requires f32_io)
     bool      delta_hilo       = false;  // Wave 10 (P2): BF16 hi+lo split of Delta for dH_lo & O_intra_lo (requires f32_aux)
+    bool      full_hilo        = false;  // Wave 22: Full hi+lo C=16 KDA precision (~400x lower err, <1e-5; requires delta_hilo & KDA C=16)
     uint32_t  max_bgemm_batch  = 1024u;  // Largest cached BGEMM batch divisor
 };
 
@@ -74,6 +75,7 @@ inline constexpr uint32_t kWyFlagHiloFp32  = 4u;  // flags bit 2 for banz_wy_pre
 inline constexpr uint32_t kWyFlagF32Io     = 8u;  // flags bit 3: FP32 WH/WH_lo (mode 4) & O_inter/O_inter_lo (mode 6)
 inline constexpr uint32_t kWyFlagF32Aux    = 16u; // flags bit 4: optional FP32 U (mode 4) & O_intra/O_intra_lo (mode 6)
 inline constexpr uint32_t kWyFlagDeltaHilo = 32u; // flags bit 5: BF16 delta_lo (mode 4 t4), dH_lo (mode 5 t6), O_intra_lo (mode 6 t4)
+inline constexpr uint32_t kWyFlagFullHilo  = 64u; // flags bit 6: Wave-22 full hi+lo C=16 KDA (double-banked prep/A_qk/T_inv, FP32 KK/QK, Mode 7, WH_wl/dH_kl/O_inter_ql/O_intra_al)
 // Wave 8.1: Stage-1 Mode 3 (wy_state_init) MUST wait on Stage-0 TPC completion (`kWaitTpc`) so
 // idle or faster TPC engines cannot finish Mode 3 early and spoof the shared incrementing TPC SOB
 // watched by Stage-1 MME KK/QK (or C=64 kk_raw) before slow Stage-0 TPCs finish writing scratch.
@@ -81,7 +83,7 @@ inline constexpr uint32_t kWyFlagDeltaHilo = 32u; // flags bit 5: BF16 delta_lo 
 // together; for C=64, Mode 3 serializes after Stage-0 kk_raw/qk_raw completion before next launch.
 inline constexpr ge::ChainBarrierMode kWyStateInitWaitMode = ge::ChainBarrierMode::kWaitTpc;
 
-// Vet W8 [P2-3]: Fail-closed host descriptor dtype check for Modes 4 & 6 of
+// Opus Vet W8 [P2-3]: Fail-closed host descriptor dtype check for Modes 4 & 6 of
 // `banz_wy_prefill_ops_hilo_bf16.o` (kernel checks dim0 >= 128 only, not descriptor dtype).
 inline bool validate_wy_mode46_dtypes(const ge::TpcLaunchParams& tp,
                                       std::string* err = nullptr) noexcept {
@@ -91,17 +93,27 @@ inline bool validate_wy_mode46_dtypes(const ge::TpcLaunchParams& tp,
     const uint32_t mode  = tp.srfs[0];
     const uint32_t flags = tp.srfs[6];
     if (mode != 4u && mode != 6u) return true;
-    if ((flags & ~(kWyFlagHiloFp32 | kWyFlagF32Io | kWyFlagF32Aux | kWyFlagDeltaHilo)) != 0u)
-        return fail("wy_mode46: unknown flags bits (allowed: 4|8|16|32)");
+    if ((flags & ~(kWyFlagHiloFp32 | kWyFlagF32Io | kWyFlagF32Aux | kWyFlagDeltaHilo | kWyFlagFullHilo)) != 0u)
+        return fail("wy_mode46: unknown flags bits (allowed: 4|8|16|32|64)");
     const bool hilo       = (flags & kWyFlagHiloFp32) != 0u;
     const bool f32_io     = (flags & kWyFlagF32Io) != 0u;
     const bool f32_aux    = (flags & kWyFlagF32Aux) != 0u;
     const bool delta_hilo = (flags & kWyFlagDeltaHilo) != 0u;
+    const bool full_hilo  = (flags & kWyFlagFullHilo) != 0u;
     if (delta_hilo && tp.tensors.size() < 5u)
         return fail("wy_mode46: kWyFlagDeltaHilo requires >=5 tensors");
+    if (full_hilo) {
+        if (!hilo || !f32_io || !f32_aux || !delta_hilo)
+            return fail("wy_mode46: kWyFlagFullHilo requires hilo|f32_io|f32_aux|delta_hilo");
+        if (mode == 4u && tp.tensors.size() < 6u)
+            return fail("wy_mode4: kWyFlagFullHilo requires >=6 tensors");
+        if (mode == 6u && tp.tensors.size() < 7u)
+            return fail("wy_mode6: kWyFlagFullHilo requires >=7 tensors");
+    }
     const uint32_t exp_io  = static_cast<uint32_t>(f32_io  ? ge::kTpcDtFp32 : ge::kTpcDtBf16);
     const uint32_t exp_aux = static_cast<uint32_t>(f32_aux ? ge::kTpcDtFp32 : ge::kTpcDtBf16);
     const uint32_t exp_bf  = static_cast<uint32_t>(ge::kTpcDtBf16);
+    const uint32_t exp_f32 = static_cast<uint32_t>(ge::kTpcDtFp32);
     const uint32_t dt0 = tp.tensors[0].tensor_config & 0xFu;
     const uint32_t dt1 = tp.tensors[1].tensor_config & 0xFu;
     const uint32_t dt2 = tp.tensors[2].tensor_config & 0xFu;
@@ -113,13 +125,42 @@ inline bool validate_wy_mode46_dtypes(const ge::TpcLaunchParams& tp,
         if (hilo && dt3 != exp_io) return fail("wy_mode4: t3 (WH_lo) dtype mismatch with kWyFlagF32Io");
         if (delta_hilo && ((tp.tensors[4].tensor_config & 0xFu) != exp_bf))
             return fail("wy_mode4: t4 (delta_lo) must be BF16 when kWyFlagDeltaHilo is set");
+        if (full_hilo && ((tp.tensors[5].tensor_config & 0xFu) != exp_f32))
+            return fail("wy_mode4: t5 (WH_wl) must be FP32 when kWyFlagFullHilo is set");
     } else {
         if (dt0 != exp_io)  return fail("wy_mode6: t0 (O_inter) dtype mismatch with kWyFlagF32Io");
         if (dt1 != exp_aux) return fail("wy_mode6: t1 (O_intra) dtype mismatch with kWyFlagF32Aux");
         if (hilo && dt3 != exp_io) return fail("wy_mode6: t3 (O_inter_lo) dtype mismatch with kWyFlagF32Io");
         if (delta_hilo && ((tp.tensors[4].tensor_config & 0xFu) != exp_aux))
             return fail("wy_mode6: t4 (O_intra_lo) dtype mismatch with kWyFlagF32Aux");
+        if (full_hilo) {
+            if ((tp.tensors[5].tensor_config & 0xFu) != exp_f32)
+                return fail("wy_mode6: t5 (O_inter_ql) must be FP32 when kWyFlagFullHilo is set");
+            if ((tp.tensors[6].tensor_config & 0xFu) != exp_f32)
+                return fail("wy_mode6: t6 (O_intra_al) must be FP32 when kWyFlagFullHilo is set");
+        }
     }
+    return true;
+}
+
+inline bool validate_wy_mode7_dtypes(const ge::TpcLaunchParams& tp,
+                                     std::string* err = nullptr) noexcept {
+    auto fail = [&](const char* m) -> bool { if (err) *err = m; return false; };
+    if (tp.tensors.size() < 9u || tp.srfs.size() < 7u)
+        return fail("wy_mode7: expect >=9 tensors and >=7 SRFs");
+    if (tp.srfs[0] != 7u) return true;
+    if (tp.srfs[6] != 0u) return fail("wy_mode7: flags must be 0");
+    const uint32_t exp_bf  = static_cast<uint32_t>(ge::kTpcDtBf16);
+    const uint32_t exp_f32 = static_cast<uint32_t>(ge::kTpcDtFp32);
+    for (uint32_t i = 0u; i < 6u; ++i) {
+        if ((tp.tensors[i].tensor_config & 0xFu) != exp_f32)
+            return fail("wy_mode7: inputs t0..t5 must be FP32");
+    }
+    if ((tp.tensors[6].tensor_config & 0xFu) != exp_bf ||
+        (tp.tensors[7].tensor_config & 0xFu) != exp_bf)
+        return fail("wy_mode7: outputs t6 (W_hi) & t7 (W_lo) must be BF16");
+    if ((tp.tensors[8].tensor_config & 0xFu) != exp_f32)
+        return fail("wy_mode7: output t8 (U_f32) must be FP32");
     return true;
 }
 
@@ -265,14 +306,39 @@ struct ScratchLayout {
     uint64_t o_inter_lo = 0ULL;// [128, C, B_ch] BF16 (or FP32 when f32_io=true; only when state_hilo_fp32=true)
     uint64_t o_intra = 0ULL;   // [128, C, B_ch] BF16 (or FP32 when f32_aux=true)
     uint64_t o_intra_lo = 0ULL;// [128, C, B_ch] BF16 (or FP32 when f32_aux=true; only when delta_hilo=true)
+    // Wave-22 full_hilo double-banked lo pointers & cross-term scratch (0 when full_hilo=false):
+    uint64_t q_aux_lo = 0ULL;  // [128, C, B_ch] BF16 (bank 1 of q_aux)
+    uint64_t k_aux_lo = 0ULL;  // [128, C, B_ch] BF16 (bank 1 of k_aux)
+    uint64_t q_g_lo = 0ULL;    // [128, C, B_ch] BF16 (bank 1 of q_g)
+    uint64_t k_bg_lo = 0ULL;   // [128, C, B_ch] BF16 (bank 1 of k_bg)
+    uint64_t v_b_lo = 0ULL;    // [128, C, B_ch] BF16 (bank 1 of v_b)
+    uint64_t k_end_lo = 0ULL;  // [128, C, B_ch] BF16 (bank 1 of k_end)
+    uint64_t aux0_lo = 0ULL;   // [128, C, B_ch] BF16 (bank 1 of aux0 = k_mid_r_lo)
+    uint64_t kk_lh = 0ULL;     // [C, C, B_ch] FP32
+    uint64_t kk_hl = 0ULL;     // [C, C, B_ch] FP32
+    uint64_t qk_lh = 0ULL;     // [C, C, B_ch] FP32
+    uint64_t qk_hl = 0ULL;     // [C, C, B_ch] FP32
+    uint64_t a_qk_lo = 0ULL;   // [C, C, B_ch] BF16 (bank 1 of a_qk)
+    uint64_t t_inv_lo = 0ULL;  // [C, C, B_ch] BF16 (bank 1 of t_inv)
+    uint64_t w_buf_lo = 0ULL;  // [128, C, B_ch] BF16
+    uint64_t w_hh = 0ULL;      // [128, C, B_ch] FP32
+    uint64_t w_lh = 0ULL;      // [128, C, B_ch] FP32
+    uint64_t w_hl = 0ULL;      // [128, C, B_ch] FP32
+    uint64_t u_hh = 0ULL;      // [128, C, B_ch] FP32
+    uint64_t u_lh = 0ULL;      // [128, C, B_ch] FP32
+    uint64_t u_hl = 0ULL;      // [128, C, B_ch] FP32
+    uint64_t o_inter_ql = 0ULL;// [128, C, B_ch] FP32
+    uint64_t o_intra_al = 0ULL;// [128, C, B_ch] FP32
     // Hot recurrent state workspace (placed in SRAM if available, else HBM):
     uint64_t h_f32 = 0ULL;     // [128, 128, HV] FP32
     uint64_t h_bf16 = 0ULL;    // [128, 128, HV] BF16 (hi part when state_hilo_fp32=true)
     uint64_t h_lo_bf16 = 0ULL; // [128, 128, HV] BF16 residual (only when state_hilo_fp32=true)
     uint64_t dh_buf = 0ULL;    // [128, 128, HV] FP32 (or BF16)
     uint64_t dh_lo_buf = 0ULL; // [128, 128, HV] FP32 (or BF16; only when delta_hilo=true)
+    uint64_t dh_kl_buf = 0ULL; // [128, 128, HV] FP32 (only when full_hilo=true)
     uint64_t wh_buf = 0ULL;    // [128, C, HV] BF16 (or FP32 when f32_io=true)
     uint64_t wh_lo_buf = 0ULL; // [128, C, HV] BF16 (or FP32 when f32_io=true; only when state_hilo_fp32=true)
+    uint64_t wh_wl_buf = 0ULL; // [128, C, HV] FP32 (only when full_hilo=true)
     uint64_t hbm_bytes = 0ULL;
     uint64_t sram_bytes = 0ULL;
 };
@@ -290,10 +356,16 @@ inline uint64_t required_sram_bytes(const WyConfig& cfg) noexcept {
     if (cfg.delta_hilo) {
         s += align256(HV * 128ULL * 128ULL * (cfg.dh_fp32 ? 4ULL : 2ULL)); // dh_lo_buf
     }
+    if (cfg.full_hilo) {
+        s += align256(HV * 128ULL * 128ULL * 4ULL); // dh_kl_buf
+    }
     const uint64_t io_eb = cfg.f32_io ? 4ULL : 2ULL;
     s += align256(HV * C * 128ULL * io_eb);      // wh_buf
     if (cfg.state_hilo_fp32) {
         s += align256(HV * C * 128ULL * io_eb);  // wh_lo_buf
+    }
+    if (cfg.full_hilo) {
+        s += align256(HV * C * 128ULL * 4ULL);   // wh_wl_buf
     }
     return s;
 }
@@ -319,28 +391,51 @@ inline ScratchLayout plan_scratch(const WyConfig& cfg, uint32_t seq_len,
     };
 
     const uint64_t mat_ck_bf = C * 128ULL * 2ULL;
+    const uint64_t mat_ck_f32 = C * 128ULL * 4ULL;
     const uint64_t mat_cc_bf = C * C * 2ULL;
-    L.q_aux  = alloc_h(b_in * mat_ck_bf);
-    L.k_aux  = alloc_h(b_in * mat_ck_bf);
-    L.q_g    = alloc_h(b_ch * mat_ck_bf);
-    L.k_bg   = alloc_h(b_ch * mat_ck_bf);
-    L.v_b    = alloc_h(b_ch * mat_ck_bf);
-    L.k_end  = alloc_h(b_ch * mat_ck_bf);
+    const uint64_t mat_cc_f32 = C * C * 4ULL;
+    const uint64_t bank_mul = cfg.full_hilo ? 2ULL : 1ULL;
+    L.q_aux  = alloc_h(bank_mul * b_in * mat_ck_bf);
+    L.k_aux  = alloc_h(bank_mul * b_in * mat_ck_bf);
+    L.q_g    = alloc_h(bank_mul * b_ch * mat_ck_bf);
+    L.k_bg   = alloc_h(bank_mul * b_ch * mat_ck_bf);
+    L.v_b    = alloc_h(bank_mul * b_ch * mat_ck_bf);
+    L.k_end  = alloc_h(bank_mul * b_ch * mat_ck_bf);
     if (!is_kda) {
         L.aux0 = alloc_h(b_ch * (C + 1ULL) * 4ULL);
         L.aux1 = alloc_h(b_ch * C * 4ULL);
     } else if (kda_mid) {
-        L.aux0 = alloc_h(b_ch * mat_ck_bf);
+        L.aux0 = alloc_h(bank_mul * b_ch * mat_ck_bf);
         L.aux1 = alloc_h(b_ch * 128ULL * 4ULL);
     } else {
         L.aux0 = alloc_h(b_ch * C * 128ULL * 4ULL);
         L.aux1 = alloc_h(2ULL * b_ch * 128ULL * 4ULL);
     }
-    L.kk_raw = alloc_h(b_in * mat_cc_bf);
-    L.qk_raw = alloc_h(b_in * mat_cc_bf);
-    L.a_qk   = alloc_h(b_ch * mat_cc_bf);
-    L.t_inv  = alloc_h(b_ch * mat_cc_bf);
-    if (cfg.use_diag_inv16 && C == 16ULL) {
+    if (cfg.full_hilo) {
+        L.q_aux_lo = L.q_aux + b_in * mat_ck_bf;
+        L.k_aux_lo = L.k_aux + b_in * mat_ck_bf;
+        L.q_g_lo   = L.q_g   + b_ch * mat_ck_bf;
+        L.k_bg_lo  = L.k_bg  + b_ch * mat_ck_bf;
+        L.v_b_lo   = L.v_b   + b_ch * mat_ck_bf;
+        L.k_end_lo = L.k_end + b_ch * mat_ck_bf;
+        L.aux0_lo  = L.aux0  + b_ch * mat_ck_bf;
+        L.kk_raw   = alloc_h(b_in * mat_cc_f32);
+        L.kk_lh    = alloc_h(b_in * mat_cc_f32);
+        L.kk_hl    = alloc_h(b_in * mat_cc_f32);
+        L.qk_raw   = alloc_h(b_in * mat_cc_f32);
+        L.qk_lh    = alloc_h(b_in * mat_cc_f32);
+        L.qk_hl    = alloc_h(b_in * mat_cc_f32);
+    } else {
+        L.kk_raw = alloc_h(b_in * mat_cc_bf);
+        L.qk_raw = alloc_h(b_in * mat_cc_bf);
+    }
+    L.a_qk   = alloc_h(bank_mul * b_ch * mat_cc_bf);
+    L.t_inv  = alloc_h(bank_mul * b_ch * mat_cc_bf);
+    if (cfg.full_hilo) {
+        L.a_qk_lo  = L.a_qk  + b_ch * mat_cc_bf;
+        L.t_inv_lo = L.t_inv + b_ch * mat_cc_bf;
+    }
+    if (!cfg.full_hilo && cfg.use_diag_inv16 && C == 16ULL) {
         L.a_kk_m = alloc_h(b_ch * mat_cc_bf);
     }
     const uint64_t io_eb = cfg.f32_io ? 4ULL : 2ULL;
@@ -348,6 +443,15 @@ inline ScratchLayout plan_scratch(const WyConfig& cfg, uint32_t seq_len,
     const uint64_t mat_ck_io = C * 128ULL * io_eb;
     const uint64_t mat_ck_aux = C * 128ULL * aux_eb;
     L.w_buf   = alloc_h(b_ch * mat_ck_bf);
+    if (cfg.full_hilo) {
+        L.w_buf_lo = alloc_h(b_ch * mat_ck_bf);
+        L.w_hh     = alloc_h(b_ch * mat_ck_f32);
+        L.w_lh     = alloc_h(b_ch * mat_ck_f32);
+        L.w_hl     = alloc_h(b_ch * mat_ck_f32);
+        L.u_hh     = alloc_h(b_ch * mat_ck_f32);
+        L.u_lh     = alloc_h(b_ch * mat_ck_f32);
+        L.u_hl     = alloc_h(b_ch * mat_ck_f32);
+    }
     L.u_buf   = alloc_h(b_ch * mat_ck_aux);
     L.delta   = alloc_h(b_ch * mat_ck_bf);
     if (cfg.delta_hilo) {
@@ -357,9 +461,15 @@ inline ScratchLayout plan_scratch(const WyConfig& cfg, uint32_t seq_len,
     if (cfg.state_hilo_fp32) {
         L.o_inter_lo = alloc_h(b_ch * mat_ck_io);
     }
+    if (cfg.full_hilo) {
+        L.o_inter_ql = alloc_h(b_ch * mat_ck_f32);
+    }
     L.o_intra = alloc_h(b_ch * mat_ck_aux);
     if (cfg.delta_hilo) {
         L.o_intra_lo = alloc_h(b_ch * mat_ck_aux);
+    }
+    if (cfg.full_hilo) {
+        L.o_intra_al = alloc_h(b_ch * mat_ck_f32);
     }
 
     const uint64_t need_sram = required_sram_bytes(cfg);
@@ -375,8 +485,10 @@ inline ScratchLayout plan_scratch(const WyConfig& cfg, uint32_t seq_len,
         if (cfg.state_hilo_fp32) L.h_lo_bf16 = alloc_s(HV * 128ULL * 128ULL * 2ULL);
         L.dh_buf = alloc_s(HV * 128ULL * 128ULL * (cfg.dh_fp32 ? 4ULL : 2ULL));
         if (cfg.delta_hilo) L.dh_lo_buf = alloc_s(HV * 128ULL * 128ULL * (cfg.dh_fp32 ? 4ULL : 2ULL));
+        if (cfg.full_hilo)  L.dh_kl_buf = alloc_s(HV * 128ULL * 128ULL * 4ULL);
         L.wh_buf = alloc_s(HV * C * 128ULL * io_eb);
         if (cfg.state_hilo_fp32) L.wh_lo_buf = alloc_s(HV * C * 128ULL * io_eb);
+        if (cfg.full_hilo)       L.wh_wl_buf = alloc_s(HV * C * 128ULL * 4ULL);
         L.sram_bytes = sc;
     } else {
         L.h_f32  = alloc_h(HV * 128ULL * 128ULL * 4ULL);
@@ -384,8 +496,10 @@ inline ScratchLayout plan_scratch(const WyConfig& cfg, uint32_t seq_len,
         if (cfg.state_hilo_fp32) L.h_lo_bf16 = alloc_h(HV * 128ULL * 128ULL * 2ULL);
         L.dh_buf = alloc_h(HV * 128ULL * 128ULL * (cfg.dh_fp32 ? 4ULL : 2ULL));
         if (cfg.delta_hilo) L.dh_lo_buf = alloc_h(HV * 128ULL * 128ULL * (cfg.dh_fp32 ? 4ULL : 2ULL));
+        if (cfg.full_hilo)  L.dh_kl_buf = alloc_h(HV * 128ULL * 128ULL * 4ULL);
         L.wh_buf = alloc_h(HV * C * 128ULL * io_eb);
         if (cfg.state_hilo_fp32) L.wh_lo_buf = alloc_h(HV * C * 128ULL * io_eb);
+        if (cfg.full_hilo)       L.wh_wl_buf = alloc_h(HV * C * 128ULL * 4ULL);
         L.sram_bytes = 0ULL;
     }
     L.hbm_bytes = cur;
@@ -437,6 +551,10 @@ inline bool build_plan(ge::DirectScalCard& card,
         if (err_msg) *err_msg = "delta_hilo requires f32_aux=true, f32_io=true, and state_hilo_fp32=true";
         return false;
     }
+    if (cfg.full_hilo && (!cfg.delta_hilo || cfg.model != ModelKind::kKdaPerK || cfg.chunk_size != 16u)) {
+        if (err_msg) *err_msg = "full_hilo requires delta_hilo=true, ModelKind::kKdaPerK, and chunk_size=16";
+        return false;
+    }
     const uint64_t eff_wy_ops_va = cfg.state_hilo_fp32 ? kvas.wy_ops_hilo_va : kvas.wy_ops_va;
     if (io.seq_len == 0u || io.start + io.seq_len > io.t_total || io.slot >= io.num_slots ||
         eff_wy_ops_va == 0ULL) {
@@ -485,7 +603,7 @@ inline bool build_plan(ge::DirectScalCard& card,
     };
 
     std::vector<ge::ChainOpSpec> ops;
-    ops.reserve(16u + nc * (cfg.delta_hilo ? 9u : (cfg.state_hilo_fp32 ? 7u : 5u)));
+    ops.reserve(24u + nc * (cfg.full_hilo ? 14u : (cfg.delta_hilo ? 10u : (cfg.state_hilo_fp32 ? 7u : 5u))));
     uint32_t tpc_cnt = 0u, mme_cnt = 0u;
 
     auto push_tpc = [&](const ge::TpcLaunchParams& tp, ge::ChainBarrierMode wm) {
@@ -569,7 +687,9 @@ inline bool build_plan(ge::DirectScalCard& card,
 
     // ---- Stage 0: Prep (Mode 0 GDN or Mode 2 KDA) + State Init (Mode 3) ----
     {
-        const uint32_t pflags = kda_mid ? 2u : 0u;
+        const uint32_t pflags = (kda_mid ? 2u : 0u) | (cfg.full_hilo ? kWyFlagFullHilo : 0u);
+        const uint32_t b_bank = cfg.full_hilo ? (2u * b_ch) : b_ch;
+        const uint32_t b_in_bank = cfg.full_hilo ? (2u * b_in) : b_in;
         auto tp = make_wy_tp(is_kda ? 2u : 0u, C,
                              io.start, seq_end, nc, cfg.fuse_gating ? 1u : 0u, pflags,
                              cfg.q_scale, cfg.lower_bound, HV, nc);
@@ -584,17 +704,17 @@ inline bool build_plan(ge::DirectScalCard& card,
         tp.tensors[6] = is_kda
                             ? make_tpc_tensor_nd(io.dt_bias, ge::kTpcDtFp32, 128u, HV)
                             : make_tpc_tensor_nd(io.dt_bias, ge::kTpcDtFp32, HV);
-        tp.tensors[7]  = make_tpc_tensor_nd(L.q_aux, ge::kTpcDtBf16, 128u, C, b_in);
-        tp.tensors[8]  = make_tpc_tensor_nd(L.k_aux, ge::kTpcDtBf16, 128u, C, b_in);
-        tp.tensors[9]  = make_tpc_tensor_nd(L.q_g,   ge::kTpcDtBf16, 128u, C, b_ch);
-        tp.tensors[10] = make_tpc_tensor_nd(L.k_bg,  ge::kTpcDtBf16, 128u, C, b_ch);
-        tp.tensors[11] = make_tpc_tensor_nd(L.v_b,   ge::kTpcDtBf16, 128u, C, b_ch);
-        tp.tensors[12] = make_tpc_tensor_nd(L.k_end, ge::kTpcDtBf16, 128u, C, b_ch);
+        tp.tensors[7]  = make_tpc_tensor_nd(L.q_aux, ge::kTpcDtBf16, 128u, C, b_in_bank);
+        tp.tensors[8]  = make_tpc_tensor_nd(L.k_aux, ge::kTpcDtBf16, 128u, C, b_in_bank);
+        tp.tensors[9]  = make_tpc_tensor_nd(L.q_g,   ge::kTpcDtBf16, 128u, C, b_bank);
+        tp.tensors[10] = make_tpc_tensor_nd(L.k_bg,  ge::kTpcDtBf16, 128u, C, b_bank);
+        tp.tensors[11] = make_tpc_tensor_nd(L.v_b,   ge::kTpcDtBf16, 128u, C, b_bank);
+        tp.tensors[12] = make_tpc_tensor_nd(L.k_end, ge::kTpcDtBf16, 128u, C, b_bank);
         if (!is_kda) {
             tp.tensors[13] = make_tpc_tensor_nd(L.aux0, ge::kTpcDtFp32, C + 1u, b_ch);
             tp.tensors[14] = make_tpc_tensor_nd(L.aux1, ge::kTpcDtFp32, C, b_ch);
         } else if (kda_mid) {
-            tp.tensors[13] = make_tpc_tensor_nd(L.aux0, ge::kTpcDtBf16, 128u, C, b_ch);
+            tp.tensors[13] = make_tpc_tensor_nd(L.aux0, ge::kTpcDtBf16, 128u, C, b_bank);
             tp.tensors[14] = make_tpc_tensor_nd(L.aux1, ge::kTpcDtFp32, 128u, b_ch);
         } else {
             tp.tensors[13] = make_tpc_tensor_nd(L.aux0, ge::kTpcDtFp32, 128u, C, b_ch);
@@ -606,13 +726,30 @@ inline bool build_plan(ge::DirectScalCard& card,
     // ---- Stage 1: Intra-chunk KK & QK (parallel MME BGEMMs, or kda_prefill_causal for KDA C=64) ----
     if (!is_kda || kda_mid) {
         const uint64_t kr_va = kda_mid ? L.aux0 : L.k_aux;
-        if (!emit_bgemm_tiled(b_in, C, 128u, C, 0u, 1u, ge::MmeDType::BF16,
+        const ge::MmeDType kk_dt = cfg.full_hilo ? ge::MmeDType::FP32 : ge::MmeDType::BF16;
+        if (!emit_bgemm_tiled(b_in, C, 128u, C, 0u, 1u, kk_dt,
                               L.k_aux, kr_va, L.kk_raw, ge::ChainBarrierMode::kWaitTpc)) {
             return false;
         }
-        if (!emit_bgemm_tiled(b_in, C, 128u, C, 0u, 1u, ge::MmeDType::BF16,
+        if (cfg.full_hilo) {
+            if (!emit_bgemm_tiled(b_in, C, 128u, C, 0u, 1u, ge::MmeDType::FP32,
+                                  L.k_aux_lo, kr_va, L.kk_lh, ge::ChainBarrierMode::kNone) ||
+                !emit_bgemm_tiled(b_in, C, 128u, C, 0u, 1u, ge::MmeDType::FP32,
+                                  L.k_aux, L.aux0_lo, L.kk_hl, ge::ChainBarrierMode::kNone)) {
+                return false;
+            }
+        }
+        if (!emit_bgemm_tiled(b_in, C, 128u, C, 0u, 1u, kk_dt,
                               L.q_aux, kr_va, L.qk_raw, ge::ChainBarrierMode::kNone)) {
             return false;
+        }
+        if (cfg.full_hilo) {
+            if (!emit_bgemm_tiled(b_in, C, 128u, C, 0u, 1u, ge::MmeDType::FP32,
+                                  L.q_aux_lo, kr_va, L.qk_lh, ge::ChainBarrierMode::kNone) ||
+                !emit_bgemm_tiled(b_in, C, 128u, C, 0u, 1u, ge::MmeDType::FP32,
+                                  L.q_aux, L.aux0_lo, L.qk_hl, ge::ChainBarrierMode::kNone)) {
+                return false;
+            }
         }
         // Overlap state init (TPC) with MME KK/QK! Wait for Stage-0 TPCs first (`kWyStateInitWaitMode`)
         // so fast/idle TPCs cannot run Mode 3 early and spoof KK/QK's shared TPC SOB barrier.
@@ -663,18 +800,27 @@ inline bool build_plan(ge::DirectScalCard& card,
     }
 
     // ---- Stage 2: Causal Mask + GDN Decay + Unit Lower-Tri Inverse T_inv = (I + A_kk)^-1 ----
-    const bool ext_inv16 = (cfg.use_diag_inv16 && C == 16u && kvas.diag_inv16_va != 0ULL);
+    const bool ext_inv16 = (!cfg.full_hilo && cfg.use_diag_inv16 && C == 16u && kvas.diag_inv16_va != 0ULL);
     {
         const ge::ChainBarrierMode wm =
             (!is_kda || kda_mid) ? ge::ChainBarrierMode::kWaitMme : ge::ChainBarrierMode::kWaitTpc;
-        auto tp = make_wy_tp(1u, C, HV, H, nc, is_kda ? 1u : 0u, ext_inv16 ? 1u : 0u,
+        const uint32_t m1_flags = (ext_inv16 ? 1u : 0u) | (cfg.full_hilo ? kWyFlagFullHilo : 0u);
+        const ge::TpcTensorDataType m1_in_dt = cfg.full_hilo ? ge::kTpcDtFp32 : ge::kTpcDtBf16;
+        const uint32_t m1_out_b = cfg.full_hilo ? (2u * b_ch) : b_ch;
+        auto tp = make_wy_tp(1u, C, HV, H, nc, is_kda ? 1u : 0u, m1_flags,
                              0.0f, 0.0f, b_ch, 1u);
-        tp.tensors[0] = make_tpc_tensor_nd(L.kk_raw, ge::kTpcDtBf16, C, C, b_in);
-        tp.tensors[1] = make_tpc_tensor_nd(L.qk_raw, ge::kTpcDtBf16, C, C, b_in);
+        tp.tensors[0] = make_tpc_tensor_nd(L.kk_raw, m1_in_dt, C, C, b_in);
+        tp.tensors[1] = make_tpc_tensor_nd(L.qk_raw, m1_in_dt, C, C, b_in);
         tp.tensors[2] = is_kda ? dummy_t : make_tpc_tensor_nd(L.aux0, ge::kTpcDtFp32, C + 1u, b_ch);
         tp.tensors[3] = is_kda ? dummy_t : make_tpc_tensor_nd(L.aux1, ge::kTpcDtFp32, C, b_ch);
-        tp.tensors[4] = make_tpc_tensor_nd(L.a_qk,   ge::kTpcDtBf16, C, C, b_ch);
-        tp.tensors[5] = make_tpc_tensor_nd(ext_inv16 ? L.a_kk_m : L.t_inv, ge::kTpcDtBf16, C, C, b_ch);
+        tp.tensors[4] = make_tpc_tensor_nd(L.a_qk,   ge::kTpcDtBf16, C, C, m1_out_b);
+        tp.tensors[5] = make_tpc_tensor_nd(ext_inv16 ? L.a_kk_m : L.t_inv, ge::kTpcDtBf16, C, C, m1_out_b);
+        if (cfg.full_hilo) {
+            tp.tensors[6] = make_tpc_tensor_nd(L.kk_lh, ge::kTpcDtFp32, C, C, b_in);
+            tp.tensors[7] = make_tpc_tensor_nd(L.kk_hl, ge::kTpcDtFp32, C, C, b_in);
+            tp.tensors[8] = make_tpc_tensor_nd(L.qk_lh, ge::kTpcDtFp32, C, C, b_in);
+            tp.tensors[9] = make_tpc_tensor_nd(L.qk_hl, ge::kTpcDtFp32, C, C, b_in);
+        }
         push_tpc(tp, wm);
     }
     if (ext_inv16) {
@@ -694,13 +840,46 @@ inline bool build_plan(ge::DirectScalCard& card,
     // ---- Stage 3: All-Chunk Parallel WY Factors W = T_inv @ k_bg, U = T_inv @ v_b ----
     const ge::MmeDType aux_dt = cfg.f32_aux ? ge::MmeDType::FP32 : ge::MmeDType::BF16;
     const ge::TpcTensorDataType aux_tpc_dt = cfg.f32_aux ? ge::kTpcDtFp32 : ge::kTpcDtBf16;
-    if (!emit_bgemm_tiled(b_ch, C, C, 128u, 0u, 0u, ge::MmeDType::BF16,
-                          L.t_inv, L.k_bg, L.w_buf, ge::ChainBarrierMode::kWaitTpc)) {
-        return false;
-    }
-    if (!emit_bgemm_tiled(b_ch, C, C, 128u, 0u, 0u, aux_dt,
-                          L.t_inv, L.v_b, L.u_buf, ge::ChainBarrierMode::kNone)) {
-        return false;
+    if (cfg.full_hilo) {
+        if (!emit_bgemm_tiled(b_ch, C, C, 128u, 0u, 0u, ge::MmeDType::FP32,
+                              L.t_inv, L.k_bg, L.w_hh, ge::ChainBarrierMode::kWaitTpc) ||
+            !emit_bgemm_tiled(b_ch, C, C, 128u, 0u, 0u, ge::MmeDType::FP32,
+                              L.t_inv_lo, L.k_bg, L.w_lh, ge::ChainBarrierMode::kNone) ||
+            !emit_bgemm_tiled(b_ch, C, C, 128u, 0u, 0u, ge::MmeDType::FP32,
+                              L.t_inv, L.k_bg_lo, L.w_hl, ge::ChainBarrierMode::kNone) ||
+            !emit_bgemm_tiled(b_ch, C, C, 128u, 0u, 0u, ge::MmeDType::FP32,
+                              L.t_inv, L.v_b, L.u_hh, ge::ChainBarrierMode::kNone) ||
+            !emit_bgemm_tiled(b_ch, C, C, 128u, 0u, 0u, ge::MmeDType::FP32,
+                              L.t_inv_lo, L.v_b, L.u_lh, ge::ChainBarrierMode::kNone) ||
+            !emit_bgemm_tiled(b_ch, C, C, 128u, 0u, 0u, ge::MmeDType::FP32,
+                              L.t_inv, L.v_b_lo, L.u_hl, ge::ChainBarrierMode::kNone)) {
+            return false;
+        }
+        const uint32_t all_rows = b_ch * C;
+        auto t7 = make_wy_tp(7u, C, all_rows, 0u, 0u, 0u, 0u, 0.0f, 0.0f, all_rows, 1u);
+        t7.tensors[0] = make_tpc_tensor_nd(L.w_hh,     ge::kTpcDtFp32, 128u, all_rows);
+        t7.tensors[1] = make_tpc_tensor_nd(L.w_lh,     ge::kTpcDtFp32, 128u, all_rows);
+        t7.tensors[2] = make_tpc_tensor_nd(L.w_hl,     ge::kTpcDtFp32, 128u, all_rows);
+        t7.tensors[3] = make_tpc_tensor_nd(L.u_hh,     ge::kTpcDtFp32, 128u, all_rows);
+        t7.tensors[4] = make_tpc_tensor_nd(L.u_lh,     ge::kTpcDtFp32, 128u, all_rows);
+        t7.tensors[5] = make_tpc_tensor_nd(L.u_hl,     ge::kTpcDtFp32, 128u, all_rows);
+        t7.tensors[6] = make_tpc_tensor_nd(L.w_buf,    ge::kTpcDtBf16, 128u, all_rows);
+        t7.tensors[7] = make_tpc_tensor_nd(L.w_buf_lo, ge::kTpcDtBf16, 128u, all_rows);
+        t7.tensors[8] = make_tpc_tensor_nd(L.u_buf,    ge::kTpcDtFp32, 128u, all_rows);
+        if (!validate_wy_mode7_dtypes(t7, err_msg)) {
+            out_plan.owned_tmpls.clear();
+            return false;
+        }
+        push_tpc(t7, ge::ChainBarrierMode::kWaitMme);
+    } else {
+        if (!emit_bgemm_tiled(b_ch, C, C, 128u, 0u, 0u, ge::MmeDType::BF16,
+                              L.t_inv, L.k_bg, L.w_buf, ge::ChainBarrierMode::kWaitTpc)) {
+            return false;
+        }
+        if (!emit_bgemm_tiled(b_ch, C, C, 128u, 0u, 0u, aux_dt,
+                              L.t_inv, L.v_b, L.u_buf, ge::ChainBarrierMode::kNone)) {
+            return false;
+        }
     }
 
     // ---- Stage 4: Inter-Chunk Sequential State Scan (c = 0 .. nc - 1) ----
@@ -730,20 +909,24 @@ inline bool build_plan(ge::DirectScalCard& card,
         const uint64_t off_cc     = c * chunk_cc_bytes;
         const bool is_last = (c + 1u == nc);
 
-        // 4A (MME): WH_c = W_c @ H_bf16^T [+ W_c @ H_lo_bf16^T when state_hilo_fp32=true]
+        // 4A (MME): WH_c = W_c @ H_bf16^T [+ W_c @ H_lo_bf16^T] [+ W_lo_c @ H_bf16^T when full_hilo=true]
         push_mme(tmpl_wh, L.w_buf + off_ck, L.h_bf16, L.wh_buf,
                  (c == 0u) ? ge::ChainBarrierMode::kWaitAll : ge::ChainBarrierMode::kWaitTpc);
         if (cfg.state_hilo_fp32) {
             push_mme(tmpl_wh, L.w_buf + off_ck, L.h_lo_bf16, L.wh_lo_buf, ge::ChainBarrierMode::kNone);
         }
+        if (cfg.full_hilo) {
+            push_mme(tmpl_wh, L.w_buf_lo + off_ck, L.h_bf16, L.wh_wl_buf, ge::ChainBarrierMode::kNone);
+        }
 
         // 4B (TPC || MME OVERLAP):
-        //   TPC: Delta_c = U_c - WH_hi [- WH_lo in FP32] [+ BF16 delta_lo residual in t4 when delta_hilo=true]
-        //   MME: O_inter_c = Q_g_c @ H_bf16^T [+ O_inter_lo = Q_g_c @ H_lo_bf16^T] (zero RAW hazard!)
+        //   TPC: Delta_c = U_c - WH_hi [- WH_lo] [- WH_wl] [+ BF16 delta_lo residual in t4]
+        //   MME: O_inter_c = Q_g_c @ H_bf16^T [+ O_inter_lo] [+ O_inter_ql = Q_g_lo_c @ H_bf16^T]
         const uint32_t d4_flags = (cfg.state_hilo_fp32 ? kWyFlagHiloFp32 : 0u) |
                                   (cfg.f32_io ? kWyFlagF32Io : 0u) |
                                   (cfg.f32_aux ? kWyFlagF32Aux : 0u) |
-                                  (cfg.delta_hilo ? kWyFlagDeltaHilo : 0u);
+                                  (cfg.delta_hilo ? kWyFlagDeltaHilo : 0u) |
+                                  (cfg.full_hilo ? kWyFlagFullHilo : 0u);
         auto td = make_wy_tp(4u, C, chunk_rows, 0u, 0u, 0u, d4_flags, 0.0f, 0.0f, chunk_rows, 1u);
         td.tensors[0] = make_tpc_tensor_nd(L.u_buf + off_ck_aux, aux_tpc_dt,      128u, chunk_rows);
         td.tensors[1] = make_tpc_tensor_nd(L.wh_buf,             io_tpc_dt,       128u, chunk_rows);
@@ -753,6 +936,9 @@ inline bool build_plan(ge::DirectScalCard& card,
         }
         if (cfg.delta_hilo) {
             td.tensors[4] = make_tpc_tensor_nd(L.delta_lo + off_ck, ge::kTpcDtBf16, 128u, chunk_rows);
+        }
+        if (cfg.full_hilo) {
+            td.tensors[5] = make_tpc_tensor_nd(L.wh_wl_buf, ge::kTpcDtFp32, 128u, chunk_rows);
         }
         if (!validate_wy_mode46_dtypes(td, err_msg)) {
             out_plan.owned_tmpls.clear();
@@ -767,24 +953,34 @@ inline bool build_plan(ge::DirectScalCard& card,
             if (cfg.state_hilo_fp32) {
                 push_mme(tmpl_wh, L.q_g + off_ck, L.h_lo_bf16, L.o_inter_lo + off_ck_io, ge::ChainBarrierMode::kNone);
             }
+            if (cfg.full_hilo) {
+                push_mme(tmpl_wh, L.q_g_lo + off_ck, L.h_bf16, L.o_inter_ql + off_ck_io, ge::ChainBarrierMode::kNone);
+            }
         } else {
             push_mme(tmpl_wh, L.q_g + off_ck, L.h_bf16, L.o_inter + off_ck_io, ge::ChainBarrierMode::kNone);
             if (cfg.state_hilo_fp32) {
                 push_mme(tmpl_wh, L.q_g + off_ck, L.h_lo_bf16, L.o_inter_lo + off_ck_io, ge::ChainBarrierMode::kNone);
             }
+            if (cfg.full_hilo) {
+                push_mme(tmpl_wh, L.q_g_lo + off_ck, L.h_bf16, L.o_inter_ql + off_ck_io, ge::ChainBarrierMode::kNone);
+            }
             push_tpc(td, ge::ChainBarrierMode::kWaitMme);
         }
 
-        // 4C (MME): dH_c = Delta_c^T @ K_end_c [+ dH_lo_c = Delta_lo_c^T @ K_end_c when delta_hilo=true]
+        // 4C (MME): dH_c = Delta_c^T @ K_end_c [+ dH_lo_c] [+ dH_kl_c = Delta_c^T @ K_end_lo_c]
         push_mme(tmpl_dh, L.delta + off_ck, L.k_end + off_ck, L.dh_buf, ge::ChainBarrierMode::kWaitTpc);
         if (cfg.delta_hilo) {
             push_mme(tmpl_dh, L.delta_lo + off_ck, L.k_end + off_ck, L.dh_lo_buf, ge::ChainBarrierMode::kNone);
         }
+        if (cfg.full_hilo) {
+            push_mme(tmpl_dh, L.delta + off_ck, L.k_end_lo + off_ck, L.dh_kl_buf, ge::ChainBarrierMode::kNone);
+        }
 
-        // 4D (TPC): H_f32 = H_f32 * decay_end + dH_c [+ dH_lo_c] (final chunk writes directly to ssm_out[slot]!)
+        // 4D (TPC): H_f32 = H_f32 * decay_end + dH_c [+ dH_lo_c] [+ dH_kl_c] (final chunk writes directly to ssm_out[slot]!)
         const uint32_t uflags = (is_last ? 1u : 0u) | (cfg.dh_fp32 ? 0u : 2u) |
                                 ((!is_last && cfg.state_hilo_fp32) ? kWyFlagHiloFp32 : 0u) |
-                                (cfg.delta_hilo ? kWyFlagDeltaHilo : 0u);
+                                (cfg.delta_hilo ? kWyFlagDeltaHilo : 0u) |
+                                (cfg.full_hilo ? kWyFlagFullHilo : 0u);
         const ge::TpcTensorDataType dh_tpc_dt = cfg.dh_fp32 ? ge::kTpcDtFp32 : ge::kTpcDtBf16;
         auto tu = make_wy_tp(5u, C, HV, c, is_kda ? 1u : 0u, is_last ? io.slot : 0u, uflags,
                              0.0f, 0.0f, 128u, HV);
@@ -803,9 +999,12 @@ inline bool build_plan(ge::DirectScalCard& card,
         if (cfg.delta_hilo) {
             tu.tensors[6] = make_tpc_tensor_nd(L.dh_lo_buf, dh_tpc_dt, 128u, 128u, HV);
         }
+        if (cfg.full_hilo) {
+            tu.tensors[7] = make_tpc_tensor_nd(L.dh_kl_buf, ge::kTpcDtFp32, 128u, 128u, HV);
+        }
         push_tpc(tu, ge::ChainBarrierMode::kWaitMme);
 
-        // Optional overlap: compute O_intra_c = A_qk_c @ Delta_c [+ O_intra_lo_c] while TPC runs state update!
+        // Optional overlap: compute O_intra_c = A_qk_c @ Delta_c [+ O_intra_lo_c] [+ O_intra_al_c] while TPC runs state update!
         // kWaitMme prevents a fast MME engine from overtaking dH_c on the shared mme_sob counter.
         if (cfg.overlap_o_intra) {
             push_mme(tmpl_oi, L.a_qk + off_cc, L.delta + off_ck, L.o_intra + off_ck_aux,
@@ -814,10 +1013,14 @@ inline bool build_plan(ge::DirectScalCard& card,
                 push_mme(tmpl_oi, L.a_qk + off_cc, L.delta_lo + off_ck, L.o_intra_lo + off_ck_aux,
                          ge::ChainBarrierMode::kNone);
             }
+            if (cfg.full_hilo) {
+                push_mme(tmpl_oi, L.a_qk_lo + off_cc, L.delta + off_ck, L.o_intra_al + off_ck_aux,
+                         ge::ChainBarrierMode::kNone);
+            }
         }
     }
 
-    // ---- Stage 5: All-Chunk Parallel O_intra = A_qk @ Delta [+ O_intra_lo] + Scatter-Add to out ----
+    // ---- Stage 5: All-Chunk Parallel O_intra = A_qk @ Delta [+ O_intra_lo] [+ O_intra_al] + Scatter-Add to out ----
     if (!cfg.overlap_o_intra) {
         if (!emit_bgemm_tiled(b_ch, C, C, 128u, 0u, 0u, aux_dt,
                               L.a_qk, L.delta, L.o_intra, ge::ChainBarrierMode::kWaitTpc)) {
@@ -829,12 +1032,19 @@ inline bool build_plan(ge::DirectScalCard& card,
                 return false;
             }
         }
+        if (cfg.full_hilo) {
+            if (!emit_bgemm_tiled(b_ch, C, C, 128u, 0u, 0u, ge::MmeDType::FP32,
+                                  L.a_qk_lo, L.delta, L.o_intra_al, ge::ChainBarrierMode::kNone)) {
+                return false;
+            }
+        }
     }
     {
         const uint32_t o6_flags = (cfg.state_hilo_fp32 ? kWyFlagHiloFp32 : 0u) |
                                   (cfg.f32_io ? kWyFlagF32Io : 0u) |
                                   (cfg.f32_aux ? kWyFlagF32Aux : 0u) |
-                                  (cfg.delta_hilo ? kWyFlagDeltaHilo : 0u);
+                                  (cfg.delta_hilo ? kWyFlagDeltaHilo : 0u) |
+                                  (cfg.full_hilo ? kWyFlagFullHilo : 0u);
         auto to = make_wy_tp(6u, C, HV, io.start, seq_end, nc, o6_flags, 0.0f, 0.0f, HV, nc);
         to.tensors[0] = make_tpc_tensor_nd(L.o_inter, io_tpc_dt,      128u, C, b_ch);
         to.tensors[1] = make_tpc_tensor_nd(L.o_intra, aux_tpc_dt,     128u, C, b_ch);
@@ -844,6 +1054,10 @@ inline bool build_plan(ge::DirectScalCard& card,
         }
         if (cfg.delta_hilo) {
             to.tensors[4] = make_tpc_tensor_nd(L.o_intra_lo, aux_tpc_dt, 128u, C, b_ch);
+        }
+        if (cfg.full_hilo) {
+            to.tensors[5] = make_tpc_tensor_nd(L.o_inter_ql, ge::kTpcDtFp32, 128u, C, b_ch);
+            to.tensors[6] = make_tpc_tensor_nd(L.o_intra_al, ge::kTpcDtFp32, 128u, C, b_ch);
         }
         if (!validate_wy_mode46_dtypes(to, err_msg)) {
             out_plan.owned_tmpls.clear();

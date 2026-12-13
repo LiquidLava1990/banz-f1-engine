@@ -1297,6 +1297,12 @@ bool LayerGraph::compile(const ModelGraphSpec& spec,
     out_graph.opts_ = opts;
 
     CompileVerificationReport rep{};
+    if (opts.tune.b2b_exec_with_no_fence) {
+        rep.errors.push_back("Gaudi 2 requires fenced allocation (b2b_exec_with_no_fence is unsafe)");
+        out_graph.verification_ = rep;
+        if (out_report) *out_report = rep;
+        return false;
+    }
     const uint32_t tp = (opts.world_size == 0u) ? spec.sharding.default_tp : opts.world_size;
     out_graph.world_size_ = tp;
 
@@ -1342,8 +1348,8 @@ bool LayerGraph::compile(const ModelGraphSpec& spec,
         return false;
     }
 
-    // Initialize SramArena with live queried `opts.sram_size_bytes`
-    // & optional 5-EDMA 2x18 MiB ping-pong banks (default OFF per).
+    // Initialize SramArena with live queried `opts.sram_size_bytes` (Opus A P0-2)
+    // & optional 5-EDMA 2x18 MiB ping-pong banks (default OFF per Opus A R2).
     const uint64_t sram_total = (opts.sram_size_bytes != 0ull) ? opts.sram_size_bytes : kSramTotalBytes;
     if (sram_total <= kSramReservedBottom) {
         rep.errors.push_back("sram_size_bytes (" + std::to_string(sram_total) +

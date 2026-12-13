@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Banz F1 Offline MME Descriptor Cache Generator (`tools/banz_dump_mme.cpp`).
-// Runs 100% CPU-ONLY (zero Gaudi cards required!) using stock Synapse 1.24.2
+// banz_compile_mme uses the native CPU compiler. With --reference it accepts
+// only full template matches and preserves all other entries from the input.
+// The legacy banz_dump_mme target runs on CPU using stock Synapse 1.24.2
 // `synGraphCompile(..., synDeviceGaudi2)` with PRINT_MME_DESCRIPTORS=1 to emit
 // exact 182-dword Gaudi 2 MME hardware descriptor templates into a compact BZF1
 // binary cache (`build/mme_cache.bzf1`). Runtime serving NEVER links or calls Synapse.
@@ -10,6 +12,9 @@
 //   banz_dump_mme --shapes-json <mme_plan.json> [--tp <1|2|4|8>] [--list] [--out <file.bzf1>]
 
 #include "banz/mme_cache.hpp"
+#ifdef BANZ_NATIVE_OFFLINE
+#include "banz/native_mme_desc.hpp"
+#endif
 
 #include <algorithm>
 #include <cctype>
@@ -44,6 +49,8 @@ struct TargetShape {
     std::string name;
     ge::MmeShapeKey key;
     ge::MmeDType out_dtype;
+    uint32_t geometry = 0;
+    uint8_t compact_tail = 0;
 };
 
 template <typename KeyT>
@@ -474,7 +481,7 @@ bool load_shapes_from_json(const std::string& path,
             out_v = v->b ? 1u : 0u;
             return true;
         }
-        if (v->kind == JsonVal::Kind::Number) {
+        if (v->kind == JsonVal::Kind::Number && (v->i64 == 0 || v->i64 == 1)) {
             out_v = (v->i64 != 0) ? 1u : 0u;
             return true;
         }
@@ -539,6 +546,16 @@ bool load_shapes_from_json(const std::string& path,
         }
 
         ge::MmeShapeKey key{};
+        if (!read_u32(item, "batch", key.batch, false) || !key.batch) {
+            err = "shapes[" + std::to_string(idx) + "] invalid batch";
+            return false;
+        }
+#ifndef BANZ_NATIVE_OFFLINE
+        if (key.batch != 1) {
+            err = "The 2D Synapse exporter cannot encode BGEMM. Use banz_compile_mme.";
+            return false;
+        }
+#endif
         key.m       = m;
         key.k       = k;
         key.n       = n;
@@ -547,8 +564,28 @@ bool load_shapes_from_json(const std::string& path,
         key.trans_b = tb;
         // Forward-compatible if MmeShapeKey gains an `out_dtype` field.
         maybe_set_out_dtype(key, out_dt);
+        uint32_t geometry = 0;
+        uint8_t compact_tail = 0;
+        if (!read_u32(item, "native_geometry", geometry, false) || geometry > 7 ||
+            !read_flag(item, "compact_tail", 0, compact_tail)) {
+            err = "Invalid native geometry or compact tail policy";
+            return false;
+        }
+#ifndef BANZ_NATIVE_OFFLINE
+        if (geometry || compact_tail) {
+            err = "Native layout options require banz_compile_mme";
+            return false;
+        }
+#endif
         const DedupShapeKey dedup_key{key, out_dt};
         if (!seen.insert(dedup_key).second) {
+            for (const auto& existing : out_shapes) {
+                if (existing.key == key && existing.out_dtype == out_dt &&
+                    (existing.geometry != geometry || existing.compact_tail != compact_tail)) {
+                    err = "Conflicting native layouts for the same shape";
+                    return false;
+                }
+            }
             ++stats.dedup_skipped;
             continue;
         }
@@ -567,7 +604,7 @@ bool load_shapes_from_json(const std::string& path,
                                  "_" + dtype_to_str(dt) +
                                  "_out" + dtype_to_str(out_dt);
 
-        out_shapes.push_back(TargetShape{std::move(shape_name), key, out_dt});
+        out_shapes.push_back(TargetShape{std::move(shape_name), key, out_dt, geometry, compact_tail});
     }
 
     return true;
@@ -633,10 +670,18 @@ synTensor make_tensor(synGraphHandle g,
 #endif
 
 void print_usage(const char* prog) {
+#ifdef BANZ_NATIVE_OFFLINE
+    std::printf("Usage: %s [--list] [--shapes-json plan.json [--tp N] | --reference cache.bzf1] "
+                "[--out new.bzf1] [--coalesce-wide]\n"
+                "--coalesce-wide combines eligible BF16 decode tiles in standalone plans.\n"
+                "With a reference, retain original entries on any descriptor mismatch.\n"
+                "Without one, generate experimental native descriptors for validation.\n", prog);
+#else
     std::printf(
         "Usage: %s [--list] [--allow-partial] [--out <path.bzf1>] "
         "[--shapes-json <plan.json>] [--tp <1|2|4|8>]\n",
         prog);
+#endif
 }
 
 void log_fp8_block_scale_notice(const std::vector<TargetShape>& shapes) {
@@ -660,18 +705,33 @@ void log_fp8_block_scale_notice(const std::vector<TargetShape>& shapes) {
 } // namespace
 
 int main(int argc, char** argv) {
+#ifdef BANZ_NATIVE_OFFLINE
+    std::string out_path, reference_path;
+    bool coalesce_wide = false;
+    ge::MmeDescriptorCache reference;
+#else
     std::string out_path = "build/mme_cache.bzf1";
+#endif
     std::string shapes_json_path;
     int tp_filter = 0;
     bool list_only = false;
+#ifndef BANZ_NATIVE_OFFLINE
     bool allow_partial = false;
+#endif
 
     for (int i = 1; i < argc; ++i) {
         const std::string a = argv[i];
         if (a == "--list") {
             list_only = true;
+#ifdef BANZ_NATIVE_OFFLINE
+        } else if (a == "--reference" && i + 1 < argc) {
+            reference_path = argv[++i];
+        } else if (a == "--coalesce-wide") {
+            coalesce_wide = true;
+#else
         } else if (a == "--allow-partial") {
             allow_partial = true;
+#endif
         } else if (a == "--out" && i + 1 < argc) {
             out_path = argv[++i];
         } else if (a == "--shapes-json" && i + 1 < argc) {
@@ -694,6 +754,21 @@ int main(int argc, char** argv) {
 
     std::vector<TargetShape> shapes;
     JsonLoadStats load_stats{};
+#ifdef BANZ_NATIVE_OFFLINE
+    if (coalesce_wide && (shapes_json_path.empty() || !reference_path.empty() || list_only)) {
+        std::fprintf(stderr, "--coalesce-wide requires a standalone shape plan build\n");
+        return 2;
+    }
+    if (!reference_path.empty()) {
+        if (!shapes_json_path.empty() || tp_filter || !reference.load_binary(reference_path) || !reference.size()) {
+            std::fprintf(stderr, "Expected a nonempty reference cache without shape or TP filters\n");
+            return 2;
+        }
+        auto keys = reference.keys();
+        std::sort(keys.begin(), keys.end());
+        for (const auto& key : keys) shapes.push_back({"reference", key, key.out_dtype});
+    } else
+#endif
     if (!shapes_json_path.empty()) {
         std::string err;
         if (!load_shapes_from_json(shapes_json_path, tp_filter, shapes, load_stats, err)) {
@@ -722,15 +797,79 @@ int main(int argc, char** argv) {
             std::printf("Banz F1 Offline MME Cache Manifest (%zu shapes):\n", shapes.size());
         }
         for (const auto& s : shapes) {
-            std::printf("  %-44s M=%-4u K=%-5u N=%-6u dtype=%-7s out=%-4s ta=%u tb=%u\n",
+            std::printf("  %-44s M=%-4u K=%-5u N=%-6u dtype=%-7s out=%-4s ta=%u tb=%u batch=%u\n",
                         s.name.c_str(), s.key.m, s.key.k, s.key.n,
                         dtype_to_str(s.key.dtype), dtype_to_str(s.out_dtype),
-                        static_cast<unsigned>(s.key.trans_a), static_cast<unsigned>(s.key.trans_b));
+                        static_cast<unsigned>(s.key.trans_a), static_cast<unsigned>(s.key.trans_b), s.key.batch);
         }
         return 0;
     }
 
-#if !defined(BANZ_HAS_SYNAPSE_OFFLINE)
+#if defined(BANZ_NATIVE_OFFLINE)
+    if (out_path.empty() || fs::exists(out_path)) {
+        std::fprintf(stderr, "Specify an unused output file with --out\n");
+        return 2;
+    }
+    ge::MmeDescriptorCache cache;
+    size_t retained = 0, recovered = 0;
+    for (const auto& shape : shapes) {
+        auto key = shape.key;
+        key.out_dtype = shape.out_dtype;
+        ge::NativeMmeOptions native_options;
+        native_options.geometry = static_cast<ge::MmeGeometry>(shape.geometry);
+        auto result = coalesce_wide
+            ? ge::compile_gaudi2_mme_wide_decode(key, native_options, shape.compact_tail)
+            : (shape.compact_tail ? ge::compile_gaudi2_mme_compact_tail(key, native_options)
+                                  : ge::compile_gaudi2_mme_descriptor(key, native_options));
+        const bool valid = result.ok && result.tmpl.key == key &&
+                           ge::validate_gaudi2_mme_desc(result.tmpl, &result.error);
+        if (!reference_path.empty()) {
+            auto original = reference.lookup(key);
+            if (!original) return 1;
+            if (!valid || result.tmpl != *original) {
+                // Layout selection can differ even for the same matrix shape.
+                // Never execute a speculative layout to resolve this difference.
+                using G = ge::MmeGeometry;
+                bool matched = false;
+                for (G layout : {G::Sym2x2_W, G::Sym2x2_H, G::Wide4x1, G::Tall1x4,
+                                 G::Small2x1_Bgemm4x, G::Sym2x2_Bgemm2x, G::Tall1x2}) {
+                    ge::NativeMmeOptions options;
+                    options.geometry = layout;
+                    for (bool compact : {false, true}) {
+                        if (!compact && layout == result.selected_geometry) continue;
+                        auto alt = compact ? ge::compile_gaudi2_mme_compact_tail(key, options)
+                                           : ge::compile_gaudi2_mme_descriptor(key, options);
+                        if (alt.ok && alt.tmpl == *original &&
+                            ge::validate_gaudi2_mme_desc(alt.tmpl, &alt.error)) {
+                            cache.insert(alt.tmpl);
+                            ++recovered;
+                            matched = true;
+                            break;
+                        }
+                    }
+                    if (matched) break;
+                }
+                if (matched) continue;
+                cache.insert(*original);
+                ++retained;
+                continue;
+            }
+        } else if (!valid) {
+            std::fprintf(stderr, "Cannot compile %s: %s\n", shape.name.c_str(), result.error.c_str());
+            return 1;
+        }
+        cache.insert(result.tmpl);
+    }
+    if (cache.size() != shapes.size() || !cache.save_binary(out_path)) return 1;
+    ge::MmeDescriptorCache loaded;
+    if (!loaded.load_binary(out_path) || loaded.size() != cache.size()) return 1;
+    for (const auto& key : cache.keys())
+        if (loaded.lookup(key) != cache.lookup(key)) return 1;
+    if (!reference_path.empty()) std::printf("Alternate layout matches=%zu\n", recovered);
+    std::printf("BZF1 shapes=%zu native=%zu retained=%zu roundtrip=exact reference=%s\n",
+                cache.size(), cache.size() - retained, retained, reference_path.empty() ? "none" : "exact");
+    return 0;
+#elif !defined(BANZ_HAS_SYNAPSE_OFFLINE)
     (void)allow_partial;
     std::fprintf(stderr, "banz_dump_mme built without BANZ_HAS_SYNAPSE_OFFLINE\n");
     return 1;

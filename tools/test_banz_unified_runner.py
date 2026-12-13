@@ -5,8 +5,8 @@
 Validates the spec-driven unified runner across:
   - Built-in `--selftest` and `--list-levers`
   - 2 live production models + real BNZW v2 packs + offline MME caches:
-      1. GLM-5.3-Flash (`models/glm53_flash.json` + `/data/packs/glm53_flash_tp4`)
-      2. Qwen4-35B-A3B (`models/qwen4_35b_a3b.json` + `/data/packs/qwen4_tp1_g2fp8_nfast`)
+      1. GLM-5.3-Flash (`models/glm53_flash.json` + `/mnt/fastmodels/banz-packs/glm53_flash_tp4`)
+      2. Qwen4-35B-A3B (`models/qwen4_35b_a3b.json` + `/mnt/fastmodels/banz-packs/qwen4_tp1_g2fp8_nfast`)
   - All 6 Q4-2026 frontier synth presets (10 distinct models):
       3. ERNIE-5.5-Flash
       4. Ling-3.2-Flash
@@ -40,14 +40,14 @@ PRESETS_DIR = TOOLS_DIR / "synth_presets"
 DEFAULT_RUNNER_BIN = Path(
     os.environ.get(
         "BANZ_UNIFIED_RUNNER_BIN",
-        "/var/tmp/banz-scratch/default/w12_c/banz_unified_runner",
+        "/mnt/data2/Deletable Test/gemini/w12_c/banz_unified_runner",
     )
 )
 DEFAULT_TPC_DIR = Path(
     os.environ.get("BANZ_TPC_DIR", str(REPO_ROOT / "build" / "tpc_elfs"))
 )
-GLM53_PACK_DIR = Path("/data/packs/glm53_flash_tp4")
-QWEN4_PACK_DIR = Path("/data/packs/qwen4_tp1_g2fp8_nfast")
+GLM53_PACK_DIR = Path("/mnt/fastmodels/banz-packs/glm53_flash_tp4")
+QWEN4_PACK_DIR = Path("/mnt/fastmodels/banz-packs/qwen4_tp1_g2fp8_nfast")
 GLM53_MME_CACHE = REPO_ROOT / "build" / "mme_caches" / "glm53_mme_tp4_p8.bzf1"
 QWEN4_MME_CACHE = REPO_ROOT / "build" / "mme_caches" / "qwen4_mme_tp1_p6.bzf1"
 
@@ -413,7 +413,7 @@ def test_drafter_cow_sizing_and_hw_fault_gates() -> None:
 
 
 def test_wave16_levers_all_8_shipped_models_and_experimental_gates() -> None:
-    # 1) All 8 shipped models/*.json specs pass with lever planning & safe defaults
+    # 1) All 8 shipped models/*.json specs pass with Wave-16 lever planning & safe defaults
     shipped_specs = sorted(
         p for p in MODELS_DIR.glob("*.json") if p.name != "schema.json"
     )
@@ -422,10 +422,8 @@ def test_wave16_levers_all_8_shipped_models_and_experimental_gates() -> None:
         plan = _run_plan_json(["--model-spec", str(sp)])
         w16 = plan["wave16_levers"]
         assert w16["device_topk_sample"] is True
-        tpc_dir_exists = DEFAULT_TPC_DIR.is_dir()
         pen_on_disk = (DEFAULT_TPC_DIR / "banz_apply_penalties_bf16.o").is_file()
-        expected_pen = (not tpc_dir_exists) or pen_on_disk
-        assert w16["device_penalty_mask"] is expected_pen
+        assert w16["device_penalty_mask"] is pen_on_disk
         assert w16["wave_mme_fp8_moe"] is False
         assert w16["wave_mme_arc_op9"] is False
         assert w16["dsa_ecb_ptr_swap"] is bool(w16["dsa_swap_eligible"])
@@ -437,7 +435,7 @@ def test_wave16_levers_all_8_shipped_models_and_experimental_gates() -> None:
             assert "banz_topk64_bf16" in plan["elf_manifest"]["required_kernels"]
             assert "banz_apply_penalties_bf16" in plan["elf_manifest"]["required_kernels"]
 
-    # 2) Experimental levers MUST fail closed without --allow-experimental
+    # 2) Experimental Wave-16 levers MUST fail closed without --allow-experimental
     glm_spec = str(MODELS_DIR / "glm53_flash.json")
     for exp_lever in (
         "wave_mme_fp8_moe=on",
@@ -453,7 +451,7 @@ def test_wave16_levers_all_8_shipped_models_and_experimental_gates() -> None:
         assert doc["overall_pass"] is False
         assert doc["speed_levers"]["ok"] is False
 
-    # 3) Experimental levers succeed cleanly with --allow-experimental
+    # 3) Experimental Wave-16 levers succeed cleanly with --allow-experimental
     exp_plan = _run_plan_json([
         "--model-spec", glm_spec,
         "--allow-experimental",
@@ -476,7 +474,7 @@ def test_wave16_levers_all_8_shipped_models_and_experimental_gates() -> None:
     assert "banz_moe_gu_scale_swiglu_f8_bf16" in exp_plan["elf_manifest"]["required_kernels"]
     assert "banz_moe_dn_scale_scatter_bf16" in exp_plan["elf_manifest"]["required_kernels"]
 
-    # 4) --list-levers exposes all 6 runtime levers
+    # 4) --list-levers exposes all 6 Wave-16/20 runtime levers
     lv_proc = _run_cli(["--list-levers", "--json"], expect_ok=True)
     lv = json.loads(lv_proc.stdout)
     w16_names = {x["name"] for x in lv["wave16_levers"]}

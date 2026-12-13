@@ -1,4 +1,5 @@
 #include "banz/mme_cache.hpp"
+#include <algorithm>
 #include <cstring>
 #include <fstream>
 #include <regex>
@@ -144,7 +145,7 @@ std::optional<std::array<uint32_t, kGaudi2MmeDescDwords>> parse_mme_desc_text(co
     // fp8BiasIn (a) = bits [3:0] (4b), fp8BiasIn2 (b) = bits [7:4] (4b), fp8BiasOut (out) = bits [12:8] (5b).
     set(0x298, (ba & 0xFu) | ((bb & 0xFu) << 4) | ((bo & 0x1Fu) << 8));
 
-    // Preserve dumped RateLimiter (reg 0x29C, desc+0x294, dword 165) by default.
+    // Preserve dumped RateLimiter (reg 0x29C, desc+0x294, dword 165) by default (Opus A P1-12).
     // Gaudi2DescriptorDumper::dumpRateLimits format:
     //   "RateLimiter:\n    aguA: 0x.. aguB: 0x.. aguOut: 0x.. [eu: 0x..]" (or "dw: 0x..").
     // Fall back to `kGaudi2MmeDefaultRateLimiter` (0x040404) ONLY when a non-verbose dump omits it.
@@ -234,7 +235,7 @@ bool MmeDescriptorTemplate::patch_into(uint64_t addr_a,
                                        int64_t  act_delta_b,
                                        int64_t  act_delta_c,
                                        int64_t  act_delta_cout1) const noexcept {
-    // fail closed if dual output (`storeEn1 == 1`) is enabled without a Cout1 address.
+    // Opus A P1-3: fail closed if dual output (`storeEn1 == 1`) is enabled without a Cout1 address.
     if (has_store_en1(dwords) && addr_cout1 == 0ULL) {
         return false;
     }
@@ -284,8 +285,11 @@ bool MmeDescriptorCache::save_binary(const std::string& path) const {
     ofs.write(reinterpret_cast<const char*>(&magic), sizeof(magic));
     ofs.write(reinterpret_cast<const char*>(&ver), sizeof(ver));
     ofs.write(reinterpret_cast<const char*>(&count), sizeof(count));
-    for (const auto& kv : map_) {
-        const auto& t = kv.second;
+    // Stable bytes across insertion orders and standard library hash policies.
+    auto ordered = keys();
+    std::sort(ordered.begin(), ordered.end());
+    for (const auto& key : ordered) {
+        const auto& t = map_.at(key);
         const uint8_t dt_u8  = static_cast<uint8_t>(t.key.dtype);
         const uint8_t odt_u8 = static_cast<uint8_t>(t.key.out_dtype);
         ofs.write(reinterpret_cast<const char*>(&t.key.m), sizeof(t.key.m));

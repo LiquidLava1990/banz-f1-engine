@@ -64,14 +64,15 @@ pub use radix_prefix::{
     RadixPrefixStats, RadixPrefixTree,
 };
 pub use runner_bridge::{
-    DEFAULT_MAX_REPEAT_WINDOW, DEFAULT_PREFILL_BUDGET_CONCURRENT_TOKENS,
+    DEFAULT_ADMIT_COALESCE_US, DEFAULT_MAX_REPEAT_WINDOW, DEFAULT_PREFILL_BUDGET_CONCURRENT_TOKENS,
     DEFAULT_PREFILL_BUDGET_SOLO_TOKENS, DEFAULT_PREFILL_BUDGET_TOKENS,
     DEFAULT_RUNNER_PREFILL_TIMEOUT_SECS, DEFAULT_RUNNER_STARTUP_TIMEOUT_SECS,
     DEFAULT_RUNNER_WATCHDOG_TIMEOUT_SECS, RunnerBridge, RunnerBridgeConfig, RunnerBridgeSnapshot,
     RunnerEventStats, RunnerGenerateRequest, RunnerProtocolCaps, RunnerStreamHandle,
     RunnerTokenEvent, RunnerToolCallEvent, StreamingTagParser, TokenGuardAbort, TokenStreamGuard,
-    ToolCallFormat, compute_prefill_budget_tokens, is_valid_tool_call_id,
-    next_unique_tool_call_id, resolve_prefill_budget_tokens,
+    ToolCallFormat, compute_prefill_budget_tokens, compute_wire_prefill_budget_override,
+    default_admit_coalesce_us, is_valid_tool_call_id, next_unique_tool_call_id,
+    resolve_prefill_budget_tokens,
 };
 pub use speed_levers::{
     ApplyOptions, Fp6WeightUnpack, LeverError, LeverSafety, LeverSource, SpeedLevers,

@@ -95,15 +95,16 @@ MME_BATCH_ROWS_P7: Tuple[int, ...] = (
 )
 SHORTLIST_VOCAB_SIZE: int = 32768
 CANONICAL_KV_BLOCK_TOKENS: int = 128
-# 76 mapped `.c` sources + 4 `NOGO_COMPANION_KERNELS` = 80 `.c` sources on disk in `kernels/src/`
-# (+ 5 Wave 12/15/16/20 standalone Direct-SCAL LUT-free kernels in `tpc_kernels/` = 85/85 total).
-ELF_CATALOG_TOTAL: int = 80
+# 87 mapped kernels and 4 diagnostic companions, plus 7 standalone kernels.
+ELF_CATALOG_TOTAL: int = 91
 ELF_CATALOG_TOTAL_W16: int = 85
-ELF_CATALOG_TOTAL_W20: int = 85
+ELF_CATALOG_TOTAL_W20: int = 98
+ELF_CATALOG_TOTAL_W23: int = 98
 DEFAULT_TPC_KERNELS_DIR = REPO_ROOT / "tpc_kernels"
 
-# standalone Direct-SCAL LUT-free TPC-C kernels (`tpc_kernels/*.c`, ELFs #81..#85 -> 85/85 total).
+# Standalone Direct-SCAL TPC-C kernels in tpc_kernels/.
 WAVE16_TPC_KERNELS: Dict[str, Tuple[str, str]] = {
+    "topk64_fast": ("banz_topk64_fast_bf16.c", "Optional fast top-64 selection"),
     "device_topk64": (
         "banz_topk64_bf16.c",
         "24-TPC two-phase on-device Top-64 BF16 logit extractor (384 B/row D2H, ELF #81)",
@@ -123,6 +124,10 @@ WAVE16_TPC_KERNELS: Dict[str, Tuple[str, str]] = {
     "wave_mme_moe_dn_scale_scatter": (
         "banz_moe_dn_scale_scatter_bf16.c",
         "24-TPC LUT-free fused MoE down-proj BF16 dequant scale + weighted scatter-add for fw_v1.2a op9 (ELF #85)",
+    ),
+    "runtime_steer_project": (
+        "banz_steer_project_bf16.c",
+        "24-TPC LUT-free runtime vector steering project-out/add with preserve_norm & hysteresis (banz-patch-1, ELF #92)",
     ),
 }
 
@@ -181,6 +186,11 @@ OP_TO_KERNEL: Dict[str, Tuple[str, str]] = {
     "dsa_kpool_softmax": ("dsa_kpool_softmax_bf16.c", "Learned softmax for DSA K-pool compression"),
     # --- Promoted Wave 1..6 recurrent (KDA / GDN) kernels ---
     "slim_decode_kda": ("banz_decode_slim_kda_bf16.c", "<27 KiB slim decode KDA/GDN recurrence ELF (split_v2 b_stride==1u)"),
+    "kda_mega": ("banz_glm53_kda_mega_bf16.c", "Fused convolution, KDA state update and output normalization"),
+    "gdn_mega_24tpc": ("banz_qwen4_gdn_mega_24tpc_bf16.c", "GDN decode across 24 TPCs"),
+    "router_topk_fast": ("banz_moe_router_topk_fast_bf16.c", "Register top-8 expert routing"),
+    "hc_silu_f8": ("banz_qwen4_hc_silu_f8_bf16.c", "HC scale, SiLU and FP8 quantization"),
+    "mega_post_f8": ("banz_qwen4_mega_post_f8_bf16.c", "HC post-mix, normalization and FP8 output"),
     "wy_prefill_ops": ("banz_wy_prefill_ops_bf16.c", "Parallel WY chunked prefill ops for GDN/KDA"),
     "wy_prefill_ops_hilo": ("banz_wy_prefill_ops_hilo_bf16.c", "FP32 hi+lo split-accumulator WY prefill ops (#75, Wave 6/7)"),
     "kda_prefill_causal": ("kda_prefill_causal_bf16.c", "Causal parallel WY KDA prefill kernel"),
@@ -218,6 +228,13 @@ OP_TO_KERNEL: Dict[str, Tuple[str, str]] = {
     "roce_reduce_bf16": ("banz_roce_reduce_bf16.c", "Deterministic fixed-order FP32 RNE RoCEv2 AllReduce kernel"),
     "batched_sampler_penalty": ("batched_sampler_penalty_bf16.c", "Batched repetition/presence penalty sampler kernel"),
     "vocab_seen_bitset": ("vocab_seen_bitset_update.c", "Batched vocab seen bitset updater"),
+    # --- Wave 23 LUT-free TPC-C super-kernels (ELFs #86..#91 in `kernels/src/`) ---
+    "moe_dedup_pack_f8": ("banz_moe_dedup_pack_f8_bf16.c", "Unified Qwen4/GLM-5.3 on-device op9 MoE dedup packer & scatter (ELF #86)"),
+    "qwen4_splitkv_int4_24tpc": ("banz_qwen4_splitkv_int4_bf16.c", "24-TPC full-GQA-8 direct INT4 split-KV attention for 128K/262K (ELF #87)"),
+    "glm53_mhc_24tpc": ("banz_glm53_mhc_24tpc_bf16.c", "24-TPC spread mHC post + k_fnh algebraic 1-reduce fusion (ELF #88)"),
+    "qwen4_hc_pre_mix_t1_fp8": ("banz_qwen4_hc_pre_mix_t1_fp8.c", "24-TPC FP8-MAC fused Qwen4 HC pre-mix for T=1 decode (ELF #89)"),
+    "qwen4_qsa_sparse_idx": ("banz_qwen4_qsa_sparse_idx_bf16.c", "On-device 4-mode Qwen4 QSA sparse indexer up to 1M context (ELF #90)"),
+    "glm53_dsa_union_gather_f8": ("banz_glm53_dsa_union_gather_f8.c", "GLM-5.3 sparse DSA O(L*4096) union-gather + FP8/BF16 KV pack (ELF #91)"),
     # --- Experimental sub-FP8 weight unpack kernels (policy-locked OFF by default) ---
     "int4_weight_unpack": ("banz_int4_weight_unpack_sram.c", "Experimental INT4 SRAM weight unpack (policy-off default)"),
     "fp6_weight_unpack": ("banz_fp6_unpack_bf16.c", "Experimental FP6 E3M2 / INT6 weight unpack (policy-off default)"),
@@ -264,16 +281,16 @@ CANONICAL_LEVERS_76: FrozenSet[str] = frozenset({
     "warm_tpc_icache",
 })
 
-# experimental levers (default OFF until silicon-verified; gated by --allow-experimental).
+# Wave-16/18/20 experimental levers (default OFF until silicon-verified; gated by --allow-experimental).
 # Note: `device_penalty_mask` (Qwen4) and `dsa_ecb_ptr_swap` (GLM-5.3 / DSA) were silicon-promoted Safe in Wave 18.
-# `wave_mme_arc_op9` opts into cleared custom MME ARC fw_v1.2a ABI v4 single-CCB unbroken op9 + ELFs #84/#85.
+# `wave_mme_arc_op9` opts into Opus-cleared custom MME ARC fw_v1.2a ABI v4 single-CCB unbroken op9 + ELFs #84/#85.
 WAVE16_EXPERIMENTAL_LEVERS: FrozenSet[str] = frozenset({
     "edma_sram_prefetch",
     "wave_mme_arc_op9",
     "wave_mme_fp8_moe",
 })
 
-# Canonical 12 levers tagged `LeverSafety::Experimental` in `speed_levers.{cpp,rs}` + 4 experimental levers
+# Canonical 12 levers tagged `LeverSafety::Experimental` in `speed_levers.{cpp,rs}` + 4 Wave-16 experimental levers
 # (Wave 9 promoted `prefix_prefill_skip`, `direct_scaleup_nic`, `mme_prefill_flash_attn` -> Safe).
 CANONICAL_EXPERIMENTAL_LEVERS: FrozenSet[str] = frozenset({
     "chained_step_ecb", "diag_k_scale_eq", "edma5_sram_prefetch",
@@ -283,7 +300,7 @@ CANONICAL_EXPERIMENTAL_LEVERS: FrozenSet[str] = frozenset({
     "sub4_weight_unpack", "two_lane_directwave",
 }) | WAVE16_EXPERIMENTAL_LEVERS
 
-# Keys present in Qwen4 `set_kv` that unconditionally `return false`.
+# Keys present in Qwen4 `set_kv` that unconditionally `return false` ([Opus #41b N-5]).
 ALWAYS_REJECTED_QWEN4_LEVERS: FrozenSet[str] = frozenset({
     "flash_exp2_poly", "mme_attn_fast_f8",
 })
@@ -291,6 +308,15 @@ ALWAYS_REJECTED_QWEN4_LEVERS: FrozenSet[str] = frozenset({
 # Exact per-runner accepted `--lever` key sets (canonical 76 via delegation + direct `set_kv`/`parse_kv`,
 # excluding keys that unconditionally return false). Cross-checked verbatim against C++ in pytest!
 ACCEPTED_LEVERS_QWEN4_TP1: FrozenSet[str] = CANONICAL_LEVERS_76 | frozenset({
+    "async_shadow_prefix_ckpt", "async_step_ring_v2", "auto_sram_activations", "b16_wall_opt",
+    "batch_prefill_allow_sys_ckpt", "batched_dflash2_serve", "compact_slot_decode", "dense_fp8_mme",
+    "df2_draft_fp8", "gdn_mega_24tpc", "hc_pre_mix_t1_fp8", "hc_silu_f8", "host_pdma_opt",
+    "inchain_topk64", "lazy_cow_spec", "mega_post_f8", "mixed_prefill_decode", "mme_b2b_no_eb",
+    "mme_hw_autosignal", "moe_mme_min_b", "o1_conv1d_cow", "pchain_v2_dag", "prefill_seg_cache",
+    "prefix_ckpt_min_tokens", "prompt_lookup_fastpath", "qman_compaction", "qman_delta_compaction",
+    "qsa_sparse_idx", "router_topk_fast", "spec_megachain_k1", "splitkv_int4_24tpc",
+    "stdio_batched_events", "topk64_fast", "tpc_shadow_preload_fix", "wave_mme_arc_op9_dedup",
+    "wave_mme_arc_v5", "wave_mme_arc_v5_dyn_patch",
     "async_host_pipeline", "async_step_ring", "async_step_ring_depth",
     "batch_prefill_serve", "c5_causal_ver_suf", "c5_fast_f8_interior", "c5_shared_m64_verify",
     "c5_tok_major_vec_sc", "cached_ccb", "depth2_enqueue", "device_penalty_mask", "device_topk_sample",
@@ -332,6 +358,14 @@ ACCEPTED_LEVERS_QWEN4_TP: FrozenSet[str] = CANONICAL_LEVERS_76 | frozenset({
 })
 
 ACCEPTED_LEVERS_GLM53: FrozenSet[str] = CANONICAL_LEVERS_76 | frozenset({
+    "auto_sram_activations", "cache_shared_bf16", "dense_fp8_kda", "df2_draft_fp8", "df2_oncard_topk64",
+    "dsa_prefill_single_plan", "dsa_selective_kv_deq", "dsa_union_gather_f8", "hc_fn_splitk_bgemm",
+    "horiz_mme_fusion", "inchain_topk64", "kda_mega", "kda_wy_full_hilo", "lazy_cow_spec", "mhc_24tpc",
+    "mhc_sink_norm_parallel", "mla_batch16_t1", "mme_hw_autosignal", "o1_conv1d_cow",
+    "op9_skip_gather_f8", "overlap_ar_dequant", "pchain_v2_dag", "prompt_lookup_fastpath",
+    "qman_compaction", "qman_delta_compaction", "roce_inchain_doorbell", "router_topk_fast",
+    "spec_megachain_k1", "topk64_fast", "tp4_pin_threads", "tpc_shadow_preload_fix",
+    "wave_mme_arc_op9_dedup", "wave_mme_arc_v5", "wave_mme_arc_v5_dyn_patch", "wy_full_hilo",
     "ar_deq_overlap", "async_host_pipeline", "batch16_qabs_oabs_mme", "batch_mla_absorb",
     "batch_prefill_serve", "cache_drafter_batch", "cache_roce_det_launch",
     "cached_ccb", "clear_thinking", "cross_layer_mme_tpc_overlap", "det_roce_ar",
@@ -1841,6 +1875,15 @@ def required_ops_for_spec(spec: Dict[str, Any]) -> List[str]:
     if any(int(t) >= 2 for t in supported_tp):
         _add("roce_reduce_bf16")
 
+    # Package explicit runner choices without enabling experimental paths.
+    for key, flags in spec.items():
+        if key != "runner_levers" and not re.fullmatch(r"tp[1-9]\d*_runner_levers", key):
+            continue
+        if isinstance(flags, dict):
+            for op in ("kda_mega", "gdn_mega_24tpc", "router_topk_fast", "hc_silu_f8", "mega_post_f8"):
+                if flags.get(op) is True:
+                    _add(op)
+
     return ops
 
 
@@ -1869,7 +1912,7 @@ def get_85_elf_inventory(
     kernels_dir: Path = DEFAULT_KERNELS_DIR,
     tpc_kernels_dir: Optional[Path] = None,
 ) -> Dict[str, Any]:
-    """Audit full 85-kernel LUT-free catalog (`kernels/src/*.c` 80 sources + `tpc_kernels/*.c` 5 Wave 12/15/16/20 sources)."""
+    """Audit both kernel source directories, including optional decode kernels."""
     base = get_75_elf_inventory(kernels_dir=kernels_dir)
     tk_dir = tpc_kernels_dir if tpc_kernels_dir is not None else (kernels_dir.parent.parent / "tpc_kernels")
     tk_c_files = sorted(p.name for p in tk_dir.glob("*.c") if p.is_file()) if tk_dir.is_dir() else []
@@ -3334,10 +3377,10 @@ def _fmt_lever_cli_val(val: Any) -> str:
 def _select_runner_binary_hint(is_mla: bool, is_kda: bool, tp: int) -> str:
     """Select closest existing Banz F1 runner binary path purely from architecture & TP degree."""
     if is_mla or is_kda:
-        return "/opt/banz-f1/build/bin/banz_glm53_runner"
+        return "/mnt/fastmodels/banz-f1/build/bin/banz_glm53_runner"
     if tp <= 1:
-        return "/opt/banz-f1/build/bin/banz_qwen4_runner"
-    return "/opt/banz-f1/build/bin/banz_qwen4_tp_runner"
+        return "/mnt/fastmodels/banz-f1/build/bin/banz_qwen4_runner"
+    return "/mnt/fastmodels/banz-f1/build/bin/banz_qwen4_tp_runner"
 
 
 def _accepted_levers_for_runner(runner_bin: str) -> FrozenSet[str]:
@@ -3930,7 +3973,7 @@ def recommend_lever_profile(
             tp4_runner["mtp_draft_k"] = 2
             tp4_runner["mtp_conf_threshold"] = 0.0
 
-    # model-agnostic upgrades (safe promoted defaults ON; experimental silicon-gated levers OFF by default)
+    # Wave-16 model-agnostic upgrades (safe promoted defaults ON; experimental silicon-gated levers OFF by default)
     sram_usable_bytes = 50_329_600  # 48 MiB Gaudi 2 usable SRAM minus SCAL guard
     num_layers_val = int(arch.get("num_hidden_layers") or dims.get("num_hidden_layers") or 32)
     hidden_val = int(arch.get("hidden_size") or dims.get("hidden_size") or 2048)
@@ -4086,7 +4129,7 @@ def recommend_lever_profile(
     model_id = str(spec.get("model_id", "forged_model"))
     slug = _slugify_model_id(model_id)
     topo = f"TP{eff_tp}"
-    mme_plan_hint = f"/opt/banz-f1/build/mme_caches/{slug}_mme_tp{eff_tp}_p7.bzf1"
+    mme_plan_hint = f"/mnt/fastmodels/banz-f1/build/mme_caches/{slug}_mme_tp{eff_tp}_p7.bzf1"
 
     # Schema-v1 `auto_profile_lookup` snippet compatible with Rust `AutoProfileLookup`
     # (`schema_version=1`, `format="banz_auto_profile_lookup"`, `0 <= k <= 16`, `256 <= chunk <= 8192`).
@@ -4298,7 +4341,7 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
         f"moe={bool(traits.get('moe_enabled'))} mhc={bool(traits.get('residual_mhc'))} drafter={safe_drafter}",
         "# Pure architecture-driven defaults; permanent locks: INT4 KV, full FP8 weights, reasoning_effort=high.",
         "set -euo pipefail",
-        'export LD_LIBRARY_PATH="/opt/banz-f1/build/cmake:/usr/lib/habanalabs:${LD_LIBRARY_PATH:-}"',
+        'export LD_LIBRARY_PATH="/mnt/fastmodels/banz-f1/build/cmake:/usr/lib/habanalabs:${LD_LIBRARY_PATH:-}"',
         "export SCAL_DISABLE_HOST_WAIT_LOG=1",
         'export BANZ_PREFIX_CACHE_MIB="${BANZ_PREFIX_CACHE_MIB:-4096}"',
         "# NO-GO env lock: keep host 4-way striped sampler (BANZ_GLM53_DEVICE_SAMPLER=1 proven slower).",
@@ -4310,7 +4353,7 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
         lines.extend([
             f'MOD="${{BANZ_{upper_slug}_MODULE:-4}}"',
             'if [ "${MOD}" = "6" ] && [ "${BANZ_ALLOW_MODULE_6:-0}" != "1" ]; then',
-            '  echo "[SAFETY ABORT] Module 6 (reserved module) is blocked; set BANZ_ALLOW_MODULE_6=1 to override." >&2',
+            '  echo "[SAFETY ABORT] Module 6 (Card 6 / live trading) is blocked; set BANZ_ALLOW_MODULE_6=1 to override." >&2',
             '  exit 2',
             'fi',
             f'MAX_SEQ="${{BANZ_{upper_slug}_MAX_SEQ:-{default_kv}}}"',
@@ -4325,7 +4368,7 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
             '  exit 2',
             'fi',
             'if [[ ",${MODULES}," == *",6,"* ]] && [ "${BANZ_ALLOW_MODULE_6:-0}" != "1" ]; then',
-            '  echo "[SAFETY ABORT] Module 6 (reserved module) is blocked; set BANZ_ALLOW_MODULE_6=1 to override." >&2',
+            '  echo "[SAFETY ABORT] Module 6 (Card 6 / live trading) is blocked; set BANZ_ALLOW_MODULE_6=1 to override." >&2',
             '  exit 2',
             'fi',
             'export BANZ_ALLOWED_MODULES="${MODULES}"',
@@ -4338,7 +4381,7 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
             lines.extend([
                 f'MOD="${{BANZ_{upper_slug}_MODULE:-4}}"',
                 'if [ "${MOD}" = "6" ] && [ "${BANZ_ALLOW_MODULE_6:-0}" != "1" ]; then',
-                '  echo "[SAFETY ABORT] Module 6 (reserved module) is blocked; set BANZ_ALLOW_MODULE_6=1 to override." >&2',
+                '  echo "[SAFETY ABORT] Module 6 (Card 6 / live trading) is blocked; set BANZ_ALLOW_MODULE_6=1 to override." >&2',
                 '  exit 2',
                 'fi',
                 f'KV_TOKS="${{BANZ_{upper_slug}_KV_TOKENS:-{default_kv}}}"',
@@ -4354,7 +4397,7 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
                 '  exit 2',
                 'fi',
                 'if [[ ",${MODULES}," == *",6,"* ]] && [ "${BANZ_ALLOW_MODULE_6:-0}" != "1" ]; then',
-                '  echo "[SAFETY ABORT] Module 6 (reserved module) is blocked; set BANZ_ALLOW_MODULE_6=1 to override." >&2',
+                '  echo "[SAFETY ABORT] Module 6 (Card 6 / live trading) is blocked; set BANZ_ALLOW_MODULE_6=1 to override." >&2',
                 '  exit 2',
                 'fi',
                 'export BANZ_ALLOWED_MODULES="${MODULES}"',
@@ -4392,15 +4435,15 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
     if runner_name == "banz_qwen4_runner":
         cmd_args.extend([
             '  --module "${MOD}"',
-            f"  --model-spec /opt/banz-f1/models/{slug}.json",
-            f"  --pack /data/packs/{slug}_tp1_g2fp8_nfast",
-            f"  --mme-fp8 /opt/banz-f1/build/mme_caches/{slug}_mme_tp1_allfp8_p7.bzf1",
+            f"  --model-spec /mnt/fastmodels/banz-f1/models/{slug}.json",
+            f"  --pack /mnt/fastmodels/banz-packs/{slug}_tp1_g2fp8_nfast",
+            f"  --mme-fp8 /mnt/fastmodels/banz-f1/build/mme_caches/{slug}_mme_tp1_allfp8_p7.bzf1",
             f"  --mme-moe-cache {plan['mme_plan_hint']}",
             f"  --mme-wy-cache {plan['mme_plan_hint']}",
             f"  --mme-flash-cache {plan['mme_plan_hint']}",
-            "  --mme-flash-elf /opt/banz-f1/build/tpc_elfs/banz_mme_prefill_flash_bf16.o",
-            "  --tpc-dir /opt/banz-f1/build/tpc_elfs",
-            "  --qwen4-tpc-dir /opt/banz-f1/build/tpc_elfs",
+            "  --mme-flash-elf /mnt/fastmodels/banz-f1/build/tpc_elfs/banz_mme_prefill_flash_bf16.o",
+            "  --tpc-dir /mnt/fastmodels/banz-f1/build/tpc_elfs",
+            "  --qwen4-tpc-dir /mnt/fastmodels/banz-f1/build/tpc_elfs",
             "  --moe-scale-mode sram_bf16",
             "  --skip-crc",
             '  --max-seq "${MAX_SEQ}"',
@@ -4412,16 +4455,16 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
         cmd_args.extend([
             f"  --tp {tp}",
             '  --modules "${MODULES}"',
-            f"  --model-spec /opt/banz-f1/models/{slug}.json",
-            f"  --pack /data/packs/{slug}_tp{tp}_g2fp8_nfast",
+            f"  --model-spec /mnt/fastmodels/banz-f1/models/{slug}.json",
+            f"  --pack /mnt/fastmodels/banz-packs/{slug}_tp{tp}_g2fp8_nfast",
             f"  --mme-cache {plan['mme_plan_hint']}",
             f"  --mme-moe-cache {plan['mme_plan_hint']}",
             f"  --mme-wy-cache {plan['mme_plan_hint']}",
             f"  --mme-flash-cache {plan['mme_plan_hint']}",
-            "  --mme-flash-elf /opt/banz-f1/build/tpc_elfs/banz_mme_prefill_flash_bf16.o",
-            "  --roce-reduce-elf /opt/banz-f1/build/tpc_elfs/banz_roce_reduce_bf16.o",
-            "  --tpc-dir /opt/banz-f1/build/tpc_elfs",
-            "  --qwen4-tpc-dir /opt/banz-f1/build/tpc_elfs",
+            "  --mme-flash-elf /mnt/fastmodels/banz-f1/build/tpc_elfs/banz_mme_prefill_flash_bf16.o",
+            "  --roce-reduce-elf /mnt/fastmodels/banz-f1/build/tpc_elfs/banz_roce_reduce_bf16.o",
+            "  --tpc-dir /mnt/fastmodels/banz-f1/build/tpc_elfs",
+            "  --qwen4-tpc-dir /mnt/fastmodels/banz-f1/build/tpc_elfs",
             "  --moe-scale-mode sram_bf16",
             '  --max-seq "${MAX_SEQ}"',
             "  --max-m 2048",
@@ -4433,14 +4476,14 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
         cmd_args.extend([
             f"  --tp {tp}",
             '  --modules "${MODULES}"' if tp > 1 else '  --modules "${MOD}"',
-            f"  --pack-dir /data/packs/{slug}_tp{tp}",
+            f"  --pack-dir /mnt/fastmodels/banz-packs/{slug}_tp{tp}",
             f"  --mme-cache {plan['mme_plan_hint']}",
-            "  --tpc-dir /opt/banz-f1/build/tpc_elfs",
+            "  --tpc-dir /mnt/fastmodels/banz-f1/build/tpc_elfs",
         ])
         if tp >= 2:
-            cmd_args.append("  --roce-reduce-elf /opt/banz-f1/build/tpc_elfs/banz_roce_reduce_bf16.o")
+            cmd_args.append("  --roce-reduce-elf /mnt/fastmodels/banz-f1/build/tpc_elfs/banz_roce_reduce_bf16.o")
         cmd_args.extend([
-            f"  --model-spec /opt/banz-f1/models/{slug}.json",
+            f"  --model-spec /mnt/fastmodels/banz-f1/models/{slug}.json",
             '  --kv-tokens "${KV_TOKS}"',
             '  --max-seqs "${MAX_SEQS}"',
             '  --max-spec-seqs "${MAX_SPEC_SEQS}"',
@@ -4915,7 +4958,7 @@ def compute_fp4_weight_plan(spec: Dict[str, Any], tp: int = 4) -> Dict[str, Any]
                 return int(val)
         return default
 
-    # Prefer schema-v1 keys (`architecture.*`, `dimensions.ffn.moe.*`,
+    # [W12-Audit P1-5] Prefer schema-v1 keys (`architecture.*`, `dimensions.ffn.moe.*`,
     # `layer_schedule.ffn_moe_layers`), falling back to legacy flat keys only when absent.
     n_layers = _first_int(
         (arch.get("num_hidden_layers"), dims.get("num_layers"), spec.get("num_hidden_layers")),
@@ -5436,9 +5479,9 @@ def run_self_test(kernels_dir: Path = DEFAULT_KERNELS_DIR, schema_path: Path = D
 
     # Oracle subcommand self-test (writes tiny synthetic safetensors strictly under R47 Temporary folder).
     oracle_tmp = (
-        Path("C:/banz-scratch/default/Temporary/worker_b1/forge_oracle_st")
+        Path("C:/AI Test/Gemini Test/Temporary/worker_b1/forge_oracle_st")
         if os.name == "nt"
-        else Path("/var/tmp/banz-scratch/default/worker_b1/forge_oracle_st")
+        else Path("/mnt/data2/Deletable Test/gemini/worker_b1/forge_oracle_st")
     )
     oracle_tmp.mkdir(parents=True, exist_ok=True)
 
@@ -5516,8 +5559,8 @@ def run_self_test(kernels_dir: Path = DEFAULT_KERNELS_DIR, schema_path: Path = D
     mme_p7 = build_mme_plan(q4_spec, [1], p7_buckets=True)
     apl = q4_plan["auto_profile_lookup"]
     has_lightning_src = (kernels_dir / "banz_lightning_attn_bf16.c").is_file()
-    expected_c_src = 80 if has_lightning_src else ELF_CATALOG_TOTAL
-    expected_mapped = 76 if has_lightning_src else 75
+    expected_c_src = ELF_CATALOG_TOTAL - int(not has_lightning_src)
+    expected_mapped = expected_c_src - len(NOGO_COMPANION_KERNELS)
     mm_lit_spec, mm_lit_fam = build_model_spec(
         "/synth/minimax-m3-1-flash",
         {
@@ -5624,7 +5667,7 @@ def run_self_test(kernels_dir: Path = DEFAULT_KERNELS_DIR, schema_path: Path = D
         failures += 1
         print(f"    inv={inv}")
 
-    # LF catalog + model-agnostic lever-plan self-test
+    # Wave-16/20 85-ELF catalog + model-agnostic Wave-16/20 lever-plan self-test
     inv85 = get_85_elf_inventory(kernels_dir=kernels_dir)
     glm_spec = json.loads((REPO_ROOT / "models" / "glm53_flash.json").read_text(encoding="utf-8"))
     glm_plan = recommend_lever_profile(glm_spec, tp=4, kernels_dir=kernels_dir)
@@ -5634,8 +5677,8 @@ def run_self_test(kernels_dir: Path = DEFAULT_KERNELS_DIR, schema_path: Path = D
     w16_ok = (
         inv85["wave16_missing"] == []
         and inv85["wave16_unaccounted"] == []
-        and inv85["wave16_mapped_on_disk_count"] == 5
-        and inv85["total_c_source_count"] == ELF_CATALOG_TOTAL_W20
+        and inv85["wave16_mapped_on_disk_count"] == len(WAVE16_TPC_KERNELS)
+        and inv85["total_c_source_count"] == ELF_CATALOG_TOTAL_W23
         and inv85["catalog_85_complete"] is True
         and w16_q4.get("device_topk_sample", {}).get("recommended") is True
         and w16_q4.get("device_penalty_mask", {}).get("recommended") is True
@@ -5733,7 +5776,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # inspect
     p_ins = sub.add_parser("inspect", help="Inspect HF checkpoint -> emit ModelSpec JSON + Kernel Gap Diff")
     p_ins.add_argument("hf_model_dir", help="Local path or user@host:/path or ssh://user@host/path")
-    p_ins.add_argument("--ssh", default=None, help="Optional SSH host (e.g. user@gaudi-host)")
+    p_ins.add_argument("--ssh", default=None, help="Optional SSH host (e.g. beau@100.73.124.39)")
     p_ins.add_argument(
         "--quant",
         choices=("auto", "bf16", "fp8", "fp4", "mxfp4"),

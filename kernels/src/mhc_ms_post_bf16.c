@@ -79,32 +79,7 @@ static inline void mhc_st_bf16(tensor t, int5 coord, float128 val, int valid) {
   (void)mhc_st_bf16_ret(t, coord, val, valid);
 }
 
-static inline float64 mhc_post_red_add(float64 x, uchar256 m4, uchar256 m2, uchar256 m1) {
-  x = x + v_f32_mov_dual_group_all_b(x, 0xFFFFFFFFu, 1, 0, 3, 2, MkWrA(3, 3, 3, 3), 0);
-  x = x + v_f32_mov_dual_group_all_b(x, 0xFFFFFFFFu, 2, 3, 0, 1, MkWrA(3, 3, 3, 3), 0);
-  x = x + v_f32_mov_group_b(x, 0xFFFFFFFFu,
-                            SW_GROUP0_EN | SW_GROUP1_EN | SW_DUAL_GROUP0_EN |
-                                SW_DUAL_GROUP1_EN | SW_DUAL_GROUP2_EN | SW_DUAL_GROUP3_EN,
-                            0);
-  x = x + v_f32_shuffle_b(x, m4, 0, 0);
-  x = x + v_f32_shuffle_b(x, m2, 0, 0);
-  return x + v_f32_shuffle_b(x, m1, 0, 0);
-}
-
-static inline float64 mhc_post_compensated_sum(float64 s0,
-                                               float64 s1,
-                                               uchar256 m4,
-                                               uchar256 m2,
-                                               uchar256 m1) {
-  const float64 lanes = s0 + s1;
-  const float64 e0 = (s0 - lanes) + s1;
-  const float64 e1 = (s1 - lanes) + s0;
-  const float64 join_err = v_f32_sel_geq_f32_b(s0, s1, e0, e1);
-  const float64 total = mhc_post_red_add(lanes, m4, m2, m1);
-  float64 resid = mhc_post_red_add((lanes - total * (1.0f / 64.0f)) + join_err, m4, m2, m1);
-  resid = v_f32_sel_eq_f32_b(total, (float64)((uint64)0x7f800000u), 0.0f, resid);
-  return total + resid;
-}
+#include "../common/mhc_post_sum.h"
 
 void main(tensor x_streams,
           tensor h_sub,
@@ -228,6 +203,46 @@ void main(tensor x_streams,
       }                                                                                       \
     } while (0)
 
+#define MHC_EMIT_STREAM(S_IDX, WP, C0, C1, C2, C3) do { \
+          float64 _a0 = ho.v1 * (WP); \
+          float64 _a1 = ho.v2 * (WP); \
+          _a0 = v_f32_mac_b(x0.v1, (C0), _a0, 0); \
+          _a1 = v_f32_mac_b(x0.v2, (C0), _a1, 0); \
+          _a0 = v_f32_mac_b(x1.v1, (C1), _a0, 0); \
+          _a1 = v_f32_mac_b(x1.v2, (C1), _a1, 0); \
+          _a0 = v_f32_mac_b(x2.v1, (C2), _a0, 0); \
+          _a1 = v_f32_mac_b(x2.v2, (C2), _a1, 0); \
+          _a0 = v_f32_mac_b(x3.v1, (C3), _a0, 0); \
+          _a1 = v_f32_mac_b(x3.v2, (C3), _a1, 0); \
+          const bfloat128 _ob = mhc_st_bf16_ret(y_streams, (int5){k, (S_IDX), t, 0, 0}, \
+                                                (float128){_a0, _a1}, valid); \
+          MHC_ACC_BF16_SQ(_ob, valid); \
+        } while (0)
+#define MHC_MIX_POST() do { \
+        MHC_EMIT_STREAM(0, w0, m00, m01, m02, m03); \
+        MHC_EMIT_STREAM(1, w1, m10, m11, m12, m13); \
+        MHC_EMIT_STREAM(2, w2, m20, m21, m22, m23); \
+        MHC_EMIT_STREAM(3, w3, m30, m31, m32, m33); \
+        } while (0)
+
+#if defined(BANZ_MHC_FULL_TILES) && BANZ_MHC_FULL_TILES
+    // Hoist mode and tail handling out of the reduction without changing
+    // the stream order or the BF16 round trip used for the next mean square.
+    if (emit_ms && sub_mode == 0 && (hidden & 127) == 0) {
+      #pragma clang loop unroll(disable)
+      for (int kt = kt_beg; kt < kt_end; ++kt) {
+        const int k = kt << 7;
+        const int valid = 128;
+        const float128 x0 = mhc_ld_bf16(x_streams, (int5){k, 0, t, 0, 0}, valid);
+        const float128 x1 = mhc_ld_bf16(x_streams, (int5){k, 1, t, 0, 0}, valid);
+        const float128 x2 = mhc_ld_bf16(x_streams, (int5){k, 2, t, 0, 0}, valid);
+        const float128 x3 = mhc_ld_bf16(x_streams, (int5){k, 3, t, 0, 0}, valid);
+        const float128 ho = mhc_ld_bf16(h_sub, (int5){k, t, 0, 0, 0}, valid);
+        MHC_MIX_POST();
+      }
+    } else
+#endif
+    {
     #pragma clang loop unroll(disable)
     for (int kt = kt_beg; kt < kt_end; ++kt) {
       const int k = kt << 7;
@@ -244,26 +259,7 @@ void main(tensor x_streams,
       if ((!emit_ms && mode == 0) || (emit_ms && sub_mode == 0)) {
         // Fused 4x4 H_res^T mix + H_post * h_out scatter-add into y_streams[k, 0..3, t].
         const float128 ho = mhc_ld_bf16(h_sub, (int5){k, t, 0, 0, 0}, valid);
-#define MHC_EMIT_STREAM(S_IDX, WP, C0, C1, C2, C3) do { \
-          float64 _a0 = ho.v1 * (WP); \
-          float64 _a1 = ho.v2 * (WP); \
-          _a0 = v_f32_mac_b(x0.v1, (C0), _a0, 0); \
-          _a1 = v_f32_mac_b(x0.v2, (C0), _a1, 0); \
-          _a0 = v_f32_mac_b(x1.v1, (C1), _a0, 0); \
-          _a1 = v_f32_mac_b(x1.v2, (C1), _a1, 0); \
-          _a0 = v_f32_mac_b(x2.v1, (C2), _a0, 0); \
-          _a1 = v_f32_mac_b(x2.v2, (C2), _a1, 0); \
-          _a0 = v_f32_mac_b(x3.v1, (C3), _a0, 0); \
-          _a1 = v_f32_mac_b(x3.v2, (C3), _a1, 0); \
-          const bfloat128 _ob = mhc_st_bf16_ret(y_streams, (int5){k, (S_IDX), t, 0, 0}, \
-                                                (float128){_a0, _a1}, valid); \
-          MHC_ACC_BF16_SQ(_ob, valid); \
-        } while (0)
-        MHC_EMIT_STREAM(0, w0, m00, m01, m02, m03);
-        MHC_EMIT_STREAM(1, w1, m10, m11, m12, m13);
-        MHC_EMIT_STREAM(2, w2, m20, m21, m22, m23);
-        MHC_EMIT_STREAM(3, w3, m30, m31, m32, m33);
-#undef MHC_EMIT_STREAM
+        MHC_MIX_POST();
       } else if ((!emit_ms && mode == 1) || (emit_ms && sub_mode == 2)) {
         // Pre-collapse 4 streams -> h_agg[k, t] (+ optional 4x4 stream mix).
         float64 c0 = x0.v1 * w0;
@@ -317,6 +313,9 @@ void main(tensor x_streams,
         MHC_ACC_BF16_SQ(o3, valid);
       }
     }
+    }
+#undef MHC_MIX_POST
+#undef MHC_EMIT_STREAM
 #undef MHC_ACC_BF16_SQ
 
     if (emit_ms) {

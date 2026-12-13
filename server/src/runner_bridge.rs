@@ -24,7 +24,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, BufWriter, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -88,6 +88,36 @@ pub fn compute_prefill_budget_tokens(
     }
     let effective = resolve_prefill_budget_tokens(active_decode_slots, configured_budget);
     (prompt_tokens > effective).then_some(effective)
+}
+
+/// Default burst-admission coalescing window in microseconds (`1500 us` = `1.5 ms`; `0` disables).
+/// Configurable at runtime via `BANZ_ADMIT_COALESCE_US`.
+pub const DEFAULT_ADMIT_COALESCE_US: u64 = 1500;
+
+/// Resolves the burst-admission coalesce window from `BANZ_ADMIT_COALESCE_US` (`0` disables).
+pub fn default_admit_coalesce_us() -> u64 {
+    std::env::var("BANZ_ADMIT_COALESCE_US")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_ADMIT_COALESCE_US)
+}
+
+/// Computes the wire `prefill_budget_tokens` override sent on NDJSON v2 `enqueue` frames.
+///
+/// Omits the wire override (`None`) when requests share the runner's normal default budget
+/// (`None`, `Some(0)`, or `Some(DEFAULT_PREFILL_BUDGET_CONCURRENT_TOKENS)`), preventing
+/// `budget_override > 0` from disqualifying concurrent bursts from `plan_batched_prefill_group`.
+/// Explicit non-default `--prefill-budget-tokens N` overrides are forwarded verbatim.
+pub fn compute_wire_prefill_budget_override(
+    prompt_tokens: usize,
+    active_decode_slots: usize,
+    configured_budget: Option<usize>,
+) -> Option<usize> {
+    let explicit = configured_budget.filter(|&b| b > 0)?;
+    if explicit == DEFAULT_PREFILL_BUDGET_CONCURRENT_TOKENS {
+        return None;
+    }
+    compute_prefill_budget_tokens(prompt_tokens, active_decode_slots, Some(explicit))
 }
 
 /// Negotiated `--serve-stdio` NDJSON protocol capabilities parsed from the runner's `ready` line (`P6-01`).
@@ -321,6 +351,9 @@ pub struct RunnerBridgeConfig {
     pub shutdown_grace: Duration,
     /// Maximum time `submit()` waits in the FIFO ready/slot gate (`Duration::ZERO` = unlimited, `P2-3`).
     pub slot_wait_timeout: Duration,
+    /// Burst-coalescing window in microseconds when flushing v2 `enqueue` frames (`0` disables;
+    /// defaults to `BANZ_ADMIT_COALESCE_US` or `1500` us).
+    pub admit_coalesce_us: u64,
 }
 
 impl RunnerBridgeConfig {
@@ -341,6 +374,7 @@ impl RunnerBridgeConfig {
             max_restarts: Some(8),
             shutdown_grace: Duration::from_secs(2),
             slot_wait_timeout: Duration::from_secs(DEFAULT_RUNNER_STARTUP_TIMEOUT_SECS),
+            admit_coalesce_us: default_admit_coalesce_us(),
         }
     }
 }
@@ -404,6 +438,13 @@ pub struct RunnerGenerateRequest {
     pub vocab_bitmask: Option<VocabBitmaskMetadata>,
     #[serde(default, skip_serializing_if = "is_empty_levers_value")]
     pub levers: Value,
+    /// Optional per-request runtime steering toggle (`false` disables active steering on this slot;
+    /// omitted when `None` to preserve 100% OpenAI/Anthropic wire parity).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steer: Option<bool>,
+    /// Optional per-request runtime patch name/header selector (omitted when `None`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub patch: Option<String>,
 }
 
 impl Default for RunnerGenerateRequest {
@@ -435,6 +476,8 @@ impl Default for RunnerGenerateRequest {
             prefill_budget_config: None,
             vocab_bitmask: None,
             levers: Value::Null,
+            steer: None,
+            patch: None,
         }
     }
 }
@@ -668,6 +711,8 @@ struct RunnerMetrics {
     watchdog_kills: AtomicU64,
     pings_sent: AtomicU64,
     pongs_received: AtomicU64,
+    stdin_coalesced_batches: AtomicU64,
+    stdin_coalesced_enqueues: AtomicU64,
     last_activity_ms: AtomicU64,
     /// Last actual request compute event (token/progress/done/error); NEVER refreshed by pong (P1-1).
     last_compute_progress_ms: AtomicU64,
@@ -712,6 +757,8 @@ impl RunnerMetrics {
             watchdog_kills: AtomicU64::new(0),
             pings_sent: AtomicU64::new(0),
             pongs_received: AtomicU64::new(0),
+            stdin_coalesced_batches: AtomicU64::new(0),
+            stdin_coalesced_enqueues: AtomicU64::new(0),
             last_activity_ms: AtomicU64::new(now),
             last_compute_progress_ms: AtomicU64::new(now),
             ready_at_ms: AtomicU64::new(0),
@@ -845,13 +892,13 @@ impl InflightTable {
 }
 
 /// Synchronizes `inflight`, `awaiting_first_token`, and `zombie_slots` strictly while holding
-/// `inflight_map`'s mutex so counters can never drift or wrap to `u64::MAX` (`P1-2` / `P2-1`).
+/// `inflight_map`'s write lock so counters can never drift or wrap to `u64::MAX` (`P1-2` / `P2-1`).
 fn sync_inflight_metrics_locked(metrics: &RunnerMetrics, table: &InflightTable) {
     let total = table.entries.len() as u64;
     let awaiting = table
         .entries
         .values()
-        .filter(|e| e.awaiting_first_token)
+        .filter(|e| e.awaiting_first_token.load(Ordering::Acquire))
         .count() as u64;
     let zombies = table.zombies.len() as u64;
     metrics.inflight.store(total, Ordering::Release);
@@ -867,8 +914,13 @@ fn now_epoch_ms() -> u64 {
         .map_or(0, |d| d.as_millis().min(u128::from(u64::MAX)) as u64)
 }
 
+struct StdinCommand {
+    line: String,
+    coalesce_enqueue: bool,
+}
+
 struct ChildSlot {
-    stdin_tx: Option<std::sync::mpsc::SyncSender<String>>,
+    stdin_tx: Option<std::sync::mpsc::SyncSender<StdinCommand>>,
     child: Option<Arc<Mutex<Option<Child>>>>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
 }
@@ -880,8 +932,8 @@ struct InflightEntry {
     /// turned into a false overflow error.
     terminal_tx: Option<oneshot::Sender<RunnerTokenEvent>>,
     overflowed: Arc<AtomicBool>,
-    awaiting_first_token: bool,
-    last_progress_ms: u64,
+    awaiting_first_token: AtomicBool,
+    last_progress_ms: AtomicU64,
 }
 
 /// Non-blocking terminal delivery helper (`P6-26`): tries the ordered `mpsc` first; if the data
@@ -922,7 +974,7 @@ struct SharedState {
     shutting_down: AtomicBool,
     inflight_sem: Arc<Semaphore>,
     slot_freed_notify: Notify,
-    inflight_map: Mutex<InflightTable>,
+    inflight_map: RwLock<InflightTable>,
     child_slot: Mutex<ChildSlot>,
     metrics: RunnerMetrics,
     last_spawn_err: Mutex<Option<String>>,
@@ -957,12 +1009,12 @@ impl SharedState {
 
     fn mark_ready(&self) {
         if self.metrics.mark_ready_flag() {
-            if let Ok(mut table) = self.inflight_map.lock() {
+            if let Ok(table) = self.inflight_map.read() {
                 // Reset queued request progress anchors so cold weight-load time is never charged
                 // against TTFT progress deadlines (P1-1).
                 let now = now_epoch_ms();
-                for entry in table.entries.values_mut() {
-                    entry.last_progress_ms = now;
+                for entry in table.entries.values() {
+                    entry.last_progress_ms.store(now, Ordering::Relaxed);
                 }
             }
             self.slot_freed_notify.notify_waiters();
@@ -971,7 +1023,7 @@ impl SharedState {
 
     fn fail_all_inflight(&self, reason: &str) {
         let (drained, had_zombies): (Vec<(u64, InflightEntry)>, bool) = {
-            match self.inflight_map.lock() {
+            match self.inflight_map.write() {
                 Ok(mut t) => {
                     let items: Vec<(u64, InflightEntry)> = t.entries.drain().collect();
                     let hz = !t.zombies.is_empty();
@@ -1013,7 +1065,7 @@ impl SharedState {
         let is_v2 = self.metrics.continuous_batching.load(Ordering::Acquire);
         let removed = self
             .inflight_map
-            .lock()
+            .write()
             .ok()
             .and_then(|mut t| {
                 let r = t.entries.remove(&id);
@@ -1044,7 +1096,12 @@ impl SharedState {
     /// Atomically verifies `metrics.restarts == expected_gen` while holding `child_slot.lock()`
     /// before cloning `stdin_tx`, preventing cross-respawn command leaks (Audit #38b NIT 3).
     /// Uses non-blocking `try_send` after dropping the lock.
-    fn send_line_for_gen(&self, line: String, expected_gen: u64) -> Result<bool, String> {
+    fn send_cmd_for_gen(
+        &self,
+        line: String,
+        expected_gen: u64,
+        coalesce_enqueue: bool,
+    ) -> Result<bool, String> {
         let tx = {
             let guard = self
                 .child_slot
@@ -1064,7 +1121,12 @@ impl SharedState {
                 .unwrap_or_else(|| "runner process is not running".to_owned());
             return Err(detail);
         };
-        tx.try_send(line).map(|()| true).map_err(|e| match e {
+        tx.try_send(StdinCommand {
+            line,
+            coalesce_enqueue,
+        })
+        .map(|()| true)
+        .map_err(|e| match e {
             std::sync::mpsc::TrySendError::Full(_) => {
                 "runner stdin queue full (backpressure limit reached)".to_owned()
             }
@@ -1072,6 +1134,10 @@ impl SharedState {
                 "runner stdin closed unexpectedly".to_owned()
             }
         })
+    }
+
+    fn send_line_for_gen(&self, line: String, expected_gen: u64) -> Result<bool, String> {
+        self.send_cmd_for_gen(line, expected_gen, false)
     }
 
     fn record_runner_checkpoint_evicted(&self, checkpoint_id: u64, generation: u64) {
@@ -1147,7 +1213,11 @@ impl SharedState {
                 .unwrap_or_else(|| "runner process is not running".to_owned());
             return Err(detail);
         };
-        tx.try_send(line).map_err(|e| match e {
+        tx.try_send(StdinCommand {
+            line,
+            coalesce_enqueue: false,
+        })
+        .map_err(|e| match e {
             std::sync::mpsc::TrySendError::Full(_) => {
                 "runner stdin queue full (backpressure limit reached)".to_owned()
             }
@@ -1297,7 +1367,7 @@ impl RunnerStreamHandle {
         let removed = self
             .shared
             .inflight_map
-            .lock()
+            .write()
             .ok()
             .and_then(|mut t| {
                 let r = t.entries.remove(&self.id);
@@ -1400,7 +1470,7 @@ impl RunnerBridge {
             shutting_down: AtomicBool::new(false),
             inflight_sem: Arc::new(Semaphore::new(max_inflight)),
             slot_freed_notify: Notify::new(),
-            inflight_map: Mutex::new(InflightTable::default()),
+            inflight_map: RwLock::new(InflightTable::default()),
             child_slot: Mutex::new(ChildSlot {
                 stdin_tx: None,
                 child: None,
@@ -1437,6 +1507,20 @@ impl RunnerBridge {
 
     pub fn snapshot(&self) -> RunnerBridgeSnapshot {
         self.shared.metrics.snapshot()
+    }
+
+    /// Returns `(coalesced_batches, coalesced_enqueues)` flushed via burst-coalesced stdin admission.
+    pub fn stdin_coalesced_stats(&self) -> (u64, u64) {
+        (
+            self.shared
+                .metrics
+                .stdin_coalesced_batches
+                .load(Ordering::Relaxed),
+            self.shared
+                .metrics
+                .stdin_coalesced_enqueues
+                .load(Ordering::Relaxed),
+        )
     }
 
     /// Registers a non-blocking callback invoked whenever the runner proactively drops a prefix
@@ -1646,7 +1730,7 @@ impl RunnerBridge {
         impl Drop for WaitQueueGuard {
             fn drop(&mut self) {
                 if self.active {
-                    if let Ok(mut t) = self.shared.inflight_map.lock()
+                    if let Ok(mut t) = self.shared.inflight_map.write()
                         && let Some(pos) = t.wait_queue.iter().position(|&x| x == self.id)
                     {
                         t.wait_queue.remove(pos);
@@ -1661,8 +1745,8 @@ impl RunnerBridge {
             let mut table = self
                 .shared
                 .inflight_map
-                .lock()
-                .map_err(|_| "runner inflight_map mutex poisoned".to_owned())?;
+                .write()
+                .map_err(|_| "runner inflight_map rwlock poisoned".to_owned())?;
             if table.entries.contains_key(&id)
                 || table.zombies.contains_key(&id)
                 || table.wait_queue.contains(&id)
@@ -1684,13 +1768,13 @@ impl RunnerBridge {
             tx,
             terminal_tx: Some(terminal_tx),
             overflowed: Arc::clone(&overflowed),
-            awaiting_first_token: true,
-            last_progress_ms: now_epoch_ms(),
+            awaiting_first_token: AtomicBool::new(true),
+            last_progress_ms: AtomicU64::new(now_epoch_ms()),
         });
         let queue_deadline = (!self.shared.cfg.slot_wait_timeout.is_zero())
             .then(|| tokio::time::Instant::now() + self.shared.cfg.slot_wait_timeout);
 
-        let (negotiated_caps, active_decode_at_admit, admitted_gen) = loop {
+        let (negotiated_caps, active_decode_at_admit, admitted_gen, coalesce_enqueue) = loop {
             let notified = self.shared.slot_freed_notify.notified();
             tokio::pin!(notified);
             // Register waiter BEFORE inspecting state so zero wakeups can be missed.
@@ -1720,8 +1804,8 @@ impl RunnerBridge {
                 let mut table = self
                     .shared
                     .inflight_map
-                    .lock()
-                    .map_err(|_| "runner inflight_map mutex poisoned".to_owned())?;
+                    .write()
+                    .map_err(|_| "runner inflight_map rwlock poisoned".to_owned())?;
                 let is_front = table.wait_queue.front() == Some(&id);
                 if is_front && table.occupied_slots() < active_limit {
                     // P1-2: Fence radix checkpoint hints strictly against the live child generation
@@ -1738,17 +1822,18 @@ impl RunnerBridge {
                     let decode_now = table
                         .entries
                         .values()
-                        .filter(|e| !e.awaiting_first_token)
+                        .filter(|e| !e.awaiting_first_token.load(Ordering::Acquire))
                         .count();
                     let was_empty = table.entries.is_empty();
+                    let awaiting_before = table.entries.len().saturating_sub(decode_now);
                     match table.entries.entry(id) {
                         Entry::Occupied(_) => {
                             return Err(format!("duplicate in-flight runner request id {id}"));
                         }
                         Entry::Vacant(vac) => {
                             let now_ms = now_epoch_ms();
-                            let mut entry = opt_entry.take().expect("entry inserted once");
-                            entry.last_progress_ms = now_ms;
+                            let entry = opt_entry.take().expect("entry inserted once");
+                            entry.last_progress_ms.store(now_ms, Ordering::Relaxed);
                             vac.insert(entry);
                             table.wait_queue.pop_front();
                             wait_guard.active = false;
@@ -1758,10 +1843,15 @@ impl RunnerBridge {
                             }
                         }
                     }
+                    // Coalesce burst window when the first request lands on an idle runner OR
+                    // when the pending prefill queue is actively growing.
+                    let should_coalesce = caps.continuous_batching
+                        && self.shared.cfg.admit_coalesce_us > 0
+                        && (was_empty || awaiting_before >= 1 || !table.wait_queue.is_empty());
                     drop(table);
                     // Wake next FIFO waiter in case >1 slot is open simultaneously.
                     self.shared.slot_freed_notify.notify_waiters();
-                    break (caps, decode_now, cur_gen);
+                    break (caps, decode_now, cur_gen, should_coalesce);
                 }
             }
             if let Some(dl) = queue_deadline {
@@ -1782,7 +1872,9 @@ impl RunnerBridge {
         if negotiated_caps.continuous_batching {
             req.cmd = "enqueue".to_owned();
             req.req_id = Some(id);
-            // NIT 7: Compute fresh prefill preemption budget at admission time when configured.
+            // Unblock `plan_batched_prefill_group`: only emit `prefill_budget_tokens` on the wire
+            // for explicit non-default overrides (`budget_override > 0`), leaving normal default
+            // budgets omitted so concurrent bursts pack into ONE batched prefill pass!
             if req.prefill_budget_tokens.is_none()
                 && let Some(budget_cfg) = req.prefill_budget_config
             {
@@ -1790,8 +1882,11 @@ impl RunnerBridge {
                     .prompt_ids
                     .len()
                     .saturating_sub(req.cached_prefix_tokens);
-                req.prefill_budget_tokens =
-                    compute_prefill_budget_tokens(uncached_len, active_decode_at_admit, Some(budget_cfg));
+                req.prefill_budget_tokens = compute_wire_prefill_budget_override(
+                    uncached_len,
+                    active_decode_at_admit,
+                    Some(budget_cfg),
+                );
             }
             if !negotiated_caps.chunked_prefill {
                 req.prefill_budget_tokens = None;
@@ -1824,7 +1919,7 @@ impl RunnerBridge {
         let line = match serde_json::to_string(&req) {
             Ok(s) => s,
             Err(e) => {
-                if let Ok(mut table) = self.shared.inflight_map.lock() {
+                if let Ok(mut table) = self.shared.inflight_map.write() {
                     let _ = table.entries.remove(&id);
                     sync_inflight_metrics_locked(&self.shared.metrics, &table);
                 }
@@ -1837,10 +1932,13 @@ impl RunnerBridge {
             .requests_started
             .fetch_add(1, Ordering::Relaxed);
 
-        match self.shared.send_line_for_gen(line, admitted_gen) {
+        match self
+            .shared
+            .send_cmd_for_gen(line, admitted_gen, coalesce_enqueue)
+        {
             Ok(true) => {}
             Ok(false) => {
-                if let Ok(mut table) = self.shared.inflight_map.lock() {
+                if let Ok(mut table) = self.shared.inflight_map.write() {
                     let _ = table.entries.remove(&id);
                     sync_inflight_metrics_locked(&self.shared.metrics, &table);
                 }
@@ -1852,7 +1950,7 @@ impl RunnerBridge {
                 return Err("runner restarted during request dispatch; please retry".to_owned());
             }
             Err(e) => {
-                if let Ok(mut table) = self.shared.inflight_map.lock() {
+                if let Ok(mut table) = self.shared.inflight_map.write() {
                     let _ = table.entries.remove(&id);
                     sync_inflight_metrics_locked(&self.shared.metrics, &table);
                 }
@@ -2016,17 +2114,93 @@ fn spawn_child_once(
         });
 
     let (stdin_tx, stdin_rx) =
-        std::sync::mpsc::sync_channel::<String>(shared.cfg.stdin_queue_capacity.max(8));
+        std::sync::mpsc::sync_channel::<StdinCommand>(shared.cfg.stdin_queue_capacity.max(8));
+    let stdin_shared = Arc::clone(shared);
     let _ = thread::Builder::new()
         .name("banz-runner-stdin".to_owned())
         .spawn(move || {
-            let mut writer = BufWriter::new(stdin);
-            while let Ok(line) = stdin_rx.recv() {
-                if writer.write_all(line.as_bytes()).is_err()
+            let mut writer = BufWriter::with_capacity(64 * 1024, stdin);
+            let coalesce_dur = Duration::from_micros(stdin_shared.cfg.admit_coalesce_us);
+            while let Ok(first) = stdin_rx.recv() {
+                if writer.write_all(first.line.as_bytes()).is_err()
                     || writer.write_all(b"\n").is_err()
-                    || writer.flush().is_err()
                 {
                     break;
+                }
+                let mut batch_enqueues = usize::from(first.coalesce_enqueue);
+                let mut hit_control = !first.coalesce_enqueue;
+                let mut write_err = false;
+                // Drain any already-queued lines immediately with zero wait.
+                while let Ok(next) = stdin_rx.try_recv() {
+                    if writer.write_all(next.line.as_bytes()).is_err()
+                        || writer.write_all(b"\n").is_err()
+                    {
+                        write_err = true;
+                        break;
+                    }
+                    if next.coalesce_enqueue {
+                        batch_enqueues += 1;
+                    } else {
+                        hit_control = true;
+                        break;
+                    }
+                }
+                if write_err {
+                    break;
+                }
+                // Optional burst-coalesce window (`BANZ_ADMIT_COALESCE_US`, default 1500 us):
+                // packs simultaneous B=8/B=16 HTTP bursts into ONE batched stdin flush!
+                if !hit_control && first.coalesce_enqueue && !coalesce_dur.is_zero() {
+                    let max_batch = stdin_shared
+                        .metrics
+                        .runner_max_slots
+                        .load(Ordering::Acquire)
+                        .max(2);
+                    let deadline = Instant::now() + coalesce_dur;
+                    while batch_enqueues < max_batch {
+                        let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
+                            break;
+                        };
+                        if rem.is_zero() {
+                            break;
+                        }
+                        match stdin_rx.recv_timeout(rem) {
+                            Ok(next) => {
+                                if writer.write_all(next.line.as_bytes()).is_err()
+                                    || writer.write_all(b"\n").is_err()
+                                {
+                                    write_err = true;
+                                    break;
+                                }
+                                if next.coalesce_enqueue {
+                                    batch_enqueues += 1;
+                                } else {
+                                    // Control frame (`ping`, `cancel`, `shutdown`): flush now!
+                                    break;
+                                }
+                            }
+                            Err(
+                                std::sync::mpsc::RecvTimeoutError::Timeout
+                                | std::sync::mpsc::RecvTimeoutError::Disconnected,
+                            ) => break,
+                        }
+                    }
+                    if write_err {
+                        break;
+                    }
+                }
+                if writer.flush().is_err() {
+                    break;
+                }
+                if batch_enqueues > 1 {
+                    stdin_shared
+                        .metrics
+                        .stdin_coalesced_batches
+                        .fetch_add(1, Ordering::Relaxed);
+                    stdin_shared
+                        .metrics
+                        .stdin_coalesced_enqueues
+                        .fetch_add(batch_enqueues as u64, Ordering::Relaxed);
                 }
             }
         });
@@ -2042,7 +2216,7 @@ fn spawn_child_once(
         }
     }
     let child_gen = shared.metrics.restarts.load(Ordering::Acquire);
-    if let Ok(mut table) = shared.inflight_map.lock() {
+    if let Ok(mut table) = shared.inflight_map.write() {
         table.zombies.clear();
         sync_inflight_metrics_locked(&shared.metrics, &table);
     }
@@ -2121,183 +2295,297 @@ fn spawn_child_once(
     Ok(exit_rx)
 }
 
-fn extract_event_req_id(val: &Value) -> u64 {
-    val.get("req_id")
-        .and_then(Value::as_u64)
-        .filter(|&r| r != 0)
-        .or_else(|| val.get("id").and_then(Value::as_u64))
-        .unwrap_or(0)
+#[derive(Debug, Deserialize)]
+struct WireReadyFrame {
+    #[serde(default)]
+    protocol_version: Option<u32>,
+    #[serde(default)]
+    max_slots: Option<usize>,
+    #[serde(default)]
+    continuous_batching: Option<bool>,
+    #[serde(default)]
+    chunked_prefill: Option<bool>,
+    #[serde(default)]
+    prefix_checkpoints: Option<bool>,
+    #[serde(default)]
+    queued_progress: Option<bool>,
+    #[serde(default)]
+    per_step_vocab_bitmask: Option<bool>,
 }
 
-fn handle_idless_runner_error(shared: &Arc<SharedState>, msg: &str, is_fatal: bool) {
-    let is_v2 = shared.metrics.continuous_batching.load(Ordering::Acquire);
-    if is_v2 && !is_fatal {
-        // P1-4: On NDJSON v2, non-fatal id-less errors (e.g. evict_slot for unknown checkpoint_id)
-        // must NOT tear down healthy active sibling slots!
-        shared
-            .metrics
-            .runner_command_errors
-            .fetch_add(1, Ordering::Relaxed);
-        eprintln!("[warn] runner v2 command error (id=0, non-fatal): {msg}");
-        return;
-    }
-    let detail = format!("runner bridge fault (id=0): {msg}");
-    if let Ok(mut g) = shared.last_spawn_err.lock() {
-        *g = Some(detail.clone());
-    }
-    shared.fail_all_inflight(&detail);
-}
-
-fn handle_stdout_line_for_gen(shared: &Arc<SharedState>, line: &str, child_gen: u64) {
-    let Ok(val) = serde_json::from_str::<Value>(line) else {
-        return;
-    };
-    let is_fatal = val.get("fatal").and_then(Value::as_bool).unwrap_or(false);
-    let mut forced_done = false;
-    let mut fallback_error_msg: Option<String> = None;
-    if let Some(ev_name) = val.get("event").and_then(Value::as_str) {
-        match ev_name {
-            "ready" => {
-                let caps = RunnerProtocolCaps::from_ready_json(&val);
-                shared.mark_ready_with_caps(caps);
-                return;
+impl WireReadyFrame {
+    fn into_caps(self) -> RunnerProtocolCaps {
+        let ver = self.protocol_version.unwrap_or(1);
+        let max_slots = self.max_slots.unwrap_or(1);
+        let cb = self.continuous_batching.unwrap_or(false);
+        let per_step_vocab_bitmask = self.per_step_vocab_bitmask.unwrap_or(false);
+        if ver >= 2 && max_slots > 1 && cb {
+            RunnerProtocolCaps {
+                protocol_version: ver,
+                max_slots,
+                continuous_batching: true,
+                chunked_prefill: self.chunked_prefill.unwrap_or(false),
+                prefix_checkpoints: self.prefix_checkpoints.unwrap_or(false),
+                queued_progress: self.queued_progress.unwrap_or(false),
+                per_step_vocab_bitmask,
             }
-            "loading" => {
-                shared.metrics.touch_activity();
-                return;
+        } else {
+            RunnerProtocolCaps {
+                per_step_vocab_bitmask,
+                ..RunnerProtocolCaps::legacy_v1()
             }
-            "slot_evicted" | "slot_offloaded" => {
-                shared
-                    .metrics
-                    .slot_evictions_acked
-                    .fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            "checkpoint_evicted" => {
-                // Proactive runner notification when
-                // internal LRU drops one or more checkpoints. Strictly requires `checkpoint_id`
-                // and/or `checkpoint_ids` (no bare `id` fallback that could clash with req_id),
-                // processes BOTH fields if present in the same frame, and stays distinct from
-                // solicited `slot_evicted` ACKs.
-                let mut single_seen = 0u64;
-                if let Some(ck_id) = val.get("checkpoint_id").and_then(Value::as_u64)
-                    && ck_id != 0
-                {
-                    single_seen = ck_id;
-                    shared.record_runner_checkpoint_evicted(ck_id, child_gen);
-                }
-                if let Some(arr) = val.get("checkpoint_ids").and_then(Value::as_array) {
-                    for entry in arr {
-                        if let Some(ck_id) = entry.as_u64()
-                            && ck_id != 0
-                            && ck_id != single_seen
-                        {
-                            shared.record_runner_checkpoint_evicted(ck_id, child_gen);
-                        }
-                    }
-                }
-                return;
-            }
-            "cancelled" => {
-                // P2-1: Runner confirmed cancellation of a zombie v2 slot; release slot capacity!
-                let rid = extract_event_req_id(&val);
-                if rid != 0 {
-                    let released = shared
-                        .inflight_map
-                        .lock()
-                        .ok()
-                        .is_some_and(|mut t| {
-                            let rz = t.zombies.remove(&rid).is_some();
-                            if rz {
-                                sync_inflight_metrics_locked(&shared.metrics, &t);
-                            }
-                            rz
-                        });
-                    if released {
-                        shared.slot_freed_notify.notify_waiters();
-                    }
-                }
-                // P1-N1: If the `cancelled` frame carries a saved `checkpoint_id`, evict it non-blocking.
-                if let Some(ck_id) = val
-                    .get("checkpoint_id")
-                    .or_else(|| val.get("stats").and_then(|s| s.get("checkpoint_id")))
-                    .and_then(Value::as_u64)
-                    && ck_id != 0
-                {
-                    shared.try_evict_late_checkpoint_for_gen(ck_id, child_gen);
-                }
-                return;
-            }
-            "progress" => {
-                // Per-request prefill-chunk / queued progress heartbeat emitted by compute thread.
-                let rid = extract_event_req_id(&val);
-                if rid != 0 {
-                    let now_ms = now_epoch_ms();
-                    let updated = shared
-                        .inflight_map
-                        .lock()
-                        .ok()
-                        .is_some_and(|mut t| {
-                            if let Some(entry) = t.entries.get_mut(&rid) {
-                                entry.last_progress_ms = now_ms;
-                                true
-                            } else {
-                                false
-                            }
-                        });
-                    if updated {
-                        shared.metrics.touch_compute_progress(now_ms);
-                    }
-                }
-                return;
-            }
-            "done" => {
-                forced_done = true;
-            }
-            "token" => {}
-            "error" => {
-                let rid = extract_event_req_id(&val);
-                let msg = val
-                    .get("error")
-                    .or_else(|| val.get("message"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("unspecified runner bridge error")
-                    .to_owned();
-                if rid == 0 {
-                    handle_idless_runner_error(shared, &msg, is_fatal);
-                    return;
-                }
-                fallback_error_msg = Some(msg);
-                forced_done = true;
-            }
-            "pong" => {
-                // NOTE: pong proves reader-thread liveness only; NEVER refresh compute progress (P1-1)!
-                shared.mark_ready();
-                if let Some(seq) = val.get("seq").and_then(Value::as_u64) {
-                    shared.metrics.last_pong_seq.store(seq, Ordering::Relaxed);
-                }
-                shared
-                    .metrics
-                    .pongs_received
-                    .fetch_add(1, Ordering::Relaxed);
-                return;
-            }
-            _ => {}
         }
     }
-    if let Some(seq) = val.get("pong").and_then(Value::as_u64) {
-        shared.mark_ready();
-        shared.metrics.last_pong_seq.store(seq, Ordering::Relaxed);
-        shared
-            .metrics
-            .pongs_received
-            .fetch_add(1, Ordering::Relaxed);
-        return;
-    }
+}
 
-    let Ok(mut ev) = serde_json::from_value::<RunnerTokenEvent>(val) else {
-        return;
-    };
+#[derive(Debug, Deserialize)]
+struct WireCheckpointEvictedFrame {
+    #[serde(default)]
+    checkpoint_id: Option<u64>,
+    #[serde(default)]
+    checkpoint_ids: Vec<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireCancelledStats {
+    #[serde(default)]
+    checkpoint_id: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireCancelledFrame {
+    #[serde(default)]
+    req_id: Option<u64>,
+    #[serde(default)]
+    id: Option<u64>,
+    #[serde(default)]
+    checkpoint_id: Option<u64>,
+    #[serde(default)]
+    stats: Option<WireCancelledStats>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireProgressFrame {
+    #[serde(default)]
+    req_id: Option<u64>,
+    #[serde(default)]
+    id: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WirePongFrame {
+    #[serde(default)]
+    seq: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireErrorFrame {
+    #[serde(default)]
+    req_id: Option<u64>,
+    #[serde(default)]
+    id: u64,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    fatal: bool,
+    #[serde(default)]
+    checkpoint_id: Option<u64>,
+    #[serde(default)]
+    checkpoint_tokens: Option<usize>,
+    #[serde(default)]
+    checkpoint_bytes: Option<u64>,
+    #[serde(default)]
+    slot_id: Option<usize>,
+    #[serde(default)]
+    cached_tokens: Option<usize>,
+    #[serde(default)]
+    prefix_prefill_skipped: Option<bool>,
+    #[serde(default)]
+    finish_reason: Option<String>,
+    #[serde(default)]
+    stats: Option<RunnerEventStats>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireBatchEventItem {
+    #[serde(default)]
+    event: Option<String>,
+    #[serde(default)]
+    fatal: bool,
+    #[serde(default)]
+    message: Option<String>,
+    #[serde(default)]
+    id: u64,
+    #[serde(default)]
+    req_id: Option<u64>,
+    #[serde(default)]
+    tok: Option<i64>,
+    #[serde(default)]
+    token_id: Option<i64>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    is_thinking: Option<bool>,
+    #[serde(default)]
+    prob: Option<f64>,
+    #[serde(default)]
+    logprob: Option<f64>,
+    #[serde(default)]
+    score_nan: Option<bool>,
+    #[serde(default)]
+    done: bool,
+    #[serde(default)]
+    finish_reason: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    checkpoint_id: Option<u64>,
+    #[serde(default)]
+    checkpoint_tokens: Option<usize>,
+    #[serde(default)]
+    checkpoint_bytes: Option<u64>,
+    #[serde(default)]
+    slot_id: Option<usize>,
+    #[serde(default)]
+    cached_tokens: Option<usize>,
+    #[serde(default)]
+    prefix_prefill_skipped: Option<bool>,
+    #[serde(default)]
+    tool_call: Option<RunnerToolCallEvent>,
+    #[serde(default)]
+    stats: Option<RunnerEventStats>,
+}
+
+impl WireBatchEventItem {
+    fn into_normalized(self) -> (RunnerTokenEvent, bool) {
+        let forced_done = matches!(self.event.as_deref(), Some("done" | "error"));
+        let fallback_err = if self.event.as_deref() == Some("error") {
+            Some(
+                self.error
+                    .clone()
+                    .or_else(|| self.message.clone())
+                    .unwrap_or_else(|| "unspecified runner bridge error".to_owned()),
+            )
+        } else {
+            None
+        };
+        let mut ev = RunnerTokenEvent {
+            id: self.id,
+            req_id: self.req_id,
+            tok: self.tok,
+            token_id: self.token_id,
+            text: self.text,
+            is_thinking: self.is_thinking,
+            prob: self.prob,
+            logprob: self.logprob,
+            score_nan: self.score_nan,
+            done: self.done,
+            finish_reason: self.finish_reason,
+            error: self.error,
+            checkpoint_id: self.checkpoint_id,
+            checkpoint_tokens: self.checkpoint_tokens,
+            checkpoint_bytes: self.checkpoint_bytes,
+            slot_id: self.slot_id,
+            cached_tokens: self.cached_tokens,
+            prefix_prefill_skipped: self.prefix_prefill_skipped,
+            tool_call: self.tool_call,
+            stats: self.stats,
+        };
+        normalize_runner_token_event(&mut ev, forced_done, fallback_err);
+        (ev, self.fatal)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct WireTokenBatchFrame {
+    #[serde(default)]
+    events: Vec<WireBatchEventItem>,
+}
+
+/// Zero-DOM single-pass typed stdout wire frame (`#[serde(tag = "event")]`).
+#[derive(Debug, Deserialize)]
+#[serde(tag = "event", rename_all = "snake_case")]
+enum TaggedRunnerWireFrame {
+    Ready(WireReadyFrame),
+    Loading {},
+    #[serde(alias = "slot_offloaded")]
+    SlotEvicted {},
+    CheckpointEvicted(WireCheckpointEvictedFrame),
+    Cancelled(WireCancelledFrame),
+    Progress(WireProgressFrame),
+    Pong(WirePongFrame),
+    Token(RunnerTokenEvent),
+    Done(RunnerTokenEvent),
+    Error(WireErrorFrame),
+    #[serde(alias = "token_batch", alias = "batch")]
+    TokBatch(WireTokenBatchFrame),
+    #[serde(other)]
+    Unknown,
+}
+
+/// Zero-DOM backwards-compatible fallback for untagged legacy v1 NDJSON lines (`{"id":1,"tok":5}`,
+/// `{"pong":3}`, or untagged batched `{"events":[...]}` frames).
+#[derive(Debug, Deserialize)]
+struct LegacyUntaggedWireFrame {
+    #[serde(default)]
+    pong: Option<u64>,
+    #[serde(default)]
+    fatal: bool,
+    #[serde(default)]
+    events: Option<Vec<WireBatchEventItem>>,
+    #[serde(default)]
+    id: u64,
+    #[serde(default)]
+    req_id: Option<u64>,
+    #[serde(default)]
+    tok: Option<i64>,
+    #[serde(default)]
+    token_id: Option<i64>,
+    #[serde(default)]
+    text: Option<String>,
+    #[serde(default)]
+    is_thinking: Option<bool>,
+    #[serde(default)]
+    prob: Option<f64>,
+    #[serde(default)]
+    logprob: Option<f64>,
+    #[serde(default)]
+    score_nan: Option<bool>,
+    #[serde(default)]
+    done: bool,
+    #[serde(default)]
+    finish_reason: Option<String>,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    checkpoint_id: Option<u64>,
+    #[serde(default)]
+    checkpoint_tokens: Option<usize>,
+    #[serde(default)]
+    checkpoint_bytes: Option<u64>,
+    #[serde(default)]
+    slot_id: Option<usize>,
+    #[serde(default)]
+    cached_tokens: Option<usize>,
+    #[serde(default)]
+    prefix_prefill_skipped: Option<bool>,
+    #[serde(default)]
+    tool_call: Option<RunnerToolCallEvent>,
+    #[serde(default)]
+    stats: Option<RunnerEventStats>,
+}
+
+fn resolve_req_id(req_id: Option<u64>, id: Option<u64>) -> u64 {
+    req_id.filter(|&r| r != 0).or(id).unwrap_or(0)
+}
+
+fn normalize_runner_token_event(
+    ev: &mut RunnerTokenEvent,
+    forced_done: bool,
+    fallback_error_msg: Option<String>,
+) {
     if let Some(rid) = ev.req_id
         && rid != 0
     {
@@ -2316,7 +2604,6 @@ fn handle_stdout_line_for_gen(shared: &Arc<SharedState>, line: &str, child_gen: 
     {
         ev.error = Some(msg);
     }
-    // Fold flat top-level v2 cache/checkpoint fields into `ev.stats` when present.
     if ev.checkpoint_id.is_some()
         || ev.checkpoint_tokens.is_some()
         || ev.checkpoint_bytes.is_some()
@@ -2344,53 +2631,43 @@ fn handle_stdout_line_for_gen(shared: &Arc<SharedState>, line: &str, child_gen: 
             st.prefix_prefill_skipped = ev.prefix_prefill_skipped;
         }
     }
+}
 
-    if ev.id == 0 {
-        if let Some(err) = ev.error {
-            handle_idless_runner_error(shared, &err, is_fatal);
-        }
+fn handle_idless_runner_error(shared: &Arc<SharedState>, msg: &str, is_fatal: bool) {
+    let is_v2 = shared.metrics.continuous_batching.load(Ordering::Acquire);
+    if is_v2 && !is_fatal {
+        // P1-4: On NDJSON v2, non-fatal id-less errors (e.g. evict_slot for unknown checkpoint_id)
+        // must NOT tear down healthy active sibling slots!
+        shared
+            .metrics
+            .runner_command_errors
+            .fetch_add(1, Ordering::Relaxed);
+        eprintln!("[warn] runner v2 command error (id=0, non-fatal): {msg}");
         return;
     }
-    shared.mark_ready();
-    let now_ms = now_epoch_ms();
+    let detail = format!("runner bridge fault (id=0): {msg}");
+    if let Ok(mut g) = shared.last_spawn_err.lock() {
+        *g = Some(detail.clone());
+    }
+    shared.fail_all_inflight(&detail);
+}
+
+type ResolvedEventTarget = Option<(
+    mpsc::Sender<RunnerTokenEvent>,
+    Option<oneshot::Sender<RunnerTokenEvent>>,
+    Arc<AtomicBool>,
+)>;
+
+fn deliver_resolved_token_event(
+    shared: &Arc<SharedState>,
+    ev: RunnerTokenEvent,
+    target: ResolvedEventTarget,
+    child_gen: u64,
+    now_ms: u64,
+) {
     let terminal = ev.done || ev.error.is_some();
     let is_err = ev.error.is_some();
     let ev_id = ev.id;
-    // NIT 3: Look up `inflight_map` FIRST so late frames for removed/cancelled request IDs never
-    // pollute `last_compute_progress_ms` or inflate `tokens_streamed`! Still release matching
-    // zombie slots on terminal frames (`P2-1`).
-    let (target, zombie_released) = {
-        let Ok(mut table) = shared.inflight_map.lock() else {
-            return;
-        };
-        if terminal {
-            let removed = table.entries.remove(&ev_id);
-            let rz = table.zombies.remove(&ev_id).is_some();
-            if removed.is_some() || rz {
-                sync_inflight_metrics_locked(&shared.metrics, &table);
-            }
-            (
-                removed.map(|entry| (entry.tx, entry.terminal_tx, entry.overflowed)),
-                rz,
-            )
-        } else if let Some(entry) = table.entries.get_mut(&ev_id) {
-            entry.last_progress_ms = now_ms;
-            let flipped_first = entry.awaiting_first_token;
-            if flipped_first {
-                entry.awaiting_first_token = false;
-            }
-            let out = (entry.tx.clone(), None, Arc::clone(&entry.overflowed));
-            if flipped_first {
-                sync_inflight_metrics_locked(&shared.metrics, &table);
-            }
-            (Some(out), false)
-        } else {
-            (None, false)
-        }
-    };
-    if (terminal && target.is_some()) || zombie_released {
-        shared.slot_freed_notify.notify_waiters();
-    }
     let late_ck_id = if terminal {
         extract_event_checkpoint_id(&ev)
     } else {
@@ -2398,8 +2675,7 @@ fn handle_stdout_line_for_gen(shared: &Arc<SharedState>, line: &str, child_gen: 
     };
     let Some((tx, terminal_tx, overflowed)) = target else {
         // P1-N1: Terminal (`done`/`error`) frame for a cancelled (zombie) or already-removed
-        // request (e.g. host cancelled on EOS/stop/max_out/disconnect before `done` arrived):
-        // immediately evict its saved `checkpoint_id` non-blocking so zero HBM checkpoints leak!
+        // request: immediately evict its saved `checkpoint_id` non-blocking so zero HBM leaks!
         if let Some(ck_id) = late_ck_id {
             shared.try_evict_late_checkpoint_for_gen(ck_id, child_gen);
         }
@@ -2461,6 +2737,335 @@ fn handle_stdout_line_for_gen(shared: &Arc<SharedState>, line: &str, child_gen: 
             }
         }
     }
+}
+
+fn dispatch_single_token_event(
+    shared: &Arc<SharedState>,
+    ev: RunnerTokenEvent,
+    is_fatal: bool,
+    child_gen: u64,
+) {
+    if ev.id == 0 {
+        if let Some(err) = ev.error {
+            handle_idless_runner_error(shared, &err, is_fatal);
+        }
+        return;
+    }
+    shared.mark_ready();
+    let now_ms = now_epoch_ms();
+    let terminal = ev.done || ev.error.is_some();
+    let ev_id = ev.id;
+    // NIT 3: Look up `inflight_map` FIRST so late frames for removed/cancelled request IDs never
+    // pollute `last_compute_progress_ms` or inflate `tokens_streamed`! Non-terminal tokens take
+    // ONLY a shared read lock (zero exclusive mutex contention on steady-state decode!).
+    let (target, notify_freed) = if terminal {
+        let Ok(mut table) = shared.inflight_map.write() else {
+            return;
+        };
+        let removed = table.entries.remove(&ev_id);
+        let rz = table.zombies.remove(&ev_id).is_some();
+        if removed.is_some() || rz {
+            sync_inflight_metrics_locked(&shared.metrics, &table);
+        }
+        let notify = removed.is_some() || rz;
+        (
+            removed.map(|entry| (entry.tx, entry.terminal_tx, entry.overflowed)),
+            notify,
+        )
+    } else {
+        let Ok(table) = shared.inflight_map.read() else {
+            return;
+        };
+        let target = table.entries.get(&ev_id).map(|entry| {
+            entry.last_progress_ms.store(now_ms, Ordering::Relaxed);
+            if entry.awaiting_first_token.swap(false, Ordering::AcqRel) {
+                shared
+                    .metrics
+                    .awaiting_first_token
+                    .fetch_sub(1, Ordering::AcqRel);
+            }
+            (entry.tx.clone(), None, Arc::clone(&entry.overflowed))
+        });
+        (target, false)
+    };
+    if notify_freed {
+        shared.slot_freed_notify.notify_waiters();
+    }
+    deliver_resolved_token_event(shared, ev, target, child_gen, now_ms);
+}
+
+fn dispatch_batched_token_events(
+    shared: &Arc<SharedState>,
+    items: Vec<WireBatchEventItem>,
+    child_gen: u64,
+) {
+    if items.is_empty() {
+        return;
+    }
+    let mut normalized: Vec<RunnerTokenEvent> = Vec::with_capacity(items.len());
+    let mut any_terminal = false;
+    for item in items {
+        let (ev, is_fatal) = item.into_normalized();
+        if ev.id == 0 {
+            if let Some(err) = ev.error {
+                handle_idless_runner_error(shared, &err, is_fatal);
+            }
+            continue;
+        }
+        if ev.done || ev.error.is_some() {
+            any_terminal = true;
+        }
+        normalized.push(ev);
+    }
+    if normalized.is_empty() {
+        return;
+    }
+    shared.mark_ready();
+    let now_ms = now_epoch_ms();
+
+    // Acquire `inflight_map` ONCE for the entire B-slot decode step (1 shared read lock on
+    // steady-state non-terminal batches instead of B exclusive locks!).
+    let mut resolved: Vec<(RunnerTokenEvent, ResolvedEventTarget)> =
+        Vec::with_capacity(normalized.len());
+    let mut notify_freed = false;
+    if !any_terminal {
+        let Ok(table) = shared.inflight_map.read() else {
+            return;
+        };
+        for ev in normalized {
+            let target = table.entries.get(&ev.id).map(|entry| {
+                entry.last_progress_ms.store(now_ms, Ordering::Relaxed);
+                if entry.awaiting_first_token.swap(false, Ordering::AcqRel) {
+                    shared
+                        .metrics
+                        .awaiting_first_token
+                        .fetch_sub(1, Ordering::AcqRel);
+                }
+                (entry.tx.clone(), None, Arc::clone(&entry.overflowed))
+            });
+            resolved.push((ev, target));
+        }
+    } else {
+        let Ok(mut table) = shared.inflight_map.write() else {
+            return;
+        };
+        let mut metrics_dirty = false;
+        for ev in normalized {
+            let terminal = ev.done || ev.error.is_some();
+            let target = if terminal {
+                let removed = table.entries.remove(&ev.id);
+                let rz = table.zombies.remove(&ev.id).is_some();
+                if removed.is_some() || rz {
+                    metrics_dirty = true;
+                    notify_freed = true;
+                }
+                removed.map(|entry| (entry.tx, entry.terminal_tx, entry.overflowed))
+            } else {
+                table.entries.get(&ev.id).map(|entry| {
+                    entry.last_progress_ms.store(now_ms, Ordering::Relaxed);
+                    if entry.awaiting_first_token.swap(false, Ordering::AcqRel) {
+                        metrics_dirty = true;
+                    }
+                    (entry.tx.clone(), None, Arc::clone(&entry.overflowed))
+                })
+            };
+            resolved.push((ev, target));
+        }
+        if metrics_dirty {
+            sync_inflight_metrics_locked(&shared.metrics, &table);
+        }
+    }
+    if notify_freed {
+        shared.slot_freed_notify.notify_waiters();
+    }
+    for (ev, target) in resolved {
+        deliver_resolved_token_event(shared, ev, target, child_gen, now_ms);
+    }
+}
+
+fn handle_stdout_line_for_gen(shared: &Arc<SharedState>, line: &str, child_gen: u64) {
+    // Fast zero-DOM single-pass path: deserialize tagged `"event"` wire frames directly without
+    // allocating a `serde_json::Value` DOM or double-parsing!
+    if let Ok(frame) = serde_json::from_str::<TaggedRunnerWireFrame>(line) {
+        match frame {
+            TaggedRunnerWireFrame::Ready(ready) => {
+                shared.mark_ready_with_caps(ready.into_caps());
+                return;
+            }
+            TaggedRunnerWireFrame::Loading {} => {
+                shared.metrics.touch_activity();
+                return;
+            }
+            TaggedRunnerWireFrame::SlotEvicted {} => {
+                shared
+                    .metrics
+                    .slot_evictions_acked
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            TaggedRunnerWireFrame::CheckpointEvicted(ev) => {
+                let mut single_seen = 0u64;
+                if let Some(ck_id) = ev.checkpoint_id
+                    && ck_id != 0
+                {
+                    single_seen = ck_id;
+                    shared.record_runner_checkpoint_evicted(ck_id, child_gen);
+                }
+                for ck_id in ev.checkpoint_ids {
+                    if ck_id != 0 && ck_id != single_seen {
+                        shared.record_runner_checkpoint_evicted(ck_id, child_gen);
+                    }
+                }
+                return;
+            }
+            TaggedRunnerWireFrame::Cancelled(ev) => {
+                let rid = resolve_req_id(ev.req_id, ev.id);
+                if rid != 0 {
+                    let released = shared
+                        .inflight_map
+                        .write()
+                        .ok()
+                        .is_some_and(|mut t| {
+                            let rz = t.zombies.remove(&rid).is_some();
+                            if rz {
+                                sync_inflight_metrics_locked(&shared.metrics, &t);
+                            }
+                            rz
+                        });
+                    if released {
+                        shared.slot_freed_notify.notify_waiters();
+                    }
+                }
+                if let Some(ck_id) = ev
+                    .checkpoint_id
+                    .or_else(|| ev.stats.and_then(|s| s.checkpoint_id))
+                    && ck_id != 0
+                {
+                    shared.try_evict_late_checkpoint_for_gen(ck_id, child_gen);
+                }
+                return;
+            }
+            TaggedRunnerWireFrame::Progress(ev) => {
+                let rid = resolve_req_id(ev.req_id, ev.id);
+                if rid != 0 {
+                    let now_ms = now_epoch_ms();
+                    let updated = shared.inflight_map.read().ok().is_some_and(|t| {
+                        if let Some(entry) = t.entries.get(&rid) {
+                            entry.last_progress_ms.store(now_ms, Ordering::Relaxed);
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                    if updated {
+                        shared.metrics.touch_compute_progress(now_ms);
+                    }
+                }
+                return;
+            }
+            TaggedRunnerWireFrame::Pong(ev) => {
+                // NOTE: pong proves reader-thread liveness only; NEVER refresh compute progress (P1-1)!
+                shared.mark_ready();
+                if let Some(seq) = ev.seq {
+                    shared.metrics.last_pong_seq.store(seq, Ordering::Relaxed);
+                }
+                shared
+                    .metrics
+                    .pongs_received
+                    .fetch_add(1, Ordering::Relaxed);
+                return;
+            }
+            TaggedRunnerWireFrame::Token(mut ev) => {
+                normalize_runner_token_event(&mut ev, false, None);
+                dispatch_single_token_event(shared, ev, false, child_gen);
+                return;
+            }
+            TaggedRunnerWireFrame::Done(mut ev) => {
+                normalize_runner_token_event(&mut ev, true, None);
+                dispatch_single_token_event(shared, ev, false, child_gen);
+                return;
+            }
+            TaggedRunnerWireFrame::Error(err_frame) => {
+                let rid = resolve_req_id(err_frame.req_id, Some(err_frame.id));
+                let msg = err_frame
+                    .error
+                    .or(err_frame.message)
+                    .unwrap_or_else(|| "unspecified runner bridge error".to_owned());
+                if rid == 0 {
+                    handle_idless_runner_error(shared, &msg, err_frame.fatal);
+                    return;
+                }
+                let mut ev = RunnerTokenEvent {
+                    id: rid,
+                    req_id: Some(rid),
+                    done: true,
+                    finish_reason: err_frame.finish_reason,
+                    error: Some(msg),
+                    checkpoint_id: err_frame.checkpoint_id,
+                    checkpoint_tokens: err_frame.checkpoint_tokens,
+                    checkpoint_bytes: err_frame.checkpoint_bytes,
+                    slot_id: err_frame.slot_id,
+                    cached_tokens: err_frame.cached_tokens,
+                    prefix_prefill_skipped: err_frame.prefix_prefill_skipped,
+                    stats: err_frame.stats,
+                    ..RunnerTokenEvent::default()
+                };
+                normalize_runner_token_event(&mut ev, true, None);
+                dispatch_single_token_event(shared, ev, err_frame.fatal, child_gen);
+                return;
+            }
+            TaggedRunnerWireFrame::TokBatch(batch) => {
+                dispatch_batched_token_events(shared, batch.events, child_gen);
+                return;
+            }
+            TaggedRunnerWireFrame::Unknown => {
+                // Fall through to typed untagged parser for unknown `"event"` names with `id`.
+            }
+        }
+    }
+
+    // Backwards-compatible zero-DOM typed parser for untagged legacy v1 NDJSON lines
+    // (`{"id":1,"tok":5}`, `{"pong":3}`, or untagged `{"events":[...]}` batched step frames).
+    let Ok(legacy) = serde_json::from_str::<LegacyUntaggedWireFrame>(line) else {
+        return;
+    };
+    if let Some(seq) = legacy.pong {
+        shared.mark_ready();
+        shared.metrics.last_pong_seq.store(seq, Ordering::Relaxed);
+        shared
+            .metrics
+            .pongs_received
+            .fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    if let Some(events) = legacy.events {
+        dispatch_batched_token_events(shared, events, child_gen);
+        return;
+    }
+    let mut ev = RunnerTokenEvent {
+        id: legacy.id,
+        req_id: legacy.req_id,
+        tok: legacy.tok,
+        token_id: legacy.token_id,
+        text: legacy.text,
+        is_thinking: legacy.is_thinking,
+        prob: legacy.prob,
+        logprob: legacy.logprob,
+        score_nan: legacy.score_nan,
+        done: legacy.done,
+        finish_reason: legacy.finish_reason,
+        error: legacy.error,
+        checkpoint_id: legacy.checkpoint_id,
+        checkpoint_tokens: legacy.checkpoint_tokens,
+        checkpoint_bytes: legacy.checkpoint_bytes,
+        slot_id: legacy.slot_id,
+        cached_tokens: legacy.cached_tokens,
+        prefix_prefill_skipped: legacy.prefix_prefill_skipped,
+        tool_call: legacy.tool_call,
+        stats: legacy.stats,
+    };
+    normalize_runner_token_event(&mut ev, false, None);
+    dispatch_single_token_event(shared, ev, legacy.fatal, child_gen);
 }
 
 fn supervisor_loop(shared: Arc<SharedState>, mut exit_rx: std::sync::mpsc::Receiver<ExitSignal>) {
@@ -2594,7 +3199,7 @@ async fn watchdog_loop(shared: Arc<SharedState>) {
         let mut individually_stalled: Vec<(u64, InflightEntry, u64, &'static str)> = Vec::new();
         let is_v2_cb = shared.metrics.continuous_batching.load(Ordering::Acquire);
         let has_queued_progress = shared.metrics.queued_progress.load(Ordering::Acquire);
-        if let Ok(mut table) = shared.inflight_map.lock() {
+        if let Ok(mut table) = shared.inflight_map.write() {
             // P2-1 / P2-N3: If a cancelled v2 slot stays unconfirmed (zombie) past `ttft_timeout`
             // anchored at `max(cancelled_at_ms, last_compute_ms)`, force a full kill & restart.
             // Using `ttft_timeout` + `last_compute_ms` ensures a cancel during a legitimate long
@@ -2622,16 +3227,18 @@ async fn watchdog_loop(shared: Arc<SharedState>) {
                     //   so queued 128K prompts behind another slot's prefill are not prematurely cancelled.
                     let mut stale_ids: Vec<(u64, u64, &'static str, Duration)> = Vec::new();
                     for (&id, e) in table.entries.iter() {
-                        let (deadline, phase, anchor) = if e.awaiting_first_token {
-                            let a = if has_queued_progress {
-                                e.last_progress_ms
+                        let last_prog = e.last_progress_ms.load(Ordering::Relaxed);
+                        let (deadline, phase, anchor) =
+                            if e.awaiting_first_token.load(Ordering::Acquire) {
+                                let a = if has_queued_progress {
+                                    last_prog
+                                } else {
+                                    last_prog.max(last_compute_ms)
+                                };
+                                (ttft_timeout, "prefill", a)
                             } else {
-                                e.last_progress_ms.max(last_compute_ms)
+                                (inter_token_timeout, "decode", last_prog)
                             };
-                            (ttft_timeout, "prefill", a)
-                        } else {
-                            (inter_token_timeout, "decode", e.last_progress_ms)
-                        };
                         if !deadline.is_zero() {
                             let gap = now_ms.saturating_sub(anchor);
                             if Duration::from_millis(gap) >= deadline {
@@ -2675,7 +3282,10 @@ async fn watchdog_loop(shared: Arc<SharedState>) {
                     }
                 } else {
                     // Legacy v1 FIFO path: preserve exact Pass-5 semantics.
-                    let any_decoding = table.entries.values().any(|e| !e.awaiting_first_token);
+                    let any_decoding = table
+                        .entries
+                        .values()
+                        .any(|e| !e.awaiting_first_token.load(Ordering::Acquire));
                     if any_decoding {
                         if !inter_token_timeout.is_zero() && compute_idle >= inter_token_timeout {
                             kill_reason = Some(format!(
@@ -2687,8 +3297,10 @@ async fn watchdog_loop(shared: Arc<SharedState>) {
                                 .entries
                                 .iter()
                                 .filter_map(|(&id, e)| {
-                                    if !e.awaiting_first_token {
-                                        let gap = now_ms.saturating_sub(e.last_progress_ms);
+                                    if !e.awaiting_first_token.load(Ordering::Acquire) {
+                                        let gap = now_ms.saturating_sub(
+                                            e.last_progress_ms.load(Ordering::Relaxed),
+                                        );
                                         (Duration::from_millis(gap) >= inter_token_timeout)
                                             .then_some((id, gap))
                                     } else {
@@ -2710,7 +3322,10 @@ async fn watchdog_loop(shared: Arc<SharedState>) {
                             .entries
                             .values()
                             .map(|e| {
-                                let anchor = e.last_progress_ms.max(last_compute_ms);
+                                let anchor = e
+                                    .last_progress_ms
+                                    .load(Ordering::Relaxed)
+                                    .max(last_compute_ms);
                                 now_ms.saturating_sub(anchor)
                             })
                             .max()
@@ -6095,6 +6710,282 @@ for raw in sys.stdin:
         assert_eq!(parsed["enforced"], json!(false));
         assert_eq!(parsed["allowed"], json!(8));
         assert_eq!(parsed["defer"], json!(true));
+        bridge.shutdown();
+    }
+
+    #[test]
+    fn w23_wire_prefill_budget_override_unblocks_default_batched_prefill() {
+        // Normal default auto budgets omit wire `prefill_budget_tokens` so `budget_override > 0`
+        // does not disqualify bursts from `plan_batched_prefill_group`.
+        assert_eq!(compute_wire_prefill_budget_override(4096, 2, None), None);
+        assert_eq!(compute_wire_prefill_budget_override(4096, 2, Some(0)), None);
+        assert_eq!(
+            compute_wire_prefill_budget_override(
+                4096,
+                2,
+                Some(DEFAULT_PREFILL_BUDGET_CONCURRENT_TOKENS),
+            ),
+            None
+        );
+
+        // Explicit non-default overrides remain enforced when active decoders exist.
+        assert_eq!(
+            compute_wire_prefill_budget_override(4096, 2, Some(512)),
+            Some(512)
+        );
+        assert_eq!(
+            compute_wire_prefill_budget_override(4096, 2, Some(4)),
+            Some(4)
+        );
+        assert_eq!(
+            compute_wire_prefill_budget_override(4096, 0, Some(512)),
+            None
+        );
+        assert_eq!(
+            compute_wire_prefill_budget_override(256, 2, Some(512)),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn w23_burst_coalesced_admission_batches_concurrent_enqueues() {
+        let script = r#"
+import json, os, sys
+sys.stdout.write(json.dumps({
+    "event": "ready",
+    "protocol_version": 2,
+    "max_slots": 16,
+    "continuous_batching": True,
+    "chunked_prefill": True,
+}) + "\n")
+sys.stdout.flush()
+
+fd = sys.stdin.fileno()
+buf = b""
+max_chunk_enqueues = 0
+while True:
+    chunk = os.read(fd, 65536)
+    if not chunk:
+        break
+    buf += chunk
+    lines = buf.split(b"\n")
+    buf = lines.pop()
+    enq = []
+    for raw in lines:
+        raw = raw.strip()
+        if not raw:
+            continue
+        msg = json.loads(raw.decode("utf-8"))
+        cmd = msg.get("cmd")
+        if cmd == "enqueue":
+            enq.append(msg)
+        elif cmd == "shutdown":
+            sys.exit(0)
+    if len(enq) > max_chunk_enqueues:
+        max_chunk_enqueues = len(enq)
+    for m in enq:
+        rid = m["req_id"]
+        pb = m.get("prefill_budget_tokens")
+        sys.stdout.write(json.dumps({
+            "event": "token",
+            "req_id": rid,
+            "tok": int(rid),
+            "text": json.dumps({"chunk": len(enq), "max_chunk": max_chunk_enqueues, "pb": pb}),
+        }) + "\n")
+        sys.stdout.write(json.dumps({"event": "done", "req_id": rid, "finish_reason": "stop"}) + "\n")
+    sys.stdout.flush()
+"#;
+        let mut cfg = RunnerBridgeConfig::new("python3", vec!["-u".into(), "-c".into(), script.into()]);
+        cfg.max_inflight = 16;
+        cfg.heartbeat_interval = Duration::ZERO;
+        cfg.admit_coalesce_us = 25_000; // 25 ms window for deterministic burst coalescing in CI
+        let bridge = RunnerBridge::spawn(cfg).expect("spawn burst coalesce runner");
+        for _ in 0..100 {
+            if bridge.is_ready() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(bridge.is_ready());
+
+        // Submit 8 simultaneous requests with normal default prefill_budget_config = Some(0).
+        let mut tasks = Vec::new();
+        for i in 0..8usize {
+            let b = bridge.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut stream = b
+                    .submit(RunnerGenerateRequest {
+                        prompt_ids: vec![10 + i as u32; 16],
+                        max_tokens: 4,
+                        prefill_budget_config: Some(0),
+                        ..RunnerGenerateRequest::default()
+                    })
+                    .await
+                    .expect("submit burst req");
+                let mut payload = String::new();
+                while let Some(ev) = stream.recv().await {
+                    if let Some(t) = ev.text {
+                        payload.push_str(&t);
+                    }
+                    if ev.done {
+                        break;
+                    }
+                }
+                payload
+            }));
+        }
+
+        let mut observed_max_chunk = 0usize;
+        for t in tasks {
+            let txt = t.await.unwrap();
+            let v: Value = serde_json::from_str(&txt).expect("valid json payload");
+            observed_max_chunk = observed_max_chunk.max(v["max_chunk"].as_u64().unwrap() as usize);
+            assert_eq!(
+                v["pb"],
+                Value::Null,
+                "normal default budget must omit wire prefill_budget_tokens to unblock batched prefill"
+            );
+        }
+        let (batches, coalesced_enq) = bridge.stdin_coalesced_stats();
+        assert!(
+            batches >= 1 && coalesced_enq >= 2 && observed_max_chunk >= 2,
+            "expected burst coalescing across 8 concurrent requests (batches={batches}, enq={coalesced_enq}, max_chunk={observed_max_chunk})"
+        );
+        bridge.shutdown();
+
+        // Verify `admit_coalesce_us = 0` cleanly disables coalescing wait without breaking requests.
+        let mut cfg0 = RunnerBridgeConfig::new("python3", vec!["-u".into(), "-c".into(), script.into()]);
+        cfg0.heartbeat_interval = Duration::ZERO;
+        cfg0.admit_coalesce_us = 0;
+        let b0 = RunnerBridge::spawn(cfg0).expect("spawn no-coalesce runner");
+        for _ in 0..100 {
+            if b0.is_ready() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let mut s = b0
+            .submit(RunnerGenerateRequest {
+                prompt_ids: vec![1, 2, 3],
+                max_tokens: 2,
+                ..RunnerGenerateRequest::default()
+            })
+            .await
+            .unwrap();
+        let ev = s.recv().await.unwrap();
+        assert!(ev.text.is_some());
+        b0.shutdown();
+    }
+
+    #[tokio::test]
+    async fn w23_batched_token_step_frames_and_single_line_compat() {
+        let script = r#"
+import json, sys
+sys.stdout.write(json.dumps({
+    "event": "ready",
+    "protocol_version": 2,
+    "max_slots": 8,
+    "continuous_batching": True,
+}) + "\n")
+sys.stdout.flush()
+
+pending = []
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    cmd = msg.get("cmd")
+    if cmd == "ping":
+        # Legacy untagged pong frame compatibility
+        sys.stdout.write(json.dumps({"pong": msg.get("seq", 0)}) + "\n")
+        sys.stdout.flush()
+    elif cmd == "enqueue":
+        pending.append(msg["req_id"])
+        if len(pending) == 2:
+            r1, r2 = pending
+            # 1) Single-event tagged line (backwards compatibility)
+            sys.stdout.write(json.dumps({"event": "token", "req_id": r1, "tok": 101, "text": "A1-"}) + "\n")
+            # 2) Legacy untagged single-event line (backwards compatibility)
+            sys.stdout.write(json.dumps({"id": r2, "tok": 201, "text": "B1-"}) + "\n")
+            # 3) Tagged batched step frame (`"event":"tok_batch","events":[...]`)
+            sys.stdout.write(json.dumps({
+                "event": "tok_batch",
+                "events": [
+                    {"event": "token", "req_id": r1, "tok": 102, "text": "A2-"},
+                    {"event": "token", "req_id": r2, "tok": 202, "text": "B2-"},
+                ]
+            }) + "\n")
+            # 4) Untagged batched step frame (`{"events":[...]}`) mixing token + done!
+            sys.stdout.write(json.dumps({
+                "events": [
+                    {"event": "token", "req_id": r1, "tok": 103, "text": "A3"},
+                    {"event": "done",  "req_id": r1, "finish_reason": "stop"},
+                    {"event": "token", "req_id": r2, "tok": 203, "text": "B3"},
+                    {"event": "done",  "req_id": r2, "finish_reason": "stop"},
+                ]
+            }) + "\n")
+            sys.stdout.flush()
+            pending.clear()
+    elif cmd == "shutdown":
+        break
+"#;
+        let mut cfg = RunnerBridgeConfig::new("python3", vec!["-u".into(), "-c".into(), script.into()]);
+        cfg.heartbeat_interval = Duration::ZERO;
+        cfg.admit_coalesce_us = 0;
+        let bridge = RunnerBridge::spawn(cfg).expect("spawn batch-events runner");
+        for _ in 0..100 {
+            if bridge.is_ready() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let seq = bridge.send_ping().unwrap();
+        assert!(seq >= 1);
+
+        let mut s1 = bridge
+            .submit(RunnerGenerateRequest {
+                prompt_ids: vec![1, 2],
+                max_tokens: 4,
+                ..RunnerGenerateRequest::default()
+            })
+            .await
+            .unwrap();
+        let mut s2 = bridge
+            .submit(RunnerGenerateRequest {
+                prompt_ids: vec![3, 4],
+                max_tokens: 4,
+                ..RunnerGenerateRequest::default()
+            })
+            .await
+            .unwrap();
+
+        let (mut out1, mut out2) = (String::new(), String::new());
+        while let Some(ev) = s1.recv().await {
+            if let Some(t) = ev.text {
+                out1.push_str(&t);
+            }
+            if ev.done {
+                assert_eq!(ev.finish_reason.as_deref(), Some("stop"));
+                break;
+            }
+        }
+        while let Some(ev) = s2.recv().await {
+            if let Some(t) = ev.text {
+                out2.push_str(&t);
+            }
+            if ev.done {
+                assert_eq!(ev.finish_reason.as_deref(), Some("stop"));
+                break;
+            }
+        }
+        assert_eq!(out1, "A1-A2-A3");
+        assert_eq!(out2, "B1-B2-B3");
+        let snap = bridge.snapshot();
+        assert_eq!(snap.tokens_streamed, 6);
+        assert_eq!(snap.requests_completed, 2);
+        assert!(snap.pongs_received >= 1);
         bridge.shutdown();
     }
 }

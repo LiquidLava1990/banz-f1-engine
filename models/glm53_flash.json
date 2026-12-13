@@ -7,7 +7,7 @@
     "architectures": [
       "Glm5NextForConditionalGeneration"
     ],
-    "checkpoint_hint": "/data/models/GLM-5.3-Flash-FP8",
+    "checkpoint_hint": "/mnt/fastmodels/GLM-5.3-Flash-FP8",
     "quantization": "fp8_e4m3_block128_dynamic_act",
     "multimodal_vision": true
   },
@@ -461,7 +461,7 @@
     "enable_epoch_snapshot": true,
     "cross_layer_mme_tpc_overlap": true,
     "mme_prefill_flash_attn": true,
-    "direct_scaleup_nic": true,
+    "direct_scaleup_nic": false,
     "mme_prefill_flash_fp8": false,
     "dsa_mme_prefill": true,
     "dsa_mme_skip_empty": false,
@@ -476,9 +476,9 @@
     "batch16_qabs_oabs_mme": true,
     "sampled_spec_verify": true,
     "prefix_prefill_skip": true,
-    "det_roce_ar": true,
+    "det_roce_ar": false,
     "roce_min_bytes": 262144,
-    "glm_down_24box_verify": true,
+    "glm_down_24box_verify": false,
     "dsa_cache_macro": true,
     "mhc_sink_norm_f8": false,
     "prefill_interleave_slice": 1024,
@@ -491,8 +491,8 @@
       "device_route_sort": "Keep false by default for 19/19 128/128 exact DFlash2 parity (P5_LIVE_GLM53_TP4_RECEIPT.md); opt-in true for pure K=0 decode only.",
       "device_sampler": "Keep BANZ_GLM53_DEVICE_SAMPLER unset / 0 (proven slower on C=16 T=1.0 live silicon).",
       "df2_draft_fused_kernel": "Promoted Wave-7 winner (banz_df2_draft_fused_bf16.o): -11.7%..-18.3% offline draft_ms, C=16 T=0 372.85 e2e / 475.01 steady, 100% bit-exact across all CLI & HTTP checks (W7_GLM53_NODEB_SILICON_RECEIPT.md).",
-      "direct_scaleup_nic": "Enabled in runner_levers (matches deploy/glm53_nodeb_runner_wrap.sh under --allow-experimental). Omitted from canonical levers until promoted Experimental->Safe in speed_levers.{cpp,rs} so strict_production() preserves experimental_enabled=0.",
-      "dsa_mme_prefill": "Promoted Wave-5 winner (banz_mme_dsa_softmax_bf16.o, bitmask-sparse Mode-2 online softmax, zero compute0 use, BENCHMARKS.md).",
+      "direct_scaleup_nic": "Keep the direct network path disabled pending separate device validation.",
+      "dsa_mme_prefill": "Promoted Wave-5 winner (banz_mme_dsa_softmax_bf16.o, bitmask-sparse Mode-2 online softmax, zero compute0 use, W5_GLM53_NODEB_SILICON_RECEIPT.md).",
       "dsa_mme_skip_empty": "Kept false for Wave-6/7/8 (W6_GLM53_NODEB_SILICON_RECEIPT.md): 0.0% empty tiles on 4K-35.9K real prompts (+4.1% scan overhead at 35.9K, 414/414 bit-exact vs off).",
       "kda_prefill_causal": "Keep false by default until WY F32-IO 23.1K unsplit tail chunk drift is closed.",
       "kda_slim_split_v2": "Keep false on GLM-5.3 live TP4.",
@@ -504,14 +504,14 @@
       "mme_moe_scale_mode": "Exact sram_bf16 default. Single-scale FP8 (c2) per_nblk128 tied 72/100 == 72/100 TF100 and 19/20 == 19/20 tasks (McNemar p=1.0000); opt-in pending Pass-6 live promotion.",
       "prefill_interleave_slice": "Wave-6 concurrent prefill fix (matches deploy/glm53_nodeb_runner_wrap.sh): raised 256 -> 1024 tokens; paired with Wave-7 server auto concurrent prefill_budget_tokens=1024 (2048 solo) cutting decode ITL p95 2,778 -> 1,527 ms (1.82x tighter).",
       "prmoe_f8mac_grp": "Keep false in both levers.prmoe_grp8_decode and runner_levers.prmoe_f8mac_grp (Opus Deep Audit #2A P1-1): no grouped flags=0x20 kernel is attached to this toggle; enabling it only turns off overlapped MoE and shared-expert fold at T==1, slowing B=1 decode.",
-      "prmoe_gu_swiglu_fp8": "Promoted Wave-5 R2 winner (banz_prmoe_f8mac_gu_swiglu_fp8.o, split-dim3 zero-repack fused gate+up GEMV + SwiGLU + dynamic FP8_143 quant, cuts 42 barriers/launches, BENCHMARKS.md).",
+      "prmoe_gu_swiglu_fp8": "Promoted Wave-5 R2 winner (banz_prmoe_f8mac_gu_swiglu_fp8.o, split-dim3 zero-repack fused gate+up GEMV + SwiGLU + dynamic FP8_143 quant, cuts 42 barriers/launches, W5_GLM53_NODEB_SILICON_RECEIPT.md).",
       "prmoe_reg2_t8": "Keep false on GLM-5.3 live TP4 (GLM runner lever name corresponding to Qwen4 prmoe_f8mac_reg2_t8).",
       "system_prefix_checkpoint": "Promoted Wave-7 winner (W7_GLM53_NODEB_SILICON_RECEIPT.md): cuts new-session Turn-1 TTFT 19.1x-24.5x (Anthropic 12,679 -> 518 ms full_exact, OpenAI 12,163 -> 615 ms content_exact, 11.8K no-tool 9,912 -> 518 ms).",
       "sampled_spec_verify": "W9-03 spec parity: mirrored from deploy/glm53_nodeb_runner_wrap.sh (Fable Wave 1 B2): exact position-keyed seeded speculative verification for sampled (temperature>0) requests.",
       "prefix_prefill_skip": "W9-03 spec parity: mirrored from deploy/glm53_nodeb_runner_wrap.sh (audit #4); Experimental lever, kept behind --allow-experimental until the W9-04 Safe promotion.",
-      "det_roce_ar": "W9-03 spec parity: mirrored from deploy/glm53_nodeb_runner_wrap.sh: deterministic on-card RoCE AR reduce.",
+      "det_roce_ar": "Use the shared-memory reduction from the TP4 exactness run.",
       "roce_min_bytes": "W9-03 spec parity: mirrored from deploy/glm53_nodeb_runner_wrap.sh: RoCE AR message threshold 262144 bytes.",
-      "glm_down_24box_verify": "W9-03 spec parity: mirrored from deploy/glm53_nodeb_runner_wrap.sh: two-box down-proj verify path.",
+      "glm_down_24box_verify": "Keep the decode reduction order for B1 verification. The 24-box override changed the prediction at position 17 on TP4.",
       "dsa_cache_macro": "W9-03 spec parity: mirrored from deploy/glm53_nodeb_runner_wrap.sh: DSA cache macro path."
     }
   }

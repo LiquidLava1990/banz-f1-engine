@@ -395,16 +395,28 @@ void main(tensor x,
       const int valid = s_i32_min(128, W - d);
       const char cnt = (char)(valid - 1);
       float64 xv0 = zf, xv1 = zf;
+      // Expose independent stream addresses without reassociating the FP32 MACs.
+#define MSNF_ACC_STREAM(ST, WEIGHT) do { \
+        const bfloat128 raw = v_bf16_ld_tnsr_partial_b((int5){d, ST, r, 0, 0}, x, cnt, 0, SW_L0CS); \
+        const float128 af = convert_bfloat128_to_float128(raw, SW_LINEAR); \
+        const float64 a0 = v_f32_sel_less_i32_b(lane, valid, msnf_san(af.v1), 0.0f); \
+        const float64 a1 = v_f32_sel_less_i32_b(lane + 64, valid, msnf_san(af.v2), 0.0f); \
+        xv0 = v_f32_mac_b(a0, WEIGHT, xv0, 0); \
+        xv1 = v_f32_mac_b(a1, WEIGHT, xv1, 0); \
+      } while (0)
+#ifdef BANZ_MHC_UNROLL_STREAMS
+      MSNF_ACC_STREAM(0, mp0);
+      MSNF_ACC_STREAM(1, mp1);
+      MSNF_ACC_STREAM(2, mp2);
+      MSNF_ACC_STREAM(3, mp3);
+#else
       #pragma clang loop unroll(disable)
       for (int st = 0; st < 4; ++st) {
         const float64 wv = (st == 0) ? mp0 : ((st == 1) ? mp1 : ((st == 2) ? mp2 : mp3));
-        const bfloat128 raw = v_bf16_ld_tnsr_partial_b((int5){d, st, r, 0, 0}, x, cnt, 0, SW_L0CS);
-        const float128 af = convert_bfloat128_to_float128(raw, SW_LINEAR);
-        const float64 a0 = v_f32_sel_less_i32_b(lane, valid, msnf_san(af.v1), 0.0f);
-        const float64 a1 = v_f32_sel_less_i32_b(lane + 64, valid, msnf_san(af.v2), 0.0f);
-        xv0 = v_f32_mac_b(a0, wv, xv0, 0);
-        xv1 = v_f32_mac_b(a1, wv, xv1, 0);
+        MSNF_ACC_STREAM(st, wv);
       }
+#endif
+#undef MSNF_ACC_STREAM
       const int ti = d >> 6;
       g_msnf_vlm[ti]     = xv0;
       g_msnf_vlm[ti + 1] = xv1;

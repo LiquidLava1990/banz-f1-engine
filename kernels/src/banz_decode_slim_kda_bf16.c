@@ -66,7 +66,7 @@ static inline float64 slim_bcast_dg_var(float64 v, int dg) {
   return v_f32_sel_less_i32_b((int64)dg, 2, lo, hi);
 }
 
-// Dual-block (8-row) interleaved 4-way horizontal reduction:
+// Dual-block (8-row) interleaved 4-way horizontal reduction (Opus 3B #3 win!):
 // hides 4-cycle VPU RAW latency across every step while preserving 0-ULP FP32 sum order!
 static inline float128 slim_red4_pair(float64 a0, float64 a1, float64 a2, float64 a3,
                                       float64 b0, float64 b1, float64 b2, float64 b3,
@@ -370,7 +370,12 @@ void main(tensor q, tensor k, tensor v, tensor a_or_g, tensor b_or_beta,
               h2a *= dec0; h2b *= dec1; p2a *= dec0; p2b *= dec1;
               h3a *= dec0; h3b *= dec1; p3a *= dec0; p3b *= dec1;
 
+              // Specialize key-update and query-output passes separately.
+#ifdef BANZ_KDA_UNROLL_PASSES
+              #pragma clang loop unroll(full)
+#else
               #pragma clang loop unroll(disable)
+#endif
               for (int ps = 0; ps < 2; ++ps) {
                 const float64 u0 = (ps == 0) ? k0 : g_sq[ci];
                 const float64 u1 = (ps == 0) ? k1 : g_sq[SLIM_CHUNK + ci];

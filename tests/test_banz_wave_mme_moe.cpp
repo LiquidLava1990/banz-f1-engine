@@ -461,7 +461,7 @@ void test_chain_op_and_scale_patching() {
               "P0-1: 64 patches / 4 TPCs sets grid_size[0]=64, box_size[0]=16");
     }
 
-    // P1-7 + Scheduler-ARC-level barrier enforcement between TPC patcher and MME ECB dispatch.
+    // P1-7 + Opus P2-2 Scheduler-ARC-level barrier enforcement between TPC patcher and MME ECB dispatch.
     check(!banz_wave_mme::validate_patch_mme_dispatch_barrier(
               patch_op, banz_wave_mme::WaveMmeDispatchBarrier::kNoneUnsafe, &err),
           "P1-7: reject unsafe MME dispatch without Scheduler-ARC barrier");
@@ -728,7 +728,7 @@ void test_path_a_single_ccb_sched_fence() {
 
     std::string err;
 
-    // 1) CrossStreamSobHandle wire-compatible conversion & P1-2/disjoint fence_id (61/62!= 63) check.
+    // 1) CrossStreamSobHandle wire-compatible conversion & P1-2/W17 disjoint fence_id (61/62 != 63) check.
     check(banz_wave_mme::kDefaultWaveFenceId == 62u &&
               banz_wave_mme::kDefaultWaveFenceId != static_cast<uint8_t>(ge::kChainFenceId),
           "P1-2: kDefaultWaveFenceId == 62 (strictly disjoint from CrossStreamSobHandle fence_id=63)");
@@ -1154,7 +1154,7 @@ void test_wave_op9_ctrl_arena_models() {
         check(a2.patch_sob_target(0u, 0u, 1u, 1023u, 24u, true, &err),
               "ABI v2 accepts sob_id=1023 (exact upper limit)");
 
-        // ABI v3 rejects validate_all before b_min_va/b_max_va are populated.
+        // ABI v3 rejects validate_all() before b_min_va/b_max_va are populated (Opus P2-10!).
         auto v3_cfg = v2_cfg;
         v3_cfg.abi_version = banz_wave_mme::WaveOp9AbiVersion::kV3FwV1_1;
         banz_wave_mme::WaveOp9CtrlArena a3;
@@ -1761,7 +1761,7 @@ void test_prepared_chain_40l_wave_mme_op9() {
                 compiled.tpc_img.size(), compiled.wave_op9_count);
 }
 
-// Test 12: _CHAIN_OP9 Audit P1-1, P1-2, P1-3, P1-4 (+ P2-1/P2-2/P2-5) regression suite.
+// Test 12: Opus W19_CHAIN_OP9 Audit P1-1, P1-2, P1-3, P1-4 (+ P2-1/P2-2/P2-5) regression suite.
 void test_prepared_chain_op9_p1_regressions() {
     std::printf("[TEST 12] Opus P1-1..P1-4 regression tests (arc_waited, multi-SOB rollover, half-ring under/overrun & QMAN fence)...\n");
 
@@ -1983,7 +1983,7 @@ void test_prepared_chain_op9_p1_regressions() {
               tmp.wave_op9_bindings[0].sob_target == 16383u,
               "P1-3: exact 16,383 (0x3FFF) TPC signals on slot 0 before op9 succeeds");
 
-        // exact trigger: 1362 * 24 = 32,688 on slot 0 (no rollover) -> MUST fail closed!
+        // Opus exact trigger: 1362 * 24 = 32,688 on slot 0 (no rollover) -> MUST fail closed!
         std::vector<ge::ChainOpSpec> hit_32688;
         hit_32688.reserve(1364u);
         for (uint32_t i = 0u; i < 1362u; ++i) hit_32688.push_back(make_tpc(24u));
@@ -2095,7 +2095,7 @@ void test_prepared_chain_op9_p1_regressions() {
         ge::CompiledChainImages tmp{};
         std::string oerr;
 
-        // (a) exact negative trigger: 24-TPC -> op9 (target=24) -> 683 x 24-TPC (kNone)
+        // (a) Opus exact negative trigger: 24-TPC -> op9 (target=24) -> 683 x 24-TPC (kNone)
         //     Overrun = 683 * 24 = 16,392 >= 0x4000 -> MUST fail closed (and fail-atomic: no callback)!
         bool ov_cb_called = false;
         auto ov_spec = make_op9_spec(0x41009800u, 4u, 3u, [&](uint8_t, uint16_t, uint16_t, bool) {
@@ -2208,9 +2208,9 @@ void test_prepared_chain_op9_p1_regressions() {
 
 int main(int argc, char** argv) {
     const std::string elf_path = (argc > 1) ? argv[1]
-        : "build/tpc_elfs/banz_patch_mme_ecb.o";
+        : "/mnt/data2/Deletable Test/gemini/w13_r2_c45/banz_patch_mme_ecb.o";
     const std::string asm_path = (argc > 2) ? argv[2]
-        : "build/tpc_elfs/banz_patch_mme_ecb.s";
+        : "/mnt/data2/Deletable Test/gemini/w13_r2_c45/banz_patch_mme_ecb.s";
 
     test_pinned_expert_tables();
     test_qwen4_and_glm53_waves();

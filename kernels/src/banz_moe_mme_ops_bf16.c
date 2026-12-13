@@ -67,9 +67,54 @@
 //   - l0cd = 0 on index/scale tensors and mode 1 w_fp8 (for 2x128B L0 coalescing).
 
 #include "../common/tpc_math_safe.h"
+#ifdef BANZ_NATIVE_PANEL_GU
+#include "../common/tpc_fp8_zip.h"
+// Native FP8 partials are [column bank, K panel, route]. Keep the
+// four banks separate through scaling and SwiGLU, then zip only once.
+static inline float256 moe_native_sum(tensor p, tensor ws, int m, int col,
+                                      int e, int panels, float xs) {
+  const float64 z = 0;
+  float256 a = {z,z,z,z};
+  if (e < 0 || e >= (int)get_dim_size(ws,2)) return a;
+  #pragma clang loop unroll(disable)
+  for (int b = 0; b < panels; ++b) {
+    const float l = s_f32_ld_g(gen_addr((int5){col/128,b,e,0,0},ws));
+    const float h = s_f32_ld_g(gen_addr((int5){col/128+1,b,e,0,0},ws));
+    const float64 s = v_f32_sel_less_u32_b(read_lane_id_4b_b(),32u,(float64)l,(float64)h);
+    const int row = m*panels+b;
+    a.v1 = v_f32_mac_b(v_f32_ld_tnsr_b((int5){col,row,0,0,0},p,0),s,a.v1,0);
+    a.v2 = v_f32_mac_b(v_f32_ld_tnsr_b((int5){col+64,row,0,0,0},p,0),s,a.v2,0);
+    a.v3 = v_f32_mac_b(v_f32_ld_tnsr_b((int5){col+128,row,0,0,0},p,0),s,a.v3,0);
+    a.v4 = v_f32_mac_b(v_f32_ld_tnsr_b((int5){col+192,row,0,0,0},p,0),s,a.v4,0);
+  }
+  return (float256){a.v1*xs,a.v2*xs,a.v3*xs,a.v4*xs};
+}
+#endif
 
 // 8 KiB static VLM scratch (fits up to I = 2048 FP32 activated elems = 32 float64).
 static __local__ float64 g_sw_buf[32];
+
+#ifdef BANZ_MOE_REPAIR_MASK
+#ifndef BANZ_MOE_FP32_GATE_UP
+#error "Repair masks require the FP32 gate/up handoff"
+#endif
+// FP8_143 bias 7. Conversion rounds through BF16. Each FP8 midpoint is
+// representable in BF16, so test both adjacent BF16 decision boundaries.
+// Adding 2^-6 to subnormals gives them the minimum normal bin spacing.
+static inline uint64 moe_boundary_mask(float64 normalized) {
+  const float64 v = v_f32_abs_b(normalized);
+  const float64 shift = v_f32_sel_less_f32_b(v, 0.015625f, (float64)0.015625f, 0.0f);
+  const uint64 bits = (uint64)(v + shift);
+  const float64 step = (float64)((bits & 0x7f800000u) - 0x01800000u);
+  const float64 tie = (float64)((bits & 0xfff00000u) | 0x80000u) - shift;
+  const float64 lo = (float64)((uint64)tie - 0x8000u);
+  const float64 hi = (float64)((uint64)tie + 0x8000u);
+  const float64 distance = v_f32_min_b(v_f32_abs_b(v - lo), v_f32_abs_b(v - hi));
+  // Empirical margin in FP8 steps, including reciprocal rounding.
+  return v_u32_sel_leq_f32_b(distance, step * 0.00101f, 1u, 0u) |
+         v_u32_sel_leq_f32_b(v_f32_abs_b(v - tie), step * 0.00001f, 1u, 0u);
+}
+#endif
 
 // Pure-VPU 6-step butterfly max reduction across all 64 float32 lanes (0 SFU LUTs, intra-32B-group).
 static inline float64 moe_reduce_max_f32(float64 x) {
@@ -92,6 +137,15 @@ static inline float64 moe_reduce_max_f32(float64 x) {
   return x;
 }
 
+#if defined(BANZ_MOE_FP32_GATE_UP) && defined(BANZ_WAVE_FP32_PARTIALS)
+#error "The two experimental mode 3 layouts are mutually exclusive"
+#endif
+#ifdef BANZ_MOE_FP32_GATE_UP
+static inline float128 moe_load_linear_pair(tensor src, int col, int row) {
+  return (float128){v_f32_ld_tnsr_b((int5){col, row, 0, 0, 0}, src, 0),
+                    v_f32_ld_tnsr_b((int5){col + 64, row, 0, 0, 0}, src, 0)};
+}
+#else
 // Pure-VPU 2-step Newton-Raphson reciprocal for strictly positive finite normals
 // (0 SFU LUTs, zero branches, rel err < 1.5e-6 = 20-bit mantissa, 100x+ finer than BF16/FP8).
 static inline float64 moe_rcp_pos_f32(float64 x) {
@@ -100,6 +154,7 @@ static inline float64 moe_rcp_pos_f32(float64 x) {
   r = r * v_f32_mac_b(-x, r, (float64)2.0f, 0);
   return r;
 }
+#endif
 
 static inline float64 moe_sanitize_f32(float64 x) {
   const uint64 ax = (uint64)x & 0x7FFFFFFFu;
@@ -194,6 +249,21 @@ static inline void moe_quant_or_swiglu(tensor t0,
   const int g_mul_wsc = g_wr_sc && ((flags & 1) != 0);
 
   const int req_t0_w = (is_swiglu && !sep_up) ? (width << 1) : width;
+#ifdef BANZ_NATIVE_PANEL_GU
+  const int token_shift = flags == 448 ? 3 : 0;
+  const int panels = (int)get_dim_size(t1,1);
+  if (is_swiglu && flags == 196 &&
+      (panels <= 0 || (int)get_dim_size(t1,0) != width/64 ||
+       (int)get_dim_size(t2,0) < m_tot || (int)get_dim_size(t5,0) < m_tot ||
+      (int)get_dim_size(t0,1)/panels < m_tot)) return;
+#else
+  const int token_shift = 0;
+#endif
+#ifdef BANZ_MOE_REPAIR_MASK
+  // Dedicated override. t5 holds two 64-word masks per row, peak then edge.
+  if (is_swiglu && flags == 68 &&
+      (get_dim_size(t5, 0) != 128 || (int)get_dim_size(t5, 1) < m_tot)) return;
+#endif
   if ((int)get_dim_size(t0, 0) < req_t0_w || (int)get_dim_size(t3, 0) < width) {
     return;
   }
@@ -209,7 +279,7 @@ static inline void moe_quant_or_swiglu(tensor t0,
       me = s_i32_min(me, (int)get_dim_size(t1, 1));
     }
     if (!skip_sc) {
-      me = s_i32_min(me, (int)get_dim_size(t2, 0));
+      me = s_i32_min(me, (int)get_dim_size(t2, 0) << token_shift);
     }
   } else {
     me = s_i32_min(me, (int)get_dim_size(t1, 0));
@@ -243,7 +313,7 @@ static inline void moe_quant_or_swiglu(tensor t0,
     }
 
     const float gsc = (is_swiglu && !skip_sc)
-                          ? s_f32_ld_g(gen_addr((int5){m, 0, 0, 0, 0}, t2))
+                          ? s_f32_ld_g(gen_addr((int5){m >> token_shift, 0, 0, 0, 0}, t2))
                           : 1.0f;
     const float usc = (is_swiglu && !skip_sc && sep_upsc)
                           ? s_f32_ld_g(gen_addr((int5){m, 0, 0, 0, 0}, t5))
@@ -258,6 +328,46 @@ static inline void moe_quant_or_swiglu(tensor t0,
       for (int c = 0; c < chunks256; ++c) {
         const int col0 = c << 8;
         const int col1 = col0 + 128;
+#ifdef BANZ_MOE_FP32_GATE_UP
+        // Mode 3 flag 68 consumes pre-scaled packed FP32 gate/up.
+        float128 gf0, gf1, uf0, uf1;
+#ifdef BANZ_NATIVE_PANEL_GU
+        if (flags == 192 || flags == 448) {
+          // The native loop already applied the K-panel scales. Multiply
+          // by the activation scale below, in the same order as mode 196.
+          gf0 = moe_load_linear_pair(t0, col0, m);
+          gf1 = moe_load_linear_pair(t0, col1, m);
+          uf0 = moe_load_linear_pair(t0, col0 + width, m);
+          uf1 = moe_load_linear_pair(t0, col1 + width, m);
+        } else if (flags == 196) {
+          const int e = s_i32_ld_g(gen_addr((int5){m,0,0,0,0},t5));
+          const float xs = s_f32_ld_g(gen_addr((int5){m,0,0,0,0},t2));
+          const float256 g = moe_native_sum(t0,t1,m,col0,e,panels,xs);
+          const float256 u = moe_native_sum(t0,t1,m,col0+width,e,panels,xs);
+          gf0=(float128){g.v1,g.v2}; gf1=(float128){g.v3,g.v4};
+          uf0=(float128){u.v1,u.v2}; uf1=(float128){u.v3,u.v4};
+        } else
+#endif
+        if (flags == 68) {
+          gf0 = moe_load_linear_pair(t0, col0, m);
+          gf1 = moe_load_linear_pair(t0, col1, m);
+          uf0 = moe_load_linear_pair(t0, col0 + width, m);
+          uf1 = moe_load_linear_pair(t0, col1 + width, m);
+        } else {
+          const bfloat128 g0b = v_bf16_ld_tnsr_b((int5){col0, src_row, 0, 0, 0}, t0, SW_L0CS);
+          const bfloat128 g1b = v_bf16_ld_tnsr_b((int5){col1, src_row, 0, 0, 0}, t0, SW_L0CS);
+          const bfloat128 u0b = sep_up
+                                    ? v_bf16_ld_tnsr_b((int5){col0, m, 0, 0, 0}, t1, SW_L0CS)
+                                    : v_bf16_ld_tnsr_b((int5){col0 + width, m, 0, 0, 0}, t0, SW_L0CS);
+          const bfloat128 u1b = sep_up
+                                    ? v_bf16_ld_tnsr_b((int5){col1, m, 0, 0, 0}, t1, SW_L0CS)
+                                    : v_bf16_ld_tnsr_b((int5){col1 + width, m, 0, 0, 0}, t0, SW_L0CS);
+          gf0 = v_convert_bf16_to_f32_all_b(g0b);
+          gf1 = v_convert_bf16_to_f32_all_b(g1b);
+          uf0 = v_convert_bf16_to_f32_all_b(u0b);
+          uf1 = v_convert_bf16_to_f32_all_b(u1b);
+        }
+#else
         const bfloat128 g0b = v_bf16_ld_tnsr_b((int5){col0, src_row, 0, 0, 0}, t0, SW_L0CS);
         const bfloat128 g1b = v_bf16_ld_tnsr_b((int5){col1, src_row, 0, 0, 0}, t0, SW_L0CS);
         const bfloat128 u0b = sep_up
@@ -268,6 +378,7 @@ static inline void moe_quant_or_swiglu(tensor t0,
                                   : v_bf16_ld_tnsr_b((int5){col1 + width, m, 0, 0, 0}, t0, SW_L0CS);
         const float128 gf0 = v_convert_bf16_to_f32_all_b(g0b);
         const float128 gf1 = v_convert_bf16_to_f32_all_b(g1b);
+#endif
         float64 gv0 = moe_sanitize_f32(gf0.v1 * gsc);
         float64 gv1 = moe_sanitize_f32(gf0.v2 * gsc);
         float64 gv2 = moe_sanitize_f32(gf1.v1 * gsc);
@@ -280,8 +391,10 @@ static inline void moe_quant_or_swiglu(tensor t0,
         }
         float64 sg0, sg1, sg2, sg3;
         TPC_SIGMOID_F32_QUAD(gv0, gv1, gv2, gv3, sg0, sg1, sg2, sg3);
+#ifndef BANZ_MOE_FP32_GATE_UP
         const float128 uf0 = v_convert_bf16_to_f32_all_b(u0b);
         const float128 uf1 = v_convert_bf16_to_f32_all_b(u1b);
+#endif
         float64 uv0 = moe_sanitize_f32(uf0.v1 * usc);
         float64 uv1 = moe_sanitize_f32(uf0.v2 * usc);
         float64 uv2 = moe_sanitize_f32(uf1.v1 * usc);
@@ -303,12 +416,28 @@ static inline void moe_quant_or_swiglu(tensor t0,
                          convert_float128_to_bfloat128((float128){y2 * rw, y3 * rw}, SW_RHNE), 0);
         } else {
           const int vi = c << 2;
-          g_sw_buf[vi + 0] = y0;
-          g_sw_buf[vi + 1] = y1;
-          g_sw_buf[vi + 2] = y2;
-          g_sw_buf[vi + 3] = y3;
-          const float64 am01 = v_f32_max_b(v_f32_abs_b(y0), v_f32_abs_b(y1));
-          const float64 am23 = v_f32_max_b(v_f32_abs_b(y2), v_f32_abs_b(y3));
+          float128 lo = {y0, y1}, hi = {y2, y3};
+#ifdef BANZ_NATIVE_PANEL_GU
+          if (flags == 196 || flags == 192 || flags == 448) {
+            const float256 ordered = f8gu_fixed_zip((float256){y0,y1,y2,y3});
+            lo=(float128){ordered.v1,ordered.v2};
+            hi=(float128){ordered.v3,ordered.v4};
+          }
+#endif
+#ifdef BANZ_WAVE_FP32_PARTIALS
+          // Mode 3, bit 6 matches standalone SwiGLU's BF16 output before
+          // computing the row maximum. This changes the FP8 scale as well.
+          if (flags & 64) {
+            lo = v_convert_bf16_to_f32_all_b(convert_float128_to_bfloat128(lo, SW_RHNE));
+            hi = v_convert_bf16_to_f32_all_b(convert_float128_to_bfloat128(hi, SW_RHNE));
+          }
+#endif
+          g_sw_buf[vi + 0] = lo.v1;
+          g_sw_buf[vi + 1] = lo.v2;
+          g_sw_buf[vi + 2] = hi.v1;
+          g_sw_buf[vi + 3] = hi.v2;
+          const float64 am01 = v_f32_max_b(v_f32_abs_b(lo.v1), v_f32_abs_b(lo.v2));
+          const float64 am23 = v_f32_max_b(v_f32_abs_b(hi.v1), v_f32_abs_b(hi.v2));
           vmax = v_f32_max_b(vmax, v_f32_max_b(am01, am23));
         }
       }
@@ -327,7 +456,15 @@ static inline void moe_quant_or_swiglu(tensor t0,
     if (!out_bf16) {
       const float64 rmax = moe_reduce_max_f32(vmax);
       const float64 sc_v = v_f32_max_b(rmax * (1.0f / 240.0f), (float64)1e-12f);
+#ifdef BANZ_MOE_FP32_GATE_UP
+      // Match the vector SwiGLU kernel at FP8 rounding boundaries.
+      const float64 isc = tpc_rcp_nonneg_f32(sc_v);
+#else
       const float64 isc = moe_rcp_pos_f32(sc_v);
+#endif
+#ifdef BANZ_MOE_REPAIR_MASK
+      uint64 peaks = 0u, edges = 0u;
+#endif
       if (is_swiglu || g_wr_sc) {
         const float ws = g_mul_wsc ? s_f32_ld_g(gen_addr((int5){m, 0, 0, 0, 0}, t5)) : 1.0f;
         v_f32_st_tnsr_partial((int5){m, 0, 0, 0, 0}, t4, sc_v * ws, 0, 0, 0);
@@ -353,7 +490,19 @@ static inline void moe_quant_or_swiglu(tensor t0,
           }
           const float64 c0 = v_f32_min_b(v_f32_max_b(v0 * isc, -240.0f), 240.0f);
           const float64 c1 = v_f32_min_b(v_f32_max_b(v1 * isc, -240.0f), 240.0f);
-          const bfloat128 qp = convert_float128_to_bfloat128((float128){c0, c1}, SW_RHNE);
+#ifdef BANZ_MOE_REPAIR_MASK
+          if (is_swiglu && flags == 68) {
+            const unsigned bit = (c << 2) + (p << 1);
+            peaks |= (v_u32_sel_geq_f32_b(v_f32_abs_b(v0), rmax, 1u, 0u) |
+                      v_u32_sel_geq_f32_b(v_f32_abs_b(v1), rmax, 2u, 0u)) << bit;
+            edges |= (moe_boundary_mask(c0) | (moe_boundary_mask(c1) << 1)) << bit;
+          }
+#endif
+          const bfloat128 qp =
+#ifdef BANZ_MOE_FP32_GATE_UP
+              (is_swiglu && flags == 68) ? convert_float128_to_bfloat128((float128){c0, c1}, SW_LINEAR | SW_RHNE) :
+#endif
+              convert_float128_to_bfloat128((float128){c0, c1}, SW_RHNE);
           if (p == 0) {
             q0 = qp;
           } else {
@@ -364,6 +513,12 @@ static inline void moe_quant_or_swiglu(tensor t0,
             (bfloat256){q0, q1}, SW_LINEAR | SW_RHNE | SW_CLIP_FP);
         v_u8_st_tnsr((int5){col, m, 0, 0, 0}, t3, (uchar256)mf, 0);
       }
+#ifdef BANZ_MOE_REPAIR_MASK
+      if (is_swiglu && flags == 68) {
+        v_u32_st_tnsr((int5){0, m, 0, 0, 0}, t5, peaks);
+        v_u32_st_tnsr((int5){64, m, 0, 0, 0}, t5, edges);
+      }
+#endif
     }
   }
 }
@@ -568,6 +723,14 @@ static inline void moe_mode2_partial_accum(tensor partials,
         a0 = a0 + pf.v1;
         a1 = a1 + pf.v2;
       }
+#ifdef BANZ_MOE_FP32_GATE_UP
+      // Mode 2 flag 17 preserves FP32 partials through the gate/up handoff.
+      if (flags == 17) {
+        v_f32_st_tnsr((int5){col, m, 0, 0, 0}, out_bf16, a0, 0);
+        v_f32_st_tnsr((int5){col + 64, m, 0, 0, 0}, out_bf16, a1, 0);
+        continue;
+      }
+#endif
       v_bf16_st_tnsr((int5){col, m, 0, 0, 0}, out_bf16,
                      convert_float128_to_bfloat128((float128){a0, a1}, SW_LINEAR | SW_RHNE), 0);
     }
@@ -652,12 +815,63 @@ static inline void moe_mode4_scatter_add(tensor dn_bkt,
   }
 }
 
+#ifdef BANZ_MOE_REPAIR_MASK
+// One box owns one (route, lane) pair. Each set bit identifies a distinct
+// output column, so no two workers update the same gate/up element.
+static inline void moe_repair(tensor x, tensor w, tensor ws, tensor gu,
+                              tensor masks, tensor ids, tensor xs,
+                              int width, int routes, int hidden, int stage,
+                              int5 beg, int5 end) {
+  if (width <= 0 || width > 2048 || (width & 255) || hidden <= 0 || (hidden & 127) ||
+      routes <= 0 || (stage != 0 && stage != 1) ||
+      (int)get_dim_size(x,0) != hidden || (int)get_dim_size(x,1) < routes ||
+      (int)get_dim_size(w,0) != width*2 || (int)get_dim_size(w,1) != hidden ||
+      (int)get_dim_size(ws,0) != width/64 || (int)get_dim_size(ws,1) != hidden/128 ||
+      (int)get_dim_size(gu,0) != width*2 || (int)get_dim_size(gu,1) < routes ||
+      (int)get_dim_size(masks,0) != 128 || (int)get_dim_size(masks,1) < routes ||
+      (int)get_dim_size(ids,0) < routes || (int)get_dim_size(xs,0) < routes) return;
+  for (int r = beg[1]; r < end[1] && r < routes; ++r) {
+    const int e = s_i32_ld_g(gen_addr((int5){r,0,0,0,0},ids));
+    if (e < 0 || e >= (int)get_dim_size(w,2) || e >= (int)get_dim_size(ws,2)) continue;
+    const float xscale = s_f32_ld_g(gen_addr((int5){r,0,0,0,0},xs));
+    for (int lane = beg[0]; lane < end[0] && lane < 64; ++lane) {
+      unsigned bits = s_u32_ld_g(gen_addr((int5){lane + stage*64,r,0,0,0},masks));
+      for (int c = lane; bits && c < width; c += 64, bits >>= 1) {
+        if (!(bits & 1u)) continue;
+        float gate = 0.0f, up = 0.0f;
+        for (int b = 0; b < hidden/128; ++b) {
+          float g0 = 0.0f, g1 = 0.0f, u0 = 0.0f, u1 = 0.0f;
+          #pragma clang loop unroll(disable)
+          for (int k = b*128; k < b*128+128; k += 2) {
+            const minifloat a = s_f8_ld_g(gen_addr((int5){k,r,0,0,0},x));
+            const minifloat d = s_f8_ld_g(gen_addr((int5){k+1,r,0,0,0},x));
+            g0 = s_f8_mac_acc32(a,s_f8_ld_g(gen_addr((int5){c,k,e,0,0},w)),g0);
+            g1 = s_f8_mac_acc32(d,s_f8_ld_g(gen_addr((int5){c,k+1,e,0,0},w)),g1);
+            u0 = s_f8_mac_acc32(a,s_f8_ld_g(gen_addr((int5){c+width,k,e,0,0},w)),u0);
+            u1 = s_f8_mac_acc32(d,s_f8_ld_g(gen_addr((int5){c+width,k+1,e,0,0},w)),u1);
+          }
+          const float gs = s_f32_ld_g(gen_addr((int5){c/128,b,e,0,0},ws));
+          const float us = s_f32_ld_g(gen_addr((int5){(c+width)/128,b,e,0,0},ws));
+          gate = s_f32_mac(g0+g1,gs,gate);
+          up = s_f32_mac(u0+u1,us,up);
+        }
+        s_f32_st_g(gen_addr((int5){c,r,0,0,0},gu),gate*xscale);
+        s_f32_st_g(gen_addr((int5){c+width,r,0,0,0},gu),up*xscale);
+      }
+    }
+  }
+}
+#endif
+
 void main(tensor t0,
           tensor t1,
           tensor t2,
           tensor t3,
           tensor t4,
           tensor t5,
+#ifdef BANZ_MOE_REPAIR_MASK
+          tensor t6,
+#endif
           int mode,
           int dim0,
           int dim1,
@@ -667,6 +881,12 @@ void main(tensor t0,
   const int5 beg = get_index_space_offset();
   const int5 end = beg + get_index_space_size();
 
+#ifdef BANZ_MOE_REPAIR_MASK
+  if (mode == 5) {
+    moe_repair(t0,t1,t2,t3,t4,t5,t6,dim0,dim1,dim2,flags,beg,end);
+    return;
+  }
+#endif
   if (mode == 1) {
     moe_mode1_dequant_sram(t0, t1, t2, t3, dim0, dim1, dim2, flags, beg, end);
   } else if (mode == 2) {

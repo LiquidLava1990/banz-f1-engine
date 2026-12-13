@@ -3,6 +3,7 @@
 
 #include "banz/mme_cache.hpp"
 #include "banz/native_mme_desc.hpp"
+#include "banz/moe_k128_panel.hpp"
 
 #include <algorithm>
 #include <array>
@@ -325,7 +326,7 @@ void test_basic_contracts() {
         EXPECT_EQ(pdec.base_cout0, va_c);
         EXPECT_EQ(pdec.sync_obj[1], sob);
     }
-    // Verify Small2x1_Bgemm4x covers full 65..128 rows without dropping rows!
+    // [W12-Audit P0-3] Verify Small2x1_Bgemm4x covers full 65..128 rows without row skipping!
     {
         for (uint32_t m_test : {72u, 96u, 128u}) {
             ge::MmeShapeKey k{m_test, 512u, 128u, ge::MmeDType::BF16, 0u, 1u, ge::MmeDType::BF16, 1u};
@@ -357,7 +358,7 @@ void test_basic_contracts() {
         EXPECT_EQ(d1.tensor_c.start_offset[0], static_cast<int32_t>(128u * 128u));
     }
 
-    // Explicit fail-closed guards for unverified transpose / FP8 interleave modes.
+    // [W12-Audit P0-3] Explicit fail-closed guards for unverified transpose / FP8 interleave modes.
     {
         // 1. trans_a != 0 on Sym2x2_H and Tall1x4 must fail closed.
         ge::NativeMmeOptions o_h{}; o_h.geometry = ge::MmeGeometry::Sym2x2_H;
@@ -869,6 +870,28 @@ void test_novel_shapes_and_cache_fallback(const std::string& cache_path) {
 } // namespace
 
 int main(int argc, char** argv) {
+    for (unsigned n : {512u, 1024u, 2048u, 4096u}) {
+        ge::MoeK128Panel layout(n);
+        std::vector<uint8_t> block(layout.bytes()), scratch(layout.bytes());
+        auto source = [](size_t k, size_t col) { return uint8_t(k * 53 + col * 17 + col / 256); };
+        for (size_t k = 0; k < 128; ++k)
+            for (unsigned col = 0; col < n; ++col) block[k*n + col] = source(k, col);
+        try { layout.pack(block, block); EXPECT_TRUE(false); } catch (const std::invalid_argument&) {}
+        layout.pack(block, scratch);
+        for (unsigned col = 0; col < n; ++col) {
+            const auto v = layout.column(block, col);
+            for (unsigned k = 0; k < 128; ++k) EXPECT_EQ(v[k], source(k, col));
+        }
+        for (unsigned m : {1u, 8u, 16u, 32u}) {
+            auto desc = ge::synthesize_gaudi2_mme_template(layout.shape(m));
+            EXPECT_TRUE(desc.has_value());
+            if (desc) {
+                EXPECT_EQ(desc->key.trans_b, 1);
+                std::string error;
+                EXPECT_TRUE(ge::validate_gaudi2_mme_desc(*desc, &error));
+            }
+        }
+    }
     bool verbose = false;
     std::vector<std::string> bzf1_paths;
     for (int i = 1; i < argc; ++i) {

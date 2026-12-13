@@ -81,8 +81,8 @@ class FamilyPreset:
 
 def _default_r47_root() -> Path:
     if os.name == "nt":
-        return Path("C:/banz-scratch/default/Temporary/w11_synth_lab")
-    return Path("/var/tmp/banz-scratch/default/w11_synth_lab")
+        return Path("C:/AI Test/Gemini Test/Temporary/w11_synth_lab")
+    return Path("/mnt/data2/Deletable Test/gemini/w11_synth_lab")
 
 
 def assert_r47_root(root: Path, *, posix_override: Optional[bool] = None) -> Path:
@@ -102,14 +102,14 @@ def assert_r47_root(root: Path, *, posix_override: Optional[bool] = None) -> Pat
         ok = (
             len(parts) >= 5
             and parts[0] == "/"
-            and parts[1] == "var"
-            and parts[2] == "tmp"
-            and parts[3] == "banz-scratch"
+            and parts[1] == "mnt"
+            and parts[2] == "data2"
+            and parts[3] == "Deletable Test"
             and bool(parts[4].strip())
         )
         if not ok:
             raise ValueError(
-                f"R47 violation: --root '{root}' must be a subdirectory under '/var/tmp/banz-scratch/<lane>'."
+                f"R47 violation: --root '{root}' must be a subdirectory under '/mnt/data2/Deletable Test/<lane>'."
             )
         return resolved if resolved is not None else Path(raw)
 
@@ -118,14 +118,14 @@ def assert_r47_root(root: Path, *, posix_override: Optional[bool] = None) -> Pat
     ok = (
         len(parts) >= 5
         and parts[0] in ("c:\\", "c:/")
-        and parts[1] == "banz-scratch"
-        and bool(parts[2].strip())
+        and parts[1] == "ai test"
+        and parts[2].endswith(" test")
         and parts[3] == "temporary"
         and bool(parts[4].strip())
     )
     if not ok:
         raise ValueError(
-            f"R47 violation: --root '{root}' must be a subdirectory under 'C:/banz-scratch/<lane>/Temporary/<name>'."
+            f"R47 violation: --root '{root}' must be a subdirectory under 'C:/AI Test/<Harness> Test/Temporary/<name>'."
         )
     return resolved
 

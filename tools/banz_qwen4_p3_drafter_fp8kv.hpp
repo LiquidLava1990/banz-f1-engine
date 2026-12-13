@@ -3,13 +3,13 @@
 //
 // Standalone Phase-3 Helper Header for Qwen4-35B-A3B (`tools/banz_qwen4_p3_drafter_fp8kv.hpp`):
 //   1. Policy Lock Gate (`enforce_4bit_kv_policy`, permanent <= 4.0 bits/elem KV ceiling).
-//   2. Single-Chain DFlash2 Drafter Planner (`3.53 ms -> ~1.53 ms` target):
+//   2. Fable #18 Single-Chain DFlash2 Drafter Planner (`3.53 ms -> ~1.53 ms` target):
 //        - Position-invariant & token-invariant `PreparedChain` cache keyer (`Df2SingleChainKey`).
 //        - Coalesced H2D upload slab (replaces 5 serial `h2d()` PDMA doorbells with 1 + static init).
 //        - Balanced 21-TPC 3-way column-split Top-K shard planner feeding `dflash2_selector_bf16`.
 //        - Cached `commit_verify_rollback` (`a in 1..8`) front-fold descriptor spec (`-0.133 ms`).
 //        - Exact op/barrier/weight/latency budget model matching live `[PCHAIN] tag=df2_draft`.
-//   3. Long-Context 128K/256K Card-5 MME Attention Planner (`4.60 -> 120-220+ t/s`):
+//   3. Fable #19 Long-Context 128K/256K Card-5 MME Attention Planner (`4.60 -> 120-220+ t/s`):
 //        - Shared-prefix `M = rows * q_per_kv` (`M=64` for `T=8`) + tiny causal suffix split for
 //          TP1 `h_kv=2` (cuts KV reads 8x: `11.07 -> 1.38 GB/step`, ECB 5.55x: `183.8 -> 33.1 MiB`).
 //        - Exact `h_kv=2` Q head-group remap & FP32/FP64 online-softmax 2-way LSE merge.
@@ -287,7 +287,7 @@ inline KvPolicyGateResult evaluate_kv_shadow_policy(
 }
 
 // ============================================================================
-// 2. Single-Chain DFlash2 Drafter Helpers (`3.53 ms -> ~1.53 ms`)
+// 2. Fable #18: Single-Chain DFlash2 Drafter Helpers (`3.53 ms -> ~1.53 ms`)
 // ============================================================================
 
 // Position-invariant and token-invariant cache key for the single-doorbell DFlash2
@@ -820,7 +820,7 @@ inline std::vector<Df2StageGroup> build_df2_stage_schedule(const Df2SingleChainK
 }
 
 // ============================================================================
-// 3. 256K Shared-Prefix M=64 (h_kv=2) & Zero-Thrash SCAL Planner
+// 3. Fable #19: 256K Shared-Prefix M=64 (h_kv=2) & Zero-Thrash SCAL Planner
 // ============================================================================
 
 // Splits a single-sequence causal speculative verify block (`rows = T in 1..8` at `seq_pos`)

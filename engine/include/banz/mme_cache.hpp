@@ -81,8 +81,9 @@ struct MmeShapeKeyHash {
 };
 
 // Single Gaudi 2 MME hardware descriptor (one activation on one MME engine 0..1).
-// Optional signed base-address deltas preserve graph-compiler per-activation tensor offsets.
+// Optional signed base-address deltas preserve graph-compiler per-activation tensor offsets (Opus A P1-3).
 struct MmeEngineDesc {
+    bool operator==(const MmeEngineDesc&) const = default;
     uint16_t activation = 0;
     uint16_t engine_id  = 0;
     std::array<uint32_t, kGaudi2MmeDescDwords> dwords{};
@@ -95,6 +96,7 @@ struct MmeEngineDesc {
 // Cached offline MME descriptor template + exact dword offsets for zero-DMA Host-ECB patching.
 // Holds both the primary descriptor (`dwords`) and all multi-engine/multi-activation descriptors (`descs`).
 struct MmeDescriptorTemplate {
+    bool operator==(const MmeDescriptorTemplate&) const = default;
     MmeShapeKey key;
     std::array<uint32_t, kGaudi2MmeDescDwords> dwords{};
     std::vector<MmeEngineDesc> descs;
@@ -116,7 +118,7 @@ struct MmeDescriptorTemplate {
     // Patches A/B/C (and optional Cout1) 64-bit device/SRAM addresses + per-activation deltas
     // and SOB target directly into `out`.
     // Fails closed (returns false) if `storeEn1 == 1` in `dwords[10]` and `addr_cout1 == 0`
-    // so dual-output descriptors can NEVER fault/write to VA 0.
+    // so dual-output descriptors can NEVER fault/write to VA 0 (Opus A P1-3).
     bool patch_into(uint64_t addr_a,
                     uint64_t addr_b,
                     uint64_t addr_c,
@@ -133,7 +135,7 @@ struct MmeDescriptorTemplate {
     static void enable_rmw_bf16_add(std::array<uint32_t, kGaudi2MmeDescDwords>& out) noexcept;
 
     // Explicit opt-in rate-limiter override for reg 0x29C (dword index 165).
-    // `parse_mme_desc_text` preserves the dumped RATE_LIMITER by default.
+    // `parse_mme_desc_text` preserves the dumped RATE_LIMITER by default (Opus A P1-12).
     static void set_rate_limiter(std::array<uint32_t, kGaudi2MmeDescDwords>& out,
                                  uint32_t rate_limiter) noexcept;
 };
@@ -155,6 +157,12 @@ public:
     std::optional<MmeDescriptorTemplate> lookup_or_synthesize(const MmeShapeKey& key,
                                                               bool cache_synthesized);
     size_t size() const noexcept { return map_.size(); }
+    std::vector<MmeShapeKey> keys() const {
+        std::vector<MmeShapeKey> result;
+        result.reserve(map_.size());
+        for (const auto& entry : map_) result.push_back(entry.first);
+        return result;
+    }
 
     bool save_binary(const std::string& path) const;
     bool load_binary(const std::string& path);

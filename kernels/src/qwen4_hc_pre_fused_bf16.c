@@ -536,6 +536,9 @@ void main(tensor t0,
           float s1) {
   const int5 beg = get_index_space_offset();
   const int5 end = beg + get_index_space_size();
+#ifdef BANZ_HC_EPILOGUE_ONLY
+  if (mode != 0) return;
+#endif
   if (mode == 0) {
     run_mode0_moe_post_norm(t0, t1, t2, t3, t4, t5, t6, t7, out0, out1, p0, p1, p2, s0, s1, beg, end);
   } else if (mode == 1) {

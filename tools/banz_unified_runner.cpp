@@ -100,7 +100,7 @@ static inline bool check_unified_module_safety_guard(
     if (module_id == 6u) {
         if (!allow_mod6_env || std::strcmp(allow_mod6_env, "1") != 0) {
             if (out_err) {
-                *out_err = "Module 6 (reserved module) is blocked unless BANZ_ALLOW_MODULE_6=1";
+                *out_err = "Module 6 (Card 6 / live trading) is blocked unless BANZ_ALLOW_MODULE_6=1";
             }
             return false;
         }
@@ -1348,7 +1348,7 @@ struct Fp4WeightPlan {
 struct Wave16LeverPlan {
     bool        device_topk_sample          = true;   // Safe default ON for all models (banz_topk64_bf16.o)
     bool        device_penalty_mask         = true;   // [Wave 18 Promoted] Safe default ON for all models (banz_apply_penalties_bf16.o; fails closed to host if ELF absent)
-    bool        device_penalty_mask_explicit = false; // True if user explicitly passed `device_penalty_mask=...`
+    bool        device_penalty_mask_explicit = false; // [Opus W16 P2-21] True if user explicitly passed `device_penalty_mask=...`
     bool        wave_mme_fp8_moe            = false;  // Opt-in experimental default OFF (Path A single_ccb_sched_fence for FP8/FP4 MoE)
     bool        wave_mme_arc_op9            = false;  // [Wave 20] Opt-in experimental default OFF (fw_v1.2a ABI v4 unbroken op9 + ELFs #84/#85)
     bool        dsa_ecb_ptr_swap            = false;  // [Wave 18 Promoted] Enabled by default when dsa_swap_eligible (MLA/DSA sparse models)
@@ -2689,7 +2689,7 @@ static void attach_wave16_elfs(ExecutionPlan& plan) {
         }
     };
     const bool has_tpc_dir = !plan.cfg.tpc_dir.empty();
-    // Never claim an ELF exists on disk when `tpc_dir` is empty!
+    // [Opus W16 P2-21] Never claim an ELF exists on disk when `tpc_dir` is empty!
     const bool tk_exists = has_tpc_dir &&
                            fs::exists(fs::path(plan.cfg.tpc_dir) / "banz_topk64_bf16.o");
     const bool pen_exists = has_tpc_dir &&
@@ -3154,7 +3154,7 @@ static std::string emit_plan_json(const ExecutionPlan& p) {
     o << "    \"error\": \"" << json_escape(p.levers_error) << "\"\n";
     o << "  },\n";
 
-    // Model-Agnostic Upgrades Summary
+    // Wave-16 Model-Agnostic Upgrades Summary
     o << "  \"wave16_levers\": {\n";
     o << "    \"device_topk_sample\": " << (p.wave16.device_topk_sample ? "true" : "false") << ",\n";
     o << "    \"device_penalty_mask\": " << (p.wave16.device_penalty_mask ? "true" : "false") << ",\n";
@@ -3584,7 +3584,7 @@ static int cmd_selftest(const std::string& tpc_dir, bool as_json) {
                (ok_reject ? "true" : "false"));
     }
 
-    // 8. Model-agnostic lever parser, fail-closed experimental gates & eligibility
+    // 8. Wave-16: Model-agnostic lever parser, fail-closed experimental gates & eligibility
     {
         UnifiedModelSpec s{};
         s.model_id = "selftest_wave16_mla_dsa_moe";

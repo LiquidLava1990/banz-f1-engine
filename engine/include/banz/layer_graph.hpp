@@ -185,9 +185,9 @@ struct TurboTuneParams {
     uint64_t fast_ar_max_bytes_per_rank  = kFastArMaxBytesPerRank; // FastArShm byte cap (<= 512 KiB/rank)
     uint32_t moe_sram_mme_min_rows       = kMoeSramMmeRowThreshold;// Width-gated MoE threshold (default 12)
     bool     l0cd_streaming_weights      = true;                   // L0 cache bypass on streaming weights/KV
-    bool     b2b_exec_with_no_fence      = true;                   // AllocBarrierV2::b2b_exec_with_no_fence
+    bool     b2b_exec_with_no_fence      = false; // Gaudi 2 execution requires fenced allocation.
     bool     enable_mme_rmw_residual     = true;                   // MME RMW 0x03F0340Du BF16 ADD fusion
-    bool     enable_edma_sram_ping_pong  = kEdmaPingPongSiliconValidated; // Off until 2-engine EDMA silicon gate passes
+    bool     enable_edma_sram_ping_pong  = kEdmaPingPongSiliconValidated; // Off until 2-engine EDMA silicon gate passes (Opus A R2)
     bool     enable_split_half_ar        = true;                   // Split-Half MME + FastArShm overlap
     bool     enable_engram_lead_prefetch = true;                   // pdma_tx0 prefetch during L-1
     bool     split_kv_enabled            = false;                  // P0-6: true => emit_unnormalized=1 + attn_online_finalize_bf16
@@ -934,7 +934,7 @@ struct AutoTuneSweepSpec {
     std::vector<uint32_t> fast_ar_max_rows_candidates      = {32u, 64u, 128u};
     std::vector<uint32_t> moe_sram_mme_min_rows_candidates = {8u, 12u, 16u};
     std::vector<bool>     l0cd_candidates                  = {false, true};
-    std::vector<bool>     b2b_no_fence_candidates          = {false, true};
+    std::vector<bool>     b2b_no_fence_candidates          = {false};
 };
 
 struct AutoTuneCandidateResult {

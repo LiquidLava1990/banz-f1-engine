@@ -10,7 +10,7 @@ use axum::{
         sse::{Event, KeepAlive, Sse},
     },
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -506,30 +506,33 @@ fn messages_stream(
                     input_tokens = count;
                     // Anthropic's usage.input_tokens excludes cache_read_input_tokens (P2-1 / NIT 3).
                     let uncached_start = count.saturating_sub(start_cached);
-                    yield named_event("message_start", json!({
-                        "type": "message_start",
-                        "message": {
-                            "id": request.id,
-                            "type": "message",
-                            "role": "assistant",
-                            "model": request.model,
-                            "content": [],
-                            "stop_reason": null,
-                            "stop_sequence": null,
-                            "usage": {
-                                "input_tokens": uncached_start,
-                                "cache_creation_input_tokens": 0,
-                                "cache_read_input_tokens": start_cached,
-                                "output_tokens": 0,
-                            }
-                        }
-                    }));
+                    yield named_event("message_start", &AnthropicMessageStartEvent {
+                        kind: "message_start",
+                        message: AnthropicMessageStartBody {
+                            id: &request.id,
+                            kind: "message",
+                            role: "assistant",
+                            model: &request.model,
+                            content: [],
+                            stop_reason: None,
+                            stop_sequence: None,
+                            usage: AnthropicUsage {
+                                input_tokens: uncached_start,
+                                cache_creation_input_tokens: 0,
+                                cache_read_input_tokens: start_cached,
+                                output_tokens: 0,
+                            },
+                        },
+                    });
                 }
                 GenerationEvent::ReasoningDelta(delta) => {
                     if !matches!(open, OpenBlock::Thinking { .. }) {
                         match open {
                             OpenBlock::Text { wire_index } | OpenBlock::Tool { wire_index, .. } => {
-                                yield named_event("content_block_stop", json!({"type": "content_block_stop", "index": wire_index}));
+                                yield named_event("content_block_stop", &AnthropicContentBlockStopEvent {
+                                    kind: "content_block_stop",
+                                    index: wire_index,
+                                });
                             }
                             OpenBlock::Thinking { .. } | OpenBlock::None => {}
                         }
@@ -537,67 +540,100 @@ fn messages_stream(
                         next_block_index += 1;
                         let hasher = ThinkingSignatureHasher::new(&request.id, wire_index);
                         open = OpenBlock::Thinking { wire_index, hasher };
-                        yield named_event("content_block_start", json!({
-                            "type": "content_block_start",
-                            "index": wire_index,
-                            "content_block": {"type": "thinking", "thinking": "", "signature": ""}
-                        }));
+                        yield named_event("content_block_start", &AnthropicContentBlockStartEvent {
+                            kind: "content_block_start",
+                            index: wire_index,
+                            content_block: AnthropicThinkingBlockStart {
+                                kind: "thinking",
+                                thinking: "",
+                                signature: "",
+                            },
+                        });
                     }
                     if let OpenBlock::Thinking { wire_index, ref mut hasher } = open {
                         hasher.update(delta.as_bytes());
-                        yield named_event("content_block_delta", json!({
-                            "type": "content_block_delta",
-                            "index": wire_index,
-                            "delta": {"type": "thinking_delta", "thinking": delta}
-                        }));
+                        yield named_event("content_block_delta", &AnthropicContentBlockDeltaEvent {
+                            kind: "content_block_delta",
+                            index: wire_index,
+                            delta: AnthropicThinkingDelta {
+                                kind: "thinking_delta",
+                                thinking: &delta,
+                            },
+                        });
                     }
                 }
                 GenerationEvent::TextDelta { delta, .. } => {
                     if !matches!(open, OpenBlock::Text { .. }) {
                         match open {
                             OpenBlock::Thinking { wire_index, hasher } => {
-                                yield named_event("content_block_delta", json!({
-                                    "type": "content_block_delta",
-                                    "index": wire_index,
-                                    "delta": {"type": "signature_delta", "signature": hasher.finish()}
-                                }));
-                                yield named_event("content_block_stop", json!({"type": "content_block_stop", "index": wire_index}));
+                                let signature = hasher.finish();
+                                yield named_event("content_block_delta", &AnthropicContentBlockDeltaEvent {
+                                    kind: "content_block_delta",
+                                    index: wire_index,
+                                    delta: AnthropicSignatureDelta {
+                                        kind: "signature_delta",
+                                        signature: &signature,
+                                    },
+                                });
+                                yield named_event("content_block_stop", &AnthropicContentBlockStopEvent {
+                                    kind: "content_block_stop",
+                                    index: wire_index,
+                                });
                             }
                             OpenBlock::Tool { wire_index, .. } => {
-                                yield named_event("content_block_stop", json!({"type": "content_block_stop", "index": wire_index}));
+                                yield named_event("content_block_stop", &AnthropicContentBlockStopEvent {
+                                    kind: "content_block_stop",
+                                    index: wire_index,
+                                });
                             }
                             OpenBlock::Text { .. } | OpenBlock::None => {}
                         }
                         let wire_index = next_block_index;
                         next_block_index += 1;
                         open = OpenBlock::Text { wire_index };
-                        yield named_event("content_block_start", json!({
-                            "type": "content_block_start",
-                            "index": wire_index,
-                            "content_block": {"type": "text", "text": ""}
-                        }));
+                        yield named_event("content_block_start", &AnthropicContentBlockStartEvent {
+                            kind: "content_block_start",
+                            index: wire_index,
+                            content_block: AnthropicTextBlockStart {
+                                kind: "text",
+                                text: "",
+                            },
+                        });
                     }
                     if let OpenBlock::Text { wire_index } = open {
-                        yield named_event("content_block_delta", json!({
-                            "type": "content_block_delta",
-                            "index": wire_index,
-                            "delta": {"type": "text_delta", "text": delta}
-                        }));
+                        yield named_event("content_block_delta", &AnthropicContentBlockDeltaEvent {
+                            kind: "content_block_delta",
+                            index: wire_index,
+                            delta: AnthropicTextDelta {
+                                kind: "text_delta",
+                                text: &delta,
+                            },
+                        });
                     }
                 }
                 GenerationEvent::ToolCallStart { index, id, name } => {
                     has_tool_calls = true;
                     match open {
                         OpenBlock::Thinking { wire_index, hasher } => {
-                            yield named_event("content_block_delta", json!({
-                                "type": "content_block_delta",
-                                "index": wire_index,
-                                "delta": {"type": "signature_delta", "signature": hasher.finish()}
-                            }));
-                            yield named_event("content_block_stop", json!({"type": "content_block_stop", "index": wire_index}));
+                            let signature = hasher.finish();
+                            yield named_event("content_block_delta", &AnthropicContentBlockDeltaEvent {
+                                kind: "content_block_delta",
+                                index: wire_index,
+                                delta: AnthropicSignatureDelta {
+                                    kind: "signature_delta",
+                                    signature: &signature,
+                                },
+                            });
+                            yield named_event("content_block_stop", &AnthropicContentBlockStopEvent {
+                                kind: "content_block_stop",
+                                index: wire_index,
+                            });
                         }
                         OpenBlock::Text { wire_index } | OpenBlock::Tool { wire_index, .. } => {
-                            yield named_event("content_block_stop", json!({"type": "content_block_stop", "index": wire_index}));
+                            yield named_event("content_block_stop", &AnthropicContentBlockStopEvent {
+                                kind: "content_block_stop",
+                                index: wire_index,
+                            });
                         }
                         OpenBlock::None => {}
                     }
@@ -605,11 +641,16 @@ fn messages_stream(
                     next_block_index += 1;
                     tool_wire_map.insert(index, wire_index);
                     open = OpenBlock::Tool { wire_index };
-                    yield named_event("content_block_start", json!({
-                        "type": "content_block_start",
-                        "index": wire_index,
-                        "content_block": {"type": "tool_use", "id": id, "name": name, "input": {}}
-                    }));
+                    yield named_event("content_block_start", &AnthropicContentBlockStartEvent {
+                        kind: "content_block_start",
+                        index: wire_index,
+                        content_block: AnthropicToolUseBlockStart {
+                            kind: "tool_use",
+                            id: &id,
+                            name: &name,
+                            input: AnthropicEmptyObject {},
+                        },
+                    });
                 }
                 GenerationEvent::ToolCallArgumentsDelta { index, delta } => {
                     let wire_index = if let Some(&w) = tool_wire_map.get(&index) {
@@ -623,15 +664,25 @@ fn messages_stream(
                         has_tool_calls = true;
                         match open {
                             OpenBlock::Thinking { wire_index, hasher } => {
-                                yield named_event("content_block_delta", json!({
-                                    "type": "content_block_delta",
-                                    "index": wire_index,
-                                    "delta": {"type": "signature_delta", "signature": hasher.finish()}
-                                }));
-                                yield named_event("content_block_stop", json!({"type": "content_block_stop", "index": wire_index}));
+                                let signature = hasher.finish();
+                                yield named_event("content_block_delta", &AnthropicContentBlockDeltaEvent {
+                                    kind: "content_block_delta",
+                                    index: wire_index,
+                                    delta: AnthropicSignatureDelta {
+                                        kind: "signature_delta",
+                                        signature: &signature,
+                                    },
+                                });
+                                yield named_event("content_block_stop", &AnthropicContentBlockStopEvent {
+                                    kind: "content_block_stop",
+                                    index: wire_index,
+                                });
                             }
                             OpenBlock::Text { wire_index } | OpenBlock::Tool { wire_index, .. } => {
-                                yield named_event("content_block_stop", json!({"type": "content_block_stop", "index": wire_index}));
+                                yield named_event("content_block_stop", &AnthropicContentBlockStopEvent {
+                                    kind: "content_block_stop",
+                                    index: wire_index,
+                                });
                             }
                             OpenBlock::None => {}
                         }
@@ -639,18 +690,27 @@ fn messages_stream(
                         next_block_index += 1;
                         tool_wire_map.insert(index, w);
                         open = OpenBlock::Tool { wire_index: w };
-                        yield named_event("content_block_start", json!({
-                            "type": "content_block_start",
-                            "index": w,
-                            "content_block": {"type": "tool_use", "id": format!("{}_tool_{}", request.id, index), "name": "function", "input": {}}
-                        }));
+                        let synth_id = format!("{}_tool_{}", request.id, index);
+                        yield named_event("content_block_start", &AnthropicContentBlockStartEvent {
+                            kind: "content_block_start",
+                            index: w,
+                            content_block: AnthropicToolUseBlockStart {
+                                kind: "tool_use",
+                                id: &synth_id,
+                                name: "function",
+                                input: AnthropicEmptyObject {},
+                            },
+                        });
                         w
                     };
-                    yield named_event("content_block_delta", json!({
-                        "type": "content_block_delta",
-                        "index": wire_index,
-                        "delta": {"type": "input_json_delta", "partial_json": delta}
-                    }));
+                    yield named_event("content_block_delta", &AnthropicContentBlockDeltaEvent {
+                        kind: "content_block_delta",
+                        index: wire_index,
+                        delta: AnthropicInputJsonDelta {
+                            kind: "input_json_delta",
+                            partial_json: &delta,
+                        },
+                    });
                 }
                 GenerationEvent::FirstToken | GenerationEvent::Logprobs(_) | GenerationEvent::PromptLogprobs(_) => {}
                 GenerationEvent::StopSequence(sequence) => { stop_sequence = Some(sequence); }
@@ -658,46 +718,62 @@ fn messages_stream(
                     terminated = true;
                     match open {
                         OpenBlock::Thinking { wire_index, hasher } => {
-                            yield named_event("content_block_delta", json!({
-                                "type": "content_block_delta",
-                                "index": wire_index,
-                                "delta": {"type": "signature_delta", "signature": hasher.finish()}
-                            }));
-                            yield named_event("content_block_stop", json!({"type": "content_block_stop", "index": wire_index}));
+                            let signature = hasher.finish();
+                            yield named_event("content_block_delta", &AnthropicContentBlockDeltaEvent {
+                                kind: "content_block_delta",
+                                index: wire_index,
+                                delta: AnthropicSignatureDelta {
+                                    kind: "signature_delta",
+                                    signature: &signature,
+                                },
+                            });
+                            yield named_event("content_block_stop", &AnthropicContentBlockStopEvent {
+                                kind: "content_block_stop",
+                                index: wire_index,
+                            });
                         }
                         OpenBlock::Text { wire_index } | OpenBlock::Tool { wire_index, .. } => {
-                            yield named_event("content_block_stop", json!({"type": "content_block_stop", "index": wire_index}));
+                            yield named_event("content_block_stop", &AnthropicContentBlockStopEvent {
+                                kind: "content_block_stop",
+                                index: wire_index,
+                            });
                         }
                         OpenBlock::None => {}
                     }
                     let final_input = if fin_input > 0 { fin_input } else { input_tokens };
                     // Anthropic's usage.input_tokens excludes cache_read_input_tokens (P2-1).
                     let uncached_input = final_input.saturating_sub(cached_tokens);
-                    yield named_event("message_delta", json!({
-                        "type": "message_delta",
-                        "delta": {
-                            "stop_reason": if stop_sequence.is_some() { "stop_sequence" } else { reason.anthropic(has_tool_calls) },
-                            "stop_sequence": stop_sequence
+                    yield named_event("message_delta", &AnthropicMessageDeltaEvent {
+                        kind: "message_delta",
+                        delta: AnthropicMessageDeltaBody {
+                            stop_reason: if stop_sequence.is_some() {
+                                "stop_sequence"
+                            } else {
+                                reason.anthropic(has_tool_calls)
+                            },
+                            stop_sequence: stop_sequence.as_deref(),
                         },
-                        "usage": {
-                            "input_tokens": uncached_input,
-                            "cache_creation_input_tokens": 0,
-                            "cache_read_input_tokens": cached_tokens,
-                            "output_tokens": output_tokens,
-                        }
-                    }));
-                    yield named_event("message_stop", json!({"type": "message_stop"}));
+                        usage: AnthropicUsage {
+                            input_tokens: uncached_input,
+                            cache_creation_input_tokens: 0,
+                            cache_read_input_tokens: cached_tokens,
+                            output_tokens,
+                        },
+                    });
+                    yield named_event("message_stop", &AnthropicMessageStopEvent {
+                        kind: "message_stop",
+                    });
                     break;
                 }
                 GenerationEvent::Error { message } => {
                     terminated = true;
-                    yield named_event("error", anthropic_json_error(message, "api_error"));
+                    yield named_event("error", &anthropic_json_error(message, "api_error"));
                     break;
                 }
             }
         }
         if !terminated {
-            yield named_event("error", anthropic_json_error("the inference stream ended before completion", "api_error"));
+            yield named_event("error", &anthropic_json_error("the inference stream ended before completion", "api_error"));
         }
     };
     let keep_alive =
@@ -705,6 +781,134 @@ fn messages_stream(
     Sse::new(output).keep_alive(keep_alive)
 }
 
-fn named_event(name: &'static str, value: Value) -> Result<Event, Infallible> {
-    Ok(Event::default().event(name).data(value.to_string()))
+#[derive(Serialize)]
+struct AnthropicMessageStartEvent<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    message: AnthropicMessageStartBody<'a>,
+}
+
+#[derive(Serialize)]
+struct AnthropicMessageStartBody<'a> {
+    id: &'a str,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    role: &'static str,
+    model: &'a str,
+    content: [(); 0],
+    stop_reason: Option<&'static str>,
+    stop_sequence: Option<&'static str>,
+    usage: AnthropicUsage,
+}
+
+#[derive(Serialize)]
+struct AnthropicUsage {
+    input_tokens: usize,
+    cache_creation_input_tokens: usize,
+    cache_read_input_tokens: usize,
+    output_tokens: usize,
+}
+
+#[derive(Serialize)]
+struct AnthropicContentBlockStartEvent<B: Serialize> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    index: usize,
+    content_block: B,
+}
+
+#[derive(Serialize)]
+struct AnthropicThinkingBlockStart {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    thinking: &'static str,
+    signature: &'static str,
+}
+
+#[derive(Serialize)]
+struct AnthropicTextBlockStart {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    text: &'static str,
+}
+
+#[derive(Serialize)]
+struct AnthropicEmptyObject {}
+
+#[derive(Serialize)]
+struct AnthropicToolUseBlockStart<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    id: &'a str,
+    name: &'a str,
+    input: AnthropicEmptyObject,
+}
+
+#[derive(Serialize)]
+struct AnthropicContentBlockDeltaEvent<D: Serialize> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    index: usize,
+    delta: D,
+}
+
+#[derive(Serialize)]
+struct AnthropicThinkingDelta<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    thinking: &'a str,
+}
+
+#[derive(Serialize)]
+struct AnthropicSignatureDelta<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    signature: &'a str,
+}
+
+#[derive(Serialize)]
+struct AnthropicTextDelta<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    text: &'a str,
+}
+
+#[derive(Serialize)]
+struct AnthropicInputJsonDelta<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    partial_json: &'a str,
+}
+
+#[derive(Serialize)]
+struct AnthropicContentBlockStopEvent {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    index: usize,
+}
+
+#[derive(Serialize)]
+struct AnthropicMessageDeltaEvent<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    delta: AnthropicMessageDeltaBody<'a>,
+    usage: AnthropicUsage,
+}
+
+#[derive(Serialize)]
+struct AnthropicMessageDeltaBody<'a> {
+    stop_reason: &'a str,
+    stop_sequence: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct AnthropicMessageStopEvent {
+    #[serde(rename = "type")]
+    kind: &'static str,
+}
+
+fn named_event<T: Serialize>(name: &'static str, payload: &T) -> Result<Event, Infallible> {
+    let data = serde_json::to_string(payload)
+        .expect("typed Anthropic SSE payload serialization cannot fail");
+    Ok(Event::default().event(name).data(data))
 }

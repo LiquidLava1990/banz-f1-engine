@@ -28,7 +28,7 @@
 //     `accum_out == 1/2` (race-free FP32 VLM weighted router sum into `[N, B]`, with
 //     `f8m_fixed_zip` amortized once per token rather than once per expert!).
 //
-// & Hardware Safety Guarantees:
+// Opus Gate & Hardware Safety Guarantees:
 //   - `.text` strictly < 65,536 B; `.rodata == 0 B`; `.tpc_metadata[4] == 0x00`.
 //   - Zero SFU LUTs (no `lookup_*`, no `calc_fp_special`).
 //   - Zero `SW_L0CS` on stores (only on streaming `w_fp8` vector loads).
@@ -345,78 +345,7 @@ static inline void f8m_emit_route(struct banz_f8m_cfg cfg,
   }
 }
 
-#define F8M_LD4(CW, WT, W0, W1, W2, W3) do {                             \
-  (W0) = (minifloat256)v_u8_ld_tnsr_b((CW), (WT), SW_L0CS); (CW)[1] += 1;\
-  (W1) = (minifloat256)v_u8_ld_tnsr_b((CW), (WT), SW_L0CS); (CW)[1] += 1;\
-  (W2) = (minifloat256)v_u8_ld_tnsr_b((CW), (WT), SW_L0CS); (CW)[1] += 1;\
-  (W3) = (minifloat256)v_u8_ld_tnsr_b((CW), (WT), SW_L0CS); (CW)[1] += 1;\
-} while (0)
-
-#define F8M_MAC1(W, SG, IDX, T) do {                                     \
-  const minifloat256 _xs = (minifloat256)v_u8_shuffle_b((SG), (IDX), 0, 0); \
-  (IDX) = v_u8_add_b((IDX), (unsigned char)1u);                          \
-  (T) = v_f8_mac_acc32_b((W), _xs, (T), 0);                              \
-} while (0)
-
-// Single-route K=128 block: quad accumulators (0 RAW NOP stalls) + 4x2 ping-pong + 0 ld_g
-// + single incrementing idx register (0 inner-loop VRF spills!).
-static inline float256 f8m_k128_g1(uchar256 xv256,
-                                   int khalf,
-                                   tensor w_fp8,
-                                   int expert,
-                                   int n0,
-                                   int k0) {
-  const float64 zf = (float64)0.0f;
-  float256 t0 = {zf, zf, zf, zf};
-  float256 t1 = {zf, zf, zf, zf};
-  float256 t2 = {zf, zf, zf, zf};
-  float256 t3 = {zf, zf, zf, zf};
-  int5 cw = {n0, k0, expert, 0, 0};
-
-  minifloat256 a0, a1, a2, a3, a4, a5, a6, a7;
-  minifloat256 b0, b1, b2, b3, b4, b5, b6, b7;
-  F8M_LD4(cw, w_fp8, a0, a1, a2, a3);
-  F8M_LD4(cw, w_fp8, a4, a5, a6, a7);
-
-  #pragma clang loop unroll(disable)
-  for (int g = 0; g < 4; ++g) {
-    const uchar256 sg = f8m_bcast_u8_grp(xv256, (khalf << 1) + (g >> 1), g & 1);
-    uchar256 idx = (uchar256)(unsigned char)0x80u;
-    F8M_LD4(cw, w_fp8, b0, b1, b2, b3);
-    F8M_LD4(cw, w_fp8, b4, b5, b6, b7);
-    F8M_MAC1(a0, sg, idx, t0); F8M_MAC1(a1, sg, idx, t1);
-    F8M_MAC1(a2, sg, idx, t2); F8M_MAC1(a3, sg, idx, t3);
-    F8M_MAC1(a4, sg, idx, t0); F8M_MAC1(a5, sg, idx, t1);
-    F8M_MAC1(a6, sg, idx, t2); F8M_MAC1(a7, sg, idx, t3);
-    F8M_LD4(cw, w_fp8, a0, a1, a2, a3);
-    F8M_LD4(cw, w_fp8, a4, a5, a6, a7);
-    F8M_MAC1(b0, sg, idx, t0); F8M_MAC1(b1, sg, idx, t1);
-    F8M_MAC1(b2, sg, idx, t2); F8M_MAC1(b3, sg, idx, t3);
-    F8M_MAC1(b4, sg, idx, t0); F8M_MAC1(b5, sg, idx, t1);
-    F8M_MAC1(b6, sg, idx, t2); F8M_MAC1(b7, sg, idx, t3);
-    F8M_LD4(cw, w_fp8, b0, b1, b2, b3);
-    F8M_LD4(cw, w_fp8, b4, b5, b6, b7);
-    F8M_MAC1(a0, sg, idx, t0); F8M_MAC1(a1, sg, idx, t1);
-    F8M_MAC1(a2, sg, idx, t2); F8M_MAC1(a3, sg, idx, t3);
-    F8M_MAC1(a4, sg, idx, t0); F8M_MAC1(a5, sg, idx, t1);
-    F8M_MAC1(a6, sg, idx, t2); F8M_MAC1(a7, sg, idx, t3);
-    if (g < 3) {
-      F8M_LD4(cw, w_fp8, a0, a1, a2, a3);
-      F8M_LD4(cw, w_fp8, a4, a5, a6, a7);
-    }
-    F8M_MAC1(b0, sg, idx, t0); F8M_MAC1(b1, sg, idx, t1);
-    F8M_MAC1(b2, sg, idx, t2); F8M_MAC1(b3, sg, idx, t3);
-    F8M_MAC1(b4, sg, idx, t0); F8M_MAC1(b5, sg, idx, t1);
-    F8M_MAC1(b6, sg, idx, t2); F8M_MAC1(b7, sg, idx, t3);
-  }
-
-  return (float256){
-      (t0.v1 + t1.v1) + (t2.v1 + t3.v1),
-      (t0.v2 + t1.v2) + (t2.v2 + t3.v2),
-      (t0.v3 + t1.v3) + (t2.v3 + t3.v3),
-      (t0.v4 + t1.v4) + (t2.v4 + t3.v4),
-  };
-}
+#include "../common/banz_fp8_k128.h"
 
 // 2-token shared-expert K=128 block (2x HBM weight reuse, dual acc per token -> 0 NOP stalls).
 static inline void f8m_k128_g2(int khalf,
@@ -564,6 +493,31 @@ static inline void f8m_k128_g4(int khalf,
 #undef F8M_LD4
 #undef F8M_MAC1
 
+#ifdef BANZ_F8MAC_EXPERT_ORDER
+// Per-worker scheduling only. Keep all output rows and scales in the original
+// route order, so a subsequent reduction uses the same floating-point order.
+static __local__ int order_count[513], order_key[256], order_route[256];
+static inline void f8m_expert_order(tensor route_expert, int routes, int experts) {
+  for (int i = 0; i <= 512; ++i) order_count[i] = 0;
+  for (int i = 0; i < routes; ++i) {
+    const int id = s_i32_ld_g(gen_addr((int5){i,0,0,0,0}, route_expert));
+    const int key = (id >= 0 && id < experts) ? id : 512;
+    order_key[i] = key;
+    ++order_count[key];
+  }
+  int sum = 0;
+  for (int i = 0; i <= 512; ++i) {
+    const int n = order_count[i];
+    order_count[i] = sum;
+    sum += n;
+  }
+  for (int i = 0; i < routes; ++i) {
+    const int key = order_key[i];
+    order_route[order_count[key]++] = i;
+  }
+}
+#endif
+
 static inline void f8m_run_single(struct banz_f8m_cfg cfg,
                                   tensor x_in,
                                   tensor w_fp8,
@@ -586,6 +540,12 @@ static inline void f8m_run_single(struct banz_f8m_cfg cfg,
   const float64 zf = (float64)0.0f;
   float256 acc = {zf, zf, zf, zf};
 
+#ifdef BANZ_C2_BROADCAST_SCALES
+  // Only for packs with identical scale bits in every K block.
+  // Keep the original FP32 accumulation order, including each block scale.
+  const float sl = s_f32_ld_g(gen_addr((int5){nb_lo, 0, expert, 0, 0}, w_scales));
+  const float sh = s_f32_ld_g(gen_addr((int5){nb_lo + 1, 0, expert, 0, 0}, w_scales));
+#endif
   // Single unroll-disabled inner K=128 call site keeps .text compact and minimizes spills.
   #pragma clang loop unroll(disable)
   for (int kb = kb_beg; kb < kb_end; kb += 2) {
@@ -594,9 +554,16 @@ static inline void f8m_run_single(struct banz_f8m_cfg cfg,
     #pragma clang loop unroll(disable)
     for (int kh = 0; kh < n_halves; ++kh) {
       const int kbi = kb + kh;
+#ifndef BANZ_F8MAC_DIRECT_ROUTE
       const float256 blk = f8m_k128_g1(xv, kh, w_fp8, expert, n0, kbi << 7);
+#endif
+#ifndef BANZ_C2_BROADCAST_SCALES
       const float sl = s_f32_ld_g(gen_addr((int5){nb_lo, kbi, expert, 0, 0}, w_scales));
       const float sh = s_f32_ld_g(gen_addr((int5){nb_lo + 1, kbi, expert, 0, 0}, w_scales));
+#endif
+#ifdef BANZ_F8MAC_DIRECT_ROUTE
+      const float256 blk = f8m_k128_g1(xv, kh, w_fp8, expert, n0, kbi << 7);
+#endif
       acc = f8m_scale_accum(acc, blk, sl, sh, cfg.swz4);
     }
   }
@@ -755,6 +722,96 @@ void main(tensor x_in,
                        ? s_i32_min(end[2], cfg.k_split)
                        : ((beg[2] == 0) ? 1 : 0);
   if (ks_b >= ks_e) return;
+#ifdef BANZ_F8MAC_PAIR_N
+  // Each box owns a pair of 256-column tiles separated by half of N.
+  // One shuffle supplies two MACs. Visit K residues 0,1 then 2,3 so the
+  // four original accumulators reduce in the same order without spilling.
+  if (cfg.n_dim % 512 || cfg.k_dim != 512 || !cfg.x_per_route ||
+      cfg.accum_out || cfg.exp_group || cfg.swz4 || cfg.need_rw ||
+      cfg.k_split != 1 || nt_b >= cfg.n_dim / 512 || nt_e != nt_b + 1 ||
+      cfg.x_r_max < cfg.eff_routes || (cfg.use_dyn_xsc && cfg.x_sc_max < cfg.eff_routes)) return;
+  const int ng = nt_b << 8, nu = ng + cfg.n_dim / 2;
+  #pragma clang loop unroll(disable)
+  for (int r = r_b; r < r_e; ++r) {
+    const int expert = s_i32_ld_g(gen_addr((int5){r,0,0,0,0}, route_expert));
+    const int tok = s_i32_ld_g(gen_addr((int5){r,0,0,0,0}, route_tok));
+    if (expert < 0 || expert >= cfg.num_exp || tok < 0 || tok >= cfg.num_tokens) continue;
+#ifdef BANZ_C2_BROADCAST_SCALES
+    // Only C2 packs verified to repeat each output scale across K.
+    const float gl = s_f32_ld_g(gen_addr((int5){ng >> 7,0,expert,0,0}, w_scales));
+    const float gh = s_f32_ld_g(gen_addr((int5){(ng >> 7)+1,0,expert,0,0}, w_scales));
+    const float ul = s_f32_ld_g(gen_addr((int5){nu >> 7,0,expert,0,0}, w_scales));
+    const float uh = s_f32_ld_g(gen_addr((int5){(nu >> 7)+1,0,expert,0,0}, w_scales));
+#endif
+    const float64 zf = 0;
+    for (int j = 0; j < 2; ++j) {
+      g_grp_v1[j] = zf; g_grp_v2[j] = zf; g_grp_v3[j] = zf; g_grp_v4[j] = zf;
+    }
+    #pragma clang loop unroll(disable)
+    for (int kb = 0; kb < 4; kb += 2) {
+      const uchar256 x = f8m_load_x_chunk(x_in, kb, r, 1);
+      #pragma clang loop unroll(disable)
+      for (int kh = 0; kh < 2; ++kh) {
+#ifndef BANZ_C2_BROADCAST_SCALES
+        const float gl = s_f32_ld_g(gen_addr((int5){ng >> 7,kb+kh,expert,0,0}, w_scales));
+        const float gh = s_f32_ld_g(gen_addr((int5){(ng >> 7)+1,kb+kh,expert,0,0}, w_scales));
+        const float ul = s_f32_ld_g(gen_addr((int5){nu >> 7,kb+kh,expert,0,0}, w_scales));
+        const float uh = s_f32_ld_g(gen_addr((int5){(nu >> 7)+1,kb+kh,expert,0,0}, w_scales));
+#endif
+        float256 partg, partu;
+        #pragma clang loop unroll(disable)
+        for (int phase = 0; phase < 4; phase += 2) {
+          int5 cg = {ng, ((kb+kh)<<7)+phase, expert, 0, 0};
+          int5 cu = {nu, ((kb+kh)<<7)+phase, expert, 0, 0};
+          float256 g0 = {zf,zf,zf,zf}, g1 = {zf,zf,zf,zf};
+          float256 u0 = {zf,zf,zf,zf}, u1 = {zf,zf,zf,zf};
+          #pragma clang loop unroll(disable)
+          for (int g = 0; g < 4; ++g) {
+            const uchar256 sg = f8m_bcast_u8_grp(x, (kh << 1) + (g >> 1), g & 1);
+            uchar256 idx = (uchar256)(unsigned char)(128 + phase);
+            #define F8M_PAIR_STEP(GATE, UP, STEP) do {                             \
+              const minifloat256 wg = (minifloat256)v_u8_ld_tnsr_b(cg,w_fp8,SW_L0CS); \
+              cg[1] += STEP;                                                          \
+              const minifloat256 wu = (minifloat256)v_u8_ld_tnsr_b(cu,w_fp8,SW_L0CS); \
+              cu[1] += STEP;                                                          \
+              const minifloat256 a = (minifloat256)v_u8_shuffle_b(sg,idx,0,0);        \
+              idx = v_u8_add_b(idx,(unsigned char)STEP);                               \
+              GATE = v_f8_mac_acc32_b(wg,a,GATE,0);                                   \
+              UP = v_f8_mac_acc32_b(wu,a,UP,0);                                       \
+            } while (0)
+            #pragma clang loop unroll(disable)
+            for (int i = 0; i < 16; i += 4) {
+              F8M_PAIR_STEP(g0, u0, 1);
+              F8M_PAIR_STEP(g1, u1, 3);
+              F8M_PAIR_STEP(g0, u0, 1);
+              F8M_PAIR_STEP(g1, u1, 3);
+            }
+            #undef F8M_PAIR_STEP
+          }
+          const float256 sumg = {g0.v1+g1.v1,g0.v2+g1.v2,g0.v3+g1.v3,g0.v4+g1.v4};
+          if (phase == 0) partg = sumg;
+          else f8m_grp_accum_vlm(0, (float256){partg.v1+sumg.v1,partg.v2+sumg.v2,
+                                               partg.v3+sumg.v3,partg.v4+sumg.v4}, gl, gh, 0);
+          const float256 sumu = {u0.v1+u1.v1,u0.v2+u1.v2,u0.v3+u1.v3,u0.v4+u1.v4};
+          if (phase == 0) partu = sumu;
+          else f8m_grp_accum_vlm(1, (float256){partu.v1+sumu.v1,partu.v2+sumu.v2,
+                                               partu.v3+sumu.v3,partu.v4+sumu.v4}, ul, uh, 0);
+        }
+      }
+    }
+    const float sc = f8m_load_route_scale(cfg,route_weight,x_scales,r,r);
+    f8m_emit_route(cfg,out,(float256){g_grp_v1[0],g_grp_v2[0],g_grp_v3[0],g_grp_v4[0]},sc,ng,r,tok);
+    f8m_emit_route(cfg,out,(float256){g_grp_v1[1],g_grp_v2[1],g_grp_v3[1],g_grp_v4[1]},sc,nu,r,tok);
+  }
+#else
+#ifdef BANZ_F8MAC_EXPERT_ORDER
+#ifndef BANZ_F8MAC_ORDER_MIN
+#define BANZ_F8MAC_ORDER_MIN 128
+#endif
+  const bool order = !cfg.exp_group && cfg.accum_out == 0 &&
+                     cfg.num_exp <= 512 && cfg.eff_routes >= BANZ_F8MAC_ORDER_MIN && cfg.eff_routes <= 256;
+  if (order) f8m_expert_order(route_expert, cfg.eff_routes, cfg.num_exp);
+#endif
 
   #pragma clang loop unroll(disable)
   for (int ks = ks_b; ks < ks_e; ++ks) {
@@ -763,9 +820,16 @@ void main(tensor x_in,
     const int kb_end = kr.end;
     if (kb_beg >= kb_end) continue;
     const int ks_row_off = ks * cfg.eff_routes;
+#ifdef BANZ_F8MAC_ROUTE_OUTER
+    // Independent columns of the same route share the expert and token lookup.
+    // Grouped and accumulated outputs require the original column-major order.
+    const bool by_route = !cfg.exp_group && cfg.accum_out == 0 && cfg.n_dim == 4096 && nt_e - nt_b > 1;
+#else
+    const bool by_route = 0;
+#endif
 
     #pragma clang loop unroll(disable)
-    for (int nt = nt_b; nt < nt_e; ++nt) {
+    for (int nt = nt_b; nt < (by_route ? nt_b + 1 : nt_e); ++nt) {
       const int n0 = nt << 8;
       const int nb_lo = nt << 1;
       if (cfg.accum_out != 0) {
@@ -775,7 +839,15 @@ void main(tensor x_in,
       int r = r_b;
       #pragma clang loop unroll(disable)
       while (r < r_e) {
+#ifdef BANZ_F8MAC_EXPERT_ORDER
+        const int original = order ? order_route[r] : r;
+        // Ordered routes already have a validated key. The invalid sentinel
+        // is 512, outside every expert range admitted by the order guard.
+        const int e = order ? order_key[original] :
+            s_i32_ld_g(gen_addr((int5){original, 0, 0, 0, 0}, route_expert));
+#else
         const int e = s_i32_ld_g(gen_addr((int5){r, 0, 0, 0, 0}, route_expert));
+#endif
         if (e < 0 || e >= cfg.num_exp) {
           ++r;
           continue;
@@ -803,6 +875,20 @@ void main(tensor x_in,
         while (rc < run_end) {
           struct banz_grp_routes grp;
           int g_cnt = 0;
+#if defined(BANZ_F8MAC_DIRECT_ROUTE) || defined(BANZ_F8MAC_EXPERT_ORDER)
+          // A singleton needs no group scan. f8m_run_single validates its token.
+          if (!cfg.exp_group) {
+#ifdef BANZ_F8MAC_EXPERT_ORDER
+            grp.r[0] = original;
+            grp.t[0] = s_i32_ld_g(gen_addr((int5){original,0,0,0,0},route_tok));
+#else
+            grp.r[0] = rc;
+            grp.t[0] = s_i32_ld_g(gen_addr((int5){rc,0,0,0,0},route_tok));
+#endif
+            ++rc;
+            g_cnt = 1;
+          }
+#endif
           #pragma clang loop unroll(disable)
           while (rc < run_end && g_cnt < BANZ_F8M_MAX_GRP) {
             const int tok = s_i32_ld_g(gen_addr((int5){rc, 0, 0, 0, 0}, route_tok));
@@ -816,8 +902,16 @@ void main(tensor x_in,
             ++rc;
           }
           if (g_cnt == 1) {
+#ifdef BANZ_F8MAC_ROUTE_OUTER
+            #pragma clang loop unroll(disable)
+            for (int col = nt; col < (by_route ? nt_e : nt + 1); ++col) {
+              f8m_run_single(cfg, x_in, w_fp8, w_scales, route_weight, out, x_scales,
+                             e, grp.r[0], grp.t[0], col << 8, col << 1, kb_beg, kb_end, ks_row_off);
+            }
+#else
             f8m_run_single(cfg, x_in, w_fp8, w_scales, route_weight, out, x_scales,
                            e, grp.r[0], grp.t[0], n0, nb_lo, kb_beg, kb_end, ks_row_off);
+#endif
           } else if (g_cnt >= 2) {
             f8m_run_group(cfg, x_in, w_fp8, w_scales, route_weight, out, x_scales,
                           e, g_cnt, grp, n0, nb_lo, kb_beg, kb_end, ks_row_off);
@@ -831,4 +925,5 @@ void main(tensor x_in,
       }
     }
   }
+#endif
 }

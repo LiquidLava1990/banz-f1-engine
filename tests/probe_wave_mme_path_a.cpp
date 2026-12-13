@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Standalone Card 5 Silicon Probe for Path A (Zero-Firmware Single-CCB Wave MME FP8 MoE)
+// W16-F: Standalone Card 5 Silicon Probe for Path A (Zero-Firmware Single-CCB Wave MME FP8 MoE)
 //        using `WaveMmeDispatchMode::kSingleCcbSchedFence` (`sm=1` MON_ARM -> `sched_dccm_mq`
 //        + `SCHED_COMPUTE_ARC_CMD_FENCE_WAIT(63, 1)`).
 //
@@ -18,7 +18,7 @@
 //      `42L` GLM-5.3 (84 waves in ONE CCB) for `T = {1, 8, 16, 32}`!
 //
 // SAFETY:
-//   - Hard-refuses module 6 (reserved module).
+//   - Hard-refuses module 6 (`accel2` / production `ai-trading-hpu-factory`).
 //   - Strict 2000 ms watchdog timeout on every `wait_compute_cg`.
 //   - Runs byte-level `verify_wave_mme_single_ccb_packets()` pre-flight BEFORE submitting ANY CCB!
 
@@ -48,11 +48,11 @@
 namespace {
 
 constexpr uint32_t kDefaultTargetModuleId = 5u;
-constexpr uint32_t kForbiddenProdModuleId = 6u; // NEVER touch Card 6 (reserved module)!
+constexpr uint32_t kForbiddenProdModuleId = 6u; // NEVER touch Card 6 (accel2 / ai-trading-hpu-factory)!
 constexpr double   kWatchdogTimeoutMs     = 2000.0;
 
 const std::string kDefaultPatchElfPath =
-    "build/tpc_elfs/banz_patch_mme_ecb.o";
+    "/mnt/data2/Deletable Test/gemini/w13_r2_c45/banz_patch_mme_ecb.o";
 
 inline uint16_t f32_to_bf16_rne(float f) noexcept {
     uint32_t u = 0u;
@@ -279,7 +279,7 @@ int main(int argc, char** argv) {
     if (module_id == kForbiddenProdModuleId) {
         const char* raw_m6 = std::getenv("BANZ_ALLOW_MODULE_6");
         if (!raw_m6 || std::strcmp(raw_m6, "1") != 0) {
-            std::fprintf(stderr, "[SAFETY ABORT] Refusing to touch Module 6 (reserved module); set BANZ_ALLOW_MODULE_6=1 to override!\n");
+            std::fprintf(stderr, "[SAFETY ABORT] Refusing to touch Module 6 (Card 6 / ai-trading-hpu-factory); set BANZ_ALLOW_MODULE_6=1 to override!\n");
             return 2;
         }
     }

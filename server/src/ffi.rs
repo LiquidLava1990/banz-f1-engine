@@ -19,6 +19,12 @@ use std::sync::OnceLock;
 /// Expected C ABI version matching `GE_ABI_VERSION` in `engine/include/banz/c_abi.h`.
 pub const GE_ABI_VERSION: u32 = 2;
 
+/// Default `GeEngineConfig::max_batch_seqs` on TP1..TP4 when not explicitly configured.
+pub const GE_DEFAULT_MAX_BATCH_SEQS: u32 = 32;
+
+/// Maximum `GeEngineConfig::max_batch_seqs` supported by Rust FFI & runner configs (`R4-01`).
+pub const GE_MAX_BATCH_SEQS: u32 = 64;
+
 #[repr(C)]
 pub struct GeEngine {
     _opaque: [u8; 0],
@@ -525,6 +531,38 @@ mod tests {
                 eng.load_model("/nonexistent", None, None).unwrap_err(),
                 GeStatus::ErrState
             );
+        }
+    }
+
+    #[test]
+    fn r4_01_ffi_engine_accepts_tp1_b32_b64_and_tp4_c16_c24_configs() {
+        assert_eq!(GE_DEFAULT_MAX_BATCH_SEQS, 32);
+        assert_eq!(GE_MAX_BATCH_SEQS, 64);
+
+        for (world_size, max_batch_seqs) in [(1u32, 32u32), (1, 64), (4, 16), (4, 24)] {
+            let cfg = GeEngineConfig {
+                world_size,
+                rank: 0,
+                max_batch_seqs,
+                max_draft_k: 8,
+                kv_block_tokens: 128,
+                kv_hbm_blocks: 64,
+                kv_host_blocks: 128,
+                kv_dim_per_token: 576,
+                kv_group_size: 32,
+                kv_quant_mode: 1,
+                drafter_kind: 4,
+                enable_async_depth2: 1,
+                enable_direct_wave_spec_overlap: 1,
+                enable_cp_prefill: 1,
+                tp8_lane_or_kv: 0,
+                dry_run_cpu_only: 1,
+            };
+            let _eng = BanzEngineHandle::create(&cfg).unwrap_or_else(|st| {
+                panic!(
+                    "create TP{world_size} max_batch_seqs={max_batch_seqs} failed: {st}"
+                )
+            });
         }
     }
 }

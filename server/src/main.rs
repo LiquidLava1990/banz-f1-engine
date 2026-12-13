@@ -47,6 +47,7 @@ fn print_usage() {
            --idle-slot-offload-secs <s>   Idle session DDR offload threshold secs (v2, default: 0=off)\n  \
            --auto-profile-lookup <path>   Optional bench_results/auto_profile_lookup.json path\n  \
            --max-context-tokens <u32>     Clamp advertised/enforced max context tokens (default: 0=spec ceiling)\n  \
+           --max-batch <usize>            Override TP-tier max concurrent batch slots (e.g. 32/64 TP1, 16/24 TP4; default: tier preset)\n  \
            --min-free-hbm-gib <f64>       Minimum free HBM reserve GiB before spill/reject (default: 2.0)\n  \
            --max-repeat-window <usize>    Abort on exact N-tok/4-gram repeat loop (default: 64, 0=off)\n  \
            --boot-check-prompt-id <u32>   Optional 1-token golden boot check prompt token ID\n  \
@@ -225,6 +226,17 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCli, String> {
                 .parse::<u32>()
                 .map_err(|_| format!("invalid --max-context-tokens value {val:?}"))?;
             cfg.max_context_tokens = (tok > 0).then_some(tok);
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--max-batch=") {
+            let max_b = val
+                .parse::<usize>()
+                .map_err(|_| format!("invalid --max-batch value {val:?}"))?;
+            if max_b == 0 {
+                return Err("--max-batch must be >= 1".to_owned());
+            }
+            cfg.max_batch = Some(max_b);
             i += 1;
             continue;
         }
@@ -461,6 +473,17 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCli, String> {
                 cfg.max_repeat_window = val
                     .parse::<usize>()
                     .map_err(|_| format!("invalid --max-repeat-window value {val:?}"))?;
+                i += 2;
+            }
+            "--max-batch" => {
+                let val = next_arg(args, i, "--max-batch", "a positive integer (1..=64)")?;
+                let max_b = val
+                    .parse::<usize>()
+                    .map_err(|_| format!("invalid --max-batch value {val:?}"))?;
+                if max_b == 0 {
+                    return Err("--max-batch must be >= 1".to_owned());
+                }
+                cfg.max_batch = Some(max_b);
                 i += 2;
             }
             "--boot-check-prompt-id" => {
@@ -1052,5 +1075,15 @@ mod tests {
         assert!(parse_cli_args(&to_strings(&["--serve", "--host-kv-gib", "-1"])).is_err());
         assert!(parse_cli_args(&to_strings(&["--serve", "--host-kv-gib=2048"])).is_err());
         assert!(parse_cli_args(&to_strings(&["--serve", "--host-kv-gib=abc"])).is_err());
+
+        // R4-01: explicit --max-batch parsing (B=32/64 Qwen4 TP1, C=16/24 GLM-5.3 TP4).
+        let mb64 = parse_cli_args(&to_strings(&["--serve", "--tp", "1", "--max-batch", "64"]))
+            .expect("parse --max-batch 64");
+        assert_eq!(mb64.cfg.max_batch, Some(64));
+        let mb24 = parse_cli_args(&to_strings(&["--serve", "--tp", "4", "--max-batch=24"]))
+            .expect("parse --max-batch=24");
+        assert_eq!(mb24.cfg.max_batch, Some(24));
+        assert!(parse_cli_args(&to_strings(&["--serve", "--max-batch", "0"])).is_err());
+        assert!(parse_cli_args(&to_strings(&["--serve", "--max-batch=0"])).is_err());
     }
 }

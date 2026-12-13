@@ -51,7 +51,7 @@ use resin_http::{
     router as resin_router, serve_router_with_shutdown,
 };
 use resin_recipe::{
-    Decoder, Encoder, Prompt, PromptSpan, Recipe, Tokenizer, TokenizerDecoder, TokenizerEncoder,
+    Encoder, Prompt, PromptSpan, Recipe, Tokenizer, TokenizerDecoder, TokenizerEncoder,
     glm::Glm53FlashRecipe,
     qwen::{Qwen35Recipe, QwenRecipeParams},
 };
@@ -715,6 +715,10 @@ pub struct ServerConfig {
     /// Optional runtime context-length ceiling overriding `spec.max_context_tokens` when lower
     /// (`--max-context-tokens <u32>`, default `None` / `0` = use model spec ceiling).
     pub max_context_tokens: Option<u32>,
+    /// Optional explicit concurrency / batch-slot ceiling overriding the TP-tier default
+    /// `burst_max_c` (`--max-batch <usize>`, e.g. `32`/`64` on TP1 Qwen4 or `16`/`24` on TP4
+    /// GLM-5.3; default `None` preserves existing TP-tier defaults, `R4-01`).
+    pub max_batch: Option<usize>,
 }
 
 impl Default for ServerConfig {
@@ -766,6 +770,7 @@ impl Default for ServerConfig {
             idle_slot_offload_secs: 0,
             auto_profile_lookup_path: None,
             max_context_tokens: None,
+            max_batch: None,
         }
     }
 }
@@ -1109,19 +1114,13 @@ impl PromptTokenizer {
         }
     }
 
-    /// Creates one incremental streaming decoder per request to preserve split multi-byte UTF-8
-    /// sequences across token boundaries (`P0-4`).
+    /// Creates one zero-trace incremental streaming decoder per request to preserve split
+    /// multi-byte UTF-8 sequences across token boundaries (`P0-4`, `R57-14`).
     pub fn new_stream_decoder(&self) -> Result<Option<RequestStreamDecoder>, String> {
         match self {
-            Self::HuggingFace { tokenizer, .. } => match TokenizerDecoder::new(Arc::clone(tokenizer))
-            {
-                Ok(dec) => Ok(Some(RequestStreamDecoder::Incremental(dec))),
-                Err(_) => Ok(Some(RequestStreamDecoder::Accumulating {
-                    tokenizer: Arc::clone(tokenizer),
-                    ids: Vec::new(),
-                    emitted: String::new(),
-                })),
-            },
+            Self::HuggingFace { tokenizer, .. } => Ok(Some(RequestStreamDecoder::Incremental(
+                TokenizerDecoder::new_text_only(Arc::clone(tokenizer)),
+            ))),
             Self::DeterministicFallback { .. } => Ok(None),
         }
     }
@@ -1247,11 +1246,20 @@ pub enum RequestStreamDecoder {
 }
 
 impl RequestStreamDecoder {
-    pub fn push(&mut self, ids: &[u32], token_start: u32) -> Result<String, String> {
+    /// Zero-trace single-token streaming decode hot path (`R57-14`).
+    pub fn push_text_only(&mut self, token_id: u32) -> Result<String, String> {
         match self {
             Self::Incremental(dec) => dec
-                .push(ids, token_start)
-                .map(|c| c.text)
+                .push_text_only(token_id)
+                .map_err(|e| format!("tokenizer decode error: {e}")),
+            Self::Accumulating { .. } => self.push(&[token_id], 0),
+        }
+    }
+
+    pub fn push(&mut self, ids: &[u32], _token_start: u32) -> Result<String, String> {
+        match self {
+            Self::Incremental(dec) => dec
+                .push_text_slice_only(ids)
                 .map_err(|e| format!("tokenizer decode error: {e}")),
             Self::Accumulating {
                 tokenizer,
@@ -1291,8 +1299,7 @@ impl RequestStreamDecoder {
     pub fn finish(&mut self) -> Result<String, String> {
         match self {
             Self::Incremental(dec) => dec
-                .finish()
-                .map(|t| t.text)
+                .finish_text_only()
                 .map_err(|e| format!("tokenizer finish error: {e}")),
             Self::Accumulating {
                 tokenizer,
@@ -2346,6 +2353,41 @@ pub fn build_http_app(
     build_http_app_with_tokenizer(cfg, spec, tokenizer)
 }
 
+/// Extracts an explicit `--max-batch` / `--max-seqs` value from `--runner-args` (if present)
+/// so high-concurrency runner configs (e.g. Qwen4 `B=64`) are not artificially clamped by the
+/// default TP-tier `burst_max_c` (`R4-01`).
+fn infer_runner_max_batch(runner_args: &[String]) -> Option<usize> {
+    let mut found: Option<usize> = None;
+    let mut i = 0;
+    while i < runner_args.len() {
+        let arg = runner_args[i].as_str();
+        if let Some(val) = arg
+            .strip_prefix("--max-batch=")
+            .or_else(|| arg.strip_prefix("--max-seqs="))
+        {
+            if let Ok(n) = val.parse::<usize>()
+                && n > 0
+            {
+                found = Some(n);
+            }
+            i += 1;
+            continue;
+        }
+        if matches!(arg, "--max-batch" | "--max-seqs") {
+            if let Some(val) = runner_args.get(i + 1)
+                && let Ok(n) = val.parse::<usize>()
+                && n > 0
+            {
+                found = Some(n);
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    found
+}
+
 /// Builds the Axum HTTP router with a caller-supplied `PromptTokenizer` (e.g., from bytes in tests).
 pub fn build_http_app_with_tokenizer(
     cfg: &ServerConfig,
@@ -2429,15 +2471,25 @@ pub fn build_http_app_with_tokenizer(
     }
     let min_free_hbm_bytes = (cfg.min_free_hbm_gib * (BYTES_PER_GIB as f64)).round() as u64;
 
-    // Resolve locked TP-tier concurrency preset (`TP1 C<=4/8`, `TP2 C<=6/12`, `TP4 C<=9/16`, `TP8 C<=16/32`).
+    // Resolve TP-tier concurrency preset (`TP1 default 32`, `TP2 12`, `TP4 32`, `TP8 32`),
+    // honoring explicit `--max-batch` (e.g. `B=32/64` Qwen4 TP1, `C=16/24` GLM-5.3 TP4; `R4-01`)
+    // or lifting above default if `--runner-args` explicitly requests a higher `--max-batch`/`--max-seqs`.
     let mut cb_cfg = ContinuousBatchConfig::for_world_size(cfg.world_size);
+    let tp_tier = cb_cfg.tp_tier();
+    let default_tier_preset = tp_tier.preset();
+    let effective_max_batch = match cfg.max_batch {
+        Some(n) => Some(n),
+        None => infer_runner_max_batch(&cfg.runner_args)
+            .filter(|&n| n > default_tier_preset.burst_max_c),
+    };
+    let tier_preset = tp_tier.preset_with_max_batch(effective_max_batch)?;
+    cb_cfg.max_batch_override = effective_max_batch;
     cb_cfg.nanoflow_mixed_step = levers.nanoflow_mixed_step;
     cb_cfg.adaptive_curve_k = levers.adaptive_curve_k;
     cb_cfg.prefix_prefill_skip = effective_prefix_prefill_skip;
     cb_cfg.max_draft_k = spec.max_draft_k();
     cb_cfg.is_wide_drafter = spec.uses_wide_spec_drafter();
     cb_cfg.mixed_budget.fair_admit_ms = cfg.fair_admit_ms;
-    let tier_preset = cb_cfg.tier_preset();
 
     // Resolve backend mode (`auto|ffi|runner`).
     let use_runner_backend = match cfg.backend {
@@ -2482,7 +2534,13 @@ pub fn build_http_app_with_tokenizer(
     }
 
     let ge_cfg = spec
-        .to_ge_engine_config(cfg.world_size, cfg.rank, ffi_dry_run_cpu_only)
+        .to_ge_engine_config_with_max_batch(
+            cfg.world_size,
+            cfg.rank,
+            ffi_dry_run_cpu_only,
+            None,
+            effective_max_batch.map(|b| b as u32),
+        )
         .map_err(|e| e.to_string())?;
     let mut engine = BanzEngineHandle::create(&ge_cfg)
         .map_err(|st| format!("ge_engine_create failed with status {st}"))?;
@@ -2691,7 +2749,11 @@ pub fn build_http_app_with_tokenizer(
     let continuous_sched = ContinuousBatchScheduler::new(cb_cfg, Some(mtp_cutoff.clone()))
         .map_err(|e| format!("failed to initialize ContinuousBatchScheduler: {e}"))?;
 
-    let (jobs_tx, jobs_rx) = mpsc::channel::<GenerationJob>(cfg.max_queue_depth.max(1));
+    let (jobs_tx, jobs_rx) = mpsc::channel::<GenerationJob>(
+        cfg.max_queue_depth
+            .max(tier_preset.burst_max_c.saturating_mul(2))
+            .max(1),
+    );
 
     let worker = BanzEngineWorker {
         spec: spec.clone(),
@@ -3001,8 +3063,25 @@ async fn request_policy_and_session_middleware(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
+    let header_steer = req
+        .headers()
+        .get("x-banz-steer")
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_optional_bool_flag);
+    let header_patch = req
+        .headers()
+        .get("x-banz-patch")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
 
-    if !check_policy && !check_levers_forbidden && header_session.is_none() {
+    if !check_policy
+        && !check_levers_forbidden
+        && header_session.is_none()
+        && header_steer.is_none()
+        && header_patch.is_none()
+    {
         return next.run(req).await;
     }
 
@@ -3040,14 +3119,26 @@ async fn request_policy_and_session_middleware(
                     format_middleware_error(&req_path, "invalid_request_error", message);
                 return (StatusCode::BAD_REQUEST, Json(err_body)).into_response();
             }
+            let mut body_modified = false;
             if let Some(session_key) = header_session {
                 obj.entry("x-session-id".to_string())
                     .or_insert_with(|| Value::String(session_key));
-                if let Ok(updated) = serde_json::to_vec(&val) {
-                    parts.headers.remove(CONTENT_LENGTH);
-                    req = Request::from_parts(parts, Body::from(updated));
-                    return next.run(req).await;
-                }
+                body_modified = true;
+            }
+            if let Some(steer_flag) = header_steer {
+                obj.entry("steer".to_string())
+                    .or_insert_with(|| Value::Bool(steer_flag));
+                body_modified = true;
+            }
+            if let Some(patch_name) = header_patch {
+                obj.entry("patch".to_string())
+                    .or_insert_with(|| Value::String(patch_name));
+                body_modified = true;
+            }
+            if body_modified && let Ok(updated) = serde_json::to_vec(&val) {
+                parts.headers.remove(CONTENT_LENGTH);
+                req = Request::from_parts(parts, Body::from(updated));
+                return next.run(req).await;
             }
         }
         req = Request::from_parts(parts, Body::from(bytes));
@@ -3480,6 +3571,34 @@ fn enforce_hbm_reserve(
         ));
     }
     Ok(())
+}
+
+fn parse_optional_bool_flag(raw: &str) -> Option<bool> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "on" | "yes" => Some(true),
+        "false" | "0" | "off" | "no" => Some(false),
+        _ => None,
+    }
+}
+
+fn extract_optional_steer_flag(extra: &std::collections::BTreeMap<String, Value>) -> Option<bool> {
+    match extra.get("steer") {
+        Some(Value::Bool(b)) => Some(*b),
+        Some(Value::String(s)) => parse_optional_bool_flag(s),
+        _ => None,
+    }
+}
+
+fn extract_optional_patch_selector(
+    extra: &std::collections::BTreeMap<String, Value>,
+) -> Option<String> {
+    extra
+        .get("patch")
+        .or_else(|| extra.get("x-banz-patch"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
 }
 
 fn extract_optional_finite_f64(extra: &std::collections::BTreeMap<String, Value>, key: &str) -> Option<f64> {
@@ -3934,6 +4053,8 @@ async fn handle_runner_job(
         prefill_budget_config: effective_prefill_budget_cfg,
         vocab_bitmask,
         levers: request_levers,
+        steer: extract_optional_steer_flag(&job.request.extra),
+        patch: extract_optional_patch_selector(&job.request.extra),
         ..RunnerGenerateRequest::default()
     };
 
@@ -4189,7 +4310,7 @@ async fn handle_runner_job(
             } else if let Some(raw_tok) = ev.tok
                 && let Some(dec) = opt_decoder.as_mut()
             {
-                match dec.push(&[raw_tok as u32], output_tokens as u32) {
+                match dec.push_text_only(raw_tok as u32) {
                     Ok(s) => s,
                     Err(e) => {
                         stream.cancel();
@@ -5764,7 +5885,7 @@ impl BanzEngineWorker {
                     }
                     return Err(abort.to_string());
                 }
-                let text = decoder.push(&[tok_u32], generated_tokens as u32)?;
+                let text = decoder.push_text_only(tok_u32)?;
                 let filtered = stop_filter.push_token_and_text(tok_u32, &text);
                 generated_tokens += 1;
                 last_token = tok_u32;
@@ -5960,7 +6081,7 @@ impl BanzEngineWorker {
                     }
                     return Err(abort.to_string());
                 }
-                let piece = decoder.push(&[tok_u32], generated_tokens as u32)?;
+                let piece = decoder.push_text_only(tok_u32)?;
                 let filtered = stop_filter.push_token_and_text(tok_u32, &piece);
                 generated_tokens += 1;
                 last_token = tok_u32;
@@ -12301,5 +12422,187 @@ for line in sys.stdin:
         assert_eq!(st_o, StatusCode::OK);
         let over_json: Value = serde_json::from_str(&body_o).unwrap();
         assert_eq!(over_json["data"][0]["context_length"], glm_spec.max_context_tokens);
+    }
+
+    #[tokio::test]
+    async fn w23_http_steer_and_patch_passthrough_optional() {
+        let script = r#"
+import json, sys
+sys.stdout.write(json.dumps({
+    "event": "ready",
+    "protocol_version": 2,
+    "max_slots": 4,
+    "continuous_batching": True,
+}) + "\n")
+sys.stdout.flush()
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    if msg.get("cmd") == "enqueue":
+        rid = msg["req_id"]
+        echo = {
+            "has_steer": "steer" in msg,
+            "steer": msg.get("steer"),
+            "has_patch": "patch" in msg,
+            "patch": msg.get("patch"),
+        }
+        sys.stdout.write(json.dumps({"event": "token", "req_id": rid, "tok": 9, "text": json.dumps(echo)}) + "\n")
+        sys.stdout.write(json.dumps({"event": "done", "req_id": rid, "finish_reason": "stop"}) + "\n")
+        sys.stdout.flush()
+    elif msg.get("cmd") == "shutdown":
+        break
+"#;
+        let reg = ModelRegistry::with_builtin_presets();
+        let cfg = ServerConfig {
+            model_id: "glm53_flash".into(),
+            backend: BackendMode::Runner,
+            runner_bin: Some("python3".into()),
+            runner_args: vec!["-u".into(), "-c".into(), script.into()],
+            enable_demo: true,
+            runner_watchdog_timeout_secs: Some(10),
+            ..ServerConfig::default()
+        };
+        let app = build_http_app(&cfg, &reg).expect("build steer passthrough app");
+        let rb = app.runner_bridge.as_ref().unwrap();
+        for _ in 0..100 {
+            if rb.is_ready() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // 1) Default OpenAI request omits both `steer` and `patch` on the runner wire.
+        let (st1, b1) = send_request(
+            app.router.clone(),
+            Request::post("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"model": "glm53_flash", "max_tokens": 8, "messages": [{"role": "user", "content": "plain"}]}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st1, StatusCode::OK);
+        let v1: Value = serde_json::from_str(&b1).unwrap();
+        let e1: Value = serde_json::from_str(v1["choices"][0]["message"]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(e1["has_steer"], false);
+        assert_eq!(e1["has_patch"], false);
+
+        // 2) Body `"steer": false` forwards `steer: false` cleanly.
+        let (st2, b2) = send_request(
+            app.router.clone(),
+            Request::post("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({"model": "glm53_flash", "max_tokens": 8, "steer": false, "messages": [{"role": "user", "content": "no steer"}]}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::OK);
+        let v2: Value = serde_json::from_str(&b2).unwrap();
+        let e2: Value = serde_json::from_str(v2["choices"][0]["message"]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(e2["has_steer"], true);
+        assert_eq!(e2["steer"], false);
+        assert_eq!(e2["has_patch"], false);
+
+        // 3) Optional HTTP headers `x-banz-steer` + `x-banz-patch` forward cleanly.
+        let (st3, b3) = send_request(
+            app.router.clone(),
+            Request::post("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-banz-steer", "false")
+                .header("x-banz-patch", "josephur-ablit-v1")
+                .body(Body::from(
+                    json!({"model": "glm53_flash", "max_tokens": 8, "messages": [{"role": "user", "content": "header steer"}]}).to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st3, StatusCode::OK);
+        let v3: Value = serde_json::from_str(&b3).unwrap();
+        let e3: Value = serde_json::from_str(v3["choices"][0]["message"]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(e3["has_steer"], true);
+        assert_eq!(e3["steer"], false);
+        assert_eq!(e3["has_patch"], true);
+        assert_eq!(e3["patch"], "josephur-ablit-v1");
+
+        rb.shutdown();
+    }
+
+    #[tokio::test]
+    async fn r4_01_http_server_accepts_tp1_b32_b64_and_tp4_c16_c24_without_clamping() {
+        let reg = ModelRegistry::with_builtin_presets();
+
+        // 1) Default TP1 preserves burst_max_c == 32 when max_batch is None.
+        let tp1_default = ServerConfig {
+            model_id: "qwen4_35b_a3b".into(),
+            world_size: 1,
+            enable_demo: true,
+            apply_env_levers: false,
+            ..ServerConfig::default()
+        };
+        let app_def = build_http_app(&tp1_default, &reg).expect("build TP1 default app");
+        assert_eq!(app_def.telemetry.tp_tier_burst_max_c, 32);
+
+        // 2) Explicit TP1 --max-batch 64 unlocks B=64 without clamping.
+        let tp1_b64 = ServerConfig {
+            model_id: "qwen4_35b_a3b".into(),
+            world_size: 1,
+            max_batch: Some(64),
+            enable_demo: true,
+            apply_env_levers: false,
+            ..ServerConfig::default()
+        };
+        let app_b64 = build_http_app(&tp1_b64, &reg).expect("build TP1 B=64 app");
+        assert_eq!(app_b64.telemetry.tp_tier_burst_max_c, 64);
+
+        // 3) Runner args `--max-batch 64` auto-lifts TP1 burst_max_c above 32 while `--max-batch 16` preserves default 32.
+        assert_eq!(
+            infer_runner_max_batch(&["--max-batch".into(), "64".into()]),
+            Some(64)
+        );
+        assert_eq!(
+            infer_runner_max_batch(&["--max-seqs=24".into()]),
+            Some(24)
+        );
+        let tp1_runner_64 = ServerConfig {
+            model_id: "qwen4_35b_a3b".into(),
+            world_size: 1,
+            backend: BackendMode::Ffi,
+            runner_args: vec!["--max-batch".into(), "64".into()],
+            enable_demo: true,
+            apply_env_levers: false,
+            ..ServerConfig::default()
+        };
+        let app_r64 = build_http_app(&tp1_runner_64, &reg).expect("build TP1 runner_args B=64");
+        assert_eq!(app_r64.telemetry.tp_tier_burst_max_c, 64);
+
+        // 4) GLM-5.3 TP4 C=16 & C=24 validate cleanly.
+        for c in [16usize, 24] {
+            let tp4_cfg = ServerConfig {
+                model_id: "glm53_flash".into(),
+                world_size: 4,
+                max_batch: Some(c),
+                enable_demo: true,
+                apply_env_levers: false,
+                ..ServerConfig::default()
+            };
+            let app_tp4 = build_http_app(&tp4_cfg, &reg).expect("build TP4 C=16/24 app");
+            assert_eq!(app_tp4.telemetry.tp_tier_burst_max_c, c);
+        }
+
+        // 5) Out-of-range max_batch=65 fails closed.
+        let tp1_bad = ServerConfig {
+            model_id: "qwen4_35b_a3b".into(),
+            world_size: 1,
+            max_batch: Some(65),
+            enable_demo: true,
+            apply_env_levers: false,
+            ..ServerConfig::default()
+        };
+        assert!(build_http_app(&tp1_bad, &reg).is_err());
     }
 }

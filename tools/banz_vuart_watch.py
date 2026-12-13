@@ -117,7 +117,7 @@ CHANNEL_ORDER: Tuple[str, ...] = ("VUART0", "VUART1", "VUART2")
 
 PCIE_BUS_ERROR_WORD = 0xFFFFFFFF
 
-DEFAULT_OUT_PATH = "/var/tmp/banz-scratch/default/vuart_status.json"
+DEFAULT_OUT_PATH = "/mnt/data2/Deletable Test/gemini/vuart_status.json"
 DEFAULT_BIND = "127.0.0.1:18299"
 DEFAULT_RING_BYTES = 16384
 DEFAULT_RING_LINES = 200

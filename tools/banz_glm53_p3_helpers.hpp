@@ -19,6 +19,8 @@
 
 #include "banz/direct_roce_nic.hpp"
 #include "banz/hw_direct_scal.hpp"
+#include "banz_compact_experts.hpp"
+#include "banz/roce_inchain_doorbell.hpp"
 #include "banz/scal_packets.hpp"
 #include "banz/speed_levers.hpp"
 #include "banz_directwave_spec.hpp"
@@ -272,6 +274,86 @@ inline constexpr bool ar_will_use_roce_check(uint32_t world_size,
     return payload_b >= uint64_t(roce_min_bytes);
 }
 
+// Wave 24 Killer A: transport-aware AR idle window for the async `sh_gu` dequant overlap.
+//   RoCE window (payload >= roce_min_bytes): legacy `ar_deq_overlap` or `overlap_ar_dequant`,
+//     requires the staged RoCE dst to exist and be disjoint from the dequant buffer.
+//   FastArShm window (B=1..31 at H=4096): ONLY `overlap_ar_dequant` with a ready PDMA stream,
+//     because D2H/H2D then ride the PDMA queue and the compute queue is otherwise idle.
+inline constexpr bool ar_window_allows_deq_overlap(uint32_t world_size,
+                                                   bool roce_window,
+                                                   bool roce_dst_disjoint_ok,
+                                                   bool ar_deq_overlap,
+                                                   bool overlap_ar_dequant,
+                                                   bool pdma_ready) noexcept {
+    if (world_size <= 1u) return false;
+    if (roce_window) return (ar_deq_overlap || overlap_ar_dequant) && roce_dst_disjoint_ok;
+    return overlap_ar_dequant && pdma_ready;
+}
+
+// Wave 24 Killer A: `roce_min_bytes` drops to the in-chain floor (8 KiB) ONLY for the exact payload the
+// kSob plan was staged for. Every other payload keeps the configured floor (default 262144) so B<=31
+// stays on FastArShm instead of the slower host-driven deterministic RoCE path.
+inline constexpr uint32_t kInchainRoceMinBytes = 8192u;
+inline constexpr uint32_t effective_roce_min_bytes(uint32_t roce_min_bytes,
+                                                   bool ksob_live,
+                                                   uint32_t plan_bytes,
+                                                   uint32_t T_rows,
+                                                   uint32_t hidden_dim) noexcept {
+    const uint64_t payload_b = uint64_t(T_rows) * uint64_t(hidden_dim) * 2ULL;
+    if (!ksob_live || plan_bytes == 0u || payload_b != uint64_t(plan_bytes)) return roce_min_bytes;
+    return (roce_min_bytes < kInchainRoceMinBytes) ? roce_min_bytes : kInchainRoceMinBytes;
+}
+
+// Wave 24 Killer C: builds an allow-list SRAM activation pool over [pool_lo, pool_hi). Every HBM VA
+// outside the merged `allow` ranges is pinned (complement over [1, UINT64_MAX)), so only explicitly
+// allow-listed intra-segment transients can ever be promoted; live-outs cannot be missed by omission
+// (the Qwen4 Q2 blanket-pin trap is impossible by construction). Fails closed on a tiny/unaligned tail.
+inline constexpr uint64_t kAutoSramMinPoolBytes = 256ULL << 10;
+
+inline bool build_allowlist_sram_pool(uint64_t pool_lo,
+                                      uint64_t pool_hi,
+                                      std::vector<banz_pchain::VaRange> allow,
+                                      banz_pchain::SramActivationPool& out) {
+    out = banz_pchain::SramActivationPool{};
+    const uint64_t lo_al = (pool_lo + 255ULL) & ~255ULL;
+    if (pool_lo == 0ULL || lo_al < pool_lo || pool_hi <= lo_al || (pool_hi - lo_al) < kAutoSramMinPoolBytes) {
+        return false;
+    }
+    std::erase_if(allow, [&](const banz_pchain::VaRange& r) {
+        return r.lo == 0ULL || r.hi <= r.lo || (r.lo < pool_hi && lo_al < r.hi);
+    });
+    if (allow.empty()) return false;
+    std::sort(allow.begin(), allow.end(), [](const banz_pchain::VaRange& a, const banz_pchain::VaRange& b) {
+        return a.lo < b.lo;
+    });
+    uint64_t cur = 1ULL;
+    for (const auto& r : allow) {
+        if (r.lo > cur) out.pinned_hbm_ranges.push_back({cur, r.lo});
+        cur = std::max(cur, r.hi);
+    }
+    if (cur < UINT64_MAX) out.pinned_hbm_ranges.push_back({cur, UINT64_MAX});
+    out.sram_base_va = lo_al;
+    out.sram_bytes   = pool_hi - lo_al;
+    out.alignment    = 256ULL;
+    return true;
+}
+
+// Wave 24 Killer A guard: an in-chain kSob doorbell call may splice ONLY when its (src_va, bytes)
+// match the pre-staged plan exactly (SQ WQEs bake `local_src_va` + stripe lengths at build time).
+inline constexpr bool inchain_roce_call_matches_plan(bool plan_active,
+                                                     bool ksob_ready,
+                                                     uint64_t plan_src_va,
+                                                     uint32_t plan_bytes,
+                                                     uint64_t src_va,
+                                                     uint32_t bytes,
+                                                     uint64_t dst_va,
+                                                     uint32_t call_idx,
+                                                     uint32_t calls_per_step) noexcept {
+    return plan_active && ksob_ready && plan_src_va != 0ULL && plan_bytes != 0u &&
+           src_va == plan_src_va && bytes == plan_bytes && dst_va != 0ULL &&
+           call_idx < calls_per_step;
+}
+
 inline bool select_glm53_moe_block_scale(MoeScalePolicy policy,
                                          uint32_t layer_idx,
                                          uint32_t num_tokens,
@@ -311,7 +393,7 @@ inline bool select_glm53_moe_block_scale(MoeScalePolicy policy,
         return false;
     }
 
-    // configurable moe_mme_min_tokens (32..256) governs SramBf16
+    // Wave-12 Item #3: configurable moe_mme_min_tokens (32..256) governs SramBf16
     // (default 128 -> testable at 48/64/96/128) and lowers SplitK128 if < 64, while
     // preserving SplitK128's 64-token and PerNBlock128's 1-token defaults when unset or >= 64.
     uint32_t eff_min_t = 0u;
@@ -339,7 +421,7 @@ inline bool select_glm53_moe_block_scale(MoeScalePolicy policy,
 
 // ---------------------------------------------------------------------------
 // 2. Card 5 Attention MME, Cascade Shared-Prefix, Pure3Bit KV & DSA Dispatch
-//    Wired via `tools/banz_mme_attn_dispatch.hpp` (48/48 PASS).
+//    Wired via `tools/banz_mme_attn_dispatch.hpp` (48/48 PASS, Opus #23 approved).
 //    GLM-5.3 D=512 K==V uses BF16 MME (SP2048 & T=12288 dense) per receipt.
 // ---------------------------------------------------------------------------
 
@@ -637,7 +719,7 @@ inline bool make_fnh_mhc_collapse_norm_f8_params(uint64_t k_va,
 
 // Wave 8 (W8-GLM-1): Fail-closed host ABI validator & builder for `banz_glm53_mhc_sink_norm_f8.o`
 // (12 tensors, 9 SRFs, single-launch `flags |= 16` eliminates 90 barriers + 90 TPC launches/step!).
-// Vet W8 [P2-2] & [N2]/[N3]:
+// Opus Vet W8 [P2-2] & [N2]/[N3]:
 //   - Always set `small_vlm = false` (16 KiB static VLM leaves 0 B margin with small_vlm=1).
 //   - Always pass `kRmsEps` (NOT `kHcEps`!) in SRF 5 `hc_rms_eps` to match `mhc_sinkhorn_f32.o`.
 //   - NEVER set `flags & 32` (`emit_pre_only`) when `mhc_sinkhorn_f32.o` runs in the same barrier group.
@@ -764,11 +846,12 @@ inline bool make_mhc_sink_norm_f8_params(uint64_t k_va,
                                          float post_mult,
                                          bool blk128,
                                          ge::TpcLaunchParams& out,
-                                         std::string* err = nullptr) {
+                                         std::string* err = nullptr,
+                                         bool parallel_mode = false) {
     if (k_va == 0ULL || h_stream_va == 0ULL || gamma_va == 0ULL || mixes_va == 0ULL ||
         ms_va == 0ULL || scale_va == 0ULL || base_va == 0ULL || out_f8_va == 0ULL ||
-        scales_va == 0ULL || pre_va == 0ULL || post_va == 0ULL || comb_va == 0ULL ||
-        dummy_va == 0ULL) {
+        scales_va == 0ULL || dummy_va == 0ULL ||
+        (!parallel_mode && (pre_va == 0ULL || post_va == 0ULL || comb_va == 0ULL))) {
         if (err) *err = "mhc_sink_norm_f8: null required device VA";
         return false;
     }
@@ -776,15 +859,16 @@ inline bool make_mhc_sink_norm_f8_params(uint64_t k_va,
         if (err) *err = "mhc_sink_norm_f8: invalid width or num_rows";
         return false;
     }
-    if (mix_stride < num_rows || out_stride < num_rows) {
+    if (mix_stride < num_rows || (!parallel_mode && out_stride < num_rows)) {
         if (err) *err = "mhc_sink_norm_f8: mix_stride/out_stride < num_rows";
         return false;
     }
     const bool emit_bf = (out_bf16_va != 0ULL);
-    // Single-launch mode (`flags |= 16`): never sets `emit_pre_only` (32) alongside mhc_sinkhorn_f32.
+    // Single-launch mode (`flags |= 16`) vs Wave-23 parallel mode (`flags & ~16u`, runs alongside `mhc_sinkhorn_f32`
+    // with dummy t9/t10/t11 so there is zero VA write-aliasing on pre/post/comb!).
     const uint32_t flags = (blk128 ? kMsnfFlagBlk128 : 0u) |
                            (emit_bf ? kMsnfFlagEmitBf16 : 0u) |
-                           kMsnfFlagEmitSinkhorn;
+                           (parallel_mode ? 0u : kMsnfFlagEmitSinkhorn);
     const uint32_t sc_d0 = blk128 ? (width / 128u) : num_rows;
     const uint32_t sc_d1 = blk128 ? num_rows : 1u;
     const uint32_t b0 = std::max(1u, (num_rows + 23u) / 24u);
@@ -792,7 +876,7 @@ inline bool make_mhc_sink_norm_f8_params(uint64_t k_va,
     out = ge::TpcLaunchParams{};
     out.kernel_text_hbm_va = k_va;
     out.code_hash          = k_hash;
-    out.small_vlm          = false; // N3: 16 KiB static VLM
+    out.small_vlm          = false; // Opus W8 N3: 16 KiB static VLM
     out.tensors = {
         make_tpc_nd(h_stream_va, ge::kTpcDtBf16, 2u,
                     {width, 4u, num_rows, 1u, 1u}, {1u, width, width * 4u, 0u, 0u}),
@@ -808,9 +892,9 @@ inline bool make_mhc_sink_norm_f8_params(uint64_t k_va,
         emit_bf ? make_tpc_nd(out_bf16_va, ge::kTpcDtBf16, (num_rows > 1u) ? 1u : 0u,
                               {width, num_rows, 1, 1, 1}, {1u, width, 0, 0, 0})
                 : t_dummy,
-        make_tpc_nd(pre_va, ge::kTpcDtFp32, 1u, {num_rows, 4u, 1, 1, 1}, {1u, out_stride, 0, 0, 0}),
-        make_tpc_nd(post_va, ge::kTpcDtFp32, 1u, {num_rows, 4u, 1, 1, 1}, {1u, out_stride, 0, 0, 0}),
-        make_tpc_nd(comb_va, ge::kTpcDtFp32, 1u, {num_rows, 16u, 1, 1, 1}, {1u, out_stride, 0, 0, 0}),
+        parallel_mode ? t_dummy : make_tpc_nd(pre_va, ge::kTpcDtFp32, 1u, {num_rows, 4u, 1, 1, 1}, {1u, out_stride, 0, 0, 0}),
+        parallel_mode ? t_dummy : make_tpc_nd(post_va, ge::kTpcDtFp32, 1u, {num_rows, 4u, 1, 1, 1}, {1u, out_stride, 0, 0, 0}),
+        parallel_mode ? t_dummy : make_tpc_nd(comb_va, ge::kTpcDtFp32, 1u, {num_rows, 16u, 1, 1, 1}, {1u, out_stride, 0, 0, 0}),
     };
     out.srfs = {
         num_rows,
@@ -818,13 +902,13 @@ inline bool make_mhc_sink_norm_f8_params(uint64_t k_va,
         sinkhorn_iters,
         f32_to_u32(rms_eps),
         f32_to_u32(0.0f) /*w_off=0.0f for GLM-5.3*/,
-        f32_to_u32(hc_rms_eps) /*caller passes kRmsEps, NOT kHcEps!*/,
+        f32_to_u32(hc_rms_eps) /*Opus W8 P2-2: caller passes kRmsEps, NOT kHcEps!*/,
         f32_to_u32(hc_eps),
         f32_to_u32(hc_eps),
         f32_to_u32(post_mult),
     };
     set_grid_box(out, num_rows, 1u, 1u, b0, 1u, 1u);
-    return validate_mhc_sink_norm_f8_host(out, /*parallel_with_sinkhorn=*/false, err);
+    return validate_mhc_sink_norm_f8_host(out, /*parallel_with_sinkhorn=*/parallel_mode, err);
 }
 
 // Wave 8 (W8-GLM-2): Upgraded `banz_wy_prefill_ops_hilo_bf16.o` ELF with `kWyFlagF32Io` (8)
@@ -843,6 +927,15 @@ inline constexpr uint32_t kWyHiloDeltaHiloMinTextBytes = 40064u; // 0x9c80
 
 inline bool wy_hilo_elf_supports_delta_hilo(uint32_t raw_text_bytes) noexcept {
     return raw_text_bytes >= kWyHiloDeltaHiloMinTextBytes;
+}
+
+// Wave 22 (W22-WY P2): Upgraded `banz_wy_prefill_ops_hilo_bf16.o` ELF with `kWyFlagFullHilo` (64)
+// and Mode 7 (`wy_sum3_hilo_f32`) has `.text` `raw_size = 0xcd40` (52,544 B; file 180,108 B).
+// Older Wave-10 (0x9c80), Wave-8 (0x9520), and Wave-6 (0x9340) ELFs fail closed.
+inline constexpr uint32_t kWyHiloFullHiloMinTextBytes = 52544u; // 0xcd40
+
+inline bool wy_hilo_elf_supports_full_hilo(uint32_t raw_text_bytes) noexcept {
+    return raw_text_bytes >= kWyHiloFullHiloMinTextBytes;
 }
 
 // Wave 10 (W10-MOE): Dispatch plan for clean-room expert-major FP8xFP8 MoE GEMV
@@ -899,7 +992,7 @@ inline uint32_t pick_mla_abs_bgemm_batch(const ge::MmeDescriptorCache& mme_cache
     return 0u;
 }
 
-// Wave 8: Cross-rank optional ELF agreement check (prevents silent TP shard drift).
+// Wave 8 (Opus W7 P2-2): Cross-rank optional ELF agreement check (prevents silent TP shard drift).
 struct TpRankOptionalElfState {
     uint64_t elf_bundle_hash   = 0ULL;
     bool     has_wy_hilo       = false;
@@ -944,7 +1037,7 @@ inline bool check_tp_optional_elf_parity(const TpRankOptionalElfState* states,
     return true;
 }
 
-// Wave 8: Trim drafter context append span to the newest `ring_toks` (2304) rows
+// Wave 8 (Opus W7 P2-1): Trim drafter context append span to the newest `ring_toks` (2304) rows
 // so a single ring-scatter launch never overwrites positions `p` and `p + ring_toks` out of order.
 struct DraftAppendTrim {
     uint32_t skip_rows = 0u;
@@ -1299,7 +1392,7 @@ struct SampleOutcome {
     bool    score_nan = false;
 };
 
-// Fast exact deterministic host FP32 sampler:
+// Fast exact deterministic host FP32 sampler (Fable Fix G3):
 // - Zero per-token heap allocations (reuses thread_local scratch buffers).
 // - When `top_k == 0 && top_p >= 1.0f` (the default `temperature=1.0` path, with or without `min_p`),
 //   skips `kept` collection and `std::sort` completely, using `float expf((z - z_max))` directly!
@@ -1664,7 +1757,7 @@ inline SampleOutcome sample_logits_host_bf16(const uint16_t* logits_bf16,
     return res;
 }
 
-// Exact position-keyed seeded speculative verification.
+// Fable Fix B2: Exact position-keyed seeded speculative verification.
 // Samples verify row `i` (`0..vlen`) deterministically via `(sp.seed, base_step_idx + i)`.
 // Accepts `drafts[i]` while the draw equals `drafts[i]`; stops immediately after an accepted EOS
 // token or on first mismatch (which becomes `bonus_outcome`). Temporarily updates `tok_counts_opt`
@@ -1703,7 +1796,7 @@ inline SeededVerifyResult verify_seeded_draft_sequence(const uint16_t* verify_lo
         const SampleOutcome so = sample_logits_host_bf16(
             row, vocab_size, sp, track_pen ? tok_counts_opt : nullptr, nullptr,
             base_step_idx + uint64_t(i));
-        // [P1-1]: Never accept invalid negative token_id (-1) or score_nan row against a -1 draft pad!
+        // Opus #A [P1-1]: Never accept invalid negative token_id (-1) or score_nan row against a -1 draft pad!
         if (!drafts || so.token_id < 0 || so.score_nan || so.token_id != drafts[i]) {
             out.bonus_outcome = so;
             undo_bumps();
@@ -1730,7 +1823,7 @@ inline SeededVerifyResult verify_seeded_draft_sequence(const uint16_t* verify_lo
     return out;
 }
 
-// Default prefill slice clamp while decoding slots are active (256 tokens unless
+// Fable Fix: Default prefill slice clamp while decoding slots are active (256 tokens unless
 // overridden by request `prefill_budget_tokens` or `default_interleave_slice == 0`).
 inline size_t choose_prefill_interleave_chunk(size_t eff_chunk_base,
                                               uint32_t n_decoding,
@@ -1742,7 +1835,7 @@ inline size_t choose_prefill_interleave_chunk(size_t eff_chunk_base,
         return std::min<size_t>(eff_chunk_base, std::max<uint32_t>(64u, req_budget_tokens));
     }
     if (default_interleave_slice > 0u) {
-        // when <= 4 decode slots are active, bump slice to >= 1024 to cut
+        // Opus #2B #5: when <= 4 decode slots are active, bump slice to >= 1024 to cut
         // interleaved prefill loop overhead 4x and coalesce burst arrivals into 1 wave.
         const uint32_t eff_slice = (adaptive_low_concurrency && n_decoding <= 4u)
                                        ? std::max<uint32_t>(default_interleave_slice, 1024u)
@@ -1752,7 +1845,7 @@ inline size_t choose_prefill_interleave_chunk(size_t eff_chunk_base,
     return eff_chunk_base;
 }
 
-// Gate drafter tap capture + append during prefill to chunks overlapping the drafter
+// Fable Fix: Gate drafter tap capture + append during prefill to chunks overlapping the drafter
 // sliding-window ring tail `[prompt_len - ring_toks, prompt_len)` (handles straddling chunks!).
 inline bool should_capture_draft_prefill_chunk(size_t prompt_len,
                                                size_t chunk_start,
@@ -1923,7 +2016,7 @@ inline bool parse_glm53_module_mask_csv(const char* csv,
         size_t b = tok.size();
         while (b > a && std::isspace(static_cast<unsigned char>(tok[b - 1u]))) --b;
         const std::string t = tok.substr(a, b - a);
-        // [P2-4]: Strictly reject empty CSV entries ("4,,5", "4,", ",4", ",", "4,,5").
+        // Opus #44b [P2-4]: Strictly reject empty CSV entries ("4,,5", "4,", ",4", ",", "4, ,5").
         if (t.empty()) {
             if (err) *err = std::string("Empty module token in BANZ_ALLOWED_MODULES: ") + csv;
             out_mask = 0u;
@@ -2027,7 +2120,7 @@ inline bool discover_allowed_node_a_roce(const std::vector<uint32_t>& modules,
     return true;
 }
 
-// [P1-3]: Derive host NUMA binding node from per-module sysfs topology (fallback:
+// Opus #44b [P1-3]: Derive host NUMA binding node from per-module sysfs topology (fallback:
 // Gaudi 2 HLS-2 Node B modules 0..3 -> NUMA 0, Node A modules 4..7 -> NUMA 1). Returns -1
 // (no hard single-socket bind) when modules span multiple sockets or the list is empty.
 inline int resolve_glm53_numa_node(const std::vector<uint32_t>& modules,
@@ -2866,7 +2959,7 @@ inline std::string format_slot_evicted_jsonl(uint64_t checkpoint_id,
     return oss.str();
 }
 
-// Proactive runner notification for internal LRU checkpoint eviction (distinct from
+// Fable G6: Proactive runner notification for internal LRU checkpoint eviction (distinct from
 // solicited `slot_evicted` command ACKs). Matches `server/src/runner_bridge.rs:2155-2179`.
 // Skips id=0 and duplicate IDs; returns empty string when no non-zero IDs remain.
 inline std::string format_checkpoint_evicted_jsonl(const std::vector<uint64_t>& checkpoint_ids,
@@ -3382,6 +3475,7 @@ public:
     }
 
     void clear_caches() noexcept {
+        descriptors_.clear();
         atoms_.clear();
         tmpl_buckets_.clear();
         tmpl_count_ = 0u;
@@ -3628,6 +3722,29 @@ private:
                              bool allow_tier1_cache,
                              MmeImageMeta& out_meta,
                              std::string* err) {
+        // Both caches use template addresses. The caller can replace a
+        // descriptor in place or recycle its storage between submissions.
+        // Compare the complete descriptor once per distinct address per
+        // build, including when only the per-shape cache is enabled.
+        if (++build_epoch_ == 0) clear_caches();
+        for (const auto& op : ops) {
+            if (!op.tmpl) {
+                if (err) *err = "null MmeDescriptorTemplate in MmeOpItem";
+                return false;
+            }
+            auto [it, fresh] = descriptors_.try_emplace(op.tmpl, *op.tmpl, build_epoch_);
+            auto& snapshot = it->second;
+            if (fresh || snapshot.epoch == build_epoch_) continue;
+            if (!(snapshot.value == *op.tmpl)) {
+                // Keep template IDs monotonic so a bound host slot cannot
+                // treat the rebuilt image as an address-only patch.
+                atoms_.clear();
+                tmpl_buckets_.clear();
+                tmpl_count_ = 0u;
+                snapshot.value = *op.tmpl;
+            }
+            snapshot.epoch = build_epoch_;
+        }
         const uint8_t obits = encode_opts(opts);
         const bool try_t1 = allow_tier1_cache && (ops.size() <= kMaxCacheableOps);
         uint64_t sig_hash = p4_mix64(static_cast<uint64_t>(obits) | (static_cast<uint64_t>(ops.size()) << 8));
@@ -3981,6 +4098,12 @@ private:
     };
 
     std::array<uint8_t, ge::kEcbChunkBytes>                             dyn_256_{};
+    struct DescriptorSnapshot {
+        ge::MmeDescriptorTemplate value;
+        uint64_t epoch;
+    };
+    uint64_t build_epoch_ = 0;
+    std::unordered_map<const ge::MmeDescriptorTemplate*, DescriptorSnapshot> descriptors_;
     std::unordered_map<AtomKey, BakedShapeAtom, AtomKeyHash>            atoms_;
     std::unordered_map<uint64_t, std::vector<BakedTemplate>>            tmpl_buckets_;
     size_t                                                              tmpl_count_ = 0u;
@@ -4025,12 +4148,12 @@ struct BakedTpcEcbTemplate {
         if (err) *err = "Invalid TpcLaunchParams for static ECB template";
         return false;
     }
-    // rate_limit_rst_token == 0 deadlocks Gaudi 2 TPC!
+    // Opus A R3: rate_limit_rst_token == 0 deadlocks Gaudi 2 TPC!
     if (params.wr_rate_limit_rst_token == 0u || params.rd_rate_limit_rst_token == 0u) {
         if (err) *err = "Invalid TpcLaunchParams: rate_limit_rst_token must be non-zero";
         return false;
     }
-    // refuse unowned or forbidden long-monitor WA sink SOB.
+    // Opus A P0-3: refuse unowned or forbidden long-monitor WA sink SOB.
     if (tpc_sink_sob_lbw == 0u || tpc_sink_sob_lbw == kForbiddenTpcSinkSobLbw) {
         if (err) *err = "Invalid TPC sink SOB LBW address";
         return false;
@@ -5377,7 +5500,7 @@ inline bool run_p4_cpu_selftests(uint32_t& passed_counter,
                  "p4_tpc_ecb_template_patch_memcmp0")) {
             return false;
         }
-        // Fail-closed rate-limit == 0 and forbidden sink SOB guards.
+        // Fail-closed rate-limit == 0 and forbidden sink SOB guards (Opus A R3 / P0-3).
         auto p_bad_rl = p_a;
         p_bad_rl.wr_rate_limit_rst_token = 0u;
         BakedTpcEcbTemplate dummy_bt{};
@@ -5897,7 +6020,7 @@ inline uint32_t build_dsa_sparse_token_indices(const int32_t* pool_ids,
         if (seq_len <= out_width) {
             for (uint32_t t = 0u; t < seq_len; ++t) out_idx[w++] = static_cast<int32_t>(t);
         } else {
-            // Preserve newest incomplete tail tokens when out_width < seq_len.
+            // Preserve newest incomplete tail tokens when out_width < seq_len (Opus P2-3).
             const uint32_t keep_tail = std::min(tail_cnt, out_width);
             const uint32_t keep_head = out_width - keep_tail;
             for (uint32_t t = 0u; t < keep_head; ++t) out_idx[w++] = static_cast<int32_t>(t);
@@ -6031,7 +6154,7 @@ inline uint32_t select_topk_pool_ids_nth_element(const float* scores,
         const bool na = std::isnan(sa);
         const bool nb = std::isnan(sb);
         if (na != nb) return !na; // finite always beats NaN
-        if (na && nb) return a < b; // deterministic lowest-id tie-break on NaN ties
+        if (na && nb) return a < b; // deterministic lowest-id tie-break on NaN ties (Opus P2-1)
         if (sa != sb) return sa > sb;
         return a < b;
     };
@@ -6099,7 +6222,7 @@ inline DrafterTapPackPlan plan_drafter_tap_pack(uint64_t taps_arena_va,
     }
     if (tot == 0u) return p;
     p.total_rows = tot;
-    // Check padded MME bucket row count (`tb >= tot`) against `max_taps_rows` so
+    // Opus P2-2: Check padded MME bucket row count (`tb >= tot`) against `max_taps_rows` so
     // the drafter `fc` MME never reads even unused padding rows past the end of `s_taps`.
     const uint32_t eff_need = std::max(tot, padded_rows);
     if (contiguous) {
@@ -6177,7 +6300,7 @@ inline std::vector<uint32_t> plan_batched_prefill_group(const std::vector<Prefil
     return chosen;
 }
 
-// Mixed Prefill + Decode Piggyback Planner (`mixed_prefill_decode=on`).
+// Wave-12 Item #4: Mixed Prefill + Decode Piggyback Planner (`mixed_prefill_decode=on`).
 // Fuses small non-DSA delta-prefill chunks (<= 256..512 tokens) with active non-CoW, non-DSA
 // decode slots in ONE `forward_tokens` pass, eliminating decode bubbles on turn-2+ delta prefills.
 // Fails closed cleanly to standard batched/chunked prefill whenever DSA, CoW verify, custom
@@ -6312,7 +6435,7 @@ inline MixedPrefillDecodePlan plan_mixed_prefill_decode_step(
 }
 
 // ============================================================================
-// Lock-Free Async NDJSON Output Pipeline
+// Wave-12 Item #10 & #13: Lock-Free Async NDJSON Output Pipeline
 // Decouples step N JSON serialization + stdout/pipe flush onto a dedicated
 // writer thread so step N+1 GPU launch starts immediately while preserving
 // strict FIFO per-request ordering and clean drain on cancel / shutdown!
@@ -6401,7 +6524,7 @@ public:
         {
             std::lock_guard<std::mutex> lk(ctrl_mu_);
             ctrl_q_.push_back(CtrlItem{std::move(line), flush_after});
-            // Increment strictly INSIDE `ctrl_mu_` so `writer_loop` can never
+            // [W12-Audit P1-1] Increment strictly INSIDE `ctrl_mu_` so `writer_loop` can never
             // swap `ctrl_q_` and race against `ctrl_pending_` updates.
             ctrl_pending_.fetch_add(1u, std::memory_order_seq_cst);
         }
@@ -6535,7 +6658,7 @@ private:
                 {
                     std::lock_guard<std::mutex> lk(ctrl_mu_);
                     local_ctrl.swap(ctrl_q_);
-                    // Reset pending count to 0 strictly INSIDE `ctrl_mu_`
+                    // [W12-Audit P1-1] Reset pending count to 0 strictly INSIDE `ctrl_mu_`
                     // immediately after draining `ctrl_q_` (eliminates underflow race).
                     ctrl_pending_.store(0u, std::memory_order_seq_cst);
                 }
@@ -6661,7 +6784,1477 @@ inline bool coalesce_contiguous_kv_block_runs(const int32_t* kv_blocks,
     return true;
 }
 
-// Wave 5: Sorted descending (strictly distinct) physical KV block free-list with
+// Wave 23 (`dsa_selective_kv_deq`): Coalesce ONLY the logical KV blocks touched by sparse DSA
+// token indices (`sparse_tok_idx`), cutting 23K-32K decode KV dequant HBM reads by up to 16x!
+// Preserves exact `logical_start` SRAM placement so `mask_mode=3` sparse attention is 100% bit-exact.
+inline bool coalesce_selected_kv_block_runs(const int32_t* kv_blocks,
+                                            uint32_t used_nbl,
+                                            uint32_t num_kv_blocks,
+                                            const int32_t* sparse_tok_idx,
+                                            size_t sparse_count,
+                                            uint32_t kv_block_toks,
+                                            std::vector<KvBlockRun>& out,
+                                            uint32_t* out_selected_blocks = nullptr) {
+    out.clear();
+    if (out_selected_blocks) *out_selected_blocks = 0u;
+    if (used_nbl == 0u) return true;
+    if (!kv_blocks || num_kv_blocks == 0u || kv_block_toks == 0u) return false;
+    if (!sparse_tok_idx || sparse_count == 0u) return true;
+    std::vector<uint8_t> needed(used_nbl, 0u);
+    for (size_t i = 0u; i < sparse_count; ++i) {
+        const int32_t tok = sparse_tok_idx[i];
+        if (tok < 0) continue;
+        const uint32_t lb = static_cast<uint32_t>(tok) / kv_block_toks;
+        if (lb < used_nbl) needed[lb] = 1u;
+    }
+    uint32_t sel_cnt = 0u;
+    for (uint32_t j = 0u; j < used_nbl; ++j) {
+        if (!needed[j]) continue;
+        const int32_t raw_pb = kv_blocks[j];
+        if (raw_pb < 0 || static_cast<uint32_t>(raw_pb) >= num_kv_blocks) {
+            out.clear();
+            if (out_selected_blocks) *out_selected_blocks = 0u;
+            return false;
+        }
+        ++sel_cnt;
+        const uint32_t pb = static_cast<uint32_t>(raw_pb);
+        if (!out.empty() &&
+            out.back().logical_start + out.back().count == j &&
+            out.back().phys_start + out.back().count == pb) {
+            ++out.back().count;
+        } else {
+            out.push_back(KvBlockRun{j, pb, 1u});
+        }
+    }
+    if (out_selected_blocks) *out_selected_blocks = sel_cnt;
+    return true;
+}
+
+// Wave 23 (`wave_mme_arc_op9_dedup`): Deterministic zero-drop heterogeneous-M tier planner for
+// `banz_moe_dedup_pack_f8_bf16.o` + `fw_v1.2a` ABI v4 (`<= 256` slots/subwave, `<= 2` subwaves,
+// `m_tot <= 2048` rows) covering GLM-5.3 `T=1..128, K=8, E=288` with mathematical zero-drop proof!
+struct Op9DedupTierPlan {
+    uint32_t T               = 0u;
+    uint32_t top_k           = 8u;
+    uint32_t num_experts     = 288u;
+    uint32_t n_m8            = 0u;
+    uint32_t n_m4            = 0u;
+    uint32_t n_m2            = 0u;
+    uint32_t n_m1            = 0u;
+    uint32_t total_slots     = 0u; // S = n_m8 + n_m4 + n_m2 + n_m1 (<= 512)
+    uint32_t m_tot           = 0u; // 8*n_m8 + 4*n_m4 + 2*n_m2 + n_m1 (<= 2048)
+    uint32_t num_subwaves    = 0u; // 1 (S <= 256) or 2 (256 < S <= 512)
+    uint32_t subwave_slots[2]= {0u, 0u};
+    uint32_t subwave_slot0[2]= {0u, 0u};
+    uint32_t subwave_row0[2] = {0u, 0u};
+
+    bool valid() const noexcept {
+        return T >= 1u && total_slots >= 1u && total_slots <= 512u &&
+               m_tot >= 1u && m_tot <= 2048u &&
+               num_subwaves >= 1u && num_subwaves <= 2u &&
+               subwave_slots[0] >= 1u && subwave_slots[0] <= 256u &&
+               (num_subwaves == 1u || (subwave_slots[1] >= 1u && subwave_slots[1] <= 256u));
+    }
+
+    // Returns exact M width (`8, 4, 2, 1`) of global slot `s in [0, total_slots)`.
+    uint32_t slot_m(uint32_t s) const noexcept {
+        if (s < n_m8) return 8u;
+        s -= n_m8;
+        if (s < n_m4) return 4u;
+        s -= n_m4;
+        if (s < n_m2) return 2u;
+        return 1u;
+    }
+
+    // Returns starting packed row offset `r in [0, m_tot)` of global slot `s in [0, total_slots)`.
+    uint32_t slot_row_base(uint32_t s) const noexcept {
+        if (s < n_m8) return s * 8u;
+        uint32_t r = n_m8 * 8u;
+        s -= n_m8;
+        if (s < n_m4) return r + s * 4u;
+        r += n_m4 * 4u;
+        s -= n_m4;
+        if (s < n_m2) return r + s * 2u;
+        r += n_m2 * 2u;
+        s -= n_m2;
+        return r + s;
+    }
+};
+
+inline Op9DedupTierPlan plan_op9_dedup_tiers(uint32_t T,
+                                             uint32_t top_k = 8u,
+                                             uint32_t num_experts = 288u) noexcept {
+    Op9DedupTierPlan p{};
+    if (T == 0u || T > 128u || top_k == 0u || top_k > 32u || num_experts == 0u || num_experts > 512u) {
+        return p;
+    }
+    const uint32_t R = T * top_k;
+    if (R == 0u || R > 1024u) return p;
+    p.T = T;
+    p.top_k = top_k;
+    p.num_experts = num_experts;
+    if (banz::compact::selected(T) && top_k == 8) {
+        p.n_m8 = R;
+    } else if (T == 1u) {
+        p.n_m8 = 0u; p.n_m4 = 0u; p.n_m2 = 0u; p.n_m1 = R;
+    } else if (T <= 4u && (12u + R) <= 256u) {
+        p.n_m8 = 0u; p.n_m4 = 4u; p.n_m2 = 8u; p.n_m1 = R;
+    } else if (T <= 24u && (56u + R) <= 256u) {
+        p.n_m8 = 8u; p.n_m4 = 16u; p.n_m2 = 32u; p.n_m1 = R;
+    } else if (R <= 256u) {
+        p.n_m8 = 16u; p.n_m4 = 32u; p.n_m2 = 48u; p.n_m1 = 160u;
+    } else if (R <= 512u) {
+        p.n_m8 = 64u; p.n_m4 = 96u; p.n_m2 = 96u; p.n_m1 = 96u;
+    } else {
+        // T=65..128 (R=520..1024, E<=288): S=512 (2x256 subwaves), m_tot=1920 <= 2048.
+        p.n_m8 = 128u; p.n_m4 = 128u; p.n_m2 = 128u; p.n_m1 = 128u;
+    }
+    p.total_slots = p.n_m8 + p.n_m4 + p.n_m2 + p.n_m1;
+    p.m_tot = p.n_m8 * 8u + p.n_m4 * 4u + p.n_m2 * 2u + p.n_m1;
+    if (p.total_slots <= 256u) {
+        p.num_subwaves     = 1u;
+        p.subwave_slot0[0] = 0u;
+        p.subwave_slots[0] = p.total_slots;
+        p.subwave_row0[0]  = 0u;
+    } else {
+        p.num_subwaves     = 2u;
+        p.subwave_slot0[0] = 0u;
+        p.subwave_slots[0] = 256u;
+        p.subwave_row0[0]  = 0u;
+        p.subwave_slot0[1] = 256u;
+        p.subwave_slots[1] = p.total_slots - 256u;
+        p.subwave_row0[1]  = p.slot_row_base(256u);
+    }
+    return p;
+}
+
+// Wave 23: Parameter builder for `banz_moe_dedup_pack_f8_bf16.o` Mode 0 (Plan + Pack).
+inline bool make_moe_dedup_pack_mode0_params(
+    uint64_t k_va,
+    uint64_t k_hash,
+    uint64_t x_in_va,
+    uint64_t x_in_sc_va,
+    uint64_t topk_ids_va,
+    uint64_t op9_exp_ids_va,
+    uint64_t slot_eid_va,
+    uint64_t slot_tok_va,
+    uint64_t tok_slot_va,
+    uint64_t x_bkt_va,
+    uint64_t x_sc_out_va,
+    uint64_t dummy_va,
+    uint32_t h_dim,
+    const Op9DedupTierPlan& plan,
+    bool x_is_fp8,
+    ge::TpcLaunchParams& out,
+    std::string* err = nullptr) {
+    if (k_va == 0ULL || x_in_va == 0ULL || topk_ids_va == 0ULL ||
+        op9_exp_ids_va == 0ULL || slot_eid_va == 0ULL || slot_tok_va == 0ULL ||
+        tok_slot_va == 0ULL || x_bkt_va == 0ULL || x_sc_out_va == 0ULL || dummy_va == 0ULL ||
+        (x_is_fp8 && x_in_sc_va == 0ULL)) {
+        if (err) *err = "moe_dedup_pack: null required device VA";
+        return false;
+    }
+    if (!plan.valid() || h_dim < 256u || h_dim > 4096u || (h_dim & 255u) != 0u) {
+        if (err) *err = "moe_dedup_pack: invalid tier plan or h_dim";
+        return false;
+    }
+    const auto t_dummy = make_tpc_nd(dummy_va, ge::kTpcDtBf16, 0u, {1, 1, 1, 1, 1}, {1, 1, 0, 0, 0});
+    const ge::TpcTensorDataType x_dt = x_is_fp8 ? ge::kTpcDtUint8 : ge::kTpcDtBf16;
+    const uint32_t flags = x_is_fp8 ? 1u : 0u;
+    const uint32_t b0 = std::max(1u, (plan.m_tot + 23u) / 24u);
+    out = ge::TpcLaunchParams{};
+    out.kernel_text_hbm_va = k_va;
+    out.code_hash          = k_hash;
+    out.small_vlm          = false; // 16 KiB static VLM
+    out.tensors = {
+        make_tpc_nd(x_in_va, x_dt, (plan.T > 1u) ? 1u : 0u,
+                    {h_dim, plan.T, 1, 1, 1}, {1u, h_dim, 0, 0, 0}),
+        x_is_fp8 ? make_tpc_nd(x_in_sc_va, ge::kTpcDtFp32, 0u, {plan.T, 1, 1, 1, 1}, {1u, plan.T, 0, 0, 0})
+                 : t_dummy,
+        make_tpc_nd(topk_ids_va, ge::kTpcDtInt32, (plan.T > 1u) ? 1u : 0u,
+                    {plan.top_k, plan.T, 1, 1, 1}, {1u, plan.top_k, 0, 0, 0}),
+        t_dummy,
+        make_tpc_nd(op9_exp_ids_va, ge::kTpcDtInt32, 0u, {plan.total_slots, 1, 1, 1, 1}, {1u, plan.total_slots, 0, 0, 0}),
+        make_tpc_nd(slot_eid_va, ge::kTpcDtInt32, 0u, {plan.m_tot, 1, 1, 1, 1}, {1u, plan.m_tot, 0, 0, 0}),
+        make_tpc_nd(slot_tok_va, ge::kTpcDtInt32, 0u, {plan.m_tot, 1, 1, 1, 1}, {1u, plan.m_tot, 0, 0, 0}),
+        make_tpc_nd(tok_slot_va, ge::kTpcDtInt32, (plan.T > 1u) ? 1u : 0u,
+                    {plan.top_k, plan.T, 1, 1, 1}, {1u, plan.top_k, 0, 0, 0}),
+        make_tpc_nd(x_bkt_va, ge::kTpcDtUint8, (plan.m_tot > 1u) ? 1u : 0u,
+                    {h_dim, plan.m_tot, 1, 1, 1}, {1u, h_dim, 0, 0, 0}),
+        make_tpc_nd(x_sc_out_va, ge::kTpcDtFp32, 0u, {plan.m_tot, 1, 1, 1, 1}, {1u, plan.m_tot, 0, 0, 0}),
+        t_dummy,
+    };
+    out.srfs = {
+        0u /*mode=0 plan+pack*/,
+        h_dim,
+        plan.T,
+        plan.top_k,
+        plan.num_experts,
+        plan.n_m8,
+        plan.n_m4,
+        plan.n_m2,
+        plan.n_m1,
+        flags,
+        f32_to_u32(1.0f),
+    };
+    set_grid_box(out, plan.m_tot, 1u, 1u, b0, 1u, 1u);
+    return true;
+}
+
+// Wave 23/24 (Bug #4b fix): Parameter builders for `banz_glm53_mhc_24tpc_bf16.o` (Modes 0..3).
+// Use strictly even-tile divisors of `4096 / 256 = 16` (`16/8/4/2/1`) so EVERY partition boundary
+// aligns to a 256-byte cache line (2x 128-elem tiles for FP8_143 stores, 0 mid-line false sharing!)
+// AND set `bypass_l0 = true` (`L0CD = 1`) on multi-TPC 4-byte scalar outputs (`ms_out`, `out_scales`,
+// `ss_part`, `amax_part`) so concurrent TPC cores never overwrite neighbors in shared L0D lines!
+inline uint32_t pick_mhc_24tpc_parts(uint32_t T) noexcept {
+    // Opus B R2 A/B: `BANZ_MHC24_PARTS_W24=1` restores the W24-staged table (24/12/6/3), which R2 silicon
+    // measured lossless-exact at T<=8 on two prompts, while 16/8/4/2 gave an 8-ulp verify-row error.
+    static const bool w24_parts = read_bool_env_flag("BANZ_MHC24_PARTS_W24", false);
+    if (w24_parts) {
+        if (T <= 1u) return 24u;
+        if (T <= 2u) return 12u;
+        if (T <= 4u) return 6u;
+        if (T <= 8u) return 3u;
+        return 1u;
+    }
+    if (T <= 1u) return 16u;
+    if (T <= 2u) return 8u;
+    if (T <= 4u) return 4u;
+    if (T <= 8u) return 2u;
+    return 1u;
+}
+
+// Wave 24 Bug #4 guard: W23 silicon showed `mhc_24tpc` keeps B=1 decode exact (-0.70 ms) but drops
+// DFlash2 T=8 verify al 5.52 -> 3.85. The Bug #4b partition fix above is not yet silicon-proven for
+// T>1, so the 24-TPC path stays T=1 only; raise this ceiling (max 8) only after a T=8 al A/B passes.
+inline constexpr uint32_t kMhc24TpcMaxProvenT = 1u;
+// R2: T=1-only mHC changes the reduction used by decode versus speculative
+// verification. Environment partition overrides are experiments, not an exactness proof.
+inline bool validate_mhc_spec_exactness(bool mhc_24tpc, std::string_view drafter_mode,
+                                        std::string* err = nullptr) {
+    if (!mhc_24tpc || drafter_mode == "off") return true;
+    if (err) *err = "mhc_24tpc with speculative decoding lacks decode/verify exactness proof; "
+                    "set mhc_24tpc=off for speculative decoding";
+    return false;
+}
+
+inline std::optional<size_t> first_token_difference(const std::vector<int32_t>& actual,
+                                                    const std::vector<int32_t>& expected) {
+    const size_t common = std::min(actual.size(), expected.size());
+    for (size_t i = 0; i < common; ++i) {
+        if (actual[i] != expected[i]) return i;
+    }
+    if (actual.size() != expected.size()) return common;
+    return std::nullopt;
+}
+
+inline bool diagnostic_exact(size_t tokens, size_t captured, uint32_t argmax_bad,
+                             int32_t rerun_diff, int32_t spec_diff, int32_t forced_diff,
+                             uint64_t checked, uint64_t misses, bool ordered) noexcept {
+    // The first token is produced by prefill. A forced output can match even
+    // when every prediction was wrong, so require the actual row verdicts.
+    return tokens > 1 && captured == tokens && !argmax_bad && rerun_diff == -1 &&
+           spec_diff == -1 && forced_diff == -1 && checked == tokens - 1 && !misses && ordered;
+}
+
+inline std::string lossless_logit_json(float value) {
+    if (!std::isfinite(value)) return "null";
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), "%.5f", value);
+    return buf;
+}
+
+inline constexpr bool mhc_24tpc_rows_ok(uint32_t T, uint32_t max_t) noexcept {
+    return T >= 1u && T <= max_t;
+}
+// Opus B R2: A/B override `BANZ_MHC24_MAX_T` (1..8, default kMhc24TpcMaxProvenT). R2 silicon found the
+// T=1-only split (24-TPC decode vs reference verify) is what breaks `--verify-lossless` (1-ulp tie).
+inline uint32_t mhc_24tpc_max_t() noexcept {
+    static const uint32_t v = [] {
+        const char* e = std::getenv("BANZ_MHC24_MAX_T");
+        if (!e || !*e) return kMhc24TpcMaxProvenT;
+        char* ep = nullptr;
+        const unsigned long x = std::strtoul(e, &ep, 10);
+        if (!ep || *ep != '\0' || x < 1ul || x > 8ul) return kMhc24TpcMaxProvenT;
+        return static_cast<uint32_t>(x);
+    }();
+    return v;
+}
+inline bool mhc_24tpc_rows_ok(uint32_t T) noexcept {
+    return mhc_24tpc_rows_ok(T, mhc_24tpc_max_t());
+}
+
+inline bool make_mhc_24tpc_post_params(
+    uint64_t k_va,
+    uint64_t k_hash,
+    uint32_t mode, // 0=mhc_post_split, 1=mhc_reduce_ms
+    uint64_t h_stream_va,
+    uint64_t sub_va,
+    uint64_t comb_va,
+    uint64_t post_va,
+    uint64_t ms_out_va,
+    uint64_t ss_part_va,
+    uint64_t dummy_va,
+    uint32_t width,
+    uint32_t T,
+    uint32_t T_str,
+    uint32_t num_parts,
+    ge::TpcLaunchParams& out,
+    std::string* err = nullptr) {
+    if (k_va == 0ULL || h_stream_va == 0ULL || sub_va == 0ULL || comb_va == 0ULL ||
+        post_va == 0ULL || ms_out_va == 0ULL || ss_part_va == 0ULL || dummy_va == 0ULL) {
+        if (err) *err = "mhc_24tpc_post: null required device VA";
+        return false;
+    }
+    if ((mode != 0u && mode != 1u) || width == 0u || (width & 127u) != 0u ||
+        T == 0u || T_str < T || num_parts == 0u || num_parts > 32u) {
+        if (err) *err = "mhc_24tpc_post: invalid mode/dims/parts";
+        return false;
+    }
+    const auto t_dummy = make_tpc_nd(dummy_va, ge::kTpcDtBf16, 0u, {1, 1, 1, 1, 1}, {1, 1, 0, 0, 0});
+    out = ge::TpcLaunchParams{};
+    out.kernel_text_hbm_va = k_va;
+    out.code_hash          = k_hash;
+    out.small_vlm          = false;
+    out.tensors = {
+        make_tpc_nd(h_stream_va, ge::kTpcDtBf16, 2u,
+                    {width, 4u, T, 1, 1}, {1u, width, width * 4u, 0, 0}),
+        make_tpc_nd(sub_va, ge::kTpcDtBf16, (T > 1u) ? 1u : 0u,
+                    {width, T, 1, 1, 1}, {1u, width, 0, 0, 0}),
+        make_tpc_nd(comb_va, ge::kTpcDtFp32, 1u, {T, 16u, 1, 1, 1}, {1u, T_str, 0, 0, 0}),
+        make_tpc_nd(post_va, ge::kTpcDtFp32, 1u, {T, 4u, 1, 1, 1}, {1u, T_str, 0, 0, 0}),
+        make_tpc_nd(h_stream_va, ge::kTpcDtBf16, 2u,
+                    {width, 4u, T, 1, 1}, {1u, width, width * 4u, 0, 0}),
+        t_dummy,
+        t_dummy,
+        make_tpc_nd(ms_out_va, ge::kTpcDtFp32, 0u, {T, 1, 1, 1, 1}, {1u, T, 0, 0, 0},
+                    /*bypass_l0=*/true),
+        t_dummy,
+        make_tpc_nd(ss_part_va, ge::kTpcDtFp32, (T > 1u) ? 1u : 0u,
+                    {num_parts, T, 1, 1, 1}, {1u, num_parts, 0, 0, 0},
+                    /*bypass_l0=*/true),
+        t_dummy,
+    };
+    const float inv_4h = 1.0f / static_cast<float>(4u * width);
+    out.srfs = {mode, num_parts, T, 0u /*sub_op=0 mix+post*/, f32_to_u32(1e-6f), f32_to_u32(0.0f), f32_to_u32(inv_4h)};
+    if (mode == 0u) {
+        set_grid_box(out, num_parts, T, 1u, 1u, 1u, 1u);
+    } else {
+        set_grid_box(out, T, 1u, 1u, 1u, 1u, 1u);
+    }
+    return true;
+}
+
+inline bool make_mhc_24tpc_fnh_params(
+    uint64_t k_va,
+    uint64_t k_hash,
+    uint32_t mode, // 2=fnh_pass1, 3=fnh_pass2
+    uint64_t h_stream_va,
+    uint64_t pre_va,
+    uint64_t tmp_bf16_va,
+    uint64_t gamma_va,
+    uint64_t out_f8_va,
+    uint64_t out_sc_va,
+    uint64_t out_bf16_va,
+    uint64_t ss_part_va,
+    uint64_t amax_part_va,
+    uint64_t dummy_va,
+    uint32_t width,
+    uint32_t T,
+    uint32_t T_str,
+    uint32_t num_parts,
+    float eps,
+    bool blk128,
+    ge::TpcLaunchParams& out,
+    std::string* err = nullptr) {
+    if (k_va == 0ULL || h_stream_va == 0ULL || pre_va == 0ULL || tmp_bf16_va == 0ULL ||
+        gamma_va == 0ULL || out_f8_va == 0ULL || out_sc_va == 0ULL ||
+        ss_part_va == 0ULL || amax_part_va == 0ULL || dummy_va == 0ULL) {
+        if (err) *err = "mhc_24tpc_fnh: null required device VA";
+        return false;
+    }
+    if ((mode != 2u && mode != 3u) || width == 0u || (width & 127u) != 0u ||
+        T == 0u || T_str < T || num_parts == 0u || num_parts > 32u) {
+        if (err) *err = "mhc_24tpc_fnh: invalid mode/dims/parts";
+        return false;
+    }
+    const bool emit_bf = (out_bf16_va != 0ULL);
+    const uint32_t flags = (blk128 ? 2u : 0u) | (emit_bf ? 8u : 0u);
+    const uint32_t sc_d0 = blk128 ? (width / 128u) : T;
+    const uint32_t sc_d1 = blk128 ? T : 1u;
+    const auto t_dummy = make_tpc_nd(dummy_va, ge::kTpcDtBf16, 0u, {1, 1, 1, 1, 1}, {1, 1, 0, 0, 0});
+    out = ge::TpcLaunchParams{};
+    out.kernel_text_hbm_va = k_va;
+    out.code_hash          = k_hash;
+    out.small_vlm          = false;
+    out.tensors = {
+        make_tpc_nd(h_stream_va, ge::kTpcDtBf16, 2u,
+                    {width, 4u, T, 1, 1}, {1u, width, width * 4u, 0, 0}),
+        t_dummy,
+        t_dummy,
+        make_tpc_nd(pre_va, ge::kTpcDtFp32, 1u, {T, 4u, 1, 1, 1}, {1u, T_str, 0, 0, 0}),
+        make_tpc_nd(tmp_bf16_va, ge::kTpcDtBf16, (T > 1u) ? 1u : 0u,
+                    {width, T, 1, 1, 1}, {1u, width, 0, 0, 0}),
+        make_tpc_nd(gamma_va, ge::kTpcDtBf16, 0u, {width, 1, 1, 1, 1}, {1u, width, 0, 0, 0}),
+        make_tpc_nd(out_f8_va, ge::kTpcDtUint8, (T > 1u) ? 1u : 0u,
+                    {width, T, 1, 1, 1}, {1u, width, 0, 0, 0}),
+        make_tpc_nd(out_sc_va, ge::kTpcDtFp32, (sc_d1 > 1u) ? 1u : 0u,
+                    {sc_d0, sc_d1, 1, 1, 1}, {1u, sc_d0, 0, 0, 0},
+                    /*bypass_l0=*/true),
+        emit_bf ? make_tpc_nd(out_bf16_va, ge::kTpcDtBf16, (T > 1u) ? 1u : 0u,
+                              {width, T, 1, 1, 1}, {1u, width, 0, 0, 0})
+                : t_dummy,
+        make_tpc_nd(ss_part_va, ge::kTpcDtFp32, (T > 1u) ? 1u : 0u,
+                    {num_parts, T, 1, 1, 1}, {1u, num_parts, 0, 0, 0},
+                    /*bypass_l0=*/true),
+        make_tpc_nd(amax_part_va, ge::kTpcDtFp32, (T > 1u) ? 1u : 0u,
+                    {num_parts, T, 1, 1, 1}, {1u, num_parts, 0, 0, 0},
+                    /*bypass_l0=*/true),
+    };
+    const float inv_h = 1.0f / static_cast<float>(width);
+    out.srfs = {mode, num_parts, T, flags, f32_to_u32(eps), f32_to_u32(0.0f), f32_to_u32(inv_h)};
+    set_grid_box(out, num_parts, T, 1u, 1u, 1u, 1u);
+    return true;
+}
+
+// Wave 23: Parameter builder for `banz_steer_project_bf16.o` (Runtime Vector Steering).
+inline bool make_steer_project_params(
+    uint64_t k_va,
+    uint64_t k_hash,
+    uint64_t hidden_va,
+    uint64_t steer_vec_va,
+    uint64_t probe_vec_va,
+    uint64_t slot_gate_va,
+    uint64_t hyst_state_va,
+    uint64_t dummy_va,
+    uint32_t H,
+    uint32_t num_slots,
+    uint32_t hc_streams,
+    uint32_t flags,
+    float strength,
+    float probe_bias,
+    float thr_on,
+    float thr_off,
+    float inv_span,
+    ge::TpcLaunchParams& out,
+    std::string* err = nullptr) {
+    if (k_va == 0ULL || hidden_va == 0ULL || steer_vec_va == 0ULL ||
+        slot_gate_va == 0ULL || hyst_state_va == 0ULL || dummy_va == 0ULL) {
+        if (err) *err = "steer_project: null required device VA";
+        return false;
+    }
+    if (H == 0u || num_slots == 0u || hc_streams == 0u) {
+        if (err) *err = "steer_project: invalid H / num_slots / hc_streams";
+        return false;
+    }
+    const bool use_probe = (flags & 4u) != 0u;
+    if (use_probe && probe_vec_va == 0ULL) {
+        if (err) *err = "steer_project: use_probe set with null probe_vec_va";
+        return false;
+    }
+    const uint32_t num_rows = num_slots * hc_streams;
+    const uint32_t box0 = hc_streams * std::max(1u, (num_slots + 23u) / 24u);
+    out = ge::TpcLaunchParams{};
+    out.kernel_text_hbm_va = k_va;
+    out.code_hash          = k_hash;
+    out.small_vlm          = false;
+    out.tensors = {
+        make_tpc_nd(hidden_va, ge::kTpcDtBf16, (num_rows > 1u) ? 1u : 0u,
+                    {H, num_rows, 1, 1, 1}, {1u, H, 0, 0, 0}),
+        make_tpc_nd(steer_vec_va, ge::kTpcDtBf16, 0u, {H, 1, 1, 1, 1}, {1u, H, 0, 0, 0}),
+        use_probe ? make_tpc_nd(probe_vec_va, ge::kTpcDtBf16, 0u, {H, 1, 1, 1, 1}, {1u, H, 0, 0, 0})
+                  : make_tpc_nd(dummy_va, ge::kTpcDtBf16, 0u, {1, 1, 1, 1, 1}, {1u, 1u, 0, 0, 0}),
+        make_tpc_nd(slot_gate_va, ge::kTpcDtFp32, 0u, {num_slots, 1, 1, 1, 1}, {1u, num_slots, 0, 0, 0}),
+        make_tpc_nd(hyst_state_va, ge::kTpcDtInt32, 0u, {num_slots, 1, 1, 1, 1}, {1u, num_slots, 0, 0, 0}),
+    };
+    out.srfs = {
+        H,
+        num_rows,
+        hc_streams,
+        flags & 0xFu,
+        f32_to_u32(strength),
+        f32_to_u32(probe_bias),
+        f32_to_u32(thr_on),
+        f32_to_u32(thr_off),
+        f32_to_u32(inv_span),
+    };
+    set_grid_box(out, num_rows, 1u, 1u, box0, 1u, 1u);
+    return true;
+}
+
+// ============================================================================
+// Wave 23 Stage 3C: fw_v1.2b ABI v5 (112 B / 128 B-aligned) Control Block,
+// DSA Union-Gather FP8/BF16 ABI, DFlash2 Per-N FP8 Quantizer, In-Chain RoCEv2
+// PreparedChain CCB Splicer, Physical-Core TP4 Pinning & HC Split-K4 Repacker
+// ============================================================================
+
+inline constexpr uint32_t kBanzArcAbiVersionV5        = 5u;
+inline constexpr uint32_t kBanzArcCtrlBytesV5         = 112u; // 0x70 B
+inline constexpr uint32_t kBanzArcCtrlStrideV5        = 128u; // 0x80 B aligned stride in hbm_shared
+inline constexpr uint16_t kBanzMoeCtrlFlagV5Telem     = (1u << 0);
+inline constexpr uint16_t kBanzMoeCtrlFlagV5EarlyNoop = (1u << 1);
+inline constexpr uint16_t kBanzMoeCtrlFlagV5DynPatch  = (1u << 2);
+inline constexpr uint16_t kBanzMoeCtrlFlagsV5Mask     = 0x0007u;
+
+struct BanzMoeCtrlBlockV5 {
+    uint32_t abi_version            = kBanzArcAbiVersionV5; // +0x00: 5
+    uint32_t struct_size            = kBanzArcCtrlBytesV5;  // +0x04: 112 (0x70)
+    uint32_t expert_ids_core_addr   = 0u;                   // +0x08
+    uint32_t expert_tbl_core_addr   = 0u;                   // +0x0c
+    uint32_t num_experts            = 0u;                   // +0x10
+    uint32_t num_slots              = 0u;                   // +0x14
+    uint32_t hbm_min_core_addr      = 0u;                   // +0x18
+    uint32_t hbm_max_core_addr      = 0u;                   // +0x1c
+    uint8_t  sob_dcore              = 0u;                   // +0x20
+    uint8_t  wait_sob               = 0u;                   // +0x21
+    uint16_t sob_id                 = 0u;                   // +0x22
+    uint16_t sob_target             = 0u;                   // +0x24
+    uint16_t flags                  = 0u;                   // +0x26
+    uint32_t wave_nonce             = 0u;                   // +0x28
+    uint32_t reserved0              = 0u;                   // +0x2c
+    int64_t  delta_b[2]             = {0, 0};               // +0x30..+0x3f
+    uint64_t b_min_va               = 0ULL;                 // +0x40..+0x47
+    uint64_t b_max_va               = 0ULL;                 // +0x48..+0x4f
+    uint64_t b_base_va              = 0ULL;                 // +0x50..+0x57
+    uint64_t expert_stride          = 0ULL;                 // +0x58..+0x5f
+    uint32_t active_slots_core_addr = 0u;                   // +0x60: 8B-aligned core_addr of uint32_t active_slots (0=off)
+    uint32_t slot_meta_core_addr    = 0u;                   // +0x64: requires V5_DYN_PATCH
+    uint32_t dyn_cfg_core_addr      = 0u;                   // +0x68: requires V5_DYN_PATCH
+    uint32_t v5_reserved            = 0u;                   // +0x6c: MUST be 0
+};
+static_assert(sizeof(BanzMoeCtrlBlockV5) == 112u, "BanzMoeCtrlBlockV5 must be exactly 112 B");
+static_assert(offsetof(BanzMoeCtrlBlockV5, b_base_va) == 0x50u, "b_base_va offset must be 0x50");
+static_assert(offsetof(BanzMoeCtrlBlockV5, expert_stride) == 0x58u, "expert_stride offset must be 0x58");
+static_assert(offsetof(BanzMoeCtrlBlockV5, active_slots_core_addr) == 0x60u, "active_slots_core_addr offset must be 0x60");
+static_assert(offsetof(BanzMoeCtrlBlockV5, v5_reserved) == 0x6cu, "v5_reserved offset must be 0x6c");
+
+inline bool validate_moe_ctrl_block_v5(const BanzMoeCtrlBlockV5& c,
+                                       uint32_t ctrl_core_addr,
+                                       std::string* err = nullptr) {
+    auto fail = [&](const char* msg) -> bool {
+        if (err) *err = msg;
+        return false;
+    };
+    if (c.abi_version != kBanzArcAbiVersionV5 || c.struct_size != kBanzArcCtrlBytesV5) {
+        return fail("BanzMoeCtrlBlockV5: abi_version must be 5 and struct_size must be 112");
+    }
+    if ((ctrl_core_addr & 7u) != 0u ||
+        ctrl_core_addr < ge::kBanzArcCoreAddrMinGlobal ||
+        ctrl_core_addr > ge::kBanzArcCoreAddrMaxGlobal - kBanzArcCtrlBytesV5 + 1u) {
+        return fail("BanzMoeCtrlBlockV5: ctrl_core_addr unaligned or outside global ARC window");
+    }
+    if (c.hbm_min_core_addr < ge::kBanzArcCoreAddrMinGlobal ||
+        c.hbm_max_core_addr > ge::kBanzArcCoreAddrMaxGlobal ||
+        c.hbm_min_core_addr > c.hbm_max_core_addr) {
+        return fail("BanzMoeCtrlBlockV5: invalid hbm_min/hbm_max window");
+    }
+    auto in_win = [&](uint32_t addr, uint32_t bytes) noexcept -> bool {
+        if ((addr & 7u) != 0u || bytes == 0u) return false;
+        const uint64_t end = uint64_t(addr) + uint64_t(bytes) - 1ULL;
+        return addr >= c.hbm_min_core_addr && end <= uint64_t(c.hbm_max_core_addr);
+    };
+    if (c.num_experts == 0u || c.num_experts > 1024u ||
+        c.num_slots == 0u || c.num_slots > ge::kBanzArcMaxSlots) {
+        return fail("BanzMoeCtrlBlockV5: num_experts or num_slots out of range");
+    }
+    if (!in_win(c.expert_ids_core_addr, c.num_slots * 4u)) {
+        return fail("BanzMoeCtrlBlockV5: expert_ids_core_addr out of window");
+    }
+    if (c.expert_stride == 0ULL) {
+        if (c.b_base_va != 0ULL || !in_win(c.expert_tbl_core_addr, c.num_experts * 8u)) {
+            return fail("BanzMoeCtrlBlockV5: legacy table mode requires b_base_va==0 and valid expert_tbl_core_addr");
+        }
+    } else {
+        if (c.b_base_va == 0ULL) return fail("BanzMoeCtrlBlockV5: stride mode requires non-zero b_base_va");
+    }
+    if (c.sob_dcore > ge::kBanzArcMaxSobDcore || c.wait_sob > 1u ||
+        c.sob_id > ge::kBanzArcMaxSobIdV3 || c.sob_target > ge::kBanzArcMaxSobTarget) {
+        return fail("BanzMoeCtrlBlockV5: invalid SOB fields");
+    }
+    if ((c.flags & ~kBanzMoeCtrlFlagsV5Mask) != 0u || c.reserved0 != 0u || c.v5_reserved != 0u) {
+        return fail("BanzMoeCtrlBlockV5: invalid flags or non-zero reserved field");
+    }
+    if (c.b_min_va == 0ULL || c.b_max_va == 0ULL || c.b_min_va > c.b_max_va) {
+        return fail("BanzMoeCtrlBlockV5: requires non-zero b_min_va <= b_max_va");
+    }
+    if (c.active_slots_core_addr != 0u && !in_win(c.active_slots_core_addr, 4u)) {
+        return fail("BanzMoeCtrlBlockV5: active_slots_core_addr unaligned or outside window");
+    }
+    const bool dyn_patch = (c.flags & kBanzMoeCtrlFlagV5DynPatch) != 0u;
+    if (dyn_patch) {
+        if (!in_win(c.slot_meta_core_addr, c.num_slots * 4u) || !in_win(c.dyn_cfg_core_addr, 32u)) {
+            return fail("BanzMoeCtrlBlockV5: V5_DYN_PATCH requires valid slot_meta_core_addr and dyn_cfg_core_addr");
+        }
+    } else {
+        if (c.slot_meta_core_addr != 0u || c.dyn_cfg_core_addr != 0u) {
+            return fail("BanzMoeCtrlBlockV5: slot_meta/dyn_cfg must be 0 when V5_DYN_PATCH is clear");
+        }
+    }
+    return true;
+}
+
+// ----------------------------------------------------------------------------
+// Wave 23 Round-2: `banz_glm53_dsa_union_gather_f8.o` 3-Mode ABI Builders
+// ----------------------------------------------------------------------------
+inline constexpr uint32_t kUgFlagOutFp8        = (1u << 0);
+inline constexpr uint32_t kUgFlagInt4Swz       = (1u << 1);
+inline constexpr uint32_t kUgFlagPaged         = (1u << 2);
+inline constexpr uint32_t kUgFlagCausal        = (1u << 3);
+inline constexpr uint32_t kUgFlagAlwaysTail    = (1u << 4);
+inline constexpr uint32_t kUgFlagDualKv        = (1u << 5);
+inline constexpr uint32_t kUgFlagKeepSwzOrder  = (1u << 6);
+inline constexpr uint32_t kUgFlagFlatScales    = (1u << 7);
+inline constexpr uint32_t kUgFlagAlign256      = (1u << 8);
+inline constexpr uint32_t kUgFlagsMask         = 0x1FFu;
+inline constexpr uint32_t kUgMaxUnionToks      = 4096u;
+inline constexpr uint32_t kUgMaxUnionPools     = 1024u;
+
+inline bool validate_dsa_union_gather_params(const ge::TpcLaunchParams& p,
+                                             std::string* err = nullptr) {
+    auto fail = [&](const char* msg) -> bool {
+        if (err) *err = msg;
+        return false;
+    };
+    if (p.kernel_text_hbm_va == 0ULL) return fail("dsa_union_gather: null kernel VA");
+    if (p.tensors.size() != 13u || p.srfs.size() != 11u) {
+        return fail("dsa_union_gather: requires exactly 13 tensors and 11 SRFs");
+    }
+    if (p.small_vlm) return fail("dsa_union_gather: small_vlm must be false (12 KiB SLM, 0 B VLM)");
+    const uint32_t mode = p.srfs[0];
+    const uint32_t bq = p.srfs[2];
+    const uint32_t t_kv = p.srfs[3];
+    const uint32_t k_pools = p.srfs[5];
+    const uint32_t kpool_size = p.srfs[6];
+    const uint32_t max_u = p.srfs[7];
+    const uint32_t dim_d = p.srfs[8];
+    const uint32_t flags = p.srfs[10];
+    if (mode > 2u) return fail("dsa_union_gather: mode must be 0, 1, or 2");
+    if (bq == 0u || bq > 2048u || t_kv == 0u || t_kv > 262144u) {
+        return fail("dsa_union_gather: bq or t_kv out of range");
+    }
+    if (k_pools == 0u || (kpool_size != 1u && kpool_size != 2u && kpool_size != 4u && kpool_size != 8u)) {
+        return fail("dsa_union_gather: invalid k_pools or kpool_size");
+    }
+    if (max_u == 0u || max_u > kUgMaxUnionToks || (max_u & 127u) != 0u) {
+        return fail("dsa_union_gather: max_union_toks must be in [128..4096] and %128==0");
+    }
+    if (dim_d != 256u && dim_d != 512u) return fail("dsa_union_gather: dim_d must be 256 or 512");
+    if ((flags & ~kUgFlagsMask) != 0u) return fail("dsa_union_gather: unknown flag bits");
+    return true;
+}
+
+inline bool make_dsa_union_gather_params(
+    uint64_t k_va,
+    uint64_t k_hash,
+    uint32_t mode, // 0=build_union, 1=gather_deq_pack, 2=remap_local_mask
+    uint64_t q_topk_pools_va,
+    uint64_t block_table_va,
+    uint64_t k_packed_va,
+    uint64_t k_scales_va,
+    uint64_t union_pools_va,
+    uint64_t union_tok_ids_va,
+    uint64_t union_meta_va,
+    uint64_t k_union_out_va,
+    uint64_t k_sc_out_va,
+    uint64_t local_mask_u32_va,
+    uint64_t dummy_va,
+    uint32_t q_start,
+    uint32_t bq,
+    uint32_t q_total,
+    uint32_t t_kv,
+    uint32_t q_offset,
+    uint32_t k_pools,
+    uint32_t kpool_size,
+    uint32_t max_union_toks,
+    uint32_t dim_d,
+    uint32_t kv_head,
+    uint32_t flags,
+    uint32_t block_tokens,
+    uint32_t num_kv_blocks,
+    uint32_t max_blocks,
+    uint32_t local_mask_stride_u32,
+    ge::TpcLaunchParams& out,
+    std::string* err = nullptr) {
+    if (k_va == 0ULL || dummy_va == 0ULL || union_pools_va == 0ULL ||
+        union_tok_ids_va == 0ULL || union_meta_va == 0ULL) {
+        if (err) *err = "dsa_union_gather: null required device VA";
+        return false;
+    }
+    const bool out_fp8 = (flags & kUgFlagOutFp8) != 0u;
+    const bool paged   = (flags & kUgFlagPaged) != 0u;
+    const bool flat_sc = (flags & kUgFlagFlatScales) != 0u;
+    const uint32_t max_u_pools = std::min<uint32_t>(
+        kUgMaxUnionPools, std::max<uint32_t>(1u, (max_union_toks + kpool_size - 1u) / kpool_size));
+    const auto d_i32 = make_tpc_nd(dummy_va, ge::kTpcDtInt32, 0u, {1, 1, 1, 1, 1}, {1, 1, 0, 0, 0});
+    const auto d_u8  = make_tpc_nd(dummy_va, ge::kTpcDtUint8, 0u, {1, 1, 1, 1, 1}, {1, 1, 0, 0, 0});
+    const auto d_f32 = make_tpc_nd(dummy_va, ge::kTpcDtFp32,  0u, {1, 1, 1, 1, 1}, {1, 1, 0, 0, 0});
+    const auto d_bf  = make_tpc_nd(dummy_va, ge::kTpcDtBf16,  0u, {1, 1, 1, 1, 1}, {1, 1, 0, 0, 0});
+
+    ge::BlockTpcTensor t0 = (q_topk_pools_va != 0ULL)
+        ? make_tpc_nd(q_topk_pools_va, ge::kTpcDtInt32, (q_total > 1u) ? 1u : 0u,
+                      {k_pools, std::max(1u, q_total), 1, 1, 1}, {1u, k_pools, 0, 0, 0})
+        : d_i32;
+    ge::BlockTpcTensor t1 = (paged && block_table_va != 0ULL)
+        ? make_tpc_nd(block_table_va, ge::kTpcDtInt32, 0u, {std::max(1u, max_blocks), 1, 1, 1, 1},
+                      {1u, std::max(1u, max_blocks), 0, 0, 0})
+        : d_i32;
+    const uint32_t pk_d = dim_d / 2u;
+    const uint32_t sc_g = std::max(1u, dim_d / 256u);
+    ge::BlockTpcTensor t2 = d_u8;
+    ge::BlockTpcTensor t3 = d_f32;
+    if (mode == 1u && k_packed_va != 0ULL && k_scales_va != 0ULL) {
+        if (paged) {
+            const uint32_t bt = std::max(1u, block_tokens);
+            const uint32_t nb = std::max(1u, num_kv_blocks);
+            t2 = make_tpc_nd(k_packed_va, ge::kTpcDtUint8, 3u,
+                             {pk_d, bt, 1u, nb, 1u}, {1u, pk_d, pk_d * bt, pk_d * bt, 0u});
+            if (flat_sc) {
+                t3 = make_tpc_nd(k_scales_va, ge::kTpcDtFp32, 2u,
+                                 {bt * sc_g, 1u, nb, 1u, 1u}, {1u, bt * sc_g, bt * sc_g, 0u, 0u});
+            } else {
+                t3 = make_tpc_nd(k_scales_va, ge::kTpcDtFp32, 3u,
+                                 {sc_g, bt, 1u, nb, 1u}, {1u, sc_g, sc_g * bt, sc_g * bt, 0u});
+            }
+        } else {
+            t2 = make_tpc_nd(k_packed_va, ge::kTpcDtUint8, 2u,
+                             {pk_d, 1u, t_kv, 1u, 1u}, {1u, pk_d, pk_d, 0u, 0u});
+            t3 = make_tpc_nd(k_scales_va, ge::kTpcDtFp32, 2u,
+                             {sc_g, 1u, t_kv, 1u, 1u}, {1u, sc_g, sc_g, 0u, 0u});
+        }
+    }
+    ge::BlockTpcTensor t6 = make_tpc_nd(union_pools_va, ge::kTpcDtInt32, 0u,
+                                        {max_u_pools, 1, 1, 1, 1}, {1u, max_u_pools, 0, 0, 0});
+    ge::BlockTpcTensor t7 = make_tpc_nd(union_tok_ids_va, ge::kTpcDtInt32, 0u,
+                                        {max_union_toks, 1, 1, 1, 1}, {1u, max_union_toks, 0, 0, 0});
+    ge::BlockTpcTensor t8 = make_tpc_nd(union_meta_va, ge::kTpcDtInt32, 0u,
+                                        {4u, 1, 1, 1, 1}, {1u, 4u, 0, 0, 0});
+    ge::BlockTpcTensor t9 = (mode == 1u && k_union_out_va != 0ULL)
+        ? make_tpc_nd(k_union_out_va, out_fp8 ? ge::kTpcDtUint8 : ge::kTpcDtBf16, 1u,
+                      {dim_d, max_union_toks, 1, 1, 1}, {1u, dim_d, 0, 0, 0})
+        : d_bf;
+    ge::BlockTpcTensor t10 = (mode == 1u && out_fp8 && k_sc_out_va != 0ULL)
+        ? make_tpc_nd(k_sc_out_va, ge::kTpcDtFp32, 0u,
+                      {max_union_toks, 1, 1, 1, 1}, {1u, max_union_toks, 0, 0, 0})
+        : d_f32;
+    ge::BlockTpcTensor t12 = (mode == 2u && local_mask_u32_va != 0ULL)
+        ? make_tpc_nd(local_mask_u32_va, ge::kTpcDtUint32, (bq > 1u) ? 1u : 0u,
+                      {std::max(1u, local_mask_stride_u32), bq, 1, 1, 1},
+                      {1u, std::max(1u, local_mask_stride_u32), 0, 0, 0})
+        : d_i32;
+
+    out = ge::TpcLaunchParams{};
+    out.kernel_text_hbm_va = k_va;
+    out.code_hash          = k_hash;
+    out.small_vlm          = false;
+    out.tensors = {t0, t1, t2, t3, d_u8, d_f32, t6, t7, t8, t9, t10, d_bf, t12};
+    out.srfs = {
+        mode, q_start, bq, t_kv, q_offset, k_pools, kpool_size,
+        max_union_toks, dim_d, kv_head, flags & kUgFlagsMask
+    };
+    if (mode == 0u) {
+        set_grid_box(out, 1u, 1u, 1u, 1u, 1u, 1u);
+    } else if (mode == 1u) {
+        const uint32_t b0 = std::max(1u, (max_union_toks + 23u) / 24u);
+        set_grid_box(out, max_union_toks, 1u, 1u, b0, 1u, 1u);
+    } else {
+        const uint32_t b0 = std::max(1u, (bq + 23u) / 24u);
+        set_grid_box(out, bq, 1u, 1u, b0, 1u, 1u);
+    }
+    return validate_dsa_union_gather_params(out, err);
+}
+
+// ----------------------------------------------------------------------------
+// Wave 23 Stage 3C: On-Load Per-N-Block-128 Gaudi 2 FP8_143 Quantizer (DFlash2)
+// ----------------------------------------------------------------------------
+inline uint8_t f32_to_gaudi2_fp8_143_rne(float x) noexcept {
+    if (!std::isfinite(x)) return (x < 0.0f) ? 0xF7u : 0x77u;
+    const uint8_t sign = (x < 0.0f) ? 0x80u : 0x00u;
+    float ax = std::fabs(x);
+    if (ax == 0.0f) return sign;
+    // Gaudi 2 IEEE fp8_143 reserves exp=15 (0x78..0x7F) for Inf/NaN; max finite is exp=14,mant=7 = 0x77 (240.0).
+    if (ax >= 240.0f) return static_cast<uint8_t>(sign | 0x77u);
+    uint32_t bits = 0u;
+    std::memcpy(&bits, &ax, sizeof(bits));
+    const int exp_f32 = static_cast<int>((bits >> 23) & 0xFFu) - 127;
+    const uint32_t man_f32 = bits & 0x7FFFFFu;
+    int exp_f8 = exp_f32 + 7; // bias = 7
+    if (exp_f8 <= 0) {
+        // Subnormal: value = man_f8 * 2^(-9) -> round(ax * 512.0f)
+        const float scaled = ax * 512.0f;
+        uint32_t q = static_cast<uint32_t>(std::nearbyint(scaled));
+        if (q >= 8u) return static_cast<uint8_t>(sign | 0x08u);
+        return static_cast<uint8_t>(sign | (q & 0x07u));
+    }
+    uint32_t man_f8 = (man_f32 >> 20) & 0x07u;
+    const uint32_t rem = man_f32 & 0xFFFFFu;
+    if (rem > 0x80000u || (rem == 0x80000u && (man_f8 & 1u) != 0u)) {
+        ++man_f8;
+        if (man_f8 >= 8u) {
+            man_f8 = 0u;
+            ++exp_f8;
+        }
+    }
+    if (exp_f8 >= 15) return static_cast<uint8_t>(sign | 0x77u);
+    return static_cast<uint8_t>(sign | (static_cast<uint8_t>(exp_f8) << 3) | static_cast<uint8_t>(man_f8));
+}
+
+inline bool quantize_bf16_to_per_nblk128_fp8(const uint16_t* src_bf16,
+                                             uint32_t n_dim,
+                                             uint32_t k_dim,
+                                             std::vector<uint8_t>& out_fp8,
+                                             std::vector<float>& out_scales) {
+    if (!src_bf16 || n_dim == 0u || k_dim == 0u || (n_dim & 127u) != 0u) return false;
+    const uint32_t n_blks = n_dim / 128u;
+    out_fp8.resize(size_t(n_dim) * size_t(k_dim));
+    out_scales.assign(n_blks, 1.0f);
+    auto bf16_f32 = [](uint16_t b) noexcept -> float {
+        const uint32_t u = uint32_t(b) << 16;
+        float f = 0.0f;
+        std::memcpy(&f, &u, sizeof(f));
+        return f;
+    };
+    for (uint32_t nb = 0u; nb < n_blks; ++nb) {
+        const uint32_t r0 = nb * 128u;
+        float amax = 0.0f;
+        for (uint32_t r = r0; r < r0 + 128u; ++r) {
+            const uint16_t* row = src_bf16 + size_t(r) * k_dim;
+            for (uint32_t c = 0u; c < k_dim; ++c) {
+                const float v = std::fabs(bf16_f32(row[c]));
+                if (std::isfinite(v) && v > amax) amax = v;
+            }
+        }
+        const float sc = (amax > 0.0f) ? (amax / 240.0f) : 1.0f;
+        const float inv_sc = 1.0f / sc;
+        out_scales[nb] = sc;
+        for (uint32_t r = r0; r < r0 + 128u; ++r) {
+            const uint16_t* row = src_bf16 + size_t(r) * k_dim;
+            uint8_t* dst = out_fp8.data() + size_t(r) * k_dim;
+            for (uint32_t c = 0u; c < k_dim; ++c) {
+                dst[c] = f32_to_gaudi2_fp8_143_rne(bf16_f32(row[c]) * inv_sc);
+            }
+        }
+    }
+    return true;
+}
+
+// ----------------------------------------------------------------------------
+// Wave 23 Stage 3C: True In-Chain RoCEv2 PreparedChain CCB Splicer & Verifier
+// ----------------------------------------------------------------------------
+struct InChainRoceSpliceMetrics {
+    uint32_t db_lbw_writes          = 0u;
+    uint32_t wait_lbw_writes        = 0u;
+    uint32_t sob_reset_writes       = 0u;
+    uint32_t ccb_bytes              = 0u;
+    bool     has_compute_prefix     = false;
+    bool     has_receive_fence_wait = false;
+    bool     has_reduce_dispatch    = false;
+};
+
+// True: Scheduler-ARC CCB consumes `per_call_wait_qman` (MON_ARM LBW write + FENCE_WAIT)
+// strictly ahead of `reduce_launch` and dispatches the reduction barrier strictly ahead of SOB reset.
+inline constexpr bool kInChainSpliceReceiveWaitSupported = true;
+
+inline bool build_inchain_roce_spliced_ccb(
+    const banz::inchain_roce::InChainAllReduceStepPlan& plan,
+    uint32_t call_idx,
+    uint32_t cg_index,
+    uint32_t cmd_align,
+    uint16_t barrier_target,
+    bool use_two_groups,
+    const ge::PreparedLaunch* reduce_launch,
+    std::vector<uint8_t>& out_ccb_bytes,
+    InChainRoceSpliceMetrics* out_metrics = nullptr,
+    std::string* err = nullptr) {
+    out_ccb_bytes.clear();
+    if (out_metrics) *out_metrics = InChainRoceSpliceMetrics{};
+    auto fail = [&](const char* msg) -> bool {
+        if (err) *err = msg;
+        return false;
+    };
+    if (!plan.valid || call_idx >= plan.calls_per_step ||
+        call_idx >= plan.per_call_doorbell_qman.size() ||
+        call_idx >= plan.reduction_bindings.size() || barrier_target == 0u) {
+        return fail("build_inchain_roce_spliced_ccb: invalid plan, call_idx, or barrier_target");
+    }
+    const auto& db_stream = plan.per_call_doorbell_qman[call_idx];
+    if (db_stream.empty() || (db_stream.size() % 32u) != 0u) {
+        return fail("build_inchain_roce_spliced_ccb: invalid doorbell QMAN pair stream");
+    }
+    if (!kInChainSpliceReceiveWaitSupported) {
+        return fail("build_inchain_roce_spliced_ccb: receive wait disabled");
+    }
+    if (call_idx >= plan.per_call_wait_qman.size()) {
+        return fail("build_inchain_roce_spliced_ccb: missing per-call receive wait stream");
+    }
+    const auto& wait_stream = plan.per_call_wait_qman[call_idx];
+    const size_t kMinWaitBytes = sizeof(ge::QmanPacketMsgLong) + sizeof(ge::QmanPacketFence);
+    if (wait_stream.size() != kMinWaitBytes) {
+        return fail("build_inchain_roce_spliced_ccb: invalid per-call receive wait stream size");
+    }
+    ge::QmanPacketMsgLong arm_pkt{};
+    ge::QmanPacketFence fence_pkt{};
+    std::memcpy(&arm_pkt, wait_stream.data(), sizeof(arm_pkt));
+    std::memcpy(&fence_pkt, wait_stream.data() + sizeof(arm_pkt), sizeof(fence_pkt));
+    if (arm_pkt.opcode != ge::kQmanMsgLong ||
+        arm_pkt.addr < banz::inchain_roce::kG2CfgBase ||
+        (arm_pkt.addr - banz::inchain_roce::kG2CfgBase) >= banz::inchain_roce::kG2LbuWindowSize) {
+        return fail("build_inchain_roce_spliced_ccb: invalid MON_ARM packet in receive wait stream");
+    }
+    if (fence_pkt.opcode != ge::kQmanFence || fence_pkt.id != plan.fence_id ||
+        fence_pkt.target_val == 0u) {
+        return fail("build_inchain_roce_spliced_ccb: invalid FENCE packet in receive wait stream");
+    }
+    ge::CommandStreamBuilder ccb;
+    ccb.set_command_alignment(cmd_align);
+    static constexpr uint8_t kTwo[2] = {ge::kScalGroupMme, ge::kScalGroupTpc};
+    static constexpr uint8_t kAll[4] = {
+        ge::kScalGroupMme, ge::kScalGroupTpc, ge::kScalGroupEdma, ge::kScalGroupRtr
+    };
+    const uint8_t* grps = use_two_groups ? kTwo : kAll;
+    const uint8_t ngrps = use_two_groups ? 2u : 4u;
+    ccb.emit_alloc_barrier_v2(static_cast<uint8_t>(cg_index),
+                              barrier_target, grps, ngrps, true, true, 1u, false);
+
+    // 1. Emit strictly ordered 2x32b Scheduler-ARC LBW doorbell writes (`dw0` at +0, `dw1` commit at +4).
+    uint32_t n_db_writes = 0u;
+    for (size_t off = 0u; off + 32u <= db_stream.size(); off += 32u) {
+        ge::QmanPacketMsgLong p0{}, p1{};
+        std::memcpy(&p0, db_stream.data() + off, sizeof(p0));
+        std::memcpy(&p1, db_stream.data() + off + 16u, sizeof(p1));
+        if (!banz::inchain_roce::validate_db_fifo_lbw_range(p0.addr) ||
+            p1.addr != p0.addr + 4ULL) {
+            return fail("build_inchain_roce_spliced_ccb: doorbell pair LBW address invariant failed");
+        }
+        const uint32_t lbu0 = static_cast<uint32_t>(
+            banz::inchain_roce::kG2LbuWindowBase + (p0.addr - banz::inchain_roce::kG2CfgBase));
+        const uint32_t lbu1 = lbu0 + 4u;
+        ccb.emit_lbw_write(lbu0, p0.value, false, 0u, 0u);
+        ccb.emit_lbw_write(lbu1, p1.value, false, 0u, 0u);
+        n_db_writes += 2u;
+    }
+
+    // 2. Astra A1 P0 fix: consume per-call receive wait (MON_ARM LBW write + FENCE_WAIT)
+    // strictly BEFORE reduction dispatch so incoming peer stripes are certified visible.
+    const uint32_t arm_lbu = static_cast<uint32_t>(
+        banz::inchain_roce::kG2LbuWindowBase + (arm_pkt.addr - banz::inchain_roce::kG2CfgBase));
+    ccb.emit_lbw_write(arm_lbu, arm_pkt.value, false, 0u, 0u);
+    ccb.emit_fence_wait(plan.fence_id, static_cast<uint8_t>(fence_pkt.target_val));
+
+    // 3. Optional in-CCB deterministic `banz_roce_reduce_bf16` TPC dispatch (gated on receive fence!).
+    bool has_red = false;
+    if (reduce_launch && reduce_launch->valid()) {
+        static constexpr uint8_t kTpcOnly[1] = {ge::kScalGroupTpc};
+        ccb.emit_update_recipe_base0(reduce_launch->exec_dev_va, kTpcOnly, 1u);
+        ccb.emit_dispatch_ecb_v3(
+            ge::kScalGroupTpc,
+            reduce_launch->dyn_core_addr,
+            reduce_launch->static_chunks,
+            reduce_launch->single_static,
+            reduce_launch->single_dynamic,
+            reduce_launch->eng_offset_chunks);
+        has_red = true;
+    }
+
+    // 4. Completion barrier strictly BEFORE causal SOB reset so a late signal is never dropped.
+    ccb.emit_dispatch_barrier(grps, ngrps);
+
+    // 5. Emit causal `SOB_RX[bank] = 0` LBW reset if scheduled for this call (after reduction barrier).
+    uint32_t n_reset_writes = 0u;
+    if (call_idx < plan.per_call_reset_qman.size()) {
+        const auto& rst_stream = plan.per_call_reset_qman[call_idx];
+        for (size_t off = 0u; off + 16u <= rst_stream.size(); off += 16u) {
+            ge::QmanPacketMsgLong pr{};
+            std::memcpy(&pr, rst_stream.data() + off, sizeof(pr));
+            if (pr.addr >= banz::inchain_roce::kG2CfgBase &&
+                (pr.addr - banz::inchain_roce::kG2CfgBase) < banz::inchain_roce::kG2LbuWindowSize) {
+                const uint32_t lbu = static_cast<uint32_t>(
+                    banz::inchain_roce::kG2LbuWindowBase + (pr.addr - banz::inchain_roce::kG2CfgBase));
+                ccb.emit_lbw_write(lbu, pr.value, false, 0u, 0u);
+                ++n_reset_writes;
+            }
+        }
+    }
+
+    ccb.pad_to_256();
+    if (ccb.has_error()) return fail("build_inchain_roce_spliced_ccb: CommandStreamBuilder overflow");
+    out_ccb_bytes = ccb.bytes();
+    if (out_metrics) {
+        out_metrics->db_lbw_writes          = n_db_writes;
+        out_metrics->wait_lbw_writes        = 1u;
+        out_metrics->sob_reset_writes       = n_reset_writes;
+        out_metrics->ccb_bytes              = static_cast<uint32_t>(out_ccb_bytes.size());
+        out_metrics->has_compute_prefix     = false;
+        out_metrics->has_receive_fence_wait = true;
+        out_metrics->has_reduce_dispatch    = has_red;
+    }
+    return !out_ccb_bytes.empty() && ((out_ccb_bytes.size() % 256u) == 0u);
+}
+
+// ----------------------------------------------------------------------------
+// Wave 23 Stage 3C: Physical-Core TP4 Thread Pinning (`tp4_pin_threads`)
+// ----------------------------------------------------------------------------
+inline std::vector<int> select_distinct_physical_cpus(const std::vector<int>& allowed_cpus,
+                                                      uint32_t tp_size,
+                                                      const std::vector<int>& explicit_core_ids = {}) {
+    std::vector<int> result;
+    if (allowed_cpus.empty() || tp_size == 0u) return result;
+    struct CpuCore { int cpu; int pkg; int core; };
+    std::vector<CpuCore> phys;
+    phys.reserve(allowed_cpus.size());
+    std::unordered_set<uint64_t> seen_cores;
+    for (size_t i = 0u; i < allowed_cpus.size(); ++i) {
+        const int cpu = allowed_cpus[i];
+        int pkg = 0;
+        int core = cpu;
+        if (i < explicit_core_ids.size()) {
+            core = explicit_core_ids[i];
+        } else {
+#if defined(__unix__)
+            auto read_int = [](const std::string& p, int& dst) {
+                std::ifstream f(p);
+                int v = 0;
+                if (f >> v) dst = v;
+            };
+            read_int("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/physical_package_id", pkg);
+            read_int("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/core_id", core);
+#endif
+        }
+        const uint64_t key = (static_cast<uint64_t>(static_cast<uint32_t>(pkg)) << 32) |
+                             static_cast<uint32_t>(core);
+        if (seen_cores.insert(key).second) {
+            phys.push_back({cpu, pkg, core});
+        }
+    }
+    result.reserve(tp_size);
+    if (!phys.empty()) {
+        const size_t stride = std::max<size_t>(1u, phys.size() / tp_size);
+        for (uint32_t r = 0u; r < tp_size; ++r) {
+            result.push_back(phys[(size_t(r) * stride) % phys.size()].cpu);
+        }
+    } else {
+        for (uint32_t r = 0u; r < tp_size; ++r) {
+            result.push_back(allowed_cpus[r % allowed_cpus.size()]);
+        }
+    }
+    return result;
+}
+
+// ----------------------------------------------------------------------------
+// Wave 23 Stage 3C: `hc_fn_splitk_bgemm` [24, 16384] -> [4, 24, 4096] Repacker
+// ----------------------------------------------------------------------------
+inline bool repack_hc_fn_split4_bf16(const uint16_t* src_24x16384,
+                                     uint32_t m_dim,
+                                     uint32_t hidden_dim,
+                                     std::vector<uint16_t>& dst_4x24x4096) {
+    if (!src_24x16384 || m_dim == 0u || hidden_dim == 0u) return false;
+    const uint32_t k_full = 4u * hidden_dim;
+    dst_4x24x4096.resize(size_t(4u) * size_t(m_dim) * size_t(hidden_dim));
+    for (uint32_t b = 0u; b < 4u; ++b) {
+        for (uint32_t m = 0u; m < m_dim; ++m) {
+            const uint16_t* srow = src_24x16384 + size_t(m) * k_full + size_t(b) * hidden_dim;
+            uint16_t* drow = dst_4x24x4096.data() + (size_t(b) * m_dim + size_t(m)) * hidden_dim;
+            std::memcpy(drow, srow, size_t(hidden_dim) * sizeof(uint16_t));
+        }
+    }
+    return true;
+}
+
+// ----------------------------------------------------------------------------
+// Wave 24 (Track 2B / T2-02): GLM-5.3 Max-Out Helpers & Silicon Bug Fix Primitives
+// ----------------------------------------------------------------------------
+
+// Bug #2 fix: Exact BF16 score scaling helper (round-to-nearest-even) so `uint16_t draft_tk_sc`
+// NEVER suffers float-to-uint16 integer truncation or raw-bit multiplication!
+inline uint16_t scale_bf16_bits_f32_rne(uint16_t bf16_bits, float scale) noexcept {
+    if (scale == 1.0f) return bf16_bits;
+    const uint32_t u32 = static_cast<uint32_t>(bf16_bits) << 16;
+    float f = 0.0f;
+    std::memcpy(&f, &u32, sizeof(f));
+    const float prod = f * scale;
+    uint32_t out_u = 0u;
+    std::memcpy(&out_u, &prod, sizeof(out_u));
+    if ((out_u & 0x7FFFFFFFu) > 0x7F800000u) {
+        return static_cast<uint16_t>((out_u >> 16) | 0x0040u); // preserve quiet NaN
+    }
+    const uint32_t lsb = (out_u >> 16) & 1u;
+    out_u += 0x7FFFu + lsb;
+    return static_cast<uint16_t>(out_u >> 16);
+}
+
+// Bug #1 / R4-03: Deterministic RoCEv2 algorithm selection (`FullMeshScatterGather >= 512 KiB`
+// when `dst_is_hbm` is true; fail-closed to `DirectFullMesh` for smaller payloads or SRAM dst!).
+static constexpr uint64_t kGlm53FullMeshSgMinBytes = 512ULL * 1024ULL;
+
+inline banz::DeterministicArAlgorithm select_glm53_roce_ar_algorithm(
+    uint64_t payload_bytes,
+    bool dst_is_hbm,
+    uint32_t world_size) noexcept {
+    if (world_size >= 3u && dst_is_hbm && payload_bytes >= kGlm53FullMeshSgMinBytes) {
+        return banz::DeterministicArAlgorithm::FullMeshScatterGather;
+    }
+    return banz::DeterministicArAlgorithm::DirectFullMesh;
+}
+
+// Opus B R2 (`kda_mega`): parameter builder for `banz_glm53_kda_mega_bf16.o` matching the kernel's
+// real ABI (kernels/src/banz_glm53_kda_mega_bf16.c: 15 tensors, 10 SRFs, grid {1, H, b_stride}).
+// The Wave-24 stub that lived here used a different SRF order and a [4B+4] meta vector the kernel
+// never reads; it had zero call sites.
+// Fuses Conv1D(Q,K,V)+SiLU+L2 + KDA recurrence + gated o_norm (fused_kda_onorm Mode 4 math).
+struct Glm53KdaMegaConfig {
+    uint64_t k_va         = 0ULL;
+    uint64_t k_hash       = 0ULL;
+    uint64_t q_in_va      = 0ULL;   // BF16 [128, H, T] raw (pre-conv) Q
+    uint64_t k_in_va      = 0ULL;
+    uint64_t v_in_va      = 0ULL;
+    uint64_t conv_w_va    = 0ULL;   // Q conv weight base, BF16 [4][kda_dim] channel-fastest
+    uint32_t conv_w_qkv_stride_elems = 0u; // element distance Q->K and K->V conv weights
+    uint64_t conv_st_va   = 0ULL;   // kda_conv_layer_va(ki, 0): [kda_dim, 3, slots, 3]
+    uint64_t g1_va        = 0ULL;
+    uint64_t b_va         = 0ULL;   // FP32 [H, T]
+    uint64_t a_log_va     = 0ULL;   // FP32 [H]
+    uint64_t dt_bias_va   = 0ULL;   // FP32 [128, H]
+    uint64_t ssm_va       = 0ULL;   // FP32 [128, 128, H, slots]
+    uint64_t g2_va        = 0ULL;
+    uint64_t o_norm_va    = 0ULL;   // BF16 [128]
+    uint64_t out_va       = 0ULL;
+    uint64_t meta_va      = 0ULL;   // INT32 [7, B] (field fastest)
+    uint64_t cow_va       = 0ULL;   // INT32 s_kda_cow_tbl [max_blk, max_batch]
+    uint64_t conv_cow_va  = 0ULL;   // INT32 s_kda_conv_cow_tbl (same shape, any positive offset)
+    uint32_t B            = 0u;
+    uint32_t kda_heads    = 0u;
+    uint32_t T            = 0u;
+    uint32_t num_slots    = 0u;     // SSM and conv slots (same pool size in this runner)
+    uint32_t cow_mode     = 0u;     // 0 canonical only, 1 CoW only
+    uint32_t max_blk      = 8u;
+    uint32_t max_batch    = 32u;
+    float    q_scale      = 0.0883883476f;
+    float    lower_bound  = -5.0f;
+    float    rms_eps      = 1e-5f;
+};
+
+inline constexpr uint32_t kGlm53KdaMegaFlags  = 7u;   // SILU | GATING | ONORM
+inline constexpr uint32_t kGlm53KdaMegaMaxT   = 16u;  // KMEGA_CHUNK per sequence
+inline constexpr uint32_t kGlm53KdaMegaMetaRows = 7u;
+
+// Host-side meta row builder: [start, seq_end, ssm_slot, conv_in, conv_out, has_ssm_init, has_conv_init].
+inline void fill_glm53_kda_mega_meta(int32_t* meta, uint32_t B, const int32_t* qsl, const int32_t* ci,
+                                     const int32_t* hi, const uint32_t* conv_slot, bool cow_verify) noexcept {
+    for (uint32_t b = 0u; b < B; ++b) {
+        int32_t* m = meta + size_t(b) * kGlm53KdaMegaMetaRows;
+        m[0] = qsl[b];
+        m[1] = qsl[b + 1u];
+        m[2] = ci[b];
+        m[3] = int32_t(conv_slot[b]);
+        m[4] = cow_verify ? -1 : int32_t(conv_slot[b]);
+        m[5] = hi[b] ? 1 : 0;
+        m[6] = hi[b] ? 1 : 0;
+    }
+}
+
+inline bool make_glm53_kda_mega_params(const Glm53KdaMegaConfig& c,
+                                       ge::TpcLaunchParams& out,
+                                       std::string* err = nullptr) {
+    if (c.k_va == 0ULL || c.q_in_va == 0ULL || c.k_in_va == 0ULL || c.v_in_va == 0ULL ||
+        c.conv_w_va == 0ULL || c.conv_st_va == 0ULL || c.g1_va == 0ULL || c.b_va == 0ULL ||
+        c.a_log_va == 0ULL || c.dt_bias_va == 0ULL || c.g2_va == 0ULL || c.o_norm_va == 0ULL ||
+        c.ssm_va == 0ULL || c.out_va == 0ULL || c.meta_va == 0ULL || c.cow_va == 0ULL ||
+        c.conv_cow_va == 0ULL) {
+        if (err) *err = "kda_mega: null required device VA";
+        return false;
+    }
+    if (c.B == 0u || c.B > c.max_batch || c.kda_heads == 0u || c.kda_heads > 256u || c.T == 0u ||
+        c.num_slots == 0u || c.cow_mode > 1u || c.conv_w_qkv_stride_elems == 0u) {
+        if (err) *err = "kda_mega: invalid B/kda_heads/T/num_slots/cow_mode/conv stride";
+        return false;
+    }
+    if (c.conv_cow_va <= c.cow_va || ((c.conv_cow_va - c.cow_va) % 4ULL) != 0ULL ||
+        ((c.conv_cow_va - c.cow_va) / 4ULL) > 0xFFFFFFFFULL ||
+        ((c.conv_cow_va - c.cow_va) / 4ULL) < uint64_t(c.max_blk) * c.max_batch) {
+        if (err) *err = "kda_mega: conv CoW table must follow the SSM CoW table";
+        return false;
+    }
+    constexpr uint32_t kHd = 128u;
+    const uint32_t kda_dim = c.kda_heads * kHd;
+    const uint32_t cow_p_stride = static_cast<uint32_t>((c.conv_cow_va - c.cow_va) / 4ULL);
+    const uint32_t b_str = std::min<uint32_t>(c.B, 24u);
+    out = ge::TpcLaunchParams{};
+    out.kernel_text_hbm_va = c.k_va;
+    out.code_hash          = c.k_hash;
+    out.small_vlm          = false; // 44 KiB static VLM
+    out.tensors = {
+        make_tpc_nd(c.q_in_va,    ge::kTpcDtBf16, 2u, {kHd, c.kda_heads, c.T, 1, 1}, {1u, kHd, kda_dim, 0, 0}),
+        make_tpc_nd(c.k_in_va,    ge::kTpcDtBf16, 2u, {kHd, c.kda_heads, c.T, 1, 1}, {1u, kHd, kda_dim, 0, 0}),
+        make_tpc_nd(c.v_in_va,    ge::kTpcDtBf16, 2u, {kHd, c.kda_heads, c.T, 1, 1}, {1u, kHd, kda_dim, 0, 0}),
+        make_tpc_nd(c.conv_w_va,  ge::kTpcDtBf16, 3u, {kHd, c.kda_heads, 4u, 3u, 1},
+                    {1u, kHd, kda_dim, c.conv_w_qkv_stride_elems, 0}),
+        make_tpc_nd(c.conv_st_va, ge::kTpcDtBf16, 4u, {kHd, c.kda_heads, 3u, c.num_slots, 3u},
+                    {1u, kHd, kda_dim, kda_dim * 3u, kda_dim * 3u * c.num_slots}),
+        make_tpc_nd(c.g1_va,      ge::kTpcDtBf16, 2u, {kHd, c.kda_heads, c.T, 1, 1}, {1u, kHd, kda_dim, 0, 0}),
+        make_tpc_nd(c.b_va,       ge::kTpcDtFp32, 1u, {c.kda_heads, c.T, 1, 1, 1},   {1u, c.kda_heads, 0, 0, 0}),
+        make_tpc_nd(c.a_log_va,   ge::kTpcDtFp32, 0u, {c.kda_heads, 1, 1, 1, 1},     {1u, c.kda_heads, 0, 0, 0}),
+        make_tpc_nd(c.dt_bias_va, ge::kTpcDtFp32, 1u, {kHd, c.kda_heads, 1, 1, 1},   {1u, kHd, 0, 0, 0}),
+        make_tpc_nd(c.ssm_va,     ge::kTpcDtFp32, 3u, {kHd, kHd, c.kda_heads, c.num_slots, 1},
+                    {1u, kHd, kHd * kHd, kHd * kHd * c.kda_heads, 0}),
+        make_tpc_nd(c.g2_va,      ge::kTpcDtBf16, 2u, {kHd, c.kda_heads, c.T, 1, 1}, {1u, kHd, kda_dim, 0, 0}),
+        make_tpc_nd(c.o_norm_va,  ge::kTpcDtBf16, 0u, {kHd, 1, 1, 1, 1},             {1u, kHd, 0, 0, 0}),
+        make_tpc_nd(c.out_va,     ge::kTpcDtBf16, 2u, {kHd, c.kda_heads, c.T, 1, 1}, {1u, kHd, kda_dim, 0, 0}),
+        make_tpc_nd(c.meta_va,    ge::kTpcDtInt32, 1u, {kGlm53KdaMegaMetaRows, c.B, 1, 1, 1},
+                    {1u, kGlm53KdaMegaMetaRows, 0, 0, 0}),
+        make_tpc_nd(c.cow_va,     ge::kTpcDtInt32, 2u, {c.max_blk, c.max_batch, 2u, 1, 1},
+                    {1u, c.max_blk, cow_p_stride, 0, 0}),
+    };
+    out.srfs = {
+        c.B,
+        c.kda_heads,
+        static_cast<uint32_t>(-1),      // pad_slot_id
+        f32_to_u32(c.q_scale),
+        f32_to_u32(c.lower_bound),
+        b_str,
+        c.cow_mode,
+        static_cast<uint32_t>(-1),      // conv_has_init: follow seq_meta[6, b]
+        f32_to_u32(c.rms_eps),
+        kGlm53KdaMegaFlags,
+    };
+    set_grid_box(out, 1u, c.kda_heads, b_str, 1u, 1u, 1u);
+    return true;
+}
+
+// R4-04 (`lazy_cow_spec=off`): Lazy CoW Verify Table Builder.
+// At B >= 8, skip intermediate CoW snapshot writes (`cow_tbl[b][step] = -1`) for steps `1..blk-2`,
+// writing only step `0` (anchor fallback) and step `blk-1` (full-accept fast-path), saving 75% of
+// intermediate 34 MiB SSM CoW writes (~-1.05..-1.95 ms/verify, -3.3..-5.0 GiB HBM/rank)!
+// On partial accept `0 < ap < blk - 1`, caller detects `lazy_step_skipped(ap)` and replays cleanly.
+struct LazyCowTablePlan {
+    bool     enabled    = false;
+    uint32_t batch_size = 0u;
+    uint32_t blk_len    = 0u;
+    uint32_t written_slots_per_seq = 0u;
+    uint32_t skipped_slots_per_seq = 0u;
+
+    bool step_snapshot_valid(uint32_t step_idx) const noexcept {
+        if (step_idx >= blk_len) return false;
+        if (!enabled) return true;
+        return (step_idx == 0u) || (step_idx + 1u == blk_len);
+    }
+};
+
+inline LazyCowTablePlan build_lazy_cow_table_plan(bool lever_lazy_cow,
+                                                  uint32_t batch_size,
+                                                  uint32_t blk_len,
+                                                  uint32_t min_batch = 8u) noexcept {
+    LazyCowTablePlan p{};
+    p.batch_size = batch_size;
+    p.blk_len    = blk_len;
+    p.enabled    = lever_lazy_cow && (batch_size >= min_batch) && (blk_len >= 3u);
+    if (p.enabled) {
+        p.written_slots_per_seq = 2u;
+        p.skipped_slots_per_seq = blk_len - 2u;
+    } else {
+        p.written_slots_per_seq = blk_len;
+        p.skipped_slots_per_seq = 0u;
+    }
+    return p;
+}
+
+inline void apply_lazy_cow_mask(int32_t* cow_tbl,
+                                uint32_t max_blk_stride,
+                                uint32_t batch_size,
+                                const LazyCowTablePlan& plan) noexcept {
+    if (!cow_tbl || !plan.enabled || max_blk_stride == 0u) return;
+    const uint32_t lim = std::min(plan.blk_len, max_blk_stride);
+    for (uint32_t b = 0u; b < batch_size; ++b) {
+        for (uint32_t s = 0u; s < lim; ++s) {
+            if (!plan.step_snapshot_valid(s)) {
+                cow_tbl[size_t(b) * max_blk_stride + s] = -1;
+            }
+        }
+    }
+}
+
+// R4-05 (`o1_conv1d_cow=off`): O(1) Conv1D Slot Pointer-Swap Pool.
+// Tracks per-sequence canonical conv1d slot index + per-step CoW slot indices so verify commit
+// swaps `cur_conv_slot[sid]` <-> `conv_cow_slots[sid][ap]` in O(1) (0 TPC copy launches!).
+struct Conv1dSlotPool {
+    uint32_t max_seqs = 0u;
+    uint32_t cow_per_seq = 0u;
+    uint32_t cow_base = 0u;
+    std::vector<uint32_t> cur_conv_slot;
+    std::vector<std::vector<uint32_t>> conv_cow_slots;
+
+    void init(uint32_t n_seqs, uint32_t k_cow_base, uint32_t k_cow_per_seq) {
+        max_seqs = n_seqs;
+        cow_base = k_cow_base;
+        cow_per_seq = k_cow_per_seq;
+        cur_conv_slot.resize(n_seqs);
+        conv_cow_slots.resize(n_seqs);
+        for (uint32_t s = 0u; s < n_seqs; ++s) {
+            cur_conv_slot[s] = s;
+            conv_cow_slots[s].resize(k_cow_per_seq);
+            for (uint32_t c = 0u; c < k_cow_per_seq; ++c) {
+                conv_cow_slots[s][c] = k_cow_base + s * k_cow_per_seq + c;
+            }
+        }
+    }
+
+    uint32_t active_slot(uint32_t sid) const noexcept {
+        return (sid < cur_conv_slot.size()) ? cur_conv_slot[sid] : sid;
+    }
+
+    uint32_t cow_slot(uint32_t sid, uint32_t step) const noexcept {
+        if (sid >= conv_cow_slots.size() || step >= conv_cow_slots[sid].size()) return 0u;
+        return conv_cow_slots[sid][step];
+    }
+
+    bool commit_swap(uint32_t sid, uint32_t accepted_pos) noexcept {
+        if (sid >= conv_cow_slots.size() || accepted_pos >= conv_cow_slots[sid].size()) return false;
+        std::swap(cur_conv_slot[sid], conv_cow_slots[sid][accepted_pos]);
+        return true;
+    }
+};
+
+// R57-04 (`wave_mme_arc_v5_dyn_patch=off`): Host ABI structs mirroring `fw_v12b/banz_arc_abi_v5.h`.
+// (`kBanzMoeCtrlFlagV5DynPatch` is defined once with the v5 ctrl flags above; a second definition
+// here broke the build.)
+
+struct BanzV5DynBaseHost {
+    uint64_t a_base_va          = 0ULL;
+    uint64_t c_base_va          = 0ULL;
+    uint32_t a_row_stride       = 0u;
+    uint32_t c_row_stride       = 0u;
+    uint32_t tier_tbl_core_addr = 0u;
+    uint32_t tier_va_hi         = 0u;
+};
+static_assert(sizeof(BanzV5DynBaseHost) == 32u, "BanzV5DynBaseHost must be 32 B");
+
+struct BanzV5TierEntryHost {
+    uint32_t qman_va_lo = 0u;
+    uint32_t qman_bytes = 0u;
+};
+static_assert(sizeof(BanzV5TierEntryHost) == 8u, "BanzV5TierEntryHost must be 8 B");
+
+inline uint32_t pack_v5_slot_meta(uint32_t tier, uint32_t row_off, uint32_t flags = 0u) noexcept {
+    return (tier & 0x3u) | ((row_off & 0xFFFFu) << 8) | ((flags & 0xFFu) << 24);
+}
+
+inline uint32_t m_rows_to_v5_tier(uint32_t m_rows) noexcept {
+    if (m_rows <= 1u) return 0u;
+    if (m_rows <= 2u) return 1u;
+    if (m_rows <= 4u) return 2u;
+    return 3u;
+}
+
+inline bool validate_v5_dyn_base(const BanzV5DynBaseHost& d, std::string* err = nullptr) {
+    if ((d.a_base_va == 0ULL) != (d.c_base_va == 0ULL)) {
+        if (err) *err = "V5DynBase: a_base_va and c_base_va must both be zero or both non-zero";
+        return false;
+    }
+    if (d.a_base_va != 0ULL) {
+        if ((d.a_base_va & 7ULL) != 0ULL || (d.c_base_va & 7ULL) != 0ULL) {
+            if (err) *err = "V5DynBase: a_base_va/c_base_va must be 8B-aligned";
+            return false;
+        }
+        if (d.a_row_stride == 0u || (d.a_row_stride & 7u) != 0u || d.a_row_stride > (16u << 20) ||
+            d.c_row_stride == 0u || (d.c_row_stride & 7u) != 0u || d.c_row_stride > (16u << 20)) {
+            if (err) *err = "V5DynBase: row strides must be 8B-aligned and in (0..16 MiB]";
+            return false;
+        }
+    }
+    if (d.tier_tbl_core_addr != 0u && (d.tier_tbl_core_addr & 7u) != 0u) {
+        if (err) *err = "V5DynBase: tier_tbl_core_addr must be 8B-aligned";
+        return false;
+    }
+    return true;
+}
+
+// R57-02 (`prompt_lookup_fastpath=off`): O(1) Rolling 3-Gram PromptLookup Hash-Ring.
+// Checks for an exact 3-token suffix match in O(1) before launching neural DFlash2!
+struct PromptLookupRing {
+    static constexpr uint32_t kHashBuckets = 4096u;
+    static constexpr uint32_t kHashMask    = kHashBuckets - 1u;
+
+    std::array<int32_t, kHashBuckets> head{};
+    std::vector<int32_t> tokens;
+    std::vector<int32_t> prev_pos;
+
+    PromptLookupRing() { reset(); }
+
+    void reset() {
+        head.fill(-1);
+        tokens.clear();
+        prev_pos.clear();
+    }
+
+    static uint32_t hash3(int32_t a, int32_t b, int32_t c) noexcept {
+        uint64_t h = 0x9E3779B97F4A7C15ULL;
+        h ^= static_cast<uint32_t>(a) * 0xBF58476D1CE4E5B9ULL;
+        h = (h ^ (h >> 30)) * 0x94D049BB133111EBULL;
+        h ^= static_cast<uint32_t>(b) * 0x9E3779B97F4A7C15ULL;
+        h = (h ^ (h >> 27)) * 0xBF58476D1CE4E5B9ULL;
+        h ^= static_cast<uint32_t>(c);
+        return static_cast<uint32_t>((h ^ (h >> 31)) & kHashMask);
+    }
+
+    void append(int32_t tok) {
+        const int32_t pos = static_cast<int32_t>(tokens.size());
+        tokens.push_back(tok);
+        prev_pos.push_back(-1);
+        if (pos >= 2) {
+            const uint32_t bkt = hash3(tokens[size_t(pos - 2)], tokens[size_t(pos - 1)], tokens[size_t(pos)]);
+            prev_pos[size_t(pos)] = head[bkt];
+            head[bkt] = pos;
+        }
+    }
+
+    void seed(const int32_t* data, size_t n) {
+        reset();
+        if (!data || n == 0u) return;
+        tokens.reserve(n);
+        prev_pos.reserve(n);
+        for (size_t i = 0u; i < n; ++i) append(data[i]);
+    }
+
+    // Returns number of drafted continuation tokens [0..max_k] matching the last 3-gram.
+    uint32_t lookup(uint32_t max_k, int32_t* out_draft, uint32_t max_chain_walk = 16u) const noexcept {
+        if (!out_draft || max_k == 0u || tokens.size() < 4u) return 0u;
+        const int32_t tail = static_cast<int32_t>(tokens.size()) - 1;
+        const int32_t t0 = tokens[size_t(tail - 2)];
+        const int32_t t1 = tokens[size_t(tail - 1)];
+        const int32_t t2 = tokens[size_t(tail)];
+        const uint32_t bkt = hash3(t0, t1, t2);
+        int32_t cur = head[bkt];
+        uint32_t walked = 0u;
+        while (cur >= 2 && walked < max_chain_walk) {
+            ++walked;
+            if (cur < tail &&
+                tokens[size_t(cur - 2)] == t0 &&
+                tokens[size_t(cur - 1)] == t1 &&
+                tokens[size_t(cur)]     == t2 &&
+                (cur + 1) < static_cast<int32_t>(tokens.size())) {
+                uint32_t emitted = 0u;
+                while (emitted < max_k && (cur + 1 + static_cast<int32_t>(emitted)) <= tail) {
+                    out_draft[emitted] = tokens[size_t(cur + 1 + static_cast<int32_t>(emitted))];
+                    ++emitted;
+                }
+                if (emitted > 0u) return emitted;
+            }
+            cur = prev_pos[size_t(cur)];
+        }
+        return 0u;
+    }
+};
+
+// Bug #3 & #4a CPU selftest reference: per-row activation scale * per-Nblk128/per-channel weight scale
+// dequantization math for `dense_fp8_kda` (T=19..4096) and `df2_draft_fp8` (B=1..16, M=8..128).
+inline float eval_fp8_mme_postscale_ref(float raw_dot,
+                                        float act_row_scale,
+                                        const float* w_scales,
+                                        uint32_t col,
+                                        bool per_channel) noexcept {
+    if (!w_scales) return raw_dot;
+    const float ws = per_channel ? w_scales[col] : w_scales[col >> 7];
+    return raw_dot * act_row_scale * ws;
+}
+
 // tail-extension and best-fit contiguous run allocation (`runs=32 -> runs=1` after C=16 churn!).
 // Invariant: `free_blocks[i] > free_blocks[i + 1] >= 0`, so `back()` is the lowest free block ID.
 inline void kv_freelist_reset(std::vector<int32_t>& free_blocks, uint32_t num_kv_blocks) {
@@ -7298,7 +8891,7 @@ inline DsaIndexerSubTilePlan pick_dsa_indexer_subtile_sm(uint32_t rem_rows,
     return plan;
 }
 
-// Phase 3B: Clean-room parser for top-level `"runner_levers"`
+// Phase 3B (Opus #43 P0-2 / Gate A `--binary`): Clean-room parser for top-level `"runner_levers"`
 // in `models/glm53_flash.json`. Skips `"opt_in_notes"` (and nested comment objects), enforces
 // immutable owner policy locks, and applies each scalar `key=value` via `apply_kv`.
 template <typename ApplyKvFn>
@@ -7430,6 +9023,7 @@ inline bool apply_glm53_model_spec_runner_levers_json(std::string_view raw_json,
     bool wy_f32_io_on = false;
     bool wy_f32_aux_on = false;
     bool wy_delta_hilo_on = false;
+    bool wy_full_hilo_on = false;
 
     ++i; // consume '{' of runner_levers
     while (i < n) {
@@ -7439,8 +9033,8 @@ inline bool apply_glm53_model_spec_runner_levers_json(std::string_view raw_json,
             return false;
         }
         if (raw_json[i] == '}') {
-            // Wave 7 (W7-GLM-1) + Wave 8 (W8-GLM-2) + Wave 10 (W10-WY): Enforce strict WY parent
-            // chain (`kda_wy_hilo_fp32 -> kda_wy_f32_io -> kda_wy_f32_aux -> kda_wy_delta_hilo`)
+            // Wave 7 (W7-GLM-1) + Wave 8 (W8-GLM-2) + Wave 10 (W10-WY) + Wave 22 (W22-WY): Enforce strict WY parent
+            // chain (`kda_wy_hilo_fp32 -> kda_wy_f32_io -> kda_wy_f32_aux -> kda_wy_delta_hilo -> wy_full_hilo`)
             // and hoist parent keys so JSON key order never trips `parse_kv`.
             if (wy_shared_on && !wy_hilo_on) {
                 if (err) {
@@ -7466,9 +9060,16 @@ inline bool apply_glm53_model_spec_runner_levers_json(std::string_view raw_json,
                 }
                 return false;
             }
+            if (wy_full_hilo_on && !wy_delta_hilo_on) {
+                if (err) {
+                    *err = "runner_levers policy lock: wy_full_hilo requires kda_wy_delta_hilo=true";
+                }
+                return false;
+            }
             const bool hoist_hilo    = wy_hilo_on && (wy_shared_on || wy_f32_io_on);
             const bool hoist_f32_io  = wy_f32_io_on && wy_f32_aux_on;
             const bool hoist_f32_aux = wy_f32_aux_on && wy_delta_hilo_on;
+            const bool hoist_delta   = wy_delta_hilo_on && wy_full_hilo_on;
             auto emit_matching = [&](const char* target_k) -> bool {
                 for (const auto& pk : pending_kvs) {
                     if (pk.low_k != target_k) continue;
@@ -7483,10 +9084,12 @@ inline bool apply_glm53_model_spec_runner_levers_json(std::string_view raw_json,
             if (hoist_hilo && !emit_matching("kda_wy_hilo_fp32")) return false;
             if (hoist_f32_io && !emit_matching("kda_wy_f32_io")) return false;
             if (hoist_f32_aux && !emit_matching("kda_wy_f32_aux")) return false;
+            if (hoist_delta && !emit_matching("kda_wy_delta_hilo")) return false;
             for (const auto& pk : pending_kvs) {
                 if ((hoist_hilo && pk.low_k == "kda_wy_hilo_fp32") ||
                     (hoist_f32_io && pk.low_k == "kda_wy_f32_io") ||
-                    (hoist_f32_aux && pk.low_k == "kda_wy_f32_aux")) {
+                    (hoist_f32_aux && pk.low_k == "kda_wy_f32_aux") ||
+                    (hoist_delta && pk.low_k == "kda_wy_delta_hilo")) {
                     continue;
                 }
                 std::string kerr;
@@ -7553,7 +9156,7 @@ inline bool apply_glm53_model_spec_runner_levers_json(std::string_view raw_json,
                     if (err) *err = "runner_levers policy lock: dynamic_edma_wd_ctxt must remain false";
                     return false;
                 }
-                // [P2]: A model-spec JSON must never open the experimental gate.
+                // Opus P3B Audit B [P2]: A model-spec JSON must never open the experimental gate.
                 if (kl == "allow_experimental") {
                     if (err) *err = "runner_levers policy lock: allow_experimental cannot be set in model-spec JSON";
                     return false;
@@ -7563,6 +9166,7 @@ inline bool apply_glm53_model_spec_runner_levers_json(std::string_view raw_json,
                 if (kl == "kda_wy_f32_io")      wy_f32_io_on     = is_truthy(vl);
                 if (kl == "kda_wy_f32_aux")     wy_f32_aux_on    = is_truthy(vl);
                 if (kl == "kda_wy_delta_hilo")  wy_delta_hilo_on = is_truthy(vl);
+                if (kl == "wy_full_hilo" || kl == "kda_wy_full_hilo") wy_full_hilo_on = is_truthy(vl);
                 pending_kvs.push_back(PendingLeverKv{k, kl, val});
             }
         }
@@ -7578,7 +9182,7 @@ inline bool apply_glm53_model_spec_runner_levers_json(std::string_view raw_json,
     return false;
 }
 
-// Phase 3B Gap #2D: Compute per-slot speculative draft cap `ck` with
+// Phase 3B Gap #2D (Opus P3B Audit B [P1]): Compute per-slot speculative draft cap `ck` with
 // `uniform_tail_verify` bounded strictly by `min(daemon_kv_cap, dsa_daemon_ctx_cap)` for DSA slots
 // (never exceeding `dsa_pools_per_seq * kIdxKpoolSize`!) and `min(daemon_kv_cap, max_deq_toks)` for dense slots.
 inline uint32_t compute_uniform_tail_verify_cap_k(bool uniform_tail_verify,
@@ -7769,7 +9373,8 @@ inline uint32_t make_wy_plan_flags(bool has_init,
                                    bool state_hilo_fp32 = false,
                                    bool f32_io = false,
                                    bool f32_aux = false,
-                                   bool delta_hilo = false) noexcept {
+                                   bool delta_hilo = false,
+                                   bool full_hilo = false) noexcept {
     return (has_init        ? 1u : 0u) |
            (use_sram_state  ? 2u : 0u) |
            (use_diag_inv16  ? 4u : 0u) |
@@ -7777,7 +9382,8 @@ inline uint32_t make_wy_plan_flags(bool has_init,
            (state_hilo_fp32 ? 16u : 0u) |
            (f32_io          ? 32u : 0u) |
            (f32_aux         ? 64u : 0u) |
-           (delta_hilo      ? 128u : 0u);
+           (delta_hilo      ? 128u : 0u) |
+           (full_hilo       ? 256u : 0u);
 }
 
 inline uint64_t estimate_wy_plan_scal_bytes(uint32_t seq_len, uint32_t chunk_size) noexcept {
@@ -7802,9 +9408,11 @@ inline uint32_t choose_glm53_wy_chunk_size(const ge::MmeDescriptorCache& mme_cac
                                            bool state_hilo_fp32 = false,
                                            bool f32_io = false,
                                            bool f32_aux = false,
-                                           bool delta_hilo = false) noexcept {
+                                           bool delta_hilo = false,
+                                           bool full_hilo = false) noexcept {
     if (seq_len < kGlm53MinWyPrefillTokens || num_heads == 0u) return 0u;
-    if ((f32_io && !state_hilo_fp32) || (f32_aux && !f32_io) || (delta_hilo && !f32_aux)) return 0u;
+    if ((f32_io && !state_hilo_fp32) || (f32_aux && !f32_io) ||
+        (delta_hilo && !f32_aux) || (full_hilo && !delta_hilo)) return 0u;
     auto can_use = [&](uint32_t C) noexcept -> bool {
         if (C != 16u && C != 64u) return false;
         // Fail-closed partial-chunk NaN guard (P5_C2_QUALITY_RECEIPT): require exact multiple
@@ -7819,7 +9427,8 @@ inline uint32_t choose_glm53_wy_chunk_size(const ge::MmeDescriptorCache& mme_cac
         wc.num_v_heads     = num_heads;
         wc.chunk_size      = C;
         wc.dh_fp32         = true;
-        wc.use_diag_inv16  = (C == 16u) && use_diag_inv16;
+        wc.full_hilo       = (C == 16u) && full_hilo;
+        wc.use_diag_inv16  = (C == 16u) && use_diag_inv16 && !wc.full_hilo;
         wc.use_sram_state  = use_sram_state;
         wc.state_hilo_fp32 = state_hilo_fp32;
         wc.f32_io          = f32_io;
@@ -7849,10 +9458,11 @@ inline uint32_t choose_glm53_wy_chunk_size(const ge::MmeDescriptorCache& mme_cac
             if (!has_exact_cc_f32 && !has_tile_cc_f32) return false;
         }
         if (C == 16u) {
+            const ge::MmeDType kk_dt = full_hilo ? ge::MmeDType::FP32 : ge::MmeDType::BF16;
             const bool has_kk_exact = mme_cache.lookup(
-                {16u, 128u, 16u, ge::MmeDType::BF16, 0u, 1u, ge::MmeDType::BF16, b_ch}).has_value();
+                {16u, 128u, 16u, ge::MmeDType::BF16, 0u, 1u, kk_dt, b_ch}).has_value();
             const bool has_kk_tile = mme_cache.lookup(
-                {16u, 128u, 16u, ge::MmeDType::BF16, 0u, 1u, ge::MmeDType::BF16, num_heads}).has_value();
+                {16u, 128u, 16u, ge::MmeDType::BF16, 0u, 1u, kk_dt, num_heads}).has_value();
             if (!has_kk_exact && !has_kk_tile) return false;
         }
         return true;
@@ -7955,7 +9565,7 @@ struct BoundedLruTracker {
         return pop_oldest_except(out_key, Key{}, /*has_skip=*/false, out_bytes);
     }
 
-    // Pop the oldest entry skipping an optionally pinned in-use key.
+    // Pop the oldest entry skipping an optionally pinned in-use key (Opus #35 [P1-1]).
     bool pop_oldest_except(Key& out_key,
                            const Key& skip_key,
                            bool has_skip,
@@ -8141,7 +9751,16 @@ inline bool run_p5_cpu_selftests(uint32_t& passed, const ge::MmeDescriptorCache*
             add_k(C, C, 128u, 0u, 0u, ge::MmeDType::BF16, 16u);
         }
         add_k(16u, 128u, 16u, 0u, 1u, ge::MmeDType::BF16, 16u);
-        const ge::MmeDescriptorCache& use_c = (mme_cache && mme_cache->size() > 0u) ? *mme_cache : syn;
+        // Selection logic is checked on the synthetic cache (C=16 and C=64 baked). The live pack's cache
+        // (production `wy_chunk_size=16`, no C=64 WY shapes) only has to yield a valid choice: 64, 16,
+        // or 0 (= sequential KDA when the pack bakes no WY shapes). Asserting 64 against it failed every
+        // real-pack --selftest (reproduced on the untouched W24 baseline binary).
+        if (mme_cache && mme_cache->size() > 0u) {
+            const uint32_t c_real = choose_glm53_wy_chunk_size(*mme_cache, 2048u, 64u, true, 16u,
+                                                               512ULL << 20, 32ULL << 20, true);
+            if (!chk(c_real == 0u || c_real == 16u || c_real == 64u, "wy_chunk_real_pack_valid_choice")) return false;
+        }
+        const ge::MmeDescriptorCache& use_c = syn;
         const uint32_t c2048 = choose_glm53_wy_chunk_size(use_c, 2048u, 64u, true, 16u, 512ULL << 20, 32ULL << 20, true);
         const uint32_t c512  = choose_glm53_wy_chunk_size(use_c, 512u,  64u, true, 16u, 512ULL << 20, 32ULL << 20, true);
         const uint32_t c32t  = choose_glm53_wy_chunk_size(use_c, 32u,   64u, true, 16u, 512ULL << 20, 32ULL << 20, true);
@@ -8600,7 +10219,7 @@ inline PrefixTokenHash compute_prefix_token_hash(const int32_t* tokens, size_t l
     return PrefixTokenHash{h0, h1};
 }
 
-// [P1-2] + Pass-6 [P6-02]: Spec decode gating under live 11-layer DSA kpool tracking.
+// Opus #35 [P1-2] + Pass-6 [P6-02]: Spec decode gating under live 11-layer DSA kpool tracking.
 // Without per-sequence DSA kpool CoW snapshot (`has_dsa_cow_snapshot == false`), fails closed to
 // exact non-spec K=0 decode. With Pass-6 `DsaKpoolCowSnapshot` enabled (`true`), speculative verify
 // runs losslessly past 4096 with exact kpool + tail rollback on all 11 MLA layers!
@@ -8717,7 +10336,8 @@ inline WyOddTailSplit split_glm53_wy_odd_tail(const ge::MmeDescriptorCache& mme_
                                               bool state_hilo_fp32 = false,
                                               bool f32_io = false,
                                               bool f32_aux = false,
-                                              bool delta_hilo = false) noexcept {
+                                              bool delta_hilo = false,
+                                              bool full_hilo = false) noexcept {
     WyOddTailSplit sp{};
     sp.tail_len = seq_len;
     if (seq_len < kGlm53MinWyPrefillTokens || num_heads == 0u) return sp;
@@ -8731,7 +10351,7 @@ inline WyOddTailSplit split_glm53_wy_odd_tail(const ge::MmeDescriptorCache& mme_
         if (choose_glm53_wy_chunk_size(mme_cache, aligned, c, has_kda_causal, num_heads,
                                        avail_hbm_bytes, sram_cap_bytes,
                                        use_sram_state, use_diag_inv16, state_hilo_fp32, f32_io,
-                                       f32_aux, delta_hilo) == c) {
+                                       f32_aux, delta_hilo, full_hilo) == c) {
             sp.chunk_size = c;
             sp.wy_len     = aligned;
             sp.tail_len   = seq_len - aligned;
@@ -8786,7 +10406,7 @@ struct DsaKpoolCowSeqState {
         }
     }
 
-    // [P2-2]: Fail closed if n_rows > kMaxVerify instead of silently truncating.
+    // Opus #2A [P2-2]: Fail closed if n_rows > kMaxVerify instead of silently truncating.
     bool stage_layer_rows(uint32_t mi, uint32_t n_rows, const uint16_t* k_rows, const uint16_t* g_rows) {
         if (!armed || mi >= kLayers || !k_rows || !g_rows || n_rows == 0u || n_rows > kMaxVerify) {
             return false;
@@ -8830,7 +10450,7 @@ struct DsaKpoolCowSeqState {
                          WritePoolFn&& write_pool) {
         if (!armed) return true;
         const size_t t_elems = size_t(kPoolSize) * kHeadDim;
-        // [P2-2]: Pre-validate ALL 11 layers before mutating any tail or writing any HBM pool
+        // Opus #2A [P2-2]: Pre-validate ALL 11 layers before mutating any tail or writing any HBM pool
         // so a short/missing layer can NEVER leave a half-committed multi-layer state.
         for (uint32_t mi = 0u; mi < kLayers; ++mi) {
             if (seq_id >= tail_cnt[mi].size()) continue;
@@ -8971,7 +10591,10 @@ inline bool should_use_glm_down_24box_split(uint32_t T,
     out_box1 = 1u;
     if (T == 0u || R == 0u || moe_d_n_tiles == 0u || !has_reduce_kernel) return false;
     const uint32_t eff_batch = (active_batch > 0u) ? active_batch : T;
-    const bool mandatory = (T > 16u);
+    // R9 varied decode diverged with fused accumulation. Preserve the reference
+    // reduction order for 16 independent rows, including when the lever is off.
+    const bool mandatory = T > 16u ||
+        (T == 16u && eff_batch == 16u && R == 128u && moe_d_n_tiles == 16u);
     if (!mandatory && (!lever_enabled || eff_batch < 4u)) return false;
     // Exact 24-box split: N=4096 -> moe_d_n_tiles=16 -> box0=2 (8 N-boxes) * 3 R-boxes = 24 TPCs!
     out_box0 = (moe_d_n_tiles >= 16u && (moe_d_n_tiles % 8u) == 0u)
@@ -9314,7 +10937,7 @@ inline uint32_t pick_verify_m_bucket_loaded(const ge::MmeDescriptorCache& mme_ca
     return 0u;
 }
 
-// [P1-3]: Collective TP consensus helper (returns true iff every rank voted ok).
+// Opus #35 [P1-3]: Collective TP consensus helper (returns true iff every rank voted ok).
 inline bool all_ranks_consensus_ok(const uint8_t* votes, uint32_t world_size) noexcept {
     if (!votes || world_size == 0u) return false;
     for (uint32_t r = 0u; r < world_size; ++r) {
@@ -9329,7 +10952,7 @@ inline bool all_ranks_consensus_ok(const uint8_t* votes, uint32_t world_size) no
 //   - 11L MLA INT4 paged KV packed bytes + FP32 scales (2,904 B/tok/rank) + block count
 //   - Retained KV length, 11L DSA kpool=4 snapshot (unlocks >4K reuse!), incomplete tail buffers
 //   - Speculative drafter ctx watermark (`draft_ctx_len`) & optional 1L MTP KV snapshot
-// [P1-N1]: Pure CPU classifier for daemon DSA arena admission & drain-on-regrow.
+// Opus #42b [P1-N1]: Pure CPU classifier for daemon DSA arena admission & drain-on-regrow.
 // Never rejects a long-context request solely because sibling slots are active if it can fit
 // once active slots drain (`DrainAndRetry`); only rejects when `need_ctx` exceeds `daemon_kv_cap`
 // or the maximum physically allocatable idle HBM capacity (`max_fit_ctx`).
@@ -9350,7 +10973,7 @@ inline DsaAdmitAction classify_dsa_admission(size_t need_ctx,
                                              size_t max_deq_toks) noexcept {
     if (need_ctx > daemon_kv_cap) return DsaAdmitAction::RejectTooLarge;
     if (need_ctx <= max_deq_toks) return DsaAdmitAction::Ready;
-    // [P1-2]: Never return Ready when `!want_dsa && need_ctx > max_deq_toks`
+    // Opus #2A [P1-2]: Never return Ready when `!want_dsa && need_ctx > max_deq_toks`
     // (otherwise dense attention silently truncates context to the last `max_deq_toks` tokens!).
     if (!want_dsa) return DsaAdmitAction::RejectTooLarge;
     if (dsa_active && need_ctx <= cur_dsa_ctx_cap) return DsaAdmitAction::Ready;
@@ -9361,7 +10984,7 @@ inline DsaAdmitAction classify_dsa_admission(size_t need_ctx,
 struct KdaPrefixCheckpointSlot {
     static constexpr size_t kMlaLayers = 11u;
     uint64_t                             checkpoint_id   = 0ULL; // primary v2 radix checkpoint_id (P6-01/P6-18)
-    std::vector<uint64_t>                alias_ids;              // [P2-4]: preserved prior IDs on dedupe!
+    std::vector<uint64_t>                alias_ids;              // Opus #42b [P2-4]: preserved prior IDs on dedupe!
 
     bool matches_id(uint64_t cid) const noexcept {
         if (cid == 0ULL) return false;
@@ -9372,7 +10995,7 @@ struct KdaPrefixCheckpointSlot {
         return false;
     }
     PrefixTokenHash                      hash{};
-    uint64_t                             config_sig      = 0ULL; // plan_cache_sig + elf_bundle_hash + model_id
+    uint64_t                             config_sig      = 0ULL; // plan_cache_sig + elf_bundle_hash + model_id (Opus #35 [P2-2])
     uint32_t                             seq_len         = 0u;
     bool                                 has_kda_init    = false;
     bool                                 fwht_kv         = true;
@@ -9384,7 +11007,7 @@ struct KdaPrefixCheckpointSlot {
     uint32_t                             dsa_pools_saved = 0u;
     bool                                 has_dsa_kpool   = false;
     uint32_t                             draft_ctx_len     = 0u;
-    bool                                 has_draft_ring    = false; // DFlash2/DSpine2 ring KV snapshot
+    bool                                 has_draft_ring    = false; // Fable Fix C: DFlash2/DSpine2 ring KV snapshot
     uint32_t                             draft_ring_blocks = 0u;    // populated ring blocks (min(18, kv_num_blocks))
     bool                                 has_mtp_kv        = false;
     std::vector<int32_t>                 prompt_tokens;
@@ -9393,7 +11016,7 @@ struct KdaPrefixCheckpointSlot {
     std::vector<uint8_t>                 kv_packed_host;
     std::vector<uint8_t>                 kv_scales_host;
     std::vector<uint8_t>                 dsa_kpool_bf16;
-    std::vector<uint8_t>                 draft_ring_bf16;           // [5, 2, draft_ring_blocks, 262144 B]
+    std::vector<uint8_t>                 draft_ring_bf16;           // Fable Fix C: [5, 2, draft_ring_blocks, 262144 B]
     std::vector<uint8_t>                 mtp_kv_packed_host;
     std::vector<uint8_t>                 mtp_kv_scales_host;
     std::array<uint32_t, kMlaLayers>     dsa_tail_cnt{};
@@ -9433,13 +11056,13 @@ public:
         if (max_bytes_ > 0ULL && sz > max_bytes_) return false;
 
         // Replace existing exact match in place while preserving ALL prior checkpoint IDs as
-        // ref-counted aliases so no running slot's `saved_ck_id` ever dangles!
+        // ref-counted aliases (Opus #42b [P2-4]) so no running slot's `saved_ck_id` ever dangles!
         for (size_t i = 0u; i < slots_.size(); ++i) {
             if (slots_[i].seq_len == slot.seq_len && slots_[i].hash == slot.hash &&
                 slots_[i].fwht_kv == slot.fwht_kv &&
                 slots_[i].config_sig == slot.config_sig &&
                 slots_[i].prompt_tokens == slot.prompt_tokens) {
-                // Preserve an already-saved drafter ring if a plain (non-spec) slot
+                // Fable Fix C: Preserve an already-saved drafter ring if a plain (non-spec) slot
                 // overwrites the same prompt prefix with a ring-less snapshot!
                 const uint64_t old_sz = slots_[i].byte_size();
                 uint64_t new_sz = sz;
@@ -9633,7 +11256,7 @@ public:
     }
 
     // Evict explicit checkpoint by v2 `checkpoint_id` (returns false if unknown -> non-fatal error).
-    // [P2-4]: Reference-counted across dedupe aliases - drops only the requested ID while
+    // Opus #42b [P2-4]: Reference-counted across dedupe aliases - drops only the requested ID while
     // sibling aliases remain live, freeing slot bytes when the final ID is evicted!
     bool evict_by_id(uint64_t checkpoint_id, bool force_erase_slot = false) noexcept {
         if (checkpoint_id == 0ULL) return false;
@@ -10114,7 +11737,7 @@ inline bool run_p5_audit_flash_cpu_selftests(uint32_t& passed,
         }
     }
 
-    // 9. [P1-1]: Pinned MLA MME plan key cannot be evicted during LRU reclaim
+    // 9. Opus #35 [P1-1]: Pinned MLA MME plan key cannot be evicted during LRU reclaim
     {
         BoundedLruTracker<uint64_t> lru(4u, 0ULL);
         lru.record_insert(101ULL, 10ULL);
@@ -10133,7 +11756,7 @@ inline bool run_p5_audit_flash_cpu_selftests(uint32_t& passed,
         }
     }
 
-    // 10. [P1-2]: Fail-closed spec decode gating under live DSA kpool tracking (>4096)
+    // 10. Opus #35 [P1-2]: Fail-closed spec decode gating under live DSA kpool tracking (>4096)
     {
         const bool ok_gate =
             should_allow_spec_cow_verify(/*dsa_live_tracking=*/false) &&
@@ -10148,7 +11771,7 @@ inline bool run_p5_audit_flash_cpu_selftests(uint32_t& passed,
         }
     }
 
-    // 11. [P1-3]: Collective TP4 consensus check for build_lm_head_fp8
+    // 11. Opus #35 [P1-3]: Collective TP4 consensus check for build_lm_head_fp8
     {
         const uint8_t all_ok[4] = {1u, 1u, 1u, 1u};
         const uint8_t r2_fail[4] = {1u, 1u, 0u, 1u};
@@ -10237,7 +11860,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
                  "ndjson_v2_framing_enqueue_cancel_evict_nonfatal")) {
             return false;
         }
-        // overflow rejection, trailing cmd_seq on bad checkpoint_id, cancelled checkpoint_id
+        // Opus #42 P2-1/P2-2/P2-3: overflow rejection, trailing cmd_seq on bad checkpoint_id, cancelled checkpoint_id
         StdioCmd c_ovf{}, c_emp{}, c_len{};
         std::string pe;
         const bool rej_ovf = !parse_stdio_jsonl_line(
@@ -10500,7 +12123,9 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
         const uint32_t boxes32 = ((16u + b32_0 - 1u) / b32_0) * ((256u + b32_1 - 1u) / b32_1);
         const bool u_b1_v8 = should_use_glm_down_24box_split(8u, 64u, 16u, true, true, bx0, bx1, /*active_batch=*/1u);
         const bool u_b1_v24 = should_use_glm_down_24box_split(24u, 192u, 16u, true, true, bx0, bx1, /*active_batch=*/1u);
-        if (!chk(!u1 && !u2 && !u3 && !u_b1_v8 && u_b1_v24 &&
+        const bool guarded = should_use_glm_down_24box_split(16u, 128u, 16u, false, true, bx0, bx1, 16u);
+        const bool verify16 = should_use_glm_down_24box_split(16u, 128u, 16u, false, true, bx0, bx1, 1u);
+        if (!chk(guarded && !verify16 && !u1 && !u2 && !u3 && !u_b1_v8 && u_b1_v24 &&
                  u4 && b4_0 == 2u && b4_1 == 11u &&
                  u16 && b16_0 == 2u && b16_1 == 43u && boxes16 == 24u &&
                  u32 && b32_0 == 2u && b32_1 == 86u && boxes32 == 24u,
@@ -10611,7 +12236,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
         const bool hit_ok = hit && hit->has_dsa_kpool && hit->spec_compatible && hit->has_mtp_kv &&
                             !hit->offloaded_to_ddr && hit->dsa_kpool_bf16 == sl.dsa_kpool_bf16 &&
                             hit->mtp_kv_packed_host == sl.mtp_kv_packed_host;
-        // [P2-4]: Dedupe preserves prior checkpoint_id as a ref-counted alias!
+        // Opus #42b [P2-4]: Dedupe preserves prior checkpoint_id as a ref-counted alias!
         KdaPrefixCheckpointSlot sl_dup = sl;
         sl_dup.checkpoint_id = 778ULL;
         std::vector<uint64_t> ev_ids;
@@ -10629,7 +12254,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
                  "prefix_cache_gt4k_dsa_spec_evict_and_idle_offload")) {
             return false;
         }
-        // [P1-N1]: DSA admission drain-and-requeue classifier (never drop long-ctx while siblings run!)
+        // Opus #42b [P1-N1]: DSA admission drain-and-requeue classifier (never drop long-ctx while siblings run!)
         const bool dsa_cls_ok =
             (classify_dsa_admission(4096u, 524288u, 131072u, 262144u, true, true, 4u, 4096u) == DsaAdmitAction::Ready) &&
             (classify_dsa_admission(131072u, 524288u, 131072u, 262144u, true, true, 4u, 4096u) == DsaAdmitAction::Ready) &&
@@ -10684,7 +12309,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
         }
     }
 
-    // 15. [P1-3]: Topology-derived NUMA node resolution (Node B 0..3 -> 0, Node A 4..7 -> 1, mixed -> -1)
+    // 15. Opus #44b [P1-3]: Topology-derived NUMA node resolution (Node B 0..3 -> 0, Node A 4..7 -> 1, mixed -> -1)
     {
         const int nb_fb   = resolve_glm53_numa_node({0u, 1u, 2u, 3u}, {-1, -1, -1, -1});
         const int na_fb   = resolve_glm53_numa_node({4u, 5u, 6u, 7u}, {-1, -1, -1, -1});
@@ -10698,7 +12323,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
         }
     }
 
-    // 16. Fast host sampler distribution equivalence (temp=1, min_p, top_k ties, top_p peaked/flat) + 154,880 bench
+    // 16. Fable Fix G3: Fast host sampler distribution equivalence (temp=1, min_p, top_k ties, top_p peaked/flat) + 154,880 bench
     {
         auto ref_probs = [](const std::vector<uint16_t>& lg, const SamplingParams& sp) {
             const size_t V = lg.size();
@@ -10809,7 +12434,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
         }
     }
 
-    // 17. Seeded speculative verify equivalence vs step-by-step sampling + exact penalty restore
+    // 17. Fable Fix B2: Seeded speculative verify equivalence vs step-by-step sampling + exact penalty restore
     {
         constexpr size_t kV = 32u;
         constexpr uint32_t kK = 7u;
@@ -10874,7 +12499,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
         const auto r_v0 = verify_seeded_draft_sequence(rows.data(), kV, nullptr, 0u, sp, cnt_e.data(), 100ULL, is_eos);
         const bool ok_v0 = (r_v0.accepted == 0u && !r_v0.hit_eos &&
                             r_v0.bonus_outcome.token_id == ref_out[0].token_id && cnt_e == init_cnt);
-        // (f) [P1-1]: all-NaN row returns token_id=-1, score_nan=true -> MUST NOT match -1 draft pad!
+        // (f) Opus Audit A [P1-1]: all-NaN row returns token_id=-1, score_nan=true -> MUST NOT match -1 draft pad!
         std::vector<uint16_t> nan_rows(2u * kV, 0x7FC0u);
         const int32_t d_pad[1] = {-1};
         std::vector<int32_t> cnt_f = init_cnt;
@@ -10888,7 +12513,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
         }
     }
 
-    // 18. Prefix checkpoint drafter ring accounting, require_draft_ring, dedupe preservation & upgrade eviction
+    // 18. Fable Fix C: Prefix checkpoint drafter ring accounting, require_draft_ring, dedupe preservation & upgrade eviction
     {
         HybridPrefixCheckpointCache cache(4u, 2000u);
         auto mk_slot = [](uint64_t cid, std::vector<int32_t> toks, bool with_ring, size_t ring_b) {
@@ -10939,7 +12564,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
         }
     }
 
-    // 19. LRU tombstone set tracks primary + alias IDs; id=0 & never-issued stay errors
+    // 19. Fable Fix D: LRU tombstone set tracks primary + alias IDs; id=0 & never-issued stay errors
     {
         HybridPrefixCheckpointCache cache(1u, 4096u);
         BoundedCancelSet tombstones(64u);
@@ -10972,7 +12597,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
         }
     }
 
-    // 20. Prefill interleave default 256-tok slice + drafter ring tail tap gating (incl. straddling!)
+    // 20. Fable Fix: Prefill interleave default 256-tok slice + drafter ring tail tap gating (incl. straddling!)
     {
         const bool slice_ok =
             choose_prefill_interleave_chunk(2048u, 0u, 0u, 256u) == 2048u &&
@@ -11176,7 +12801,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
         for (uint32_t i = 0u; i < kK && eq_ok; ++i) {
             if (got[i] != ref_idx[i]) eq_ok = false;
         }
-        // verify NaN-vs-NaN tie-break strictly orders by lowest pool index!
+        // Opus P2-1: verify NaN-vs-NaN tie-break strictly orders by lowest pool index!
         const float nan_v = std::numeric_limits<float>::quiet_NaN();
         const float nan_sc[5] = {nan_v, 1.0f, nan_v, nan_v, 2.0f};
         int32_t nan_out[4] = {-1, -1, -1, -1};
@@ -11189,7 +12814,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
         std::vector<int32_t> o1(32u), o2(32u);
         const uint32_t c1 = build_dsa_sparse_token_indices(p1.data(), uint32_t(p1.size()), 4099u, 4u, 4u, true, o1.data(), 32u);
         const uint32_t c2 = build_dsa_sparse_token_indices(p2.data(), uint32_t(p2.size()), 8193u, 4u, 4u, true, o2.data(), 32u);
-        // short-circuit preserves newest incomplete tail tokens when out_width < seq_len!
+        // Opus P2-3: short-circuit preserves newest incomplete tail tokens when out_width < seq_len!
         int32_t o3[6]{};
         const uint32_t c3 = build_dsa_sparse_token_indices(nullptr, 0u, 11u, 4u, 4u, true, o3, 6u);
         const bool tail_ok = (c3 == 6u) && (o3[0] == 0 && o3[2] == 2 && o3[3] == 8 && o3[4] == 9 && o3[5] == 10);
@@ -11280,7 +12905,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
                             pick_dsa_sram_mla_box_h(16u, 4u) == 1u &&
                             pick_dsa_sram_mla_box_h(16u, 6u) == 4u &&
                             pick_dsa_sram_mla_box_h(16u, 256u) == 4u;
-        // padded `tb` overflow guard + fixed_pack_row=256 constant base VA
+        // Opus P2-2: padded `tb` overflow guard + fixed_pack_row=256 constant base VA
         const uint32_t tn[2] = {3u, 4u};
         const uint64_t tva[2] = {0x100000ULL, 0x100000ULL + 8ULL * 40960ULL};
         const auto pf_fix = plan_drafter_tap_pack(0x100000ULL, 2048u, 40960ULL, tn, tva, 2u, 16u, 256u);
@@ -11337,7 +12962,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
             !apply_glm53_model_spec_runner_levers_json(R"({"runner_levers":{"dynamic_edma_wd_ctxt":true}})", noop, &perr) &&
             !apply_glm53_model_spec_runner_levers_json(R"({"runner_levers":{"allow_experimental":true}})", noop, &perr) &&
             !apply_glm53_model_spec_runner_levers_json(R"({"runner_levers":{"allow_experimental":false}})", noop, &perr);
-        // [P1]: uniform_tail_verify clamps strictly to `min(daemon_kv_cap, dsa_daemon_ctx_cap)`!
+        // Opus P3B Audit B [P1]: uniform_tail_verify clamps strictly to `min(daemon_kv_cap, dsa_daemon_ctx_cap)`!
         const bool tail_cap_ok =
             compute_uniform_tail_verify_cap_k(true, 4u, 8u, 1u, 8u, true, 16383u, 65536u, 16384u, 4096u) == 0u &&
             compute_uniform_tail_verify_cap_k(true, 4u, 8u, 1u, 8u, true, 16380u, 65536u, 16384u, 4096u) == 3u &&
@@ -11347,7 +12972,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
             compute_uniform_tail_verify_cap_k(true, 1u, 8u, 1u, 8u, false, 100u, 65536u, 16384u, 4096u) == 0u &&
             compute_uniform_tail_verify_cap_k(false, 4u, 8u, 1u, 8u, true, 100u, 65536u, 16384u, 4096u) == 0u &&
             compute_uniform_tail_verify_cap_k(true, 4u, 8u, 1u, 8u, true, 100u, 65536u, 0u, 4096u) == 0u;
-        // [P1-2, P2-2] & checks:
+        // Opus #2A [P1-2, P2-2] & Opus #2B #5 checks:
         const bool p12_ok =
             classify_dsa_admission(4096u, 262144u, 0u, 262144u, false, false, 0u, 4096u) == DsaAdmitAction::Ready &&
             classify_dsa_admission(4097u, 262144u, 0u, 262144u, false, false, 0u, 4096u) == DsaAdmitAction::RejectTooLarge;
@@ -11816,7 +13441,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
             bm_ok &= build_dsa_bitmask_row_from_pools(p8, 4u, 9000u, 9000u, 512u, 8u, true, 2176u, 320u, fp.data());
             bm_ok &= (fp == ref);
         }
-        // Vet W6 [P1-2] OOB & signed-overflow canary tests (`seq_len > t_kv`, `u + 3 >= t_kv`)
+        // Opus Vet W6 [P1-2] OOB & signed-overflow canary tests (`seq_len > t_kv`, `u + 3 >= t_kv`)
         {
             constexpr uint32_t kCanary = 0xA5A55A5Au;
             // Exact regression case: t_kv=32, stride=1, indices [30, 31, 32, 33]
@@ -12070,7 +13695,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
         }
     }
 
-    // 37. Wave 8 (W8-GLM-1/2/3 +): mhc_sink_norm_f8, WY f32_io, batch16 q_abs/o_abs, TP ELF parity
+    // 37. Wave 8 (W8-GLM-1/2/3 + Opus W7 P2-1/P2-2): mhc_sink_norm_f8, WY f32_io, batch16 q_abs/o_abs, TP ELF parity
     {
         std::string w8err;
         // (a) W8-GLM-1: make_mhc_sink_norm_f8_params + validate_mhc_sink_norm_f8_host (pos + neg + P2-2 + N2/N3)
@@ -12079,7 +13704,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
             0x9000ULL, 0xABCDULL, 0x10000ULL, 0x20000ULL, 0x30000ULL, 16u /*mix_stride*/,
             0x40000ULL, 0x50000ULL, 0x60000ULL, 0x70000ULL, 0x80000ULL, 0x90000ULL,
             0xA0000ULL, 0xB0000ULL, 0xC0000ULL, 16u /*out_stride*/, 0xD0000ULL,
-            4096u, 8u, 20u, 1e-5f, 1e-5f /*kRmsEps!*/, 1e-6f, 2.0f, false, mp, &w8err);
+            4096u, 8u, 20u, 1e-5f, 1e-5f /*Opus W8 P2-2: kRmsEps!*/, 1e-6f, 2.0f, false, mp, &w8err);
         ge::TpcLaunchParams mp_blk128{};
         const bool mp_b128 = make_mhc_sink_norm_f8_params(
             0x9000ULL, 0xABCDULL, 0x10000ULL, 0x20000ULL, 0x30000ULL, 128u,
@@ -12089,7 +13714,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
         auto mp_svlm = mp; mp_svlm.small_vlm = true;
         auto mp_flg  = mp; mp_flg.srfs[1] |= 1u; // unknown bit 0
         auto mp_pre  = mp; mp_pre.srfs[1] = kMsnfFlagEmitPreOnly;
-        auto mp_it65 = mp; mp_it65.srfs[2] = 65u; // exceeds N2 cap 64
+        auto mp_it65 = mp; mp_it65.srfs[2] = 65u; // exceeds Opus N2 cap 64
         auto mp_nege = mp; mp_nege.srfs[5] = f32_to_u32(-1e-5f);
         auto mp_nane = mp; mp_nane.srfs[3] = 0x7FC00000u;
         auto mp_grid = mp; mp_grid.grid_size[0] = 4u; // partial grid illegal w/ emit_sinkhorn
@@ -12114,7 +13739,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
             !validate_mhc_sink_norm_f8_host(mp_wbig, false, &w8err) &&
             !validate_mhc_sink_norm_f8_host(mp_t11, false, &w8err);
 
-        // (b) W8-GLM-2: WY f32_io scratch sizing, ELF min-text guard, Mode 4/6 dtype guard, JSON lock
+        // (b) W8-GLM-2: WY f32_io scratch sizing, ELF min-text guard, Mode 4/6 dtype guard (Opus W8 P2-3), JSON lock
         banz_wy::WyConfig w_hi{};
         w_hi.model = banz_wy::ModelKind::kKdaPerK; w_hi.num_k_heads = 16u; w_hi.num_v_heads = 16u;
         w_hi.chunk_size = 16u; w_hi.dh_fp32 = true; w_hi.use_sram_state = true;
@@ -12182,7 +13807,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
                         qb16_8, ob16_8, qb16_128, ob16_128, qb12_16, qb8_16);
         }
 
-        // (d) drafter ring append trim + all-rank optional ELF parity check
+        // (d) Opus W7 P2-1 & P2-2: drafter ring append trim + all-rank optional ELF parity check
         const auto tr_ok = trim_draft_append_to_ring(2048u, 2304u);
         const auto tr_ov = trim_draft_append_to_ring(4096u, 2304u);
         std::array<TpRankOptionalElfState, 4u> es{};
@@ -12951,6 +14576,178 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
                 "W8.1 wy_tail_meta+mode3_wait+sys_ckpt_ends, "
                 "W10 wy_ref+f32_aux+delta_hilo+prmoe_em_plan, "
                 "W11 flash13+splitkv8+sampler11_abi, W11 scal_pool_defrag+2mib_slice_recovery)\n");
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// Wave 24 Killer A / C CPU selftests (ZERO /dev/accel* opens).
+// ---------------------------------------------------------------------------
+namespace w24_selftest_detail {
+
+inline bool roce_threshold_contract_ok() noexcept {
+    constexpr uint32_t kH = 4096u;
+    constexpr uint32_t kDefMin = 262144u;
+    // Plan staged for B=1 (8 KiB): only B=1 is lowered; B=2..31 keep FastArShm, B=32 hits the floor.
+    bool ok = effective_roce_min_bytes(kDefMin, true, 8192u, 1u, kH) == kInchainRoceMinBytes;
+    for (uint32_t b = 2u; b <= 32u; ++b) {
+        ok = ok && effective_roce_min_bytes(kDefMin, true, 8192u, b, kH) == kDefMin;
+        const bool roce = ar_will_use_roce_check(4u, true, true,
+                                                 effective_roce_min_bytes(kDefMin, true, 8192u, b, kH), b, kH);
+        ok = ok && (roce == (b == 32u));
+    }
+    ok = ok && effective_roce_min_bytes(kDefMin, false, 8192u, 1u, kH) == kDefMin;
+    ok = ok && effective_roce_min_bytes(kDefMin, true, 0u, 1u, kH) == kDefMin;
+    ok = ok && effective_roce_min_bytes(4096u, true, 8192u, 1u, kH) == 4096u;
+    return ok;
+}
+
+inline bool deq_overlap_window_contract_ok() noexcept {
+    bool ok = !ar_window_allows_deq_overlap(1u, true, true, true, true, true);  // TP1: no AR
+    ok = ok && ar_window_allows_deq_overlap(4u, true, true, true, false, false);  // legacy RoCE
+    ok = ok && !ar_window_allows_deq_overlap(4u, true, false, true, true, true); // RoCE dst alias
+    ok = ok && !ar_window_allows_deq_overlap(4u, false, true, true, false, true); // legacy never on shm
+    ok = ok && ar_window_allows_deq_overlap(4u, false, false, false, true, true);  // new shm window
+    ok = ok && !ar_window_allows_deq_overlap(4u, false, false, false, true, false); // shm needs PDMA
+    ok = ok && !ar_window_allows_deq_overlap(4u, false, false, false, false, true); // default off
+    return ok;
+}
+
+inline bool inchain_plan_match_contract_ok() noexcept {
+    constexpr uint64_t kSrc = 0x1000000ULL;
+    constexpr uint32_t kB = 8192u;
+    bool ok = inchain_roce_call_matches_plan(true, true, kSrc, kB, kSrc, kB, 0x2000000ULL, 0u, 90u);
+    ok = ok && !inchain_roce_call_matches_plan(true, true, kSrc, kB, kSrc + kB, kB, 0x2000000ULL, 0u, 90u);
+    ok = ok && !inchain_roce_call_matches_plan(true, true, kSrc, kB, kSrc, 2u * kB, 0x2000000ULL, 0u, 90u);
+    ok = ok && !inchain_roce_call_matches_plan(true, false, kSrc, kB, kSrc, kB, 0x2000000ULL, 0u, 90u);
+    ok = ok && !inchain_roce_call_matches_plan(true, true, kSrc, kB, kSrc, kB, 0ULL, 0u, 90u);
+    ok = ok && !inchain_roce_call_matches_plan(true, true, kSrc, kB, kSrc, kB, 0x2000000ULL, 90u, 90u);
+    ok = ok && !inchain_roce_call_matches_plan(true, true, 0ULL, kB, 0ULL, kB, 0x2000000ULL, 0u, 90u);
+    return ok;
+}
+
+inline bool range_pinned(const banz_pchain::SramActivationPool& p, banz_pchain::VaRange r) noexcept {
+    for (const auto& pr : p.pinned_hbm_ranges) {
+        if (pr.lo < r.hi && r.lo < pr.hi) return true;
+    }
+    return false;
+}
+
+inline bool allowlist_pool_contract_ok() {
+    constexpr uint64_t kSramLo = 0x1000FFFFFD000000ULL + (64ULL << 10) + (40ULL << 20) + 17ULL;
+    constexpr uint64_t kSramHi = 0x1000FFFFFD000000ULL + (48ULL << 20);
+    const banz_pchain::VaRange a{0x7000000000ULL, 0x7000100000ULL};
+    const banz_pchain::VaRange b{0x7000200000ULL, 0x7000300000ULL};
+    const banz_pchain::VaRange in_sram{kSramLo + 4096ULL, kSramLo + 8192ULL};
+    banz_pchain::SramActivationPool p{};
+    bool ok = build_allowlist_sram_pool(kSramLo, kSramHi, {b, a, in_sram, {0ULL, 64ULL}}, p);
+    ok = ok && (p.sram_base_va % 256ULL) == 0ULL && p.sram_base_va >= kSramLo &&
+         p.sram_base_va + p.sram_bytes == kSramHi && p.alignment == 256ULL;
+    ok = ok && !range_pinned(p, a) && !range_pinned(p, b);
+    ok = ok && range_pinned(p, {a.hi, b.lo});                   // live-out gap between transients
+    ok = ok && range_pinned(p, {0x100ULL, 0x200ULL});           // anything below
+    ok = ok && range_pinned(p, {b.hi, b.hi + 1ULL});            // anything above
+    ok = ok && range_pinned(p, {a.lo - 1ULL, a.lo + 1ULL});     // straddling group stays pinned
+    ok = ok && p.pinned_hbm_ranges.size() == 3u;
+    banz_pchain::SramActivationPool q{};
+    ok = ok && !build_allowlist_sram_pool(kSramHi - 4096ULL, kSramHi, {a}, q);  // tiny tail
+    ok = ok && !build_allowlist_sram_pool(0ULL, kSramHi, {a}, q);               // no SRAM
+    ok = ok && !build_allowlist_sram_pool(kSramLo, kSramHi, {in_sram}, q);      // nothing allowed
+    return ok;
+}
+
+} // namespace w24_selftest_detail
+
+// Opus B R2: `kda_mega` ABI contract (kernel source: 15 tensors, 10 SRFs, grid {1, H, b_stride}).
+inline bool kda_mega_abi_contract_ok() {
+    Glm53KdaMegaConfig c{};
+    c.k_va = 0x1000ULL; c.k_hash = 7ULL;
+    c.q_in_va = 0x2000ULL; c.k_in_va = 0x3000ULL; c.v_in_va = 0x4000ULL;
+    c.conv_w_va = 0x5000ULL; c.conv_w_qkv_stride_elems = 4u * 2048u + 128u;
+    c.conv_st_va = 0x6000ULL; c.g1_va = 0x7000ULL; c.b_va = 0x8000ULL; c.a_log_va = 0x9000ULL;
+    c.dt_bias_va = 0xA000ULL; c.ssm_va = 0xB000ULL; c.g2_va = 0xC000ULL; c.o_norm_va = 0xD000ULL;
+    c.out_va = 0xE000ULL; c.meta_va = 0xF000ULL;
+    c.cow_va = 0x10000ULL; c.conv_cow_va = 0x10000ULL + 8ULL * 32ULL * 4ULL + 256ULL;
+    c.B = 3u; c.kda_heads = 16u; c.T = 12u; c.num_slots = 144u; c.cow_mode = 1u;
+    c.max_blk = 8u; c.max_batch = 32u;
+    ge::TpcLaunchParams p{};
+    bool ok = make_glm53_kda_mega_params(c, p) && p.tensors.size() == 15u && p.srfs.size() == 10u;
+    ok = ok && p.srfs[0] == 3u && p.srfs[1] == 16u && p.srfs[2] == 0xFFFFFFFFu &&
+         p.srfs[3] == f32_to_u32(0.0883883476f) && p.srfs[4] == f32_to_u32(-5.0f) &&
+         p.srfs[5] == 3u && p.srfs[6] == 1u && p.srfs[7] == 0xFFFFFFFFu &&
+         p.srfs[8] == f32_to_u32(1e-5f) && p.srfs[9] == 7u;
+    ok = ok && p.grid_size[0] == 1u && p.grid_size[1] == 16u && p.grid_size[2] == 3u && !p.small_vlm;
+    // conv weight [128, H, 4, 3]: tap stride = kda_dim, Q->K->V stride as given.
+    ok = ok && p.tensors[3].dim_2_stride == 2048u && p.tensors[3].dim_3_stride == 4u * 2048u + 128u;
+    // conv state [128, H, 3, S, 3] matches kda_conv_layer_va (q|k|v blocks of S*3*kda_dim).
+    ok = ok && p.tensors[4].dim_3_size == 144u && p.tensors[4].dim_4_stride == 2048u * 3u * 144u;
+    // meta [7, B], cow [8, 32, 2] with the conv table offset as dim-2 stride.
+    ok = ok && p.tensors[13].dim_0_size == 7u && p.tensors[13].dim_1_size == 3u;
+    ok = ok && p.tensors[14].dim_2_stride == (8u * 32u * 4u + 256u) / 4u;
+    Glm53KdaMegaConfig bad = c;
+    bad.conv_cow_va = c.cow_va + 16ULL;                       // overlaps the SSM CoW table
+    ok = ok && !make_glm53_kda_mega_params(bad, p);
+    bad = c; bad.cow_mode = 2u;                                // runner never asks for "both"
+    ok = ok && !make_glm53_kda_mega_params(bad, p);
+    bad = c; bad.conv_w_qkv_stride_elems = 0u;
+    ok = ok && !make_glm53_kda_mega_params(bad, p);
+    // meta rows: decode writes the canonical conv slot, verify (CoW) never does.
+    const int32_t qsl[3] = {0, 1, 3};
+    const int32_t ci[2] = {5, 9};
+    const int32_t hi[2] = {1, 0};
+    const uint32_t cs[2] = {2u, 4u};
+    int32_t m[14] = {};
+    fill_glm53_kda_mega_meta(m, 2u, qsl, ci, hi, cs, false);
+    ok = ok && m[0] == 0 && m[1] == 1 && m[2] == 5 && m[3] == 2 && m[4] == 2 && m[5] == 1 && m[6] == 1;
+    ok = ok && m[7] == 1 && m[8] == 3 && m[9] == 9 && m[10] == 4 && m[11] == 4 && m[12] == 0 && m[13] == 0;
+    fill_glm53_kda_mega_meta(m, 2u, qsl, ci, hi, cs, true);
+    ok = ok && m[4] == -1 && m[11] == -1 && m[3] == 2;
+    return ok;
+}
+
+inline bool run_w24_opus_glm_cpu_selftests(uint32_t& passed) {
+    auto chk = [&](bool cond, const char* name) -> bool {
+        if (!cond) {
+            std::fprintf(stderr, "  [FAIL] W24 Opus GLM selftest: %s\n", name);
+            return false;
+        }
+        ++passed;
+        return true;
+    };
+    if (!chk(w24_selftest_detail::roce_threshold_contract_ok(), "w24_roce_min_bytes_exact_plan_payload_b1_32")) return false;
+    if (!chk(w24_selftest_detail::deq_overlap_window_contract_ok(), "w24_overlap_ar_dequant_window_matrix")) return false;
+    if (!chk(w24_selftest_detail::inchain_plan_match_contract_ok(), "w24_inchain_doorbell_src_bytes_plan_guard")) return false;
+    if (!chk(w24_selftest_detail::allowlist_pool_contract_ok(), "w24_auto_sram_allowlist_complement_pool")) return false;
+    const bool mhc_guard_ok = mhc_24tpc_rows_ok(1u, kMhc24TpcMaxProvenT) && !mhc_24tpc_rows_ok(0u, kMhc24TpcMaxProvenT) &&
+                              !mhc_24tpc_rows_ok(2u, kMhc24TpcMaxProvenT) &&
+                              !mhc_24tpc_rows_ok(8u, kMhc24TpcMaxProvenT) && mhc_24tpc_rows_ok(8u, 8u) &&
+                              pick_mhc_24tpc_parts(1u) == 16u;
+    if (!chk(mhc_guard_ok, "w24_bug4_mhc_24tpc_t1_only_guard")) return false;
+    std::string mhc_err;
+    bool spec_guard_ok = validate_mhc_spec_exactness(true, "off") &&
+                         validate_mhc_spec_exactness(false, "dflash2");
+    for (const auto mode : {"dflash2", "dspine2", "mtp", "prompt_lookup"}) {
+        spec_guard_ok = spec_guard_ok && !validate_mhc_spec_exactness(true, mode, &mhc_err) &&
+                        mhc_err.find("exactness proof") != std::string::npos;
+    }
+    if (!chk(spec_guard_ok, "r2_mhc_single_token_spec_fail_closed")) return false;
+    std::vector<int32_t> expected(64u, 11);
+    auto actual = expected;
+    actual[17] = 12089;
+    const bool token17_ok = first_token_difference(actual, expected) == 17u &&
+                           !first_token_difference(expected, expected).has_value();
+    actual = expected;
+    actual.resize(17u);
+    if (!chk(token17_ok && first_token_difference(actual, expected) == 17u &&
+             first_token_difference(expected, actual) == 17u &&
+             !first_token_difference({}, {}).has_value(), "r2_spec_token17_and_length_fail_closed")) return false;
+    if (!chk(lossless_logit_json(std::numeric_limits<float>::quiet_NaN()) == "null" &&
+             lossless_logit_json(std::numeric_limits<float>::infinity()) == "null" &&
+             lossless_logit_json(-std::numeric_limits<float>::infinity()) == "null" &&
+             lossless_logit_json(13.75f) == "13.75000", "r2_lossless_diagnostic_logits_valid_json")) return false;
+    if (!chk(kda_mega_abi_contract_ok(), "r2_kda_mega_abi_15t_10srf_meta_cow")) return false;
+    std::printf("  [OK] Wave-24 Opus GLM CPU selftests ALL PASSED (9 checks: roce_min_bytes exact-plan B=1..32, "
+                "overlap_ar_dequant window, in-chain src/bytes guard, auto_sram allow-list pool, "
+                "mhc_24tpc T=1 guard, R2 spec exactness guards, R2 kda_mega ABI)\n");
     return true;
 }
 

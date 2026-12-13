@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Banz F1 Engine: LUT-Free Fused `gu_scale + swiglu` TPC Kernel
+// Banz F1 Engine (W20 Die Lever #4): LUT-Free Fused `gu_scale + swiglu` TPC Kernel
 // (`banz_moe_gu_scale_swiglu_f8_bf16.c`).
 //
 // Fuses `gu_scale_m2` (per-N-block-128 weight dequant scale + per-slot activation scale)

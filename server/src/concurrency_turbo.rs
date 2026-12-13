@@ -79,16 +79,20 @@ pub const DEFAULT_CASCADE_MIN_GROUP_SIZE: usize = 2;
 // 1. Per-Lane Selective MTP (DSpark) + TP-Tier Presets (P2-10, P2-12)
 // ============================================================================
 
+/// Hard upper bound on explicitly configured concurrency batch slots (`R4-01`: Qwen4 `B=64` TP1
+/// and GLM-5.3 `C=16/24/32` TP4). Default presets stay conservative unless `--max-batch` is set.
+pub const MAX_SUPPORTED_BURST_C: usize = 64;
+
 /// Locked tensor-parallel deployment tiers for Gaudi 2 concurrency presets (`P2-10`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum TpTier {
-    /// 1 card: nominal `C1..=4`, burst `32` (Pass-7 Wave 2 #5: matches measured bare silicon `B=32`).
+    /// 1 card: nominal `C1..=4`, default burst `32` (explicit `--max-batch` unlocks up to `64`).
     Tp1,
-    /// 2 cards: nominal `C1..=6`, burst `12`.
+    /// 2 cards: nominal `C1..=6`, default burst `12` (explicit `--max-batch` unlocks up to `32`).
     Tp2,
-    /// 4 cards (1 node half): nominal `C1..=9`, burst `32` (Pass-7 Wave 2 #5: matches measured `B=32`).
+    /// 4 cards (1 node half): nominal `C1..=9`, default burst `32` (`C=16/24` native; up to `64`).
     Tp4,
-    /// 8 cards (full HLS-Gaudi2): nominal `C1..=16`, burst `32`.
+    /// 8 cards (full HLS-Gaudi2): nominal `C1..=16`, default burst `32` (up to `64`).
     Tp8,
 }
 
@@ -106,7 +110,24 @@ pub struct TpTierConcurrencyPreset {
     pub burst_cutoff: BatchCutoffLadder,
 }
 
+impl TpTierConcurrencyPreset {
+    /// Returns a validated preset with an explicit `burst_max_c` override (`R4-01`).
+    pub fn with_burst_max_c(self, burst_max_c: usize) -> Result<Self, String> {
+        self.tier.preset_with_max_batch(Some(burst_max_c))
+    }
+}
+
 impl TpTier {
+    /// Maximum concurrency (`--max-batch`) accepted when explicitly configured on this TP tier (`R4-01`).
+    pub const fn max_supported_burst_c(self) -> usize {
+        match self {
+            TpTier::Tp1 => MAX_SUPPORTED_BURST_C,
+            TpTier::Tp2 => 32,
+            TpTier::Tp4 => MAX_SUPPORTED_BURST_C,
+            TpTier::Tp8 => MAX_SUPPORTED_BURST_C,
+        }
+    }
+
     /// Returns the locked nominal and burst concurrency specification for this TP tier.
     pub fn preset(self) -> TpTierConcurrencyPreset {
         match self {
@@ -147,6 +168,35 @@ impl TpTier {
                 burst_cutoff: BatchCutoffLadder::custom(8, 16, 32),
             },
         }
+    }
+
+    /// Resolves the TP-tier preset, optionally honoring an explicit `--max-batch` override (`R4-01`).
+    ///
+    /// Preserves the exact default `burst_max_c` when `max_batch` is `None`. When `Some(n)` is
+    /// configured, accepts `1..=self.max_supported_burst_c()` (including `B=32/64` on TP1 and
+    /// `C=16/24` on TP4) without artificial clamping and rejects out-of-range values fail-closed.
+    pub fn preset_with_max_batch(
+        self,
+        max_batch: Option<usize>,
+    ) -> Result<TpTierConcurrencyPreset, String> {
+        let mut preset = self.preset();
+        let Some(req) = max_batch else {
+            return Ok(preset);
+        };
+        let ceiling = self.max_supported_burst_c();
+        if req == 0 || req > ceiling {
+            return Err(format!(
+                "invalid max_batch {req} for TP{}: expected 1..={ceiling}",
+                preset.tp_size
+            ));
+        }
+        preset.burst_max_c = req;
+        preset.burst_cutoff = BatchCutoffLadder::custom(
+            preset.burst_cutoff.k3_max_batch,
+            preset.burst_cutoff.k2_max_batch,
+            req.max(2),
+        );
+        Ok(preset)
     }
 }
 
@@ -3943,5 +3993,38 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn r4_01_tp_tier_max_batch_unlocks_qwen4_b32_b64_and_glm_c16_c24_preserving_defaults() {
+        // Default presets stay completely unchanged when max_batch is None.
+        assert_eq!(TpTier::Tp1.preset_with_max_batch(None).unwrap().burst_max_c, 32);
+        assert_eq!(TpTier::Tp2.preset_with_max_batch(None).unwrap().burst_max_c, 12);
+        assert_eq!(TpTier::Tp4.preset_with_max_batch(None).unwrap().burst_max_c, 32);
+        assert_eq!(TpTier::Tp8.preset_with_max_batch(None).unwrap().burst_max_c, 32);
+
+        // Qwen4 TP1 explicit B=32 and B=64 accepted without artificial clamping.
+        let tp1_b32 = TpTier::Tp1.preset_with_max_batch(Some(32)).unwrap();
+        assert_eq!(tp1_b32.burst_max_c, 32);
+        assert_eq!(tp1_b32.burst_cutoff.cutoff_batch, 32);
+
+        let tp1_b64 = TpTier::Tp1.preset_with_max_batch(Some(64)).unwrap();
+        assert_eq!(tp1_b64.burst_max_c, 64);
+        assert_eq!(tp1_b64.burst_cutoff.cutoff_batch, 64);
+        assert!(tp1_b64.burst_cutoff.max_k_for_batch(63) >= 1);
+        assert_eq!(tp1_b64.burst_cutoff.max_k_for_batch(64), 0);
+
+        // GLM-5.3 TP4 C=16 and C=24 accepted cleanly.
+        let tp4_c16 = TpTier::Tp4.preset_with_max_batch(Some(16)).unwrap();
+        assert_eq!(tp4_c16.burst_max_c, 16);
+        let tp4_c24 = TpTier::Tp4.preset_with_max_batch(Some(24)).unwrap();
+        assert_eq!(tp4_c24.burst_max_c, 24);
+        assert!(tp4_c24.burst_cutoff.max_k_for_batch(23) >= 1);
+
+        // Out-of-range values fail closed.
+        assert!(TpTier::Tp1.preset_with_max_batch(Some(0)).is_err());
+        assert!(TpTier::Tp1.preset_with_max_batch(Some(65)).is_err());
+        assert!(TpTier::Tp2.preset_with_max_batch(Some(33)).is_err());
+        assert!(TpTier::Tp4.preset_with_max_batch(Some(65)).is_err());
     }
 }

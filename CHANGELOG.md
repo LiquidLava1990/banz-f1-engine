@@ -2,6 +2,29 @@
 
 All notable changes to `banz-f1-engine` are documented in this file.
 
+## [v1.2.0] - PreparedChain v2 DAG, Auto-SRAM, MME B2B No-EB, GLM-5.3 +45% TP4 Lift & Qwen4 140 t/s Bare Decode
+
+### Added
+- **PreparedChain v2 DAG Scheduler, Auto-SRAM Activation Pinning & QMAN Delta Compaction:**
+  - `PreparedChain` v2 DAG with `auto_sram_activations=on`, `qman_delta_compaction=on`, and `mme_b2b_no_eb=on` (post-SRAM footprint restamping + full `mme_inflight` tracking, eliding `508-746` MME engine barriers/step bit-exact).
+  - Real 50 MHz hardware clock trace (`3,574 DEVICE_TICK`s at Qwen4 `B=1`) confirms **`0-Engine Idle` is down to `0.30 ms` (`4.0%`)**, with `12.5%` simultaneous `MME||TPC` overlap.
+  - Added `engine/include/banz/runtime_patch.hpp` + `tpc_kernels/banz_steer_project_bf16.c` for zero-weight-mutation runtime steering hooks.
+- **Qwen4-35B-A3B TP1 Speed & Fidelity Lift (1x Gaudi 2, `131K` Context, `reasoning_effort=xhigh`):**
+  - Bare `K=0` decode jumped **`+18.8%`** (`118.0 -> 140.2 tok/s`, `7.13 ms/tok`, `32.5%` real E2E HBM2E).
+  - Batched bare decode reached **`B=8` `659 tok/s` (`12.14 ms`, `40.4%` E2E HBM2E)**, **`B=16` `875 tok/s` (`18.28 ms`, `38.6%` E2E HBM2E)**, and **`B=32` `1,070 tok/s` (`29.89 ms`)**.
+  - DFlash2 `K=8` cycle time cut **`-11%`** (`18.2 -> 16.27 ms/cycle`), reaching **`324 tok/s`** live post-think JSON (`185 tok/s` `<think>`, `490.3 tok/s` non-think `K=12` peak).
+  - Live `xhigh` Fidelity Gate (`tools/banz_fidelity_eval.py`): **`8/8 (100.0%)` Suite A + `9/9 (100.0%)` Suite B NIAH** (`0` errors, `0/8` ECC).
+- **GLM-5.3-Flash TP4 Real Silicon Lift (4x Gaudi 2, `256K` Context, `reasoning_effort=high`):**
+  - Wired `cache_shared_bf16=on` (`-84` FP8 dequant ops/step), unlocked `shm_mapped_ar=on` with `op9`/`op9_dedup`, added Shared MLP (`MME`) || Routed MoE (`TPC`) overlap, and stacked `mhc_sink_norm_parallel + hc_fn_splitk_bgemm + mla_batch16_t1 + kda_mega + df2_oncard_topk64 + auto_sram + qman_delta`.
+  - Bare `B=1` jumped **`+34.4%`** (`17.86 -> 13.29 ms`, **`75.2 tok/s`**, AllReduce `-75%` `1.70 -> 0.42 ms`); bare `B=16` jumped **`+45.3%`** (`56.15 -> 38.65 ms`, **`413.9 tok/s`**, AllReduce `-80%`).
+  - On-card ARC `op9` v5 `compact_v5` (`fw_v1.2b`, `c2` repair-free) + QMAN/MME B2B fixes reached **`454.6 tok/s` (`35.20 ms`, p99 `35.31 ms`, `+10.3%` over prod)** at `B=16`, cutting TP4 AllReduce wait by **`-61%`** by bypassing factory spare-TPC binning skew.
+  - Live HTTP DFlash2 structured JSON jumped **`+31%`** (`146 -> 191 tok/s` post-think, `180 tok/s` full wall).
+- **Hardened Safety Gates & Rust Zero-Trace SSE Server:**
+  - Closed all 5 independent P0 safety gates: `op9` heterogeneous dedup `T<=32` fail-closed, `mme_b2b_no_eb` post-SRAM footprint restamping + multi-inflight tracking, and GLM in-chain RoCE `MON_ARM+FENCE` receive barrier + `pl_red` lifetime hold + transactional snapshot/restore.
+  - Wave-24 Rust Zero-Trace SSE server (`485/485` tests passing, zero clippy warnings).
+
+---
+
 ## [v1.1.0] - Custom MME ARC ABI v4 (`fw_v1.2a`), 85 LUT-Free ELFs, On-Card CoW Penalty Masking & Honest FP8 Fidelity Suite
 
 ### Added

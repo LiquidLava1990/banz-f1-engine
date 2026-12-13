@@ -364,10 +364,10 @@ def verify_against_oracle(
 
 def main() -> None:
     ap = argparse.ArgumentParser(description="Build precomputed DSpine2 TG/TSV BF16 tables.")
-    ap.add_argument("--pack-dir", default="/data/packs/glm53_flash_tp4")
-    ap.add_argument("--dspine-dir", default="/data/models/GLM-5.3-Flash-DSpine")
-    ap.add_argument("--out", default="/data/packs/glm53_flash_tp4/dspine2_tables.bin")
-    ap.add_argument("--oracle-dir", default="/var/tmp/banz-scratch/default/glm53_oracle")
+    ap.add_argument("--pack-dir", default="/mnt/fastmodels/banz-packs/glm53_flash_tp4")
+    ap.add_argument("--dspine-dir", default="/mnt/fastmodels/GLM-5.3-Flash-DSpine")
+    ap.add_argument("--out", default="/mnt/fastmodels/banz-packs/glm53_flash_tp4/dspine2_tables.bin")
+    ap.add_argument("--oracle-dir", default="/mnt/data2/Deletable Test/gemini/glm53_oracle")
     ap.add_argument("--world-size", type=int, default=4)
     ap.add_argument("--chunk-rows", type=int, default=8192)
     ap.add_argument("--threads", type=int, default=4)

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Banz F1 Engine: CPU Unit Tests & ELF Hygiene Audit for Lane
+// Banz F1 Engine: CPU Unit Tests & ELF Hygiene Audit for Lane W16-B
 // (On-Card Repetition / Frequency / Presence Penalty Masking for 24-TPC Top-64 Sampling).
 
 #include "banz_device_penalty.hpp"
@@ -441,7 +441,7 @@ void test_descriptor_builder_and_validator() {
         check(!banz_penalty::validate_apply_penalties_params(bad, &err),
               "reject undersized slot_params tensor");
     }
-    // Reject non-256B-aligned logits_va (cache-line disjointness prerequisite).
+    // [Opus W16 P2-20] Reject non-256B-aligned logits_va (cache-line disjointness prerequisite).
     {
         ge::TpcLaunchParams bad_va{};
         check(!banz_penalty::make_apply_penalties_params(
@@ -453,7 +453,7 @@ void test_descriptor_builder_and_validator() {
         check(!banz_penalty::validate_apply_penalties_params(bad_v, &err),
               "P2-20: validate_apply_penalties_params rejects non-256B logits_va");
     }
-    // Fail closed on scale overflow or invalid rep instead of silently zeroing!
+    // [Opus W16 P2-17] Fail closed on scale overflow or invalid rep instead of silently zeroing!
     {
         banz_penalty::PenaltyParams ov{1.0f, 1e30f, 0.0f};
         const auto sp_ov = ov.sanitize(/*logit_scale=*/1e-20f);
@@ -466,7 +466,7 @@ void test_descriptor_builder_and_validator() {
               "P2-17: pack_penalty_batch fails closed on scale overflow");
     }
 
-    // >1024 unique tokens dynamically expand up to 8192; >8192 triggers
+    // [Opus W16 P0-1 + P1-9] >1024 unique tokens dynamically expand up to 8192; >8192 triggers
     // `any_truncated == true` / `choose_dynamic_k_pen == 0` fail-closed fallback!
     {
         banz_penalty::SlotPenaltyTracker tr{};
@@ -507,7 +507,7 @@ void test_descriptor_builder_and_validator() {
               "P0-1: >8192 unique tokens immediately triggers O(1) host fallback");
     }
 
-    // Copy-on-Write scratch logits isolation proof:
+    // [Opus W16 P0-2] Copy-on-Write scratch logits isolation proof:
     // Penalizing `cow_logits` and injecting `topk64_scan` failure leaves `s_logits` 100% pristine!
     {
         constexpr uint32_t kV = 256u;
@@ -642,7 +642,7 @@ int main(int argc, char** argv) {
     const std::string elf_path =
         (argc > 1 && argv[1] && argv[1][0] != '\0')
             ? std::string(argv[1])
-            : std::string("build/tpc_elfs/banz_apply_penalties_bf16.o");
+            : std::string("/mnt/data2/Deletable Test/gemini/w16_penalties/banz_apply_penalties_bf16.o");
 
     std::printf("=== BANZ F1 TEST: Lane W16-B On-Device BF16 Penalty Masking ===\n");
     test_penalty_math_parity();

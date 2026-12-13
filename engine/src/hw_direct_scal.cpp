@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "banz/hw_direct_scal.hpp"
+#include "banz/native_queue.hpp"
+#include "banz/grouped_wait.hpp"
+#include "banz/decode_trace.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -8,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <thread>
+#include <unordered_map>
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
@@ -15,13 +19,149 @@
 #if defined(__unix__)
 #include <dlfcn.h>
 #endif
+#if defined(__linux__)
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/ioctl.h>
+#include <unistd.h>
+#endif
 
 namespace ge {
+#ifdef BANZ_DEVICE_TIMELINE
+static thread_local bool probe_enabled = true;
+extern "C" bool banz_device_probe_enabled(bool enabled) {
+    const bool previous = probe_enabled;
+    probe_enabled = enabled;
+    return previous;
+}
+// Diagnostic only. One active queue per op. Engine barriers perturb overlap.
+// Each slot retains the latest execution of its chain, in raw device ticks.
+namespace {
+struct DeviceSample {
+    size_t segment, index;
+    unsigned lane = 0;
+    char name[64]{};
+};
+struct DeviceTimeline {
+    static constexpr size_t capacity = 32768, stride = 128;
+    DirectScalCard* owner = nullptr;
+    HbmAlloc buf{};
+    size_t segments = 0;
+    bool overflow = false;
+    std::vector<DeviceSample> samples;
+
+    uint64_t reserve(DirectScalCard& card, const std::vector<ChainOpSpec>& ops,
+                     std::string* err) {
+        if (!probe_enabled || overflow) return 0;
+        const auto* target = std::getenv("BANZ_DEVICE_PROBE");
+        if (!target || !*target || (owner && owner != &card)) return 0;
+        if (std::strcmp(target,"all") && std::to_string(ops.size()) != target) return 0;
+        if (ops.size() > capacity - samples.size()) {
+            overflow = true;
+            std::fprintf(stderr,"Device timeline full on module %u\n",card.module_id());
+            return 0;
+        }
+        for (const auto& op : ops)
+            if (op.kind != ChainOpKind::kNormal) return 0;
+        if (!owner) {
+            constexpr size_t bytes = stride*capacity;
+            if (card.scratch_bytes() < bytes) return 0;
+            buf = card.alloc_hbm(bytes,err);
+            if (!buf.valid()) return 0;
+            auto* scratch = static_cast<uint8_t*>(card.scratch_host_ptr());
+            std::vector<uint8_t> saved(scratch,scratch+bytes);
+            std::memset(scratch,0,bytes);
+            bool ok = card.memcpy_h2d(buf.dev_va,card.scratch_dev_va(),bytes,nullptr,err);
+            std::memcpy(scratch,saved.data(),bytes);
+            if (!ok) { card.free_hbm(buf); return 0; }
+            owner = &card;
+            samples.reserve(capacity);
+        }
+        const auto base = buf.dev_va + stride*samples.size();
+        for (size_t i=0; i<ops.size(); ++i) {
+            const auto& op = ops[i];
+            DeviceSample r{segments,i};
+            if (op.engine_group == kScalGroupMme && op.mme_tmpl) {
+                const auto& k = op.mme_tmpl->key;
+                std::snprintf(r.name,sizeof(r.name),"MME_%ux%ux%u",unsigned(k.m),unsigned(k.k),unsigned(k.n));
+            } else {
+                std::snprintf(r.name,sizeof(r.name),"TPC_%llx",(unsigned long long)op.tpc.kernel_text_hbm_va);
+            }
+            samples.push_back(r);
+        }
+        ++segments;
+        return base;
+    }
+
+    void dump(DirectScalCard& card) {
+        if (owner != &card) return;
+        if (!card.poisoned() && card.memcpy_d2h(card.scratch_dev_va(),buf.dev_va,
+                                               samples.size()*stride,nullptr,nullptr)) {
+            auto* data = static_cast<const uint32_t*>(card.scratch_host_ptr());
+            for (size_t i=0;i<samples.size();++i) {
+                const auto& r = samples[i];
+                std::fprintf(stderr,"DEVICE_TICK,%u,%zu,%zu,%s,%u,%u,%u\n",card.module_id(),
+                             r.segment,r.index,r.name,r.lane,data[32*i],data[32*i+16]);
+            }
+        } else std::fprintf(stderr,"Device timeline readback failed on module %u\n",card.module_id());
+        card.free_hbm(buf);
+        *this = {};
+    }
+};
+DeviceTimeline timelines[8];
+struct QueueProbe {
+    uint64_t base = 0;
+    DeviceSample* samples = nullptr;
+    void emit(std::vector<uint8_t>& s, size_t oi, unsigned side, unsigned lane) const {
+        samples[oi].lane = lane;
+        QmanPacketMsgLong pkt{};
+        pkt.opcode = kQmanMsgLong;
+        pkt.op = 1;
+        pkt.eng_barrier = 1;
+        pkt.msg_barrier = 1;
+        pkt.addr = base + oi*DeviceTimeline::stride + side*64;
+        const auto* p = reinterpret_cast<const uint8_t*>(&pkt);
+        s.insert(s.end(),p,p+sizeof(pkt));
+    }
+};
+thread_local QueueProbe queue_probe;
+} // namespace
+extern "C" void banz_device_snapshot(unsigned module, unsigned batch, unsigned sample, long long end) {
+    if (module >= 8) return;
+    auto& timeline = timelines[module];
+    if (timeline.overflow) {
+        std::fprintf(stderr,"Incomplete device timeline on module %u, skipping snapshot\n",module);
+        return;
+    }
+    auto* card = timeline.owner;
+    const char* dir = std::getenv("BANZ_TRACE_DIR");
+    if (!card || !dir || card->poisoned()) return;
+    const size_t bytes = timeline.samples.size()*DeviceTimeline::stride;
+    auto* ptr = static_cast<uint8_t*>(card->scratch_host_ptr());
+    std::vector<uint8_t> saved(ptr,ptr+bytes);
+    bool ok = card->memcpy_d2h(card->scratch_dev_va(),timeline.buf.dev_va,bytes,nullptr,nullptr);
+    if (ok) {
+        char path[4096];
+        const int len = std::snprintf(path,sizeof(path),"%s/device_b%u_m%u_s%u.ticks",dir,batch,module,sample);
+        FILE* f = len > 0 && size_t(len)<sizeof(path) ? std::fopen(path,"wx") : nullptr;
+        if (f) {
+            const auto* data = reinterpret_cast<const uint32_t*>(ptr);
+            for (size_t i=0;i<timeline.samples.size();++i) {
+                const auto& r = timeline.samples[i];
+                std::fprintf(f,"%lld,%u,%zu,%zu,%s,%u,%u,%u\n",end,module,r.segment,r.index,r.name,
+                             r.lane,data[32*i],data[32*i+16]);
+            }
+            if (std::fclose(f)) std::perror("device snapshot close");
+        } else std::perror("device snapshot open");
+    } else std::fprintf(stderr,"Device snapshot failed on module %u\n",module);
+    std::memcpy(ptr,saved.data(),bytes);
+}
+#endif
 
 namespace {
 
 // SCAL's reserved long-SO monitor workaround SOB on DCORE0 (`sos_pool_long_monitor_wa`,
-// index 8184 = 0xFC107FE0). Must NEVER be used as our TPC dummy completion sink.
+// index 8184 = 0xFC107FE0). Must NEVER be used as our TPC dummy completion sink (Opus A P0-3).
 inline constexpr uint32_t kForbiddenLongMonWaSobLbw = 0xFC107FE0u;
 inline constexpr unsigned kScalHighPriorityStream   = 1u; // scal.h:32
 inline constexpr unsigned kScalLowPriorityStream    = 2u; // scal.h:33
@@ -72,6 +212,19 @@ struct ScalCgInfoV3Abi {
     bool     isDirectMode;
 };
 static_assert(sizeof(ScalCgInfoV3Abi) == 0xA8, "ScalCgInfoV3Abi size mismatch with libscal.so 1.24.2");
+
+// Exact layout of `_scal_host_fence_counter_info_t` (scal.h:122-133) with tail guard.
+struct ScalHostFenceCounterInfoAbi {
+    const char*              name;
+    unsigned                 sm;
+    unsigned                 cq_index;
+    unsigned                 so_index;
+    unsigned                 master_monitor_index;
+    const volatile uint64_t* ctr;
+    const uint64_t*          request_counter;
+    bool                     isr_enabled;
+    uint64_t                 abi_tail_guard[8];
+};
 
 struct ScalClusterInfoAbi {
     const char* name;
@@ -183,8 +336,50 @@ using FnScalSetPrio     = int (*)(void*, unsigned);
 using FnScalStrmInfo    = int (*)(void*, ScalStreamInfoAbi*);
 using FnScalSubmit      = int (*)(void*, unsigned, unsigned);
 using FnScalCgInfoV3    = int (*)(void*, ScalCgInfoV3Abi*);
+using FnScalHfcInfo     = int (*)(void*, ScalHostFenceCounterInfoAbi*);
 using FnScalClusterInfo = int (*)(void*, ScalClusterInfoAbi*);
 using FnScalSoPoolInfo  = int (*)(void*, ScalSoPoolInfoAbi*);
+
+// Self-verifying discovery of Gaudi 2 libscal.so 1.24.2 CompletionGroup host-memory counter
+// pointer (`pCounter`). Returns nullptr unless all 7 ABI invariants and the initial live value
+// match `cg_info` bit-for-bit, guaranteeing safe fallback to `scal_completion_group_get_infoV3`.
+inline const volatile uint64_t* probe_scal_cg_counter_ptr(void* cg_handle,
+                                                          const ScalCgInfoV3Abi& cg_info) noexcept {
+    if (!cg_handle || cg_info.isDirectMode) return nullptr;
+    const auto* base = reinterpret_cast<const uint8_t*>(cg_handle);
+    auto rd_u32 = [&](size_t off) noexcept -> uint32_t {
+        uint32_t v = 0u;
+        std::memcpy(&v, base + off, sizeof(v));
+        return v;
+    };
+    auto rd_u8 = [&](size_t off) noexcept -> uint8_t {
+        return base[off];
+    };
+    auto rd_u64 = [&](size_t off) noexcept -> uint64_t {
+        uint64_t v = 0ULL;
+        std::memcpy(&v, base + off, sizeof(v));
+        return v;
+    };
+    // Verify 7 structural fields of Scal::CompletionGroup (libscal.so 1.24.2):
+    if (rd_u32(0x3cu) != cg_info.long_so_sm) return nullptr;
+    if (rd_u32(0x40u) != cg_info.long_so_index) return nullptr;
+    if ((rd_u8(0x50u) != 0u) != cg_info.tdr_enabled) return nullptr;
+    if (cg_info.tdr_enabled && rd_u32(0x54u) != cg_info.tdr_sos) return nullptr;
+    if (rd_u32(0xe0u) != cg_info.index_in_scheduler) return nullptr;
+    if ((rd_u8(0xf0u) != 0u) != cg_info.force_order) return nullptr;
+    if (rd_u32(0xf4u) != cg_info.force_order_inc_value) return nullptr;
+
+    const uint64_t ptr_raw = rd_u64(0x48u);
+    if (ptr_raw < 0x10000ULL || ptr_raw >= 0x0000800000000000ULL || (ptr_raw & 7ULL) != 0ULL) {
+        return nullptr;
+    }
+    const auto* cand = reinterpret_cast<const volatile uint64_t*>(static_cast<uintptr_t>(ptr_raw));
+    uint64_t observed = 0ULL;
+    if (!poll_host_fence_counter_acquire(cand, observed) || observed != cg_info.current_value) {
+        return nullptr;
+    }
+    return cand;
+}
 
 inline uint32_t align_up_u32(uint32_t v, uint32_t a) noexcept {
     return (v + a - 1u) & ~(a - 1u);
@@ -211,7 +406,7 @@ inline uint64_t fnv1a_64_bytes(const uint8_t* p, size_t n) noexcept {
 
 std::atomic<uint64_t> g_next_scal_instance_id{1ULL};
 
-// Fail-closed single-thread ownership guard for shared `ecb_host_` / HBM sync
+// Opus 3A P2-3: Fail-closed single-thread ownership guard for shared `ecb_host_` / HBM sync
 // staging buffer (`stage_hbm_image`, `launch_tpc_sync`, `launch_mme_sync`).
 // Active in all build modes (including `-DNDEBUG`); steady-state cost is one atomic load + cmp.
 bool check_ecb_owner_thread(std::atomic<std::thread::id>& slot,
@@ -242,13 +437,31 @@ bool check_ecb_owner_thread(std::atomic<std::thread::id>& slot,
 
 } // namespace
 
-namespace {
-
-bool module_id_in_csv(uint32_t module_id, const char* spec, bool* parsed_any_out) {
-    if (!spec || spec[0] == '\0') {
-        if (parsed_any_out) *parsed_any_out = false;
+bool DirectScalCard::is_module_allowed(uint32_t module_id,
+                                       const char* allowlist_override,
+                                       std::string* reason) {
+    if (module_id == 6u && !allowlist_override) {
+        const char* allow_m6 = std::getenv("BANZ_ALLOW_MODULE_6");
+        if (!allow_m6 || std::strcmp(allow_m6, "1") != 0) {
+            if (reason) {
+                *reason = "Module 6 is reserved unless BANZ_ALLOW_MODULE_6=1";
+            }
+            return false;
+        }
+    }
+    const char* raw_env = allowlist_override;
+    if (!raw_env) {
+        raw_env = std::getenv("BANZ_ALLOWED_MODULES");
+    }
+    const char* spec = raw_env ? raw_env : kDefaultAllowedModules;
+    if (spec[0] == '\0') {
+        if (reason) {
+            *reason = "Module " + std::to_string(module_id) +
+                      " refused: BANZ_ALLOWED_MODULES is empty (fail-closed Node B guard)";
+        }
         return false;
     }
+
     const std::string s(spec);
     size_t pos = 0u;
     bool parsed_any = false;
@@ -282,54 +495,15 @@ bool module_id_in_csv(uint32_t module_id, const char* spec, bool* parsed_any_out
         if (errno == 0 && p_end == tok.c_str() + tok.size() && val <= 63UL) {
             parsed_any = true;
             if (static_cast<uint32_t>(val) == module_id) {
-                if (parsed_any_out) *parsed_any_out = true;
                 return true;
             }
         }
     }
-    if (parsed_any_out) *parsed_any_out = parsed_any;
-    return false;
-}
-
-} // namespace
-
-bool DirectScalCard::is_module_allowed(uint32_t module_id,
-                                       const char* allowlist_override,
-                                       std::string* reason) {
-    // Environment-driven deny-list takes precedence when no explicit override is passed.
-    if (!allowlist_override) {
-        const char* denied_env = std::getenv("BANZ_DENIED_MODULES");
-        if (denied_env && denied_env[0] != '\0' &&
-            module_id_in_csv(module_id, denied_env, nullptr)) {
-            if (reason) {
-                *reason = "Refusing to open Gaudi module " + std::to_string(module_id) +
-                          ": listed in BANZ_DENIED_MODULES=\"" + std::string(denied_env) + "\"";
-            }
-            return false;
-        }
-    }
-    const char* raw_env = allowlist_override;
-    if (!raw_env) {
-        raw_env = std::getenv("BANZ_ALLOWED_MODULES");
-    }
-    const char* spec = raw_env ? raw_env : kDefaultAllowedModules;
-    if (spec[0] == '\0') {
-        if (reason) {
-            *reason = "Module " + std::to_string(module_id) +
-                      " refused: BANZ_ALLOWED_MODULES is empty (fail-closed module guard)";
-        }
-        return false;
-    }
-
-    bool parsed_any = false;
-    if (module_id_in_csv(module_id, spec, &parsed_any)) {
-        return true;
-    }
 
     if (reason) {
         *reason = "Refusing to open Gaudi module " + std::to_string(module_id) +
-                  ": not in BANZ_ALLOWED_MODULES=\"" + std::string(spec) + "\"" +
-                  (parsed_any ? " (set BANZ_ALLOWED_MODULES to select target modules)"
+                  ": not in BANZ_ALLOWED_MODULES=\"" + s + "\"" +
+                  (parsed_any ? " (Node B modules 0..3 are protected by default)"
                               : " (no valid module IDs parsed; fail-closed)");
     }
     return false;
@@ -431,18 +605,211 @@ bool DirectScalCard::init_stream(StreamCtx& ctx,
         if (err_msg) *err_msg = std::string("scal_completion_group_get_infoV3(") + cg_name + ") failed rc=" + std::to_string(rc);
         return false;
     }
-    ctx.cg_index    = cg_info.index_in_scheduler;
-    ctx.cg_target   = cg_info.current_value;
-    ctx.force_order = cg_info.force_order;
-    ctx.fo_inc      = cg_info.force_order ? cg_info.force_order_inc_value : 0u;
+    ctx.cg_index            = cg_info.index_in_scheduler;
+    ctx.cg_target           = cg_info.current_value;
+    ctx.force_order         = cg_info.force_order;
+    ctx.fo_inc              = cg_info.force_order ? cg_info.force_order_inc_value : 0u;
+    ctx.host_fence_counter  = nullptr;
+    ctx.host_fence_verified = false;
+
+    // Wave 23 Exotic Lever 6A: cache direct ~5 ns host-memory completion counter pointer
+    // (env `BANZ_DIRECT_CG_POLL=0` forces legacy `get_infoV3` polling; null falls back cleanly).
+    const char* direct_poll_env = std::getenv("BANZ_DIRECT_CG_POLL");
+    const bool allow_direct_poll = (!direct_poll_env || std::strcmp(direct_poll_env, "0") != 0);
+    if (allow_direct_poll) {
+        if (scal_api_.scal_get_host_fence_counter_handle_by_name &&
+            scal_api_.scal_host_fence_counter_get_info) {
+            auto fn_hfc_by_name = reinterpret_cast<FnScalGetByName>(scal_api_.scal_get_host_fence_counter_handle_by_name);
+            auto fn_hfc_info    = reinterpret_cast<FnScalHfcInfo>(scal_api_.scal_host_fence_counter_get_info);
+            void* hfc_handle = nullptr;
+            if (fn_hfc_by_name(scal_, cg_name, &hfc_handle) == 0 && hfc_handle != nullptr) {
+                ScalHostFenceCounterInfoAbi hfc_info{};
+                constexpr uint64_t kTailGuardCanary = 0x5A5A5A5AA5A5A5A5ULL;
+                for (uint64_t& g : hfc_info.abi_tail_guard) g = kTailGuardCanary;
+                uint64_t obs = 0ULL;
+                if (fn_hfc_info(hfc_handle, &hfc_info) == 0 &&
+                    hfc_info.abi_tail_guard[0] == kTailGuardCanary &&
+                    hfc_info.abi_tail_guard[7] == kTailGuardCanary &&
+                    poll_host_fence_counter_acquire(hfc_info.ctr, obs) &&
+                    obs == cg_info.current_value) {
+                    ctx.host_fence_counter = hfc_info.ctr;
+                }
+            }
+        }
+        if (!ctx.host_fence_counter) {
+            ctx.host_fence_counter = probe_scal_cg_counter_ptr(ctx.cg, cg_info);
+        }
+    }
     ctx.inflight.clear();
     return true;
 }
 
+TpcBinningInfo decode_tpc_binning_mask(uint64_t raw_tpc_binning_mask) noexcept {
+    TpcBinningInfo info{};
+    info.raw_tpc_binning_mask = raw_tpc_binning_mask;
+    info.dcore0_lane_mask     = 0x3Fu;
+    info.binned_primary_tpc   = -1;
+    info.underloaded_dcore    = -1;
+    info.preferred_tpc_start  = 0u;
+    // Gaudi 2 eFuse convention (verified via `HL_INFO_DEV_SIGNED` `cpucp_info.tpc_binning_mask`):
+    // - Bit 24 set (`0x01000000`) with bits 0..23 clear: spare TPC24 parked, clean 24/24 primary die.
+    // - Bit 24 clear with exactly one bit `b in [0..23]` set: primary TPC `b` fused off and spare
+    //   `TPC24` (`DCORE0_TPC6`) substituted. When `b >= 6`, `DCORE0` carries 7 physical TPCs
+    //   (`{0..5, b}`) while `DCORE(b/6)` carries 5 physical TPCs.
+    const bool spare_fused = ((raw_tpc_binning_mask & (1ULL << 24)) != 0ULL);
+    const uint32_t prim_mask = static_cast<uint32_t>(raw_tpc_binning_mask & 0xFFFFFFULL);
+    if (!spare_fused && prim_mask != 0u && (prim_mask & (prim_mask - 1u)) == 0u) {
+        uint32_t b = 0u;
+        while (b < 24u && ((prim_mask & (1u << b)) == 0u)) ++b;
+        if (b < 24u) {
+            info.binned_primary_tpc = static_cast<int8_t>(b);
+            if (b >= 6u) {
+                info.dcore0_lane_mask    = 0x3Fu | (1u << b);
+                info.underloaded_dcore   = static_cast<int8_t>(b / 6u);
+                const uint8_t dcore_base = static_cast<uint8_t>((b / 6u) * 6u);
+                info.preferred_tpc_start = (dcore_base == b)
+                                               ? static_cast<uint8_t>(dcore_base + 1u)
+                                               : dcore_base;
+            }
+        }
+    }
+    return info;
+}
+
+bool binning_aware_tpc_env_enabled() noexcept {
+    const char* env = std::getenv("BANZ_BINNING_AWARE_TPC");
+    if (!env || !*env) return true;
+    if (std::strcmp(env, "0") == 0 || std::strcmp(env, "false") == 0 ||
+        std::strcmp(env, "FALSE") == 0 || std::strcmp(env, "off") == 0 ||
+        std::strcmp(env, "OFF") == 0 || std::strcmp(env, "no") == 0 ||
+        std::strcmp(env, "NO") == 0) {
+        return false;
+    }
+    return true;
+}
+
+namespace {
+#if defined(__linux__)
+struct HlInfoArgsAbi {
+    uint64_t return_pointer;
+    uint32_t return_size;
+    uint32_t op;
+    uint32_t extra;
+    uint32_t pad;
+};
+static_assert(sizeof(HlInfoArgsAbi) == 24, "hl_info_args UAPI size mismatch");
+
+constexpr unsigned long kDrmIoctlHlInfo          = 0xC0186440UL;
+constexpr uint32_t      kHlInfoDevSignedOp       = 40u;
+constexpr size_t        kHlInfoSignedSize        = 7944u;
+constexpr size_t        kHlInfoSignedDevLenOff   = 2820u;
+constexpr size_t        kHlInfoSignedDevInfoOff  = 2822u;
+constexpr size_t        kCpucpInfoSize           = 1768u;
+constexpr size_t        kCpucpTpcBinningMaskOff  = 1584u;
+
+bool query_hl_info_tpc_binning_mask_fd(int fd, uint64_t& out_mask) noexcept {
+    if (fd < 0) return false;
+    std::vector<uint8_t> buf(kHlInfoSignedSize, 0u);
+    HlInfoArgsAbi args{};
+    args.return_pointer = reinterpret_cast<uint64_t>(buf.data());
+    args.return_size    = static_cast<uint32_t>(buf.size());
+    args.op             = kHlInfoDevSignedOp;
+    args.extra          = 0u;
+    args.pad            = 0u;
+    if (::ioctl(fd, kDrmIoctlHlInfo, &args) < 0) {
+        return false;
+    }
+    uint16_t dev_info_len = 0u;
+    std::memcpy(&dev_info_len, buf.data() + kHlInfoSignedDevLenOff, sizeof(dev_info_len));
+    if (dev_info_len < kCpucpInfoSize ||
+        kHlInfoSignedDevInfoOff + kCpucpTpcBinningMaskOff + sizeof(uint64_t) > buf.size()) {
+        return false;
+    }
+    uint64_t mask = 0ULL;
+    std::memcpy(&mask, buf.data() + kHlInfoSignedDevInfoOff + kCpucpTpcBinningMaskOff, sizeof(mask));
+    out_mask = mask;
+    return true;
+}
+
+bool read_sysfs_u32_file(const std::string& path, uint32_t& out_val) noexcept {
+    FILE* fp = std::fopen(path.c_str(), "r");
+    if (!fp) return false;
+    unsigned long v = 0;
+    const bool ok = (std::fscanf(fp, "%lu", &v) == 1);
+    std::fclose(fp);
+    if (ok) out_val = static_cast<uint32_t>(v);
+    return ok;
+}
+
+bool open_control_dev_for_module(uint32_t module_id, int& out_fd) noexcept {
+    out_fd = -1;
+    struct SysfsSpec {
+        const char* sys_dir;
+        const char* entry_prefix;
+        const char* dev_prefix;
+    };
+    static constexpr SysfsSpec kSpecs[2] = {
+        {"/sys/class/accel",      "accel", "/dev/accel/accel_controlD"},
+        {"/sys/class/habanalabs", "hl",    "/dev/hl_controlD"},
+    };
+    for (const auto& sp : kSpecs) {
+        DIR* dir = ::opendir(sp.sys_dir);
+        if (!dir) continue;
+        const size_t pfx_len = std::strlen(sp.entry_prefix);
+        struct dirent* ent = nullptr;
+        while ((ent = ::readdir(dir)) != nullptr) {
+            const char* name = ent->d_name;
+            if (std::strncmp(name, sp.entry_prefix, pfx_len) != 0) continue;
+            const char* num_s = name + pfx_len;
+            if (*num_s < '0' || *num_s > '9') continue;
+            char* endp = nullptr;
+            const unsigned long idx = std::strtoul(num_s, &endp, 10);
+            if (!endp || *endp != '\0') continue;
+            uint32_t mod_val = 0u;
+            const std::string mod_path = std::string(sp.sys_dir) + "/" + name + "/device/module_id";
+            if (!read_sysfs_u32_file(mod_path, mod_val) || mod_val != module_id) continue;
+            const std::string ctrl_path = std::string(sp.dev_prefix) + std::to_string(idx);
+            const int cfd = ::open(ctrl_path.c_str(), O_RDWR | O_CLOEXEC);
+            if (cfd >= 0) {
+                ::closedir(dir);
+                out_fd = cfd;
+                return true;
+            }
+        }
+        ::closedir(dir);
+    }
+    return false;
+}
+#endif
+
+TpcBinningInfo probe_tpc_binning_info(int compute_fd, uint32_t module_id) noexcept {
+    TpcBinningInfo info{};
+#if defined(__linux__)
+    uint64_t raw_mask = 0ULL;
+    bool ok = query_hl_info_tpc_binning_mask_fd(compute_fd, raw_mask);
+    if (!ok) {
+        int ctrl_fd = -1;
+        if (open_control_dev_for_module(module_id, ctrl_fd)) {
+            ok = query_hl_info_tpc_binning_mask_fd(ctrl_fd, raw_mask);
+            ::close(ctrl_fd);
+        }
+    }
+    if (ok) {
+        info = decode_tpc_binning_mask(raw_mask);
+        info.probed = true;
+    }
+#else
+    (void)compute_fd;
+    (void)module_id;
+#endif
+    return info;
+}
+} // namespace
+
 bool DirectScalCard::open(uint32_t module_id, std::string* err_msg) {
     close();
 
-    // fail-closed Node B guard BEFORE touching libhl-thunk or `/dev/accel*`.
+    // Opus A P1-11: fail-closed Node B guard BEFORE touching libhl-thunk or `/dev/accel*`.
     if (!is_module_allowed(module_id, nullptr, err_msg)) {
         return false;
     }
@@ -463,7 +830,7 @@ bool DirectScalCard::open(uint32_t module_id, std::string* err_msg) {
         return false;
     }
 
-    // query live SRAM base address & raw hardware SRAM size from driver.
+    // Opus A P0-2: query live SRAM base address & raw hardware SRAM size from driver.
     HlThunkHwIpInfoAbi hw_ip{};
     auto fn_hw_ip = reinterpret_cast<FnHltHwIpInfo>(hlt_api_.hlthunk_get_hw_ip_info);
     if (!fn_hw_ip || fn_hw_ip(fd_, &hw_ip) != 0 || hw_ip.sram_base_address == 0ULL || hw_ip.sram_size == 0u) {
@@ -472,6 +839,17 @@ bool DirectScalCard::open(uint32_t module_id, std::string* err_msg) {
         return false;
     }
     sram_base_addr_ = hw_ip.sram_base_address;
+    tpc_binning_    = probe_tpc_binning_info(fd_, module_id_);
+    if (tpc_binning_.probed && tpc_binning_.has_dcore_asymmetry()) {
+        std::fprintf(stderr,
+                     "[INIT] mod=%u eFuse TPC binning detected: primary_tpc=%d -> spare TPC24(DCORE0_TPC6), "
+                     "underloaded_dcore=%d, preferred_tpc_start=%u (mask=0x%08llx)\n",
+                     module_id_,
+                     static_cast<int>(tpc_binning_.binned_primary_tpc),
+                     static_cast<int>(tpc_binning_.underloaded_dcore),
+                     static_cast<unsigned>(tpc_binning_.preferred_tpc_start),
+                     static_cast<unsigned long long>(tpc_binning_.raw_tpc_binning_mask));
+    }
 
     auto fn_scal_init = reinterpret_cast<FnScalInit>(scal_api_.scal_init);
     int rc = fn_scal_init(fd_, ":/default.json", &scal_, nullptr);
@@ -493,7 +871,7 @@ bool DirectScalCard::open(uint32_t module_id, std::string* err_msg) {
         return false;
     }
 
-    // reserve the last SOB from SCAL's `compute_gp_sos` pool instead of
+    // Opus A P0-3: reserve the last SOB from SCAL's `compute_gp_sos` pool instead of
     // hardcoding SCAL's `sos_pool_long_monitor_wa` SOB 8184 (0xFC107FE0).
     {
         auto fn_so_pool      = reinterpret_cast<FnScalGetByName>(scal_api_.scal_get_so_pool_handle_by_name);
@@ -532,7 +910,7 @@ bool DirectScalCard::open(uint32_t module_id, std::string* err_msg) {
     hbm_shared_pool_ = nullptr;
     (void)fn_pool(scal_, "hbm_shared", &hbm_shared_pool_);
 
-    // dynamically query completion counts for ALL 4 compute clusters
+    // Opus A P1-2: dynamically query completion counts for ALL 4 compute clusters
     // (`compute_tpc`, `mme`, `compute_edma`, `rotator`) so binned cards never hang.
     auto fn_cluster      = reinterpret_cast<FnScalGetByName>(scal_api_.scal_get_cluster_handle_by_name);
     auto fn_cluster_info = reinterpret_cast<FnScalClusterInfo>(scal_api_.scal_cluster_get_info);
@@ -640,6 +1018,9 @@ bool DirectScalCard::open(uint32_t module_id, std::string* err_msg) {
 }
 
 void DirectScalCard::close() noexcept {
+#ifdef BANZ_DEVICE_TIMELINE
+    if (module_id()<8) timelines[module_id()].dump(*this);
+#endif
     if (scal_api_.scal_free_buffer) {
         auto fn_free = reinterpret_cast<FnScalFreeBuf>(scal_api_.scal_free_buffer);
         if (scratch_buf_)    { fn_free(scratch_buf_);    scratch_buf_ = nullptr; }
@@ -675,6 +1056,7 @@ void DirectScalCard::close() noexcept {
     rot_completions_  = 0u;
     tpc_sink_sob_idx_ = 0u;
     tpc_sink_sob_lbw_ = 0u;
+    tpc_binning_      = TpcBinningInfo{};
     chain_sync_       = ChainSyncState{};
     poisoned_.store(false, std::memory_order_release);
     last_tpc_isa_va_       = 0ULL;
@@ -774,61 +1156,50 @@ bool DirectScalCard::submit_stream_ccb(StreamCtx& ctx,
                                        uint64_t* out_target,
                                        double* submit_us,
                                        std::string* err_msg) {
+    BANZ_TRACE_SPAN("scal_submit",pkt.size());
     if (!check_not_poisoned(err_msg)) return false;
     if (!is_open() || pkt.empty()) return false;
-    if (ctx.ccb_size <= ctx.sub_align ||
+    if (!ctx.sub_align || ctx.ccb_size <= ctx.sub_align ||
         (pkt.size() % ctx.sub_align) != 0u ||
         pkt.size() > ctx.ccb_size - ctx.sub_align) {
         if (err_msg) *err_msg = "CCB packet size invalid or exceeds usable ring capacity";
         return false;
     }
 
-    // enforce CCB consumer credit check so outstanding bytes never wrap
+    // Opus A P1-1: enforce CCB consumer credit check so outstanding bytes never wrap
     // `(pi % ccb_size) / sub_align` back to 0 (which firmware treats as an empty ring).
-    auto sum_outstanding = [&]() noexcept -> uint32_t {
-        uint32_t total = 0u;
-        for (const auto& e : ctx.inflight) total += e.second;
-        return total;
-    };
-    const uint32_t max_outstanding = ctx.ccb_size - ctx.sub_align;
     while (!ctx.inflight.empty() &&
-           sum_outstanding() + static_cast<uint32_t>(pkt.size()) > max_outstanding) {
+           !native_ring_fits(ctx.ccb_pi, ctx.inflight.front().second, ctx.ccb_size,
+                             ctx.sub_align, static_cast<uint32_t>(pkt.size()))) {
         const uint64_t oldest_target = ctx.inflight.front().first;
         if (!wait_stream_cg(ctx, oldest_target, 5000.0, err_msg)) {
             return false;
         }
-        // `wait_stream_cg` pops all entries <= observed CG value; guard against unexpected no-pop.
         if (!ctx.inflight.empty() && ctx.inflight.front().first <= oldest_target) {
-            ctx.inflight.pop_front();
+            if (err_msg) *err_msg = "Completion did not release CCB credits";
+            return false;
         }
     }
 
     const auto t0 = std::chrono::steady_clock::now();
-    const uint32_t off = ctx.ccb_pi % ctx.ccb_size;
-    const uint32_t first = std::min<uint32_t>(static_cast<uint32_t>(pkt.size()), ctx.ccb_size - off);
-    std::memcpy(ctx.ccb_host + off, pkt.data(), first);
-    if (first < pkt.size()) {
-        std::memcpy(ctx.ccb_host, pkt.data() + first, pkt.size() - first);
-    }
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-
-    const uint32_t next_pi = ctx.ccb_pi + static_cast<uint32_t>(pkt.size());
     auto fn_submit = reinterpret_cast<FnScalSubmit>(scal_api_.scal_stream_submit);
-    int rc = fn_submit(ctx.stream, next_pi, ctx.sub_align);
+    int rc = submit_native_ring(ctx.ccb_host, ctx.ccb_size, ctx.sub_align, ctx.ccb_pi,
+        pkt.data(), static_cast<uint32_t>(pkt.size()),
+        [&](uint32_t next) { return fn_submit(ctx.stream, next, ctx.sub_align); });
     const auto t1 = std::chrono::steady_clock::now();
     if (submit_us) *submit_us = std::chrono::duration<double, std::micro>(t1 - t0).count();
     if (rc != 0) {
         if (err_msg) *err_msg = "scal_stream_submit failed rc=" + std::to_string(rc);
         return false;
     }
-    ctx.ccb_pi = next_pi;
     ++ctx.cg_target;
-    ctx.inflight.emplace_back(ctx.cg_target, static_cast<uint32_t>(pkt.size()));
+    ctx.inflight.emplace_back(ctx.cg_target, ctx.ccb_pi - static_cast<uint32_t>(pkt.size()));
     if (out_target) *out_target = ctx.cg_target;
     return true;
 }
 
 bool DirectScalCard::wait_stream_cg(StreamCtx& ctx, uint64_t target, double timeout_ms, std::string* err_msg) {
+    BANZ_TRACE_SPAN("scal_wait",target);
     if (!check_not_poisoned(err_msg)) return false;
     if (!is_open() || !ctx.cg) return false;
     auto fn_cg_info = reinterpret_cast<FnScalCgInfoV3>(scal_api_.scal_completion_group_get_infoV3);
@@ -837,30 +1208,69 @@ bool DirectScalCard::wait_stream_cg(StreamCtx& ctx, uint64_t target, double time
     ScalCgInfoV3Abi info{};
     uint64_t spins = 0;
     for (;;) {
-        int rc = fn_cg_info(ctx.cg, &info);
-        if (rc != 0) {
-            poisoned_.store(true, std::memory_order_release);
-            const std::string msg = "scal_completion_group_get_infoV3 failed rc=" + std::to_string(rc);
-            if (err_msg) *err_msg = msg;
-            if (abort_) abort_->trigger_abort(module_id_, rc, msg.c_str());
-            return false;
+        uint64_t cur_val = 0ULL;
+        bool used_direct = poll_host_fence_counter_acquire(ctx.host_fence_counter, cur_val);
+        if (used_direct && cur_val > ctx.cg_target) {
+            ctx.host_fence_counter = nullptr;
+            used_direct = false;
         }
-        while (!ctx.inflight.empty() && ctx.inflight.front().first <= info.current_value) {
-            ctx.inflight.pop_front();
+        if (!used_direct) {
+            int rc = fn_cg_info(ctx.cg, &info);
+            if (rc != 0) {
+                poisoned_.store(true, std::memory_order_release);
+                const std::string msg = "scal_completion_group_get_infoV3 failed rc=" + std::to_string(rc);
+                if (err_msg) *err_msg = msg;
+                if (abort_) abort_->trigger_abort(module_id_, rc, msg.c_str());
+                return false;
+            }
+            cur_val = info.current_value;
         }
-        if (info.current_value >= target) return true;
+        if (cur_val >= target) {
+            if (used_direct && !ctx.host_fence_verified) {
+                // One-time fail-safe confirmation against SCAL on the first completed wait.
+                int rc = fn_cg_info(ctx.cg, &info);
+                if (rc != 0) {
+                    poisoned_.store(true, std::memory_order_release);
+                    const std::string msg = "scal_completion_group_get_infoV3 failed rc=" + std::to_string(rc);
+                    if (err_msg) *err_msg = msg;
+                    if (abort_) abort_->trigger_abort(module_id_, rc, msg.c_str());
+                    return false;
+                }
+                if (info.current_value < cur_val) ctx.host_fence_counter = nullptr;
+                else ctx.host_fence_verified = true;
+                cur_val = info.current_value;
+                if (cur_val < target) continue;
+            }
+            // Never free queue space from an unconfirmed observation.
+            while (!ctx.inflight.empty() && ctx.inflight.front().first <= cur_val)
+                ctx.inflight.pop_front();
+            return true;
+        }
         cpu_relax();
         if ((++spins & 0xFFFu) == 0u) {
-            // poll cross-rank AbortCoordinator inside spin-wait loop.
+            // Opus A P0-4: poll cross-rank AbortCoordinator inside spin-wait loop.
             if (abort_ && abort_->is_aborted(abort_epoch_)) {
                 poisoned_.store(true, std::memory_order_release);
                 if (err_msg) *err_msg = "peer abort detected during CG wait (card poisoned)";
                 return false;
             }
             if (std::chrono::steady_clock::now() >= deadline) {
+                if (used_direct) {
+                    // Final cross-check against get_infoV3 before declaring timeout.
+                    if (fn_cg_info(ctx.cg, &info) == 0) {
+                        cur_val = info.current_value;
+                        while (!ctx.inflight.empty() && ctx.inflight.front().first <= cur_val) {
+                            ctx.inflight.pop_front();
+                        }
+                        if (cur_val >= target) {
+                            ctx.host_fence_counter = nullptr;
+                            return true;
+                        }
+                    }
+                }
                 poisoned_.store(true, std::memory_order_release);
                 const std::string msg = "CG timeout waiting for target=" + std::to_string(target) +
-                                        " current=" + std::to_string(info.current_value) +
+                                        " current=" + std::to_string(cur_val) +
                                         " (cg_idx=" + std::to_string(ctx.cg_index) + ")";
                 if (err_msg) *err_msg = msg;
                 if (abort_) abort_->trigger_abort(module_id_, kScalTimedOut, msg.c_str());
@@ -935,7 +1345,8 @@ bool DirectScalCard::submit_pdma_async(SchedPdmaDir dir,
     xfer.transfer_size = static_cast<uint32_t>(bytes);
     xfer.src_addr = src_va;
     xfer.dst_addr = dst_va;
-    ccb.emit_pdma_batch(grp, dir, &xfer, 1u, /*signal_to_cg=*/true, ctx.cg_index, /*pay_data=*/0u, /*workload_type=*/1u);
+    const uint8_t wl_type = select_pdma_workload_type(bytes);
+    ccb.emit_pdma_batch(grp, dir, &xfer, 1u, /*signal_to_cg=*/true, ctx.cg_index, /*pay_data=*/0u, wl_type);
     ccb.pad_to_256();
     if (ccb.has_error()) {
         if (err_msg) *err_msg = "CommandStreamBuilder error building PDMA packet";
@@ -949,6 +1360,7 @@ bool DirectScalCard::memcpy_h2d(uint64_t dst_hbm_va,
                                 uint64_t bytes,
                                 double* elapsed_us,
                                 std::string* err_msg) {
+    BANZ_TRACE_SPAN("H2D",bytes);
     if (!check_not_poisoned(err_msg)) return false;
     const auto t0 = std::chrono::steady_clock::now();
     constexpr uint64_t kMaxChunk = 64ULL * 1024ULL * 1024ULL;
@@ -973,6 +1385,7 @@ bool DirectScalCard::memcpy_d2h(uint64_t dst_host_dev_va,
                                 uint64_t bytes,
                                 double* elapsed_us,
                                 std::string* err_msg) {
+    BANZ_TRACE_SPAN("D2H",bytes);
     if (!check_not_poisoned(err_msg)) return false;
     const auto t0 = std::chrono::steady_clock::now();
     constexpr uint64_t kMaxChunk = 64ULL * 1024ULL * 1024ULL;
@@ -1008,7 +1421,7 @@ bool DirectScalCard::build_tpc_image(const TpcLaunchParams& params,
         if (err_msg) *err_msg = "Invalid TpcLaunchParams";
         return false;
     }
-    // rate_limit_rst_token == 0 deadlocks Gaudi 2 TPC!
+    // Opus A R3: rate_limit_rst_token == 0 deadlocks Gaudi 2 TPC!
     if (params.wr_rate_limit_rst_token == 0u || params.rd_rate_limit_rst_token == 0u) {
         if (err_msg) {
             *err_msg = "Invalid TpcLaunchParams: wr/rd rate_limit_rst_token must be non-zero (0 deadlocks TPC)";
@@ -1096,7 +1509,7 @@ bool DirectScalCard::build_tpc_image(const TpcLaunchParams& params,
         }
     }
 
-    // route unconsumed TPC completion write (add +0) to our OWNED `compute_gp_sos` SOB.
+    // Opus A P0-3: route unconsumed TPC completion write (add +0) to our OWNED `compute_gp_sos` SOB.
     grp_tmp.clear();
     append_qman_wreg32(grp_tmp, kRegTpcSyncObjMessage, 0x80000000u, /*swtc=*/false);
     append_qman_wreg32(grp_tmp, kRegTpcSyncObjAddr,    tpc_sink_sob_lbw_, /*swtc=*/false);
@@ -1111,7 +1524,7 @@ bool DirectScalCard::build_tpc_image(const TpcLaunchParams& params,
     append_qman_wreg32(grp_tmp, kRegTpcNonTensorBase, nt_words[0], /*swtc=*/false);
     append_qman_wreg_bulk(grp_tmp, static_cast<uint16_t>(kRegTpcNonTensorBase + 4u), nt_words + 1, /*num_qwords=*/26u, /*swtc=*/false);
 
-    // H1 Tier 1 #4 / S3: invalidate D/L/T caches always (bits 1..3 = 0x0E);
+    // H1 Tier 1 #4 / Opus A S3: invalidate D/L/T caches always (bits 1..3 = 0x0E);
     // set bit 0 (`icache_invalidate`) ONLY on cold kernel switch or after `invalidate_tpc_icache()`.
     const uint32_t cmd_in_grp = static_cast<uint32_t>(grp_tmp.size());
     QmanPacketWreg32 cmd_pkt{};
@@ -1336,7 +1749,7 @@ bool DirectScalCard::build_mme_image(const MmeDescriptorTemplate& tmpl,
         MmeDescriptorTemplate tmp = tmpl;
         tmp.dwords = raw_dw;
         std::array<uint32_t, kGaudi2MmeDescDwords> patched{};
-        // propagate per-activation base deltas and reject storeEn1=1 without Cout1!
+        // Opus A P1-3: propagate per-activation base deltas and reject storeEn1=1 without Cout1!
         if (!tmp.patch_into(addr_a, addr_b, addr_c, /*sob_addr=*/0u, patched,
                             addr_cout1, da, db, dc, dc1)) {
             if (err_msg) {
@@ -1695,7 +2108,7 @@ bool DirectScalCard::prepare_mme_launch(const MmeDescriptorTemplate& tmpl,
 }
 
 void DirectScalCard::free_prepared_launch(PreparedLaunch& pl) noexcept {
-    // skip `scal_free_buffer` if owning `scal_` instance was already closed/reopened.
+    // Opus A R4: skip `scal_free_buffer` if owning `scal_` instance was already closed/reopened.
     if (pl.hbm_scal_buf && scal_api_.scal_free_buffer &&
         pl.owner_scal != nullptr && pl.owner_scal == scal_ &&
         pl.owner_instance_id != 0ULL && pl.owner_instance_id == scal_instance_id_) {
@@ -1713,7 +2126,7 @@ bool DirectScalCard::validate_and_select_prepared_chunks(const PreparedLaunch& p
         if (err_msg) *err_msg = "PreparedLaunch is invalid";
         return false;
     }
-    // Never skip owner check when `pl.owner_scal == nullptr` (matches
+    // Opus 3A P2-2: Never skip owner check when `pl.owner_scal == nullptr` (matches
     // `enqueue_chain_impl` verbatim). On any open card (`scal_ != nullptr`, `scal_instance_id_ != 0`),
     // an unowned `owner_scal == nullptr` or zero `owner_instance_id` always fails closed.
     if (pl.owner_scal != scal_ || pl.owner_instance_id != scal_instance_id_) {
@@ -1786,7 +2199,7 @@ bool DirectScalCard::enqueue_prepared(CommandStreamBuilder& ccb,
         if (err_msg) *err_msg = "CommandStreamBuilder error enqueuing PreparedLaunch";
         return false;
     }
-    // keep recipe_base0 & TPC ISA trackers coherent after enqueuing a PreparedLaunch
+    // Opus A R1: keep recipe_base0 & TPC ISA trackers coherent after enqueuing a PreparedLaunch
     // so a subsequent normal launch can NEVER skip `UPDATE_RECIPE_BASE_V2` and run a stale ECB!
     if (last_base) *last_base = pl.exec_dev_va;
     if (pl.engine_group == kScalGroupTpc && pl.tpc_kernel_va != 0ULL) {
@@ -1820,7 +2233,7 @@ bool DirectScalCard::build_sync_launch_ccb(uint8_t engine_group,
     const uint8_t all_grps[4] = {kScalGroupMme, kScalGroupTpc, kScalGroupEdma, kScalGroupRtr};
     const uint16_t all_target = compute_all_barrier_target();
     out_ccb.set_command_alignment(compute_.cmd_align);
-    // Pass-7 P0-1: ALWAYS emit `UPDATE_RECIPE_BASE_V2` unconditionally on standalone
+    // Pass-7 P0-1 (Opus #43): ALWAYS emit `UPDATE_RECIPE_BASE_V2` unconditionally on standalone
     // synchronous launches. External/async paths (runner raw `compute1` `scal_stream_submit`
     // streams and custom `submit_compute_ccb` callers: FlashAttn, WY, MoE, `PreparedChain`) move
     // the hardware recipe_base0 register without updating `last_recipe_base0_*_`; emitting 32B
@@ -1924,7 +2337,7 @@ bool DirectScalCard::launch_tpc_sync(const TpcLaunchParams& params,
     std::memcpy(ecb_host_, img.data(), img.size());
     __atomic_thread_fence(__ATOMIC_RELEASE);
 
-    // honest timer starts BEFORE the synchronous `memcpy_h2d` staging PDMA!
+    // Opus A P0-1: honest timer starts BEFORE the synchronous `memcpy_h2d` staging PDMA!
     const auto t0 = std::chrono::steady_clock::now();
     double stage_us = 0.0;
 
@@ -1936,7 +2349,7 @@ bool DirectScalCard::launch_tpc_sync(const TpcLaunchParams& params,
         exec_core_addr = ecb_hbm_core_addr_;
     }
 
-    // Pass-7 P0-1: unconditionally emit `UPDATE_RECIPE_BASE_V2` via `build_sync_launch_ccb`.
+    // Pass-7 P0-1 (Opus #43): unconditionally emit `UPDATE_RECIPE_BASE_V2` via `build_sync_launch_ccb`.
     CommandStreamBuilder ccb;
     if (!build_sync_launch_ccb(kScalGroupTpc,
                                exec_dev_va,
@@ -1999,7 +2412,7 @@ bool DirectScalCard::launch_mme_sync(const MmeDescriptorTemplate& tmpl,
     std::memcpy(ecb_host_, img.data(), img.size());
     __atomic_thread_fence(__ATOMIC_RELEASE);
 
-    // honest timer starts BEFORE the synchronous `memcpy_h2d` staging PDMA!
+    // Opus A P0-1: honest timer starts BEFORE the synchronous `memcpy_h2d` staging PDMA!
     const auto t0 = std::chrono::steady_clock::now();
     double stage_us = 0.0;
 
@@ -2011,7 +2424,7 @@ bool DirectScalCard::launch_mme_sync(const MmeDescriptorTemplate& tmpl,
         exec_core_addr = ecb_hbm_core_addr_;
     }
 
-    // Pass-7 P0-1: unconditionally emit `UPDATE_RECIPE_BASE_V2` via `build_sync_launch_ccb`.
+    // Pass-7 P0-1 (Opus #43): unconditionally emit `UPDATE_RECIPE_BASE_V2` via `build_sync_launch_ccb`.
     CommandStreamBuilder ccb;
     if (!build_sync_launch_ccb(kScalGroupMme,
                                exec_dev_va,
@@ -2109,7 +2522,7 @@ bool DirectScalCard::ensure_chain_sync_ready(std::string* err_msg) {
         st.mme_fence_addr[j] = kG2Dcore0MmeQmBase + dc * kG2DcoreStride + kG2QmCpFence3Rdata4;
     }
 
-    // Guard against co-residence with Intel HCL 1.24.2: HCL claims all 3 arch stream
+    // Guard against co-residence with Intel HCL 1.24.2 (Opus P1-3): HCL claims all 3 arch stream
     // pools (numberOfArchsStreams=3), including network_gp_sos_2 and network_gp_monitors_2.
     // FastArShm does not load or initialize HCL streams and is unaffected.
     const char* allow_hcl_env = std::getenv("BANZ_ALLOW_PCHAIN_WITH_HCL");
@@ -2141,7 +2554,7 @@ bool DirectScalCard::ensure_chain_sync_ready(std::string* err_msg) {
     // (Gaudi 2 SM monitors can only observe SOBs within the same DCORE Sync Manager).
     // Note: in default.json, compute_gp_sos is on sm=0 while compute_gp_monitors is on sm=3;
     // network_gp_sos_2 + network_gp_monitors_2 share sm=1 (unused by compute0 and FastArShm).
-    // No fallback to network_gp_*_1.
+    // No fallback to network_gp_*_1 (Opus P1-3).
     const struct { const char* so; const char* mon; } kPoolPairs[] = {
         {"network_gp_sos_2", "network_gp_monitors_2"},
     };
@@ -2178,12 +2591,22 @@ bool DirectScalCard::ensure_chain_sync_ready(std::string* err_msg) {
     st.sm_base_addr = (spi.smBaseAddr != 0ULL)
                           ? spi.smBaseAddr
                           : (kG2Dcore0SmObjsBase + static_cast<uint64_t>(spi.smIndex) * kG2DcoreStride);
-    const uint32_t sob_start = spi.baseIdx + spi.size - need_sobs;
-    for (uint32_t k = 0u; k < ChainSyncState::kNumTpcSobs; ++k) {
-        st.tpc_sobs[k] = static_cast<uint16_t>(sob_start + k);
+    // Wave 23 v2 24-SOB pool (`16` TPC + `8` MME, all within 1 `msb_sid` group):
+    // Preserve legacy top-6 IDs (`tpc_sobs[0..3]=end-6..end-3`, `mme_sobs[0..1]=end-2..end-1`,
+    // i.e. 2554..2559 on SM1 network_gp_sos_2) and assign the 18 expansion SOBs immediately below
+    // (`tpc_sobs[4..15]=end-18..end-7`, `mme_sobs[2..7]=end-24..end-19`, i.e. 2536..2553).
+    const uint32_t sob_end = spi.baseIdx + spi.size;
+    for (uint32_t k = 0u; k < 4u; ++k) {
+        st.tpc_sobs[k] = static_cast<uint16_t>(sob_end - 6u + k);
     }
-    for (uint32_t k = 0u; k < ChainSyncState::kNumMmeSobs; ++k) {
-        st.mme_sobs[k] = static_cast<uint16_t>(sob_start + ChainSyncState::kNumTpcSobs + k);
+    for (uint32_t k = 4u; k < ChainSyncState::kNumTpcSobs; ++k) {
+        st.tpc_sobs[k] = static_cast<uint16_t>(sob_end - 18u + (k - 4u));
+    }
+    for (uint32_t k = 0u; k < 2u; ++k) {
+        st.mme_sobs[k] = static_cast<uint16_t>(sob_end - 2u + k);
+    }
+    for (uint32_t k = 2u; k < ChainSyncState::kNumMmeSobs; ++k) {
+        st.mme_sobs[k] = static_cast<uint16_t>(sob_end - 24u + (k - 2u));
     }
     const uint32_t mon_start = mpi.baseIdx + mpi.size - need_mons;
     for (uint32_t i = 0u; i < st.num_tpc; ++i) {
@@ -2193,7 +2616,7 @@ bool DirectScalCard::ensure_chain_sync_ready(std::string* err_msg) {
         st.mon_mme[j] = static_cast<uint16_t>(mon_start + st.num_tpc + j);
     }
 
-    // Two-pass hardware hygiene & pre-configuration:
+    // Two-pass hardware hygiene & pre-configuration (Opus P1-2):
     // Pass 1: Zero owned SOBs and force-disarm any stale armed owned monitors from a prior
     // timed-out/reopened session by directing their payload to a benign atomic +0 on tpc_sobs[0]
     // and arming GREQ >= 0 (fires immediately and disarms), then drain via barrier + CG wait.
@@ -2323,7 +2746,7 @@ TpcChainBoxAssignment assign_chain_tpc_engines(const ChainOpSpec& op,
     const bool explicit_start = (op.flags & kChainOpExplicitTpcStart) != 0u;
     if (explicit_start) {
         if (static_cast<uint32_t>(op.tpc_start_engine) >= n_tpc) {
-            // Fail closed: never wrap an out-of-range explicit start engine silently.
+            // Fail closed (Opus 5.5 P1-1): never wrap an out-of-range explicit start engine silently.
             out.active_engines = 0u;
             out.engine_mask    = 0u;
             out.out_of_range   = true;
@@ -2334,7 +2757,7 @@ TpcChainBoxAssignment assign_chain_tpc_engines(const ChainOpSpec& op,
         io_group_cursor  = (out.start_engine + out.active_engines) % n_tpc;
     } else if (rotate_single_box_tpc && explicit_same_grp && out.total_boxes == 1u) {
         // Rotate ONLY explicitly tagged independent same-group siblings (`kChainOpSameGroupAsPrev`)
-        // when `rotate_single_box_tpc` is enabled.
+        // when `rotate_single_box_tpc` is enabled (Opus 5.5 P0-1).
         out.start_engine = io_group_cursor % n_tpc;
         out.rotated      = (out.start_engine != 0u);
         io_group_cursor  = (out.start_engine + 1u) % n_tpc;
@@ -2439,6 +2862,19 @@ bool verify_chain_mme_op9_ecb_image(const std::vector<uint8_t>& mme_img,
                                     uint32_t expected_op9_cmds_per_eng,
                                     uint8_t min_abi_version,
                                     std::string* err_msg) {
+    return verify_chain_mme_op9_ecb_image(mme_img, mme_stat_chunks, mme_eng_off_chunks,
+                                          num_mme, expected_op9_cmds_per_eng, min_abi_version,
+                                          err_msg, /*allow_v5_dyn_standalone_op9=*/false);
+}
+
+bool verify_chain_mme_op9_ecb_image(const std::vector<uint8_t>& mme_img,
+                                    uint16_t mme_stat_chunks,
+                                    uint16_t mme_eng_off_chunks,
+                                    uint32_t num_mme,
+                                    uint32_t expected_op9_cmds_per_eng,
+                                    uint8_t min_abi_version,
+                                    std::string* err_msg,
+                                    bool allow_v5_dyn_standalone_op9) {
     auto fail = [&](const std::string& msg) -> bool {
         if (err_msg) *err_msg = msg;
         return false;
@@ -2449,7 +2885,7 @@ bool verify_chain_mme_op9_ecb_image(const std::vector<uint8_t>& mme_img,
     if (num_mme == 0u || num_mme > 2u || mme_stat_chunks == 0u || mme_eng_off_chunks == 0u) {
         return fail("verify_chain_mme_op9_ecb_image: invalid num_mme or chunk counts");
     }
-    if (min_abi_version != 2u && min_abi_version != 3u && min_abi_version != 4u) {
+    if (min_abi_version != 2u && min_abi_version != 3u && min_abi_version != 4u && min_abi_version != 5u) {
         return fail("verify_chain_mme_op9_ecb_image: unsupported min_abi_version");
     }
     const uint32_t stat_off      = static_cast<uint32_t>(mme_stat_chunks) * kEcbChunkBytes;
@@ -2474,7 +2910,10 @@ bool verify_chain_mme_op9_ecb_image(const std::vector<uint8_t>& mme_img,
 
     const uint32_t min_ctrl_sz = (min_abi_version == 2u)
                                      ? kBanzArcCtrlBlockBytesV2
-                                     : ((min_abi_version == 3u) ? kBanzArcCtrlBlockBytesV3 : kBanzArcCtrlBlockBytesV4);
+                                     : ((min_abi_version == 3u)
+                                            ? kBanzArcCtrlBlockBytesV3
+                                            : ((min_abi_version == 4u) ? kBanzArcCtrlBlockBytesV4
+                                                                       : kBanzArcCtrlBlockBytesV5));
 
     // 2. Verify each MME engine's Static ECB list byte-for-byte.
     for (uint32_t e = 0u; e < num_mme; ++e) {
@@ -2577,10 +3016,10 @@ bool verify_chain_mme_op9_ecb_image(const std::vector<uint8_t>& mme_img,
                 if ((pos % kEcbChunkBytes) + 8u > kEcbChunkBytes || pos + 8u > per_eng_bytes) {
                     return fail("verify_chain_mme_op9_ecb_image: op9 command straddles 256B chunk boundary");
                 }
-                if (!prev_was_setup_desc) {
+                if (!prev_was_setup_desc && !(allow_v5_dyn_standalone_op9 && min_abi_version >= 5u)) {
                     return fail("verify_chain_mme_op9_ecb_image: op9 without preceding STATIC_DESC_V2");
                 }
-                if (prev_setup_wrote_0xb004) {
+                if (prev_setup_wrote_0xb004 && !(allow_v5_dyn_standalone_op9 && min_abi_version >= 5u)) {
                     return fail("verify_chain_mme_op9_ecb_image: STATIC_DESC_V2 before op9 wrote forbidden 0xB004");
                 }
                 const uint32_t ctrl_ca = read_u32_le(mme_img.data() + base + pos + 4u);
@@ -2617,6 +3056,108 @@ bool verify_chain_mme_op9_ecb_image(const std::vector<uint8_t>& mme_img,
             return fail("verify_chain_mme_op9_ecb_image: missing terminal QMAN SWTC=1 on engine " + std::to_string(e));
         }
     }
+    return true;
+}
+
+bool encode_wave_op9_ctrl_block(const WaveOp9CtrlBlockV4Raw& base_v4,
+                                const WaveMmeOp9ChainSpec& spec,
+                                std::vector<uint8_t>& out_bytes,
+                                uint64_t hbm_shared_dev_va,
+                                uint32_t hbm_shared_core_base,
+                                uint32_t slot_meta_core_addr,
+                                uint32_t dyn_cfg_core_addr,
+                                std::string* err_msg) {
+    auto fail = [&](const std::string& m) {
+        if (err_msg) *err_msg = m;
+        return false;
+    };
+    if (base_v4.reserved0 != 0u) {
+        return fail("encode_wave_op9_ctrl_block: reserved0 must be 0");
+    }
+    const uint8_t eff_abi = spec.use_abi_v5 ? 5u : spec.abi_version;
+    if (eff_abi != 4u && eff_abi != 5u) {
+        return fail("encode_wave_op9_ctrl_block: requires effective ABI version 4 or 5");
+    }
+
+    if (eff_abi == 4u) {
+        if (spec.v5_flags != 0u || spec.active_slots_hbm_va != 0ULL || spec.tier_tmpl_table_va != 0ULL ||
+            slot_meta_core_addr != 0u || dyn_cfg_core_addr != 0u) {
+            return fail("encode_wave_op9_ctrl_block: ABI v5 fields set while use_abi_v5==false");
+        }
+        if ((base_v4.flags & ~kBanzMoeCtrlFlagTelem) != 0u) {
+            return fail("encode_wave_op9_ctrl_block: unknown ABI v4 flag bits set");
+        }
+        WaveOp9CtrlBlockV4Raw raw = base_v4;
+        raw.abi_version = 4u;
+        raw.struct_size = kBanzArcCtrlBlockBytesV4;
+        out_bytes.resize(sizeof(raw));
+        std::memcpy(out_bytes.data(), &raw, sizeof(raw));
+        return true;
+    }
+
+    // ABI v5 (`fw_v1.2b`): 112 B exact wire struct (`struct_size == 112`) in 128 B aligned block.
+    if ((spec.v5_flags & ~kBanzMoeCtrlFlagsV5Mask) != 0u ||
+        (base_v4.flags & ~kBanzMoeCtrlFlagsV5Mask) != 0u) {
+        return fail("encode_wave_op9_ctrl_block: unknown ABI v5 flag bits set");
+    }
+    const uint16_t merged_flags = static_cast<uint16_t>(base_v4.flags | spec.v5_flags);
+
+    uint32_t active_ca = 0u;
+    if (spec.active_slots_hbm_va != 0ULL) {
+        if ((spec.active_slots_hbm_va & 7ULL) != 0ULL) {
+            return fail("encode_wave_op9_ctrl_block: active_slots_hbm_va must be 8B-aligned");
+        }
+        if (spec.active_slots_hbm_va >= kBanzArcCoreAddrMinGlobal &&
+            spec.active_slots_hbm_va <= kBanzArcCoreAddrMaxGlobal) {
+            active_ca = static_cast<uint32_t>(spec.active_slots_hbm_va);
+        } else if (hbm_shared_dev_va != 0ULL && spec.active_slots_hbm_va >= hbm_shared_dev_va) {
+            const uint64_t rel = spec.active_slots_hbm_va - hbm_shared_dev_va;
+            if (rel > (static_cast<uint64_t>(kBanzArcCoreAddrMaxGlobal) - hbm_shared_core_base)) {
+                return fail("encode_wave_op9_ctrl_block: active_slots_hbm_va exceeds ARC core window");
+            }
+            active_ca = static_cast<uint32_t>(static_cast<uint64_t>(hbm_shared_core_base) + rel);
+        } else {
+            return fail("encode_wave_op9_ctrl_block: active_slots_hbm_va cannot be mapped to ARC core_addr");
+        }
+        if ((active_ca & 7u) != 0u ||
+            !banz_core_range_ok(active_ca, 8u, base_v4.hbm_min_core_addr, base_v4.hbm_max_core_addr)) {
+            return fail("encode_wave_op9_ctrl_block: active_slots_core_addr outside HBM core window");
+        }
+    }
+    if (spec.tier_tmpl_table_va != 0ULL && (spec.tier_tmpl_table_va & 7ULL) != 0ULL) {
+        return fail("encode_wave_op9_ctrl_block: tier_tmpl_table_va must be 8B-aligned");
+    }
+
+    const bool dyn_patch_on = (merged_flags & kBanzMoeCtrlFlagV5DynPatch) != 0u;
+    if (dyn_patch_on) {
+        const uint32_t meta_bytes = (base_v4.num_slots > 0u) ? (base_v4.num_slots * 4u) : 4u;
+        if (slot_meta_core_addr == 0u || (slot_meta_core_addr & 7u) != 0u ||
+            !banz_core_range_ok(slot_meta_core_addr, meta_bytes,
+                                base_v4.hbm_min_core_addr, base_v4.hbm_max_core_addr)) {
+            return fail("encode_wave_op9_ctrl_block: V5_DYN_PATCH requires valid 8B-aligned slot_meta_core_addr");
+        }
+        if (dyn_cfg_core_addr == 0u || (dyn_cfg_core_addr & 7u) != 0u ||
+            !banz_core_range_ok(dyn_cfg_core_addr, 32u,
+                                base_v4.hbm_min_core_addr, base_v4.hbm_max_core_addr)) {
+            return fail("encode_wave_op9_ctrl_block: V5_DYN_PATCH requires valid 8B-aligned dyn_cfg_core_addr");
+        }
+    } else if (slot_meta_core_addr != 0u || dyn_cfg_core_addr != 0u) {
+        return fail("encode_wave_op9_ctrl_block: slot_meta/dyn_cfg must be 0 when V5_DYN_PATCH is off");
+    }
+
+    WaveOp9CtrlBlockV5Raw raw5{};
+    raw5.v4                     = base_v4;
+    raw5.v4.abi_version         = 5u;
+    raw5.v4.struct_size         = kBanzArcCtrlBlockBytesV5;
+    raw5.v4.flags               = merged_flags;
+    raw5.active_slots_core_addr = active_ca;
+    raw5.slot_meta_core_addr    = slot_meta_core_addr;
+    raw5.dyn_cfg_core_addr      = dyn_cfg_core_addr;
+    raw5.v5_reserved            = 0u;
+    raw5.pad128[0] = raw5.pad128[1] = raw5.pad128[2] = raw5.pad128[3] = 0u;
+
+    out_bytes.resize(sizeof(raw5));
+    std::memcpy(out_bytes.data(), &raw5, sizeof(raw5));
     return true;
 }
 
@@ -2664,14 +3205,15 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
     uint32_t mme_op_cnt = 0u;
     uint32_t wave_op9_cnt = 0u;
     uint8_t  op9_abi_ver  = 0u;
+    bool     any_op9_skip_static_desc = false;
     for (size_t oi = 0u; oi < ops.size(); ++oi) {
         if (ops[oi].kind == ChainOpKind::kWaveMmeOp9) {
             if (ops[oi].engine_group != kScalGroupMme || !ops[oi].wave_op9) {
                 if (err_msg) *err_msg = "kWaveMmeOp9 requires engine_group==kScalGroupMme and non-null wave_op9 at op " + std::to_string(oi);
                 return false;
             }
-            const uint8_t av = ops[oi].wave_op9->abi_version;
-            if (av != 2u && av != 3u && av != 4u) {
+            const uint8_t av = ops[oi].wave_op9->use_abi_v5 ? 5u : ops[oi].wave_op9->abi_version;
+            if (av != 2u && av != 3u && av != 4u && av != 5u) {
                 if (err_msg) *err_msg = "kWaveMmeOp9 unsupported abi_version at op " + std::to_string(oi);
                 return false;
             }
@@ -2715,8 +3257,125 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
     std::vector<std::vector<size_t>>  tpc_bounds(n_tpc);
     std::vector<size_t>               tpc_last_ctl(n_tpc, SIZE_MAX);
     std::vector<uint64_t>             tpc_last_isa(n_tpc, 0ULL);
+    std::vector<bool>                 tpc_pending_eb(n_tpc, false);
     std::vector<std::array<uint16_t, kTotalSobSlots>> tpc_waited(n_tpc);
     for (auto& a : tpc_waited) a.fill(0u);
+
+    // Wave 24 T1-04: Per-engine shadow register state & broadcast shared TPC chunks
+    // (allocated/active ONLY when `opts.enable_qman_delta_compaction == true`, leaving legacy path bit-identical).
+    // Gaudi 2 TPC config registers [0xB5DC..0xBBB4] form one contiguous 375-DW block:
+    //   tensors[0..15] (0xB5DC..0xBAD8), SyncObjMsg (0xBADC), SyncObjAddr (0xBAE0),
+    //   NonTensor[0..52] (0xBAE4..0xBBB4, with box coords at dw[2..11] = 0xBAEC..0xBB10).
+    constexpr uint16_t kTpcShadowBaseReg = kRegTpcTensor0Base; // 0xB5DC
+    constexpr uint32_t kTpcShadowDwords  = (kRegTpcNonTensorLast - kRegTpcTensor0Base) / 4u + 1u; // 375
+    struct TpcEcbStep {
+        bool                 is_shared    = false;
+        size_t               shared_idx   = 0u;
+        std::vector<uint8_t> qman_bytes;
+        std::vector<size_t>  qman_bounds;
+        size_t               last_ctl_off = SIZE_MAX;
+    };
+    std::vector<std::array<uint32_t, kTpcShadowDwords>> tpc_shadow_vals;
+    std::vector<std::array<uint8_t,  kTpcShadowDwords>> tpc_shadow_valid;
+    std::vector<std::vector<TpcEcbStep>>                tpc_delta_steps;
+    std::vector<std::vector<uint8_t>>                   shared_tpc_chunks;
+    std::unordered_map<uint64_t, std::vector<size_t>>   shared_tpc_hash_index;
+    std::vector<std::array<uint32_t, kGaudi2MmeDescDwords>> mme_shadow_vals;
+    std::vector<std::array<uint8_t,  kGaudi2MmeDescDwords>> mme_shadow_valid;
+    if (opts.enable_qman_delta_compaction) {
+        tpc_shadow_vals.resize(n_tpc);
+        tpc_shadow_valid.resize(n_tpc);
+        for (auto& v : tpc_shadow_vals)  v.fill(0u);
+        for (auto& v : tpc_shadow_valid) v.fill(0u);
+        tpc_delta_steps.resize(n_tpc);
+        mme_shadow_vals.resize(n_mme);
+        mme_shadow_valid.resize(n_mme);
+        for (auto& v : mme_shadow_vals)  v.fill(0u);
+        for (auto& v : mme_shadow_valid) v.fill(0u);
+    }
+    auto tpc_priv_seg = [&](uint32_t t) -> TpcEcbStep& {
+        if (tpc_delta_steps[t].empty() || tpc_delta_steps[t].back().is_shared) {
+            tpc_delta_steps[t].emplace_back();
+        }
+        return tpc_delta_steps[t].back();
+    };
+    auto intern_shared_tpc_chunk = [&](const std::vector<uint8_t>& pkt) -> size_t {
+        uint64_t h = 14695981039346656037ULL;
+        for (uint8_t byte : pkt) {
+            h ^= static_cast<uint64_t>(byte);
+            h *= 1099511628211ULL;
+        }
+        auto& bucket = shared_tpc_hash_index[h];
+        for (size_t idx : bucket) {
+            if (shared_tpc_chunks[idx] == pkt) return idx;
+        }
+        const size_t new_idx = shared_tpc_chunks.size();
+        shared_tpc_chunks.push_back(pkt);
+        bucket.push_back(new_idx);
+        return new_idx;
+    };
+    auto emit_delta_reg_range = [](std::vector<uint8_t>& out_buf,
+                                   uint16_t start_reg,
+                                   const uint32_t* new_vals,
+                                   uint32_t num_dw,
+                                   uint32_t* shadow_vals,
+                                   uint8_t* shadow_valid,
+                                   uint16_t shadow_base_reg) {
+        if (num_dw == 0u) return;
+        const uint32_t base_idx = static_cast<uint32_t>(start_reg - shadow_base_reg) / 4u;
+        auto is_dirty = [&](uint32_t idx) noexcept -> bool {
+            return (shadow_valid[base_idx + idx] == 0u) || (shadow_vals[base_idx + idx] != new_vals[idx]);
+        };
+        uint32_t i = 0u;
+        if ((start_reg & 7u) != 0u) {
+            if (is_dirty(0u)) {
+                append_qman_wreg32(out_buf, start_reg, new_vals[0], false);
+            }
+            i = 1u;
+        }
+        while (i + 1u < num_dw) {
+            if (!is_dirty(i) && !is_dirty(i + 1u)) {
+                i += 2u;
+                continue;
+            }
+            const uint32_t run_start = i;
+            uint32_t run_end = i + 2u;
+            while (run_end + 1u < num_dw) {
+                if (is_dirty(run_end) || is_dirty(run_end + 1u)) {
+                    run_end += 2u;
+                } else if (run_end + 3u < num_dw && (is_dirty(run_end + 2u) || is_dirty(run_end + 3u))) {
+                    run_end += 4u;
+                } else {
+                    break;
+                }
+            }
+            const uint32_t nqw = (run_end - run_start) / 2u;
+            uint32_t dirty_dws = 0u;
+            for (uint32_t j = run_start; j < run_end; ++j) {
+                if (is_dirty(j)) ++dirty_dws;
+            }
+            if (nqw > 0u && (1u + nqw) <= dirty_dws) {
+                append_qman_wreg_bulk(out_buf, static_cast<uint16_t>(start_reg + run_start * 4u),
+                                      new_vals + run_start, static_cast<uint16_t>(nqw), false);
+            } else {
+                for (uint32_t j = run_start; j < run_end; ++j) {
+                    if (is_dirty(j)) {
+                        append_qman_wreg32(out_buf, static_cast<uint16_t>(start_reg + j * 4u), new_vals[j], false);
+                    }
+                }
+            }
+            i = run_end;
+        }
+        if (i < num_dw) {
+            if (is_dirty(i)) {
+                append_qman_wreg32(out_buf, static_cast<uint16_t>(start_reg + i * 4u), new_vals[i], false);
+            }
+        }
+        for (uint32_t j = 0u; j < num_dw; ++j) {
+            shadow_vals[base_idx + j]  = new_vals[j];
+            shadow_valid[base_idx + j] = 1u;
+        }
+    };
 
     // MME per-engine Static ECB step list: supports arbitrary interleaving of QMAN chunks & op9 commands!
     struct MmeEcbStep {
@@ -2728,9 +3387,17 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
         uint32_t             op9_ctrl_core_addr = 0u;
     };
     std::vector<std::vector<MmeEcbStep>> mme_steps(n_mme);
+    std::vector<bool>                    mme_pending_eb(n_mme, false);
+    std::vector<const ChainOpSpec*>       mme_pending_b2b_op(n_mme, nullptr);
+    // Every MME op committed on engine e since its last engine barrier (EB elision proof set).
+    constexpr size_t kMaxMmeB2bInflight = 8u;
+    std::vector<std::vector<const ChainOpSpec*>> mme_inflight(n_mme);
+    uint32_t mme_eb_emitted_cnt  = 0u;
+    uint32_t mme_eb_elided_cnt   = 0u;
+    uint32_t mme_eb_deferred_cnt = 0u;
     std::vector<std::array<uint16_t, kTotalSobSlots>> mme_waited(n_mme);
     for (auto& a : mme_waited) a.fill(0u);
-    // Dedicated MME Engine ARC-level TPC SOB watermark (`op9` firmware WAIT_SOB only).
+    // Dedicated MME Engine ARC-level TPC SOB watermark (`op9` firmware WAIT_SOB only, Opus P1-1).
     // Strictly separate from `mme_waited` (QMAN CQ-level MON_ARM+FENCE3), because QMAN CQ fences
     // do not block the Engine ARC CPU from executing `op9` and reading `s_topk_ids_shared[L]`.
     std::vector<std::array<uint16_t, ChainSyncConfig::kNumTpcSobs>> arc_waited(n_mme);
@@ -2778,70 +3445,91 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
     uint32_t total_barriers = 0u;
     uint32_t tpc_sob_rollovers = 0u;
 
+    constexpr uint32_t kAllTpcSobMask = (1u << ChainSyncConfig::kNumTpcSobs) - 1u;
+    constexpr uint32_t kAllMmeSobMask =
+        ((1u << ChainSyncConfig::kNumMmeSobs) - 1u) << ChainSyncConfig::kNumTpcSobs;
+    constexpr uint32_t kAllSobMask = kAllTpcSobMask | kAllMmeSobMask;
+
     auto mark_bound = [](std::vector<uint8_t>& s, std::vector<size_t>& b) {
         if (b.empty() || b.back() != s.size()) b.push_back(s.size());
     };
-    auto has_pending_wait = [&](const std::array<uint16_t, kTotalSobSlots>& waited,
-                                const std::array<uint16_t, kTotalSobSlots>& target_sob,
-                                bool wait_tpc, bool wait_mme) -> bool {
-        if (wait_tpc) {
-            for (uint32_t sl = 0u; sl < ChainSyncConfig::kNumTpcSobs; ++sl) {
-                if (target_sob[sl] > waited[sl]) return true;
-            }
-        }
-        if (wait_mme) {
-            for (uint32_t sl = ChainSyncConfig::kNumTpcSobs; sl < kTotalSobSlots; ++sl) {
-                if (target_sob[sl] > waited[sl]) return true;
-            }
+    auto has_pending_wait_mask = [&](const std::array<uint16_t, kTotalSobSlots>& waited,
+                                     const std::array<uint16_t, kTotalSobSlots>& target_sob,
+                                     uint32_t slot_mask) -> bool {
+        for (uint32_t sl = 0u; sl < kTotalSobSlots; ++sl) {
+            if (((slot_mask & (1u << sl)) != 0u) && target_sob[sl] > waited[sl]) return true;
         }
         return false;
+    };
+    const char* grouping = std::getenv("BANZ_GROUP_EQUAL_WAITS");
+    const char* inline_box = std::getenv("BANZ_INLINE_FIRST_BOX");
+    const bool fold_box = inline_box && std::strcmp(inline_box, "1") == 0;
+    uint64_t folded_boxes = 0;
+    const bool group_equal_waits = grouping && std::strcmp(grouping, "1") == 0;
+    uint32_t merged_waits = 0, emitted_waits = 0;
+    auto emit_wait_mask = [&](std::vector<uint8_t>& s, std::vector<size_t>& b,
+                              uint16_t mon_id,
+                              std::array<uint16_t, kTotalSobSlots>& waited,
+                              const std::array<uint16_t, kTotalSobSlots>& target_sob,
+                              uint32_t slot_mask) -> bool {
+        bool emitted_any = false;
+        for (uint32_t sl = 0u; sl < kTotalSobSlots; ++sl) {
+            if (((slot_mask & (1u << sl)) != 0u) && target_sob[sl] > waited[sl]) {
+                const auto arm = group_equal_waits
+                    ? consume_wait_group(sl, slot_mask, target_sob, waited, sob_id_for_slot, merged_waits)
+                    : make_g2_mon_arm(sob_id_for_slot(sl), target_sob[sl], false);
+                ++emitted_waits;
+                append_qman_msg_long(s, mon_arm64(mon_id), arm,
+                                     /*eb=*/false, /*mb=*/true, /*swtc=*/false);
+                append_qman_fence(s, kG2ChainQmanFenceId, 1u, 1u,
+                                  /*eb=*/false, /*mb=*/true, /*swtc=*/false);
+                mark_bound(s, b);
+                waited[sl] = target_sob[sl];
+                emitted_any = true;
+            }
+        }
+        return emitted_any;
     };
     auto emit_wait_slots = [&](std::vector<uint8_t>& s, std::vector<size_t>& b,
                                uint16_t mon_id,
                                std::array<uint16_t, kTotalSobSlots>& waited,
                                const std::array<uint16_t, kTotalSobSlots>& target_sob,
                                bool wait_tpc, bool wait_mme) -> bool {
-        bool emitted_any = false;
-        if (wait_tpc) {
-            for (uint32_t sl = 0u; sl < ChainSyncConfig::kNumTpcSobs; ++sl) {
-                if (target_sob[sl] > waited[sl]) {
-                    append_qman_msg_long(s, mon_arm64(mon_id),
-                                         make_g2_mon_arm(sob_id_for_slot(sl), target_sob[sl], /*equal=*/false),
-                                         /*eb=*/false, /*mb=*/true, /*swtc=*/false);
-                    append_qman_fence(s, kG2ChainQmanFenceId, 1u, 1u,
-                                      /*eb=*/false, /*mb=*/true, /*swtc=*/false);
-                    mark_bound(s, b);
-                    waited[sl] = target_sob[sl];
-                    emitted_any = true;
-                }
-            }
-        }
-        if (wait_mme) {
-            for (uint32_t sl = ChainSyncConfig::kNumTpcSobs; sl < kTotalSobSlots; ++sl) {
-                if (target_sob[sl] > waited[sl]) {
-                    append_qman_msg_long(s, mon_arm64(mon_id),
-                                         make_g2_mon_arm(sob_id_for_slot(sl), target_sob[sl], /*equal=*/false),
-                                         /*eb=*/false, /*mb=*/true, /*swtc=*/false);
-                    append_qman_fence(s, kG2ChainQmanFenceId, 1u, 1u,
-                                      /*eb=*/false, /*mb=*/true, /*swtc=*/false);
-                    mark_bound(s, b);
-                    waited[sl] = target_sob[sl];
-                    emitted_any = true;
-                }
-            }
-        }
-        return emitted_any;
+        const uint32_t mask = (wait_tpc ? kAllTpcSobMask : 0u) | (wait_mme ? kAllMmeSobMask : 0u);
+        return emit_wait_mask(s, b, mon_id, waited, target_sob, mask);
+    };
+    auto emit_wreg32_ctrl = [](std::vector<uint8_t>& s, uint16_t reg_off, uint32_t val,
+                               bool eb, bool mb) {
+        QmanPacketWreg32 pkt{};
+        pkt.value       = val;
+        pkt.reg_offset  = reg_off;
+        pkt.opcode      = kQmanWreg32;
+        pkt.eng_barrier = eb ? 1u : 0u;
+        pkt.msg_barrier = mb ? 1u : 0u;
+        const auto* p = reinterpret_cast<const uint8_t*>(&pkt);
+        s.insert(s.end(), p, p + sizeof(pkt));
     };
 
-    // Group rotation & barrier-entry SOB epoch snapshot state.
+    // Group rotation & barrier-entry SOB epoch snapshot state (Fable Wave 2 #11/#12).
     uint32_t tpc_group_cursor = 0u;
     std::array<uint16_t, kTotalSobSlots> group_entry_sob{};
 
     for (size_t oi = 0u; oi < ops.size(); ++oi) {
         const ChainOpSpec& op = ops[oi];
+#ifdef BANZ_DEVICE_TIMELINE
+        bool traced_lane = false;
+#endif
         const bool explicit_same_grp = (op.flags & kChainOpSameGroupAsPrev) != 0u;
         if (!explicit_same_grp) {
             group_entry_sob = sob_counts;
+        }
+
+        const bool explicit_sobs = (op.flags & kChainOpExplicitSobSlots) != 0u;
+        if (explicit_sobs && ((op.wait_sob_mask & ~kAllSobMask) != 0u)) {
+            if (err_msg) {
+                *err_msg = "Invalid wait_sob_mask (bits >= 24 set) in prepare_chain at op " + std::to_string(oi);
+            }
+            return false;
         }
 
         if (op.kind == ChainOpKind::kNormal && op.engine_group == kScalGroupTpc) {
@@ -2849,6 +3537,14 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
             if (tp.kernel_text_hbm_va == 0ULL || tp.tensors.empty() || tp.tensors.size() > 16u ||
                 tp.wr_rate_limit_rst_token == 0u || tp.rd_rate_limit_rst_token == 0u) {
                 if (err_msg) *err_msg = "Invalid TpcLaunchParams in prepare_chain at op " + std::to_string(oi);
+                return false;
+            }
+            if (explicit_sobs && static_cast<uint32_t>(op.signal_sob_slot) >= ChainSyncConfig::kNumTpcSobs) {
+                if (err_msg) {
+                    *err_msg = "Explicit TPC signal_sob_slot=" + std::to_string(op.signal_sob_slot) +
+                               " out of [0.." + std::to_string(ChainSyncConfig::kNumTpcSobs - 1u) +
+                               "] at op " + std::to_string(oi);
+                }
                 return false;
             }
             const TpcChainBoxAssignment box_assign = assign_chain_tpc_engines(
@@ -2868,6 +3564,10 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
                                         op.wait_before == ChainBarrierMode::kWaitAll);
             const bool want_wait_mme = (op.wait_before == ChainBarrierMode::kWaitMme ||
                                         op.wait_before == ChainBarrierMode::kWaitAll);
+            const uint32_t wait_mask = explicit_sobs
+                                           ? op.wait_sob_mask
+                                           : ((want_wait_tpc ? kAllTpcSobMask : 0u) |
+                                              (want_wait_mme ? kAllMmeSobMask : 0u));
 
             struct TpcBox { uint32_t base[5]; uint32_t size[5]; };
             std::vector<std::vector<TpcBox>> per_tpc_boxes(n_tpc);
@@ -2888,6 +3588,24 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
                 bx.base[2] = tp.base_cord[2] + c2; bx.size[2] = std::min<uint32_t>(b_sz[2], g_sz[2] - c2);
                 bx.base[3] = tp.base_cord[3] + c3; bx.size[3] = std::min<uint32_t>(b_sz[3], g_sz[3] - c3);
                 bx.base[4] = tp.base_cord[4] + c4; bx.size[4] = std::min<uint32_t>(b_sz[4], g_sz[4] - c4);
+                if (op.row_balance.active() && g_sz[2] == 1 && g_sz[3] == 1 && g_sz[4] == 1) {
+                    if (op.row_balance.mode == 2u && g_sz[1] == 1) {
+                        uint32_t offset = 0u, elems = 0u;
+                        const uint32_t n_boxes = (g_sz[0] - 1u) / b_sz[0] + 1u;
+                        if (op.row_balance.slice_dim0(g_sz[0], n_boxes, n_tpc,
+                                                      box_assign.start_engine, box_idx, offset, elems)) {
+                            bx.base[0] = tp.base_cord[0] + offset;
+                            bx.size[0] = elems;
+                        }
+                    } else {
+                        uint32_t offset = 0u, rows = 0u;
+                        if (op.row_balance.slice((g_sz[0]-1u)/b_sz[0]+1u, g_sz[1], b_sz[1],
+                                                 n_tpc, box_assign.start_engine, box_idx, offset, rows)) {
+                            bx.base[1] = tp.base_cord[1] + offset;
+                            bx.size[1] = rows;
+                        }
+                    }
+                }
                 per_tpc_boxes[(box_assign.start_engine + box_idx) % n_tpc].push_back(bx);
                 ++box_idx;
             }
@@ -2896,7 +3614,7 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
             for (uint32_t t = 0u; t < n_tpc; ++t) {
                 if (!per_tpc_boxes[t].empty()) {
                     ++active_tpcs;
-                    if (has_pending_wait(tpc_waited[t], wait_target_sob, want_wait_tpc, want_wait_mme)) {
+                    if (has_pending_wait_mask(tpc_waited[t], wait_target_sob, wait_mask)) {
                         any_eng_will_wait = true;
                     }
                 }
@@ -2907,15 +3625,26 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
                                     (opts.in_chain_sob_reset && any_eng_will_wait) ||
                                     (opts.in_chain_sob_reset && oi == last_tpc_idx && any_prior_sob)) &&
                                    (active_tpcs > 0u);
-            if (do_signal && static_cast<uint32_t>(sob_counts[cur_tpc_slot]) + active_tpcs > kG2MaxSobValue) {
+            uint32_t sig_slot = cur_tpc_slot;
+            if (explicit_sobs) {
+                sig_slot = static_cast<uint32_t>(op.signal_sob_slot);
+                if (do_signal && static_cast<uint32_t>(sob_counts[sig_slot]) + active_tpcs > kG2MaxSobValue) {
+                    if (err_msg) {
+                        *err_msg = "prepare_chain explicit TPC SOB slot " + std::to_string(sig_slot) +
+                                   " overflowed 15-bit hardware counter at op " + std::to_string(oi);
+                    }
+                    return false;
+                }
+            } else if (do_signal && static_cast<uint32_t>(sob_counts[cur_tpc_slot]) + active_tpcs > kG2MaxSobValue) {
                 if (cur_tpc_slot + 1u >= ChainSyncConfig::kNumTpcSobs) {
-                    if (err_msg) *err_msg = "prepare_chain exceeded 4-SOB TPC hardware barrier capacity (~5450 24-TPC barriers)";
+                    if (err_msg) *err_msg = "prepare_chain exceeded 16-SOB TPC hardware barrier capacity";
                     return false;
                 }
                 ++cur_tpc_slot;
                 ++tpc_sob_rollovers;
+                sig_slot = cur_tpc_slot;
             }
-            const uint16_t sig_sob = sob_id_for_slot(cur_tpc_slot);
+            const uint16_t sig_sob = sob_id_for_slot(sig_slot);
             const BlockTpcNonTensorDesc nt = make_tpc_non_tensor_desc(
                 tp.kernel_text_hbm_va,
                 tp.srfs.empty() ? nullptr : tp.srfs.data(),
@@ -2925,8 +3654,220 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
                 tp.rd_rate_limit_rst_token);
             const auto* nt_words = reinterpret_cast<const uint32_t*>(&nt);
 
+            auto emit_tpc_box_coords = [&](std::vector<uint8_t>& s, const TpcBox& bx) {
+                if (opts.enable_qman_compaction) {
+                    // Collapse 10 contiguous WREG32s (0xBAEC..0xBB10, 80 B) into 3 packets (56 B):
+                    // WREG32(0xBAEC) + WREG_BULK(0xBAF0, 4 QW = 8 DW) + WREG32(0xBB10).
+                    append_qman_wreg32(s, 0xBAECu, bx.base[0], false);
+                    const uint32_t mid[8] = {
+                        bx.size[0], bx.base[1], bx.size[1], bx.base[2],
+                        bx.size[2], bx.base[3], bx.size[3], bx.base[4],
+                    };
+                    append_qman_wreg_bulk(s, 0xBAF0u, mid, 4u, false);
+                    append_qman_wreg32(s, 0xBB10u, bx.size[4], false);
+                } else {
+                    for (int d = 0; d < 5; ++d) {
+                        append_qman_wreg32(s, static_cast<uint16_t>(0xBAECu + d * 8u),      bx.base[d], false);
+                        append_qman_wreg32(s, static_cast<uint16_t>(0xBAECu + d * 8u + 4u), bx.size[d], false);
+                    }
+                }
+            };
+
             bool op_had_wait = false;
-            for (uint32_t t = 0u; t < n_tpc; ++t) {
+            if (opts.enable_qman_delta_compaction) {
+                // Wave 24 T1-04: Per-TPC delta-register elision + shared broadcast chunk dedup.
+                std::vector<std::vector<uint8_t>> common_pkts(n_tpc);
+                std::vector<size_t>               tpc_shared_idx(n_tpc, SIZE_MAX);
+                for (uint32_t t = 0u; t < n_tpc; ++t) {
+                    const auto& boxes = per_tpc_boxes[t];
+                    if (boxes.empty()) continue;
+                    const bool single_box_auto = do_signal && opts.use_tpc_auto_signal && (boxes.size() == 1u);
+                    auto& cp = common_pkts[t];
+                    cp.reserve(256u);
+                    for (size_t ti = 0u; ti < tp.tensors.size(); ++ti) {
+                        const uint16_t tbase = static_cast<uint16_t>(kRegTpcTensor0Base + ti * sizeof(BlockTpcTensor));
+                        const auto* tw = reinterpret_cast<const uint32_t*>(&tp.tensors[ti]);
+                        emit_delta_reg_range(cp, tbase, tw, 20u,
+                                             tpc_shadow_vals[t].data(), tpc_shadow_valid[t].data(),
+                                             kTpcShadowBaseReg);
+                    }
+                    const uint32_t sync_and_kern[4] = {
+                        single_box_auto ? 0x80000001u : 0x80000000u,
+                        single_box_auto ? sob_lbu32(sig_sob) : sync_cfg.tpc_sink_sob_lbw,
+                        nt_words[0],
+                        nt_words[1],
+                    };
+                    emit_delta_reg_range(cp, kRegTpcSyncObjMessage, sync_and_kern, 4u,
+                                         tpc_shadow_vals[t].data(), tpc_shadow_valid[t].data(),
+                                         kTpcShadowBaseReg);
+                    // NonTensor dw[12..52] (0xBB14..0xBBB4) skips box coords dw[2..11] (0xBAEC..0xBB10).
+                    emit_delta_reg_range(cp, static_cast<uint16_t>(kRegTpcNonTensorBase + 12u * 4u),
+                                         nt_words + 12, 41u,
+                                         tpc_shadow_vals[t].data(), tpc_shadow_valid[t].data(),
+                                         kTpcShadowBaseReg);
+                }
+                // Deduplicate identical common descriptor packets across active TPCs when broadcast saves bytes.
+                constexpr size_t kMaxSharedChunk = 8160u;
+                std::vector<bool> grouped(n_tpc, false);
+                for (uint32_t t = 0u; t < n_tpc; ++t) {
+                    if (grouped[t] || common_pkts[t].empty() || common_pkts[t].size() > kMaxSharedChunk) continue;
+                    std::vector<uint32_t> peers;
+                    peers.push_back(t);
+                    grouped[t] = true;
+                    for (uint32_t u = t + 1u; u < n_tpc; ++u) {
+                        if (!grouped[u] && common_pkts[u] == common_pkts[t]) {
+                            peers.push_back(u);
+                            grouped[u] = true;
+                        }
+                    }
+                    const size_t len = common_pkts[t].size();
+                    const size_t cnt = peers.size();
+                    if (cnt >= 2u) {
+                        const size_t broadcast_cost =
+                            static_cast<size_t>(align_up_u64(static_cast<uint64_t>(len), 64ULL)) + cnt * 16u;
+                        const size_t private_cost = cnt * len;
+                        if (broadcast_cost < private_cost) {
+                            const size_t sidx = intern_shared_tpc_chunk(common_pkts[t]);
+                            for (uint32_t p : peers) tpc_shared_idx[p] = sidx;
+                        }
+                    }
+                }
+                for (uint32_t t = 0u; t < n_tpc; ++t) {
+                    const auto& boxes = per_tpc_boxes[t];
+                    if (boxes.empty()) continue;
+                    const bool cold_ic = (tpc_last_isa[t] == 0ULL) ? opts.initial_cold_icache
+                                                                   : (tpc_last_isa[t] != tp.kernel_text_hbm_va);
+                    const bool single_box_auto = do_signal && opts.use_tpc_auto_signal && (boxes.size() == 1u);
+
+                    auto emit_common = [&]() {
+                        if (tpc_shared_idx[t] != SIZE_MAX) {
+                            TpcEcbStep sh{};
+                            sh.is_shared  = true;
+                            sh.shared_idx = tpc_shared_idx[t];
+                            tpc_delta_steps[t].push_back(std::move(sh));
+                        } else if (!common_pkts[t].empty()) {
+                            auto& seg = tpc_priv_seg(t);
+                            seg.qman_bytes.insert(seg.qman_bytes.end(),
+                                                  common_pkts[t].begin(), common_pkts[t].end());
+                            mark_bound(seg.qman_bytes, seg.qman_bounds);
+                        }
+                    };
+                    auto emit_box_delta = [&](const TpcBox& bx) {
+                        auto& seg = tpc_priv_seg(t);
+                        const uint32_t box_dw[10] = {
+                            bx.base[0], bx.size[0], bx.base[1], bx.size[1], bx.base[2],
+                            bx.size[2], bx.base[3], bx.size[3], bx.base[4], bx.size[4],
+                        };
+                        emit_delta_reg_range(seg.qman_bytes, 0xBAECu, box_dw, 10u,
+                                             tpc_shadow_vals[t].data(), tpc_shadow_valid[t].data(),
+                                             kTpcShadowBaseReg);
+                        if (!seg.qman_bytes.empty()) {
+                            mark_bound(seg.qman_bytes, seg.qman_bounds);
+                        }
+                    };
+                    auto emit_tpc_cmd_delta = [&](bool eb) {
+                        auto& seg = tpc_priv_seg(t);
+                        uint32_t tpc_cmd_val = cold_ic ? 0x0Fu : 0x0Eu;
+                        if (opts.enable_tpc_icache_prefetch && cold_ic && tp.kernel_text_hbm_va != 0ULL) {
+                            append_qman_wreg32(seg.qman_bytes, kRegTpcIcacheBaseLo,
+                                               static_cast<uint32_t>(tp.kernel_text_hbm_va & 0xFFFFFFFFULL), false);
+                            append_qman_wreg32(seg.qman_bytes, kRegTpcIcacheBaseHi,
+                                               static_cast<uint32_t>(tp.kernel_text_hbm_va >> 32), false);
+                            tpc_cmd_val |= kTpcCmdIcachePref64Kb;
+                        }
+                        emit_wreg32_ctrl(seg.qman_bytes, kRegTpcCmd, tpc_cmd_val, eb, /*mb=*/true);
+                        if (!seg.qman_bytes.empty()) {
+                            mark_bound(seg.qman_bytes, seg.qman_bounds);
+                        }
+                    };
+
+                    if (opts.enable_shadow_preload) {
+                        emit_common();
+                        emit_box_delta(boxes[0]);
+                        {
+                            auto& seg = tpc_priv_seg(t);
+                            if (emit_wait_mask(seg.qman_bytes, seg.qman_bounds,
+                                               sync_cfg.mon_tpc[t], tpc_waited[t], wait_target_sob, wait_mask)) {
+                                op_had_wait = true;
+                            }
+                        }
+                        emit_tpc_cmd_delta(/*eb=*/tpc_pending_eb[t]);
+                        tpc_pending_eb[t] = false;
+                    } else {
+                        {
+                            auto& seg = tpc_priv_seg(t);
+                            if (emit_wait_mask(seg.qman_bytes, seg.qman_bounds,
+                                               sync_cfg.mon_tpc[t], tpc_waited[t], wait_target_sob, wait_mask)) {
+                                op_had_wait = true;
+                            }
+                        }
+                        emit_common();
+                        emit_box_delta(boxes[0]);
+                        emit_tpc_cmd_delta(/*eb=*/true);
+                        tpc_pending_eb[t] = false;
+                    }
+
+                    // Box 0 execute
+                    {
+                        auto& seg = tpc_priv_seg(t);
+#ifdef BANZ_DEVICE_TIMELINE
+                        if (!traced_lane && queue_probe.base) {
+                            queue_probe.emit(seg.qman_bytes,oi,0,t);
+                            mark_bound(seg.qman_bytes,seg.qman_bounds);
+                        }
+#endif
+                        append_qman_wreg32(seg.qman_bytes, kRegTpcExecute, 1u, false);
+                        if (boxes.size() == 1u && do_signal && !opts.use_tpc_auto_signal) {
+                            seg.last_ctl_off = seg.qman_bytes.size() + 4u;
+                            append_qman_msg_long(seg.qman_bytes, sob_addr64(sig_sob), make_g2_sob_inc(1u),
+                                                 /*eb=*/true, /*mb=*/true, /*swtc=*/false);
+                            tpc_pending_eb[t] = false;
+                        } else if (opts.enable_tpc_shadow_preload_fix && opts.enable_shadow_preload && single_box_auto) {
+                            tpc_pending_eb[t] = true;
+                            seg.last_ctl_off  = SIZE_MAX;
+                        } else {
+                            seg.last_ctl_off = seg.qman_bytes.size() + 4u;
+                            append_qman_nop(seg.qman_bytes, /*eb=*/true, /*mb=*/true, /*swtc=*/false);
+                            tpc_pending_eb[t] = false;
+                        }
+                        mark_bound(seg.qman_bytes, seg.qman_bounds);
+                    }
+
+                    // Additional boxes 1..K-1 (if any)
+                    for (size_t bi = 1u; bi < boxes.size(); ++bi) {
+                        const bool is_last_box = (bi + 1u == boxes.size());
+                        auto& seg = tpc_priv_seg(t);
+                        if (is_last_box && do_signal && opts.use_tpc_auto_signal) {
+                            const uint32_t last_sync[2] = {0x80000001u, sob_lbu32(sig_sob)};
+                            emit_delta_reg_range(seg.qman_bytes, kRegTpcSyncObjMessage, last_sync, 2u,
+                                                 tpc_shadow_vals[t].data(), tpc_shadow_valid[t].data(),
+                                                 kTpcShadowBaseReg);
+                        }
+                        emit_box_delta(boxes[bi]);
+                        append_qman_wreg32(seg.qman_bytes, kRegTpcExecute, 1u, false);
+                        if (is_last_box && do_signal && !opts.use_tpc_auto_signal) {
+                            seg.last_ctl_off = seg.qman_bytes.size() + 4u;
+                            append_qman_msg_long(seg.qman_bytes, sob_addr64(sig_sob), make_g2_sob_inc(1u),
+                                                 /*eb=*/true, /*mb=*/true, /*swtc=*/false);
+                        } else {
+                            seg.last_ctl_off = seg.qman_bytes.size() + 4u;
+                            append_qman_nop(seg.qman_bytes, /*eb=*/true, /*mb=*/true, /*swtc=*/false);
+                        }
+                        tpc_pending_eb[t] = false;
+                        mark_bound(seg.qman_bytes, seg.qman_bounds);
+                    }
+#ifdef BANZ_DEVICE_TIMELINE
+                    if (!traced_lane && queue_probe.base) {
+                        auto& seg = tpc_priv_seg(t);
+                        seg.last_ctl_off = seg.qman_bytes.size()+4u;
+                        queue_probe.emit(seg.qman_bytes,oi,1,t);
+                        mark_bound(seg.qman_bytes,seg.qman_bounds);
+                        traced_lane = true;
+                    }
+#endif
+                    tpc_last_isa[t] = tp.kernel_text_hbm_va;
+                }
+            } else for (uint32_t t = 0u; t < n_tpc; ++t) {
                 const auto& boxes = per_tpc_boxes[t];
                 if (boxes.empty()) continue;
                 auto& s = tpc_streams[t];
@@ -2947,48 +3888,81 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
                     append_qman_wreg32(s, kRegTpcSyncObjMessage, single_box_auto ? 0x80000001u : 0x80000000u, false);
                     append_qman_wreg32(s, kRegTpcSyncObjAddr,    single_box_auto ? sob_lbu32(sig_sob) : sync_cfg.tpc_sink_sob_lbw, false);
                     append_qman_wreg32(s, kRegTpcNonTensorBase,  nt_words[0], false);
-                    append_qman_wreg_bulk(s, static_cast<uint16_t>(kRegTpcNonTensorBase + 4u), nt_words + 1, 26u, false);
-                    for (int d = 0; d < 5; ++d) {
-                        append_qman_wreg32(s, static_cast<uint16_t>(0xBAECu + d * 8u),      boxes[0].base[d], false);
-                        append_qman_wreg32(s, static_cast<uint16_t>(0xBAECu + d * 8u + 4u), boxes[0].size[d], false);
+                    if (fold_box) {
+                        // The bulk already writes the ten coordinate registers.
+                        // Fill them per engine before emission. Later boxes still
+                        // need their own writes between execute commands.
+                        static_assert(offsetof(BlockTpcNonTensorDesc, tid_base_dim_0) == 8);
+                        static_assert(offsetof(BlockTpcNonTensorDesc, tid_size_dim_4) == 44);
+                        uint32_t words[53];
+                        std::memcpy(words, &nt, sizeof(words));
+                        for (unsigned d = 0; d < 5; ++d) {
+                            words[2 + 2*d] = boxes[0].base[d];
+                            words[3 + 2*d] = boxes[0].size[d];
+                        }
+                        append_qman_wreg_bulk(s, static_cast<uint16_t>(kRegTpcNonTensorBase + 4u), words + 1, 26u, false);
+                        ++folded_boxes;
+                    } else {
+                        append_qman_wreg_bulk(s, static_cast<uint16_t>(kRegTpcNonTensorBase + 4u), nt_words + 1, 26u, false);
+                        emit_tpc_box_coords(s, boxes[0]);
                     }
                     mark_bound(s, b);
                 };
                 auto emit_tpc_cmd = [&](bool eb) {
-                    QmanPacketWreg32 cp{};
-                    cp.value       = cold_ic ? 0x0Fu : 0x0Eu;
-                    cp.reg_offset  = kRegTpcCmd;
-                    cp.opcode      = kQmanWreg32;
-                    cp.eng_barrier = eb ? 1u : 0u;
-                    cp.msg_barrier = 1u;
-                    const auto* p = reinterpret_cast<const uint8_t*>(&cp);
-                    s.insert(s.end(), p, p + sizeof(cp));
+                    uint32_t tpc_cmd_val = cold_ic ? 0x0Fu : 0x0Eu;
+                    if (opts.enable_tpc_icache_prefetch && cold_ic && tp.kernel_text_hbm_va != 0ULL) {
+                        append_qman_wreg32(s, kRegTpcIcacheBaseLo,
+                                           static_cast<uint32_t>(tp.kernel_text_hbm_va & 0xFFFFFFFFULL), false);
+                        append_qman_wreg32(s, kRegTpcIcacheBaseHi,
+                                           static_cast<uint32_t>(tp.kernel_text_hbm_va >> 32), false);
+                        tpc_cmd_val |= kTpcCmdIcachePref64Kb;
+                    }
+                    emit_wreg32_ctrl(s, kRegTpcCmd, tpc_cmd_val, eb, /*mb=*/true);
                     mark_bound(s, b);
                 };
 
                 if (opts.enable_shadow_preload) {
                     emit_desc_and_box0();
-                    if (emit_wait_slots(s, b, sync_cfg.mon_tpc[t], tpc_waited[t], wait_target_sob, want_wait_tpc, want_wait_mme)) {
+                    if (emit_wait_mask(s, b, sync_cfg.mon_tpc[t], tpc_waited[t], wait_target_sob, wait_mask)) {
                         op_had_wait = true;
                     }
-                    emit_tpc_cmd(/*eb=*/false);
+                    // When prior single_box_auto op omitted its trailing NOP(EB=1), latch EB=1 right here
+                    // on TPC_CMD so shadow preload + MON_ARM overlapped 100% with the prior op while cache
+                    // invalidation & local FIFO ordering remain strictly safe!
+                    emit_tpc_cmd(/*eb=*/tpc_pending_eb[t]);
+                    tpc_pending_eb[t] = false;
                 } else {
-                    if (emit_wait_slots(s, b, sync_cfg.mon_tpc[t], tpc_waited[t], wait_target_sob, want_wait_tpc, want_wait_mme)) {
+                    if (emit_wait_mask(s, b, sync_cfg.mon_tpc[t], tpc_waited[t], wait_target_sob, wait_mask)) {
                         op_had_wait = true;
                     }
                     emit_desc_and_box0();
                     emit_tpc_cmd(/*eb=*/true);
+                    tpc_pending_eb[t] = false;
                 }
 
                 // Box 0 execute
+#ifdef BANZ_DEVICE_TIMELINE
+                if (!traced_lane && queue_probe.base) {
+                    queue_probe.emit(s,oi,0,t);
+                    mark_bound(s,b);
+                }
+#endif
                 append_qman_wreg32(s, kRegTpcExecute, 1u, false);
                 if (boxes.size() == 1u && do_signal && !opts.use_tpc_auto_signal) {
                     tpc_last_ctl[t] = s.size() + 4u;
                     append_qman_msg_long(s, sob_addr64(sig_sob), make_g2_sob_inc(1u),
                                          /*eb=*/true, /*mb=*/true, /*swtc=*/false);
+                    tpc_pending_eb[t] = false;
+                } else if (opts.enable_tpc_shadow_preload_fix && opts.enable_shadow_preload && single_box_auto) {
+                    // Wave 23 shadow-preload fix: omit spurious NOP(EB=1, MB=1) after kRegTpcExecute!
+                    // Gaudi 2 TPC HW auto-signals `sig_sob` and latches shadow regs on kRegTpcExecute,
+                    // letting QMAN immediately preload op i+1's descriptors & arm MON_ARM concurrently.
+                    tpc_pending_eb[t] = true;
+                    tpc_last_ctl[t]   = SIZE_MAX;
                 } else {
                     tpc_last_ctl[t] = s.size() + 4u;
                     append_qman_nop(s, /*eb=*/true, /*mb=*/true, /*swtc=*/false);
+                    tpc_pending_eb[t] = false;
                 }
                 mark_bound(s, b);
 
@@ -2999,10 +3973,7 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
                         append_qman_wreg32(s, kRegTpcSyncObjMessage, 0x80000001u, false);
                         append_qman_wreg32(s, kRegTpcSyncObjAddr,    sob_lbu32(sig_sob), false);
                     }
-                    for (int d = 0; d < 5; ++d) {
-                        append_qman_wreg32(s, static_cast<uint16_t>(0xBAECu + d * 8u),      boxes[bi].base[d], false);
-                        append_qman_wreg32(s, static_cast<uint16_t>(0xBAECu + d * 8u + 4u), boxes[bi].size[d], false);
-                    }
+                    emit_tpc_box_coords(s, boxes[bi]);
                     append_qman_wreg32(s, kRegTpcExecute, 1u, false);
                     if (is_last_box && do_signal && !opts.use_tpc_auto_signal) {
                         tpc_last_ctl[t] = s.size() + 4u;
@@ -3012,8 +3983,17 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
                         tpc_last_ctl[t] = s.size() + 4u;
                         append_qman_nop(s, /*eb=*/true, /*mb=*/true, /*swtc=*/false);
                     }
+                    tpc_pending_eb[t] = false;
                     mark_bound(s, b);
                 }
+#ifdef BANZ_DEVICE_TIMELINE
+                if (!traced_lane && queue_probe.base) {
+                    tpc_last_ctl[t] = s.size()+4u;
+                    queue_probe.emit(s,oi,1,t);
+                    mark_bound(s,b);
+                    traced_lane = true;
+                }
+#endif
                 tpc_last_isa[t] = tp.kernel_text_hbm_va;
             }
             if (op_had_wait) ++total_barriers;
@@ -3028,7 +4008,7 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
                                                  (tpc_waited[t][uw.mme_slot] >= uw.mme_target);
                         if (!eng_retired) {
                             all_tpc_retired = false;
-                            if (do_signal && uw.tpc_slot == cur_tpc_slot && !per_tpc_boxes[t].empty()) {
+                            if (do_signal && uw.tpc_slot == sig_slot && !per_tpc_boxes[t].empty()) {
                                 ++unretired_sigs;
                             }
                         }
@@ -3056,12 +4036,20 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
                 unretired_op9s.resize(write_idx);
             }
             if (do_signal) {
-                sob_counts[cur_tpc_slot] = static_cast<uint16_t>(sob_counts[cur_tpc_slot] + active_tpcs);
+                sob_counts[sig_slot] = static_cast<uint16_t>(sob_counts[sig_slot] + active_tpcs);
             }
         } else if (op.kind == ChainOpKind::kNormal) {
             // Normal MME op
             if (!op.mme_tmpl) {
                 if (err_msg) *err_msg = "Null mme_tmpl in prepare_chain at op " + std::to_string(oi);
+                return false;
+            }
+            if (explicit_sobs && static_cast<uint32_t>(op.signal_sob_slot) >= ChainSyncConfig::kNumMmeSobs) {
+                if (err_msg) {
+                    *err_msg = "Explicit MME signal_sob_slot=" + std::to_string(op.signal_sob_slot) +
+                               " out of [0.." + std::to_string(ChainSyncConfig::kNumMmeSobs - 1u) +
+                               "] at op " + std::to_string(oi);
+                }
                 return false;
             }
             if (!explicit_same_grp) {
@@ -3073,6 +4061,10 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
                                         op.wait_before == ChainBarrierMode::kWaitAll);
             const bool want_wait_mme = (op.wait_before == ChainBarrierMode::kWaitMme ||
                                         op.wait_before == ChainBarrierMode::kWaitAll);
+            const uint32_t wait_mask = explicit_sobs
+                                           ? op.wait_sob_mask
+                                           : ((want_wait_tpc ? kAllTpcSobMask : 0u) |
+                                              (want_wait_mme ? kAllMmeSobMask : 0u));
             const MmeDescriptorTemplate& tmpl = *op.mme_tmpl;
             std::vector<const MmeEngineDesc*> per_eng[2];
             MmeEngineDesc fallback_desc{};
@@ -3097,7 +4089,7 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
             for (uint32_t e = 0u; e < n_mme; ++e) {
                 if (!per_eng[e].empty()) {
                     ++active_mmes;
-                    if (has_pending_wait(mme_waited[e], mme_wait_sob, want_wait_tpc, want_wait_mme)) {
+                    if (has_pending_wait_mask(mme_waited[e], mme_wait_sob, wait_mask)) {
                         any_eng_will_wait = true;
                     }
                 }
@@ -3107,14 +4099,25 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
                                     (opts.in_chain_sob_reset && any_eng_will_wait) ||
                                     (opts.in_chain_sob_reset && oi == last_mme_idx && any_prior_sob)) &&
                                    (active_mmes > 0u);
-            if (do_signal && static_cast<uint32_t>(sob_counts[cur_mme_slot]) + active_mmes > kG2MaxSobValue) {
+            uint32_t sig_slot = cur_mme_slot;
+            if (explicit_sobs) {
+                sig_slot = ChainSyncConfig::kNumTpcSobs + static_cast<uint32_t>(op.signal_sob_slot);
+                if (do_signal && static_cast<uint32_t>(sob_counts[sig_slot]) + active_mmes > kG2MaxSobValue) {
+                    if (err_msg) {
+                        *err_msg = "prepare_chain explicit MME SOB slot " + std::to_string(op.signal_sob_slot) +
+                                   " overflowed 15-bit hardware counter at op " + std::to_string(oi);
+                    }
+                    return false;
+                }
+            } else if (do_signal && static_cast<uint32_t>(sob_counts[cur_mme_slot]) + active_mmes > kG2MaxSobValue) {
                 if (cur_mme_slot + 1u >= kTotalSobSlots) {
-                    if (err_msg) *err_msg = "prepare_chain exceeded 2-SOB MME hardware barrier capacity (~32700 MME barriers)";
+                    if (err_msg) *err_msg = "prepare_chain exceeded 8-SOB MME hardware barrier capacity";
                     return false;
                 }
                 ++cur_mme_slot;
+                sig_slot = cur_mme_slot;
             }
-            const uint16_t sig_sob = sob_id_for_slot(cur_mme_slot);
+            const uint16_t sig_sob = sob_id_for_slot(sig_slot);
 
             bool op_had_wait = false;
             for (uint32_t e = 0u; e < n_mme; ++e) {
@@ -3124,17 +4127,33 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
                 auto& s = seg.qman_bytes;
                 auto& b = seg.qman_bounds;
                 for (size_t ai = 0u; ai < list.size(); ++ai) {
+                    const bool is_last_act = (ai + 1u == list.size());
+                    const bool use_mme_auto_sig = opts.enable_mme_hw_autosignal && is_last_act && do_signal;
                     MmeDescriptorTemplate tmp = tmpl;
                     tmp.dwords = list[ai]->dwords;
                     std::array<uint32_t, kGaudi2MmeDescDwords> patched{};
-                    if (!tmp.patch_into(op.mme_addr_a, op.mme_addr_b, op.mme_addr_c, /*sob_addr=*/0u, patched,
+                    if (!tmp.patch_into(op.mme_addr_a, op.mme_addr_b, op.mme_addr_c,
+                                        use_mme_auto_sig ? sob_lbu32(sig_sob) : 0u, patched,
                                         op.mme_addr_cout1,
                                         list[ai]->delta_a, list[ai]->delta_b,
                                         list[ai]->delta_c, list[ai]->delta_cout1)) {
                         if (err_msg) *err_msg = "MME dual-output storeEn1=1 without mme_addr_cout1 in prepare_chain";
                         return false;
                     }
-                    patched[80] &= ~(0x40u | 0x4000u | 0x20000u);
+                    if (use_mme_auto_sig) {
+                        // Wave 23 native MME HW SyncObject auto-signal (dw[80..82] = 0xB148..0xB150):
+                        // Enable signalEn0 (bit 6 = 0x40), keep signalEn1/slaveSignalEn cleared,
+                        // stamp so0Addr (LBU32) and so0Val (+1 atomic SOB inc).
+                        if ((patched[80] & 0x3Fu) == 0u) {
+                            patched[80] = 0x0001BF7Fu;
+                        } else {
+                            patched[80] = (patched[80] & ~(0x4000u | 0x20000u)) | 0x40u;
+                        }
+                        patched[81] = sob_lbu32(sig_sob);
+                        patched[82] = make_g2_sob_inc(1u);
+                    } else {
+                        patched[80] &= ~(0x40u | 0x4000u | 0x20000u);
+                    }
 
                     auto emit_regs = [&]() {
                         if (!opts.omit_mme_qman_delay) {
@@ -3142,20 +4161,31 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
                             const auto* dp = reinterpret_cast<const uint8_t*>(qd);
                             s.insert(s.end(), dp, dp + sizeof(qd));
                         }
-                        append_qman_wreg_bulk(s, kRegMmeBaseAddrCout1Lo,        patched.data() + 0, 1u, false);
-                        append_qman_wreg_bulk(s, kRegMmeBaseAddrCout1Lo + 0x8,  patched.data() + 2, 3u, false);
-                        append_qman_wreg_bulk(s, kRegMmeBaseAddrCout1Lo + 0x20, patched.data() + 8, 87u, false);
+                        if (opts.enable_qman_delta_compaction) {
+                            // Wave 24 T1-04: Per-MME delta-register elision (always full 91 QW on chain entry or post-op9).
+                            emit_delta_reg_range(s, kRegMmeBaseAddrCout1Lo, patched.data(), kGaudi2MmeDescDwords,
+                                                 mme_shadow_vals[e].data(), mme_shadow_valid[e].data(),
+                                                 kRegMmeBaseAddrCout1Lo);
+                        } else if (opts.enable_qman_compaction) {
+                            // Wave 23 QMAN compaction: collapse 3 contiguous WREG_BULKs (1+3+87 QW)
+                            // into 1 single WREG_BULK(0xB008, 91 QW = 182 DW = 736 B)!
+                            append_qman_wreg_bulk(s, kRegMmeBaseAddrCout1Lo, patched.data(), 91u, false);
+                        } else {
+                            append_qman_wreg_bulk(s, kRegMmeBaseAddrCout1Lo,        patched.data() + 0, 1u, false);
+                            append_qman_wreg_bulk(s, kRegMmeBaseAddrCout1Lo + 0x8,  patched.data() + 2, 3u, false);
+                            append_qman_wreg_bulk(s, kRegMmeBaseAddrCout1Lo + 0x20, patched.data() + 8, 87u, false);
+                        }
                         mark_bound(s, b);
                     };
 
                     if (ai == 0u) {
                         if (opts.enable_shadow_preload) {
                             emit_regs();
-                            if (emit_wait_slots(s, b, sync_cfg.mon_mme[e], mme_waited[e], mme_wait_sob, want_wait_tpc, want_wait_mme)) {
+                            if (emit_wait_mask(s, b, sync_cfg.mon_mme[e], mme_waited[e], mme_wait_sob, wait_mask)) {
                                 op_had_wait = true;
                             }
                         } else {
-                            if (emit_wait_slots(s, b, sync_cfg.mon_mme[e], mme_waited[e], mme_wait_sob, want_wait_tpc, want_wait_mme)) {
+                            if (emit_wait_mask(s, b, sync_cfg.mon_mme[e], mme_waited[e], mme_wait_sob, wait_mask)) {
                                 op_had_wait = true;
                             }
                             emit_regs();
@@ -3163,57 +4193,261 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
                     } else {
                         emit_regs();
                     }
-                    append_qman_wreg32(s, kRegMmeCtrlLoCmd, kMmeCommitAllMask, false);
-                    const bool is_last_act = (ai + 1u == list.size());
-                    if (is_last_act && do_signal) {
+                    const auto ranges_overlap = [](const ChainOpSpec::MmeVaRange& x,
+                                                   const ChainOpSpec::MmeVaRange& y) noexcept {
+                        return x.lo < y.hi && y.lo < x.hi;
+                    };
+                    const auto mme_b2b_disjoint = [&](const ChainOpSpec* prev,
+                                                      const ChainOpSpec& cur) noexcept {
+                        if (!opts.enable_mme_b2b_no_eb || prev == nullptr ||
+                            !prev->mme_b2b_footprint_valid || !cur.mme_b2b_footprint_valid ||
+                            prev->mme_b2b_write_count == 0u || cur.mme_b2b_write_count == 0u ||
+                            prev->mme_b2b_write_count > prev->mme_b2b_writes.size() ||
+                            cur.mme_b2b_read_count > cur.mme_b2b_reads.size() ||
+                            cur.mme_b2b_write_count > cur.mme_b2b_writes.size()) {
+                            return false;
+                        }
+                        if (prev->mme_b2b_read_count > prev->mme_b2b_reads.size()) return false;
+                        for (uint8_t pi = 0u; pi < prev->mme_b2b_write_count; ++pi) {
+                            const auto& pw = prev->mme_b2b_writes[pi];
+                            for (uint8_t ci = 0u; ci < cur.mme_b2b_read_count; ++ci) {
+                                if (ranges_overlap(pw, cur.mme_b2b_reads[ci])) return false;
+                            }
+                            for (uint8_t ci = 0u; ci < cur.mme_b2b_write_count; ++ci) {
+                                if (ranges_overlap(pw, cur.mme_b2b_writes[ci])) return false;
+                            }
+                        }
+                        // WAR: the in-flight op may still stream its inputs while the next op writes.
+                        for (uint8_t pi = 0u; pi < prev->mme_b2b_read_count; ++pi) {
+                            const auto& pr = prev->mme_b2b_reads[pi];
+                            for (uint8_t ci = 0u; ci < cur.mme_b2b_write_count; ++ci) {
+                                if (ranges_overlap(pr, cur.mme_b2b_writes[ci])) return false;
+                            }
+                        }
+                        return true;
+                    };
+#ifdef BANZ_DEVICE_TIMELINE
+                    if (!traced_lane && !ai && queue_probe.base) {
+                        queue_probe.emit(s,oi,0,e);
+                        mark_bound(s,b);
+                    }
+#endif
+                    if (mme_pending_eb[e]) {
+                        // Drain prior auto-signaled MME op right at commit (after 91-QW shadow preload + MON_ARM).
+                        // The EB may be dropped only if `op` is disjoint from EVERY op committed on this
+                        // engine since the last EB (an earlier elision means those ops may still run).
+                        auto& infl = mme_inflight[e];
+                        bool omit_eb = (ai == 0u) && !infl.empty() && infl.size() <= kMaxMmeB2bInflight;
+                        for (size_t pi = 0u; omit_eb && pi < infl.size(); ++pi) {
+                            omit_eb = mme_b2b_disjoint(infl[pi], op);
+                        }
+                        emit_wreg32_ctrl(s, kRegMmeCtrlLoCmd, kMmeCommitAllMask,
+                                         /*eb=*/!omit_eb, /*mb=*/true);
+                        if (omit_eb) ++mme_eb_elided_cnt; else ++mme_eb_emitted_cnt;
+                        if (!omit_eb) infl.clear();
+                        mme_pending_eb[e] = false;
+                    } else {
+                        append_qman_wreg32(s, kRegMmeCtrlLoCmd, kMmeCommitAllMask, false);
+                        mme_inflight[e].clear();
+                    }
+#ifdef BANZ_DEVICE_TIMELINE
+                    if (!traced_lane && is_last_act && queue_probe.base) {
+                        queue_probe.emit(s,oi,1,e);
+                        mark_bound(s,b);
+                        traced_lane = true;
+                    }
+#endif
+                    const auto track_inflight = [&]() {
+                        auto& infl = mme_inflight[e];
+                        if (infl.empty() || infl.back() != &op) infl.push_back(&op);
+                    };
+                    if (use_mme_auto_sig) {
+                        if (opts.enable_shadow_preload) {
+                            // MME HW auto-signals `sig_sob`; omit blocking MSG_LONG(EB=1) / NOP(EB=1)
+                            // so MME QMAN immediately shadow-preloads the next 91-QW descriptor!
+                            mme_pending_eb[e] = true;
+                            mme_pending_b2b_op[e] = &op;
+                            track_inflight();
+                            seg.last_ctl_off  = SIZE_MAX;
+                        } else {
+                            seg.last_ctl_off = s.size() + 4u;
+                            append_qman_nop(s, /*eb=*/true, /*mb=*/true, /*swtc=*/false);
+                            mme_pending_eb[e] = false;
+                            mme_pending_b2b_op[e] = nullptr;
+                            mme_inflight[e].clear();
+                        }
+                    } else if (is_last_act && do_signal) {
                         seg.last_ctl_off = s.size() + 4u;
                         append_qman_msg_long(s, sob_addr64(sig_sob), make_g2_sob_inc(1u),
                                              /*eb=*/true, /*mb=*/true, /*swtc=*/false);
+                        ++mme_eb_emitted_cnt;
+                        mme_pending_eb[e] = false;
+                        mme_pending_b2b_op[e] = nullptr;
+                        mme_inflight[e].clear();
+                    } else if (opts.enable_mme_b2b_no_eb && opts.enable_shadow_preload &&
+                               op.mme_b2b_footprint_valid) {
+                        // Non-signaling op end: defer EB to the next commit on this engine (same
+                        // contract as the auto-signal path); the next commit drops it only when the
+                        // footprints are proven disjoint (RAW, WAW and WAR all checked).
+                        mme_pending_eb[e] = true;
+                        mme_pending_b2b_op[e] = &op;
+                        track_inflight();
+                        seg.last_ctl_off = SIZE_MAX;
+                        ++mme_eb_deferred_cnt;
                     } else {
                         seg.last_ctl_off = s.size() + 4u;
                         append_qman_nop(s, /*eb=*/true, /*mb=*/true, /*swtc=*/false);
+                        ++mme_eb_emitted_cnt;
+                        mme_pending_eb[e] = false;
+                        mme_pending_b2b_op[e] = nullptr;
+                        mme_inflight[e].clear();
                     }
                     mark_bound(s, b);
                 }
             }
             if (op_had_wait) ++total_barriers;
             if (do_signal) {
-                sob_counts[cur_mme_slot] = static_cast<uint16_t>(sob_counts[cur_mme_slot] + active_mmes);
+                sob_counts[sig_slot] = static_cast<uint16_t>(sob_counts[sig_slot] + active_mmes);
                 if (active_mmes == n_mme) {
-                    bind_unreleased_op9s_to_mme_signal(cur_mme_slot, sob_counts[cur_mme_slot]);
+                    bind_unreleased_op9s_to_mme_signal(sig_slot, sob_counts[sig_slot]);
                 }
             }
         } else {
             // Custom MME ARC op9 dynamic MoE wave (`ChainOpKind::kWaveMmeOp9`)
             const WaveMmeOp9ChainSpec& spec = *op.wave_op9;
-            if (!spec.mme_tmpl) {
-                if (err_msg) *err_msg = "Null mme_tmpl in kWaveMmeOp9 at op " + std::to_string(oi);
+            if (explicit_sobs && static_cast<uint32_t>(op.signal_sob_slot) >= ChainSyncConfig::kNumMmeSobs) {
+                if (err_msg) {
+                    *err_msg = "Explicit kWaveMmeOp9 signal_sob_slot=" + std::to_string(op.signal_sob_slot) +
+                               " out of [0.." + std::to_string(ChainSyncConfig::kNumMmeSobs - 1u) +
+                               "] at op " + std::to_string(oi);
+                }
                 return false;
             }
             if (spec.slot_bufs.empty() || spec.slot_bufs.size() > kBanzArcMaxSlots) {
                 if (err_msg) *err_msg = "kWaveMmeOp9 slot_bufs count out of [1, 256] at op " + std::to_string(oi);
                 return false;
             }
+            const size_t num_slots = spec.slot_bufs.size();
+            if (spec.slot_tmpls != nullptr && spec.slot_tmpls->size() != num_slots) {
+                if (err_msg) {
+                    *err_msg = "kWaveMmeOp9 slot_tmpls size (" + std::to_string(spec.slot_tmpls->size()) +
+                               ") != slot_bufs size (" + std::to_string(num_slots) + ") at op " + std::to_string(oi);
+                }
+                return false;
+            }
+            // Resolve per-slot MME templates (Wave 23 Zero-FW Heterogeneous-M support for fw_v1.2a ABI v4).
+            std::vector<const MmeDescriptorTemplate*> slot_eff_tmpls(num_slots, nullptr);
+            bool is_heterogeneous = (spec.slot_tmpls != nullptr);
+            for (size_t s = 0u; s < num_slots; ++s) {
+                const MmeDescriptorTemplate* st = spec.slot_bufs[s].slot_tmpl;
+                if (st != nullptr) {
+                    is_heterogeneous = true;
+                } else if (spec.slot_tmpls != nullptr) {
+                    st = (*spec.slot_tmpls)[s];
+                } else {
+                    st = spec.mme_tmpl;
+                }
+                if (!st) {
+                    if (err_msg) {
+                        *err_msg = "Null mme_tmpl / slot_tmpl in kWaveMmeOp9 at op " + std::to_string(oi) +
+                                   " slot " + std::to_string(s);
+                    }
+                    return false;
+                }
+                if (spec.slot_bufs[s].m_rows != 0u && spec.slot_bufs[s].m_rows != st->key.m) {
+                    if (err_msg) {
+                        *err_msg = "kWaveMmeOp9 slot " + std::to_string(s) + " m_rows (" +
+                                   std::to_string(spec.slot_bufs[s].m_rows) + ") != template key.m (" +
+                                   std::to_string(st->key.m) + ") at op " + std::to_string(oi);
+                    }
+                    return false;
+                }
+                slot_eff_tmpls[s] = st;
+            }
             if (spec.slot_bufs[0].rmw_bf16_add) {
                 if (err_msg) *err_msg = "kWaveMmeOp9 slot 0 must have rmw_bf16_add=false at op " + std::to_string(oi);
                 return false;
             }
-            if (spec.abi_version != 2u && spec.abi_version != 3u && spec.abi_version != 4u) {
-                if (err_msg) *err_msg = "kWaveMmeOp9 unsupported abi_version (must be 2, 3, or 4) at op " + std::to_string(oi);
+            const uint8_t eff_abi_ver = spec.use_abi_v5 ? 5u : spec.abi_version;
+            if (eff_abi_ver != 2u && eff_abi_ver != 3u && eff_abi_ver != 4u && eff_abi_ver != 5u) {
+                if (err_msg) *err_msg = "kWaveMmeOp9 unsupported abi_version (must be 2, 3, 4, or 5) at op " + std::to_string(oi);
                 return false;
             }
-            if (spec.abi_version == 2u && spec.wave_epoch != 0u) {
+            if (eff_abi_ver == 2u && spec.wave_epoch != 0u) {
                 if (err_msg) *err_msg = "kWaveMmeOp9 ABI v2 requires wave_epoch == 0 at op " + std::to_string(oi);
                 return false;
             }
-            const uint32_t ctrl_sz = (spec.abi_version == 2u)
+            if (eff_abi_ver < 5u &&
+                (spec.v5_flags != 0u || spec.active_slots_hbm_va != 0ULL || spec.tier_tmpl_table_va != 0ULL)) {
+                if (err_msg) {
+                    *err_msg = "kWaveMmeOp9 ABI v5 fields require use_abi_v5=true or abi_version=5 at op " +
+                               std::to_string(oi);
+                }
+                return false;
+            }
+            if (eff_abi_ver == 5u) {
+                if ((spec.v5_flags & ~kBanzMoeCtrlFlagsV5Mask) != 0u) {
+                    if (err_msg) *err_msg = "kWaveMmeOp9 ABI v5 unknown v5_flags bits at op " + std::to_string(oi);
+                    return false;
+                }
+                if (spec.active_slots_hbm_va != 0ULL && (spec.active_slots_hbm_va & 7ULL) != 0ULL) {
+                    if (err_msg) *err_msg = "kWaveMmeOp9 ABI v5 active_slots_hbm_va must be 8B-aligned at op " + std::to_string(oi);
+                    return false;
+                }
+                if (spec.tier_tmpl_table_va != 0ULL && (spec.tier_tmpl_table_va & 7ULL) != 0ULL) {
+                    if (err_msg) *err_msg = "kWaveMmeOp9 ABI v5 tier_tmpl_table_va must be 8B-aligned at op " + std::to_string(oi);
+                    return false;
+                }
+            }
+            if (spec.skip_static_desc_for_v5_dyn) {
+                any_op9_skip_static_desc = true;
+                if (eff_abi_ver != 5u || (spec.v5_flags & kBanzMoeCtrlFlagV5DynPatch) == 0u ||
+                    spec.tier_tmpl_table_va == 0ULL) {
+                    if (err_msg) {
+                        *err_msg = "kWaveMmeOp9 skip_static_desc_for_v5_dyn requires ABI v5, V5_DYN_PATCH, and tier_tmpl_table_va at op " +
+                                   std::to_string(oi);
+                    }
+                    return false;
+                }
+                if (!spec.act_ctrl_core_addrs.empty()) {
+                    if (err_msg) {
+                        *err_msg = "kWaveMmeOp9 skip_static_desc_for_v5_dyn does not allow multi-activation act_ctrl_core_addrs at op " +
+                                   std::to_string(oi);
+                    }
+                    return false;
+                }
+                for (size_t s = 0u; s < num_slots; ++s) {
+                    if (spec.slot_bufs[s].rmw_bf16_add) {
+                        if (err_msg) {
+                            *err_msg = "kWaveMmeOp9 skip_static_desc_for_v5_dyn requires rmw_bf16_add=false at op " +
+                                       std::to_string(oi);
+                        }
+                        return false;
+                    }
+                }
+            }
+            const uint32_t ctrl_sz = (eff_abi_ver == 2u)
                                          ? kBanzArcCtrlBlockBytesV2
-                                         : ((spec.abi_version == 3u) ? kBanzArcCtrlBlockBytesV3 : kBanzArcCtrlBlockBytesV4);
+                                         : ((eff_abi_ver == 3u)
+                                                ? kBanzArcCtrlBlockBytesV3
+                                                : ((eff_abi_ver == 4u) ? kBanzArcCtrlBlockBytesV4
+                                                                       : kBanzArcCtrlBlockBytesV5));
             auto valid_ctrl_addr = [&](uint32_t ca) noexcept -> bool {
                 return (ca & 7u) == 0u &&
                        banz_core_range_ok(ca, ctrl_sz, kBanzArcCoreAddrMinGlobal, kBanzArcCoreAddrMaxGlobal);
             };
-            if (spec.act_ctrl_core_addrs.empty()) {
+            const bool has_eng_ctrls = (spec.eng_ctrl_core_addrs[0] != 0u || spec.eng_ctrl_core_addrs[1] != 0u);
+            if (has_eng_ctrls) {
+                for (uint32_t e = 0u; e < n_mme; ++e) {
+                    if (!valid_ctrl_addr(spec.eng_ctrl_core_addrs[e])) {
+                        if (err_msg) {
+                            *err_msg = "kWaveMmeOp9 invalid/unaligned eng_ctrl_core_addrs[" + std::to_string(e) +
+                                       "] at op " + std::to_string(oi);
+                        }
+                        return false;
+                    }
+                }
+            } else if (spec.act_ctrl_core_addrs.empty()) {
                 if (!valid_ctrl_addr(spec.ctrl_core_addr)) {
                     if (err_msg) *err_msg = "kWaveMmeOp9 invalid/unaligned ctrl_core_addr at op " + std::to_string(oi);
                     return false;
@@ -3226,7 +4460,7 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
                     }
                 }
             }
-            for (size_t s = 0u; s < spec.slot_bufs.size(); ++s) {
+            for (size_t s = 0u; s < num_slots; ++s) {
                 if (spec.slot_bufs[s].addr_a == 0ULL || spec.slot_bufs[s].addr_c == 0ULL) {
                     if (err_msg) *err_msg = "kWaveMmeOp9 zero addr_a/addr_c at op " + std::to_string(oi);
                     return false;
@@ -3242,27 +4476,108 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
                                         op.wait_before == ChainBarrierMode::kWaitAll);
             const bool want_wait_mme = (op.wait_before == ChainBarrierMode::kWaitMme ||
                                         op.wait_before == ChainBarrierMode::kWaitAll);
+            const uint32_t wait_mask = explicit_sobs
+                                           ? op.wait_sob_mask
+                                           : ((want_wait_tpc ? kAllTpcSobMask : 0u) |
+                                              (want_wait_mme ? kAllMmeSobMask : 0u));
 
-            const MmeDescriptorTemplate& tmpl = *spec.mme_tmpl;
-            std::vector<const MmeEngineDesc*> per_eng[2];
-            MmeEngineDesc fallback_desc{};
-            if (!tmpl.descs.empty()) {
-                for (const auto& ed : tmpl.descs) {
-                    if (ed.engine_id >= n_mme) {
-                        if (err_msg) *err_msg = "Unsupported MME engine_id in kWaveMmeOp9";
+            // Extract per-engine descriptors for each slot (reusing base template when homogeneous).
+            struct SlotEngDescs {
+                std::vector<const MmeEngineDesc*> per_eng[2];
+                MmeEngineDesc fallback_desc{};
+                uint32_t active_mask = 0u;
+            };
+            auto extract_slot_descs = [&](const MmeDescriptorTemplate& st, SlotEngDescs& dst) -> bool {
+                dst.per_eng[0].clear();
+                dst.per_eng[1].clear();
+                dst.active_mask = 0u;
+                if (!st.descs.empty()) {
+                    for (const auto& ed : st.descs) {
+                        if (ed.engine_id >= n_mme) {
+                            if (err_msg) *err_msg = "Unsupported MME engine_id in kWaveMmeOp9";
+                            return false;
+                        }
+                        dst.per_eng[ed.engine_id].push_back(&ed);
+                    }
+                    for (uint32_t e = 0u; e < n_mme; ++e) {
+                        std::sort(dst.per_eng[e].begin(), dst.per_eng[e].end(),
+                                  [](const MmeEngineDesc* a, const MmeEngineDesc* b) { return a->activation < b->activation; });
+                        if (!dst.per_eng[e].empty()) dst.active_mask |= (1u << e);
+                    }
+                } else {
+                    dst.fallback_desc.dwords = st.dwords;
+                    for (uint32_t e = 0u; e < n_mme; ++e) {
+                        dst.per_eng[e].push_back(&dst.fallback_desc);
+                        dst.active_mask |= (1u << e);
+                    }
+                }
+                return true;
+            };
+
+            std::vector<SlotEngDescs> slot_descs(num_slots);
+            if (!extract_slot_descs(*slot_eff_tmpls[0], slot_descs[0])) return false;
+
+            const MmeDescriptorTemplate& ref_tmpl = spec.mme_tmpl ? *spec.mme_tmpl : *slot_eff_tmpls[0];
+            SlotEngDescs ref_descs{};
+            if (!extract_slot_descs(ref_tmpl, ref_descs)) return false;
+
+            if (is_heterogeneous) {
+                std::array<int64_t, 2> ref_eff_delta_b = {0, 0};
+                for (uint32_t e = 0u; e < n_mme; ++e) {
+                    if ((ref_descs.active_mask & (1u << e)) != 0u) {
+                        if (ref_descs.per_eng[e].size() != 1u) {
+                            if (err_msg) {
+                                *err_msg = "kWaveMmeOp9 heterogeneous-M requires acts==1 per engine (base template engine " +
+                                           std::to_string(e) + " has " + std::to_string(ref_descs.per_eng[e].size()) + " acts)";
+                            }
+                            return false;
+                        }
+                        ref_eff_delta_b[e] = ref_tmpl.delta_b + ref_descs.per_eng[e][0]->delta_b;
+                    }
+                }
+                for (size_t s = 0u; s < num_slots; ++s) {
+                    if (s > 0u && !extract_slot_descs(*slot_eff_tmpls[s], slot_descs[s])) return false;
+                    const MmeDescriptorTemplate& st = *slot_eff_tmpls[s];
+                    if (slot_descs[s].active_mask != ref_descs.active_mask) {
+                        if (err_msg) {
+                            *err_msg = "kWaveMmeOp9 heterogeneous-M slot " + std::to_string(s) +
+                                       " active MME engine mask mismatch";
+                        }
                         return false;
                     }
-                    per_eng[ed.engine_id].push_back(&ed);
+                    if (ref_tmpl.key.k != 0u && st.key.k != 0u &&
+                        (st.key.k != ref_tmpl.key.k || st.key.n != ref_tmpl.key.n)) {
+                        if (err_msg) {
+                            *err_msg = "kWaveMmeOp9 heterogeneous-M slot " + std::to_string(s) +
+                                       " (K,N) mismatch against wave base template";
+                        }
+                        return false;
+                    }
+                    for (uint32_t e = 0u; e < n_mme; ++e) {
+                        if ((slot_descs[s].active_mask & (1u << e)) == 0u) continue;
+                        if (slot_descs[s].per_eng[e].size() != 1u) {
+                            if (err_msg) {
+                                *err_msg = "kWaveMmeOp9 heterogeneous-M slot " + std::to_string(s) +
+                                           " engine " + std::to_string(e) + " requires acts==1 (got " +
+                                           std::to_string(slot_descs[s].per_eng[e].size()) + ")";
+                            }
+                            return false;
+                        }
+                        const int64_t eff_db = st.delta_b + slot_descs[s].per_eng[e][0]->delta_b;
+                        if (eff_db != ref_eff_delta_b[e]) {
+                            if (err_msg) {
+                                *err_msg = "kWaveMmeOp9 heterogeneous-M slot " + std::to_string(s) +
+                                           " engine " + std::to_string(e) + " delta_b mismatch (" +
+                                           std::to_string(eff_db) + " != " + std::to_string(ref_eff_delta_b[e]) +
+                                           "); fw_v1.2a requires identical delta_b[0..1] across slots";
+                            }
+                            return false;
+                        }
+                    }
                 }
-                for (uint32_t e = 0u; e < n_mme; ++e) {
-                    std::sort(per_eng[e].begin(), per_eng[e].end(),
-                              [](const MmeEngineDesc* a, const MmeEngineDesc* b) { return a->activation < b->activation; });
-                }
-            } else {
-                fallback_desc.dwords = tmpl.dwords;
-                for (uint32_t e = 0u; e < n_mme; ++e) per_eng[e].push_back(&fallback_desc);
             }
 
+            const auto& per_eng = slot_descs[0].per_eng;
             uint32_t active_mmes = 0u;
             for (uint32_t e = 0u; e < n_mme; ++e) {
                 if (!per_eng[e].empty()) {
@@ -3293,8 +4608,10 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
             // P1-2: Fail closed if >1 TPC SOB slot has unwaited ARC work (multi-SOB rollover).
             uint32_t op9_tpc_slot = kTotalSobSlots;
             uint32_t pending_arc_tpc_slots = 0u;
-            if (want_wait_tpc) {
+            const uint32_t tpc_wait_mask = wait_mask & kAllTpcSobMask;
+            if (tpc_wait_mask != 0u) {
                 for (uint32_t idx = 0u; idx < ChainSyncConfig::kNumTpcSobs; ++idx) {
+                    if ((tpc_wait_mask & (1u << idx)) == 0u) continue;
                     bool any_eng_needs_arc = false;
                     for (uint32_t e = 0u; e < n_mme; ++e) {
                         if (!per_eng[e].empty() && mme_wait_sob[idx] > arc_waited[e][idx]) {
@@ -3321,8 +4638,6 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
             const bool need_op9_wait_sob = (op9_tpc_slot < ChainSyncConfig::kNumTpcSobs);
             if (need_op9_wait_sob) {
                 // P1-3: Guard 15-bit half-ring wrap predicate `((hw - target) & 0x7FFF) < 0x4000`.
-                // Require (tpc_count[s] - arc_waited[e][s]) < 0x4000 (16,384) for every active engine,
-                // which also guarantees tpc_count[s] < 0x4000 on the very first wait (arc_waited == 0).
                 for (uint32_t e = 0u; e < n_mme; ++e) {
                     if (!per_eng[e].empty() && mme_wait_sob[op9_tpc_slot] > arc_waited[e][op9_tpc_slot]) {
                         const uint32_t arc_delta =
@@ -3355,15 +4670,14 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
             }
 
             const uint8_t  wait_dcore   = static_cast<uint8_t>(sync_cfg.sm_index);
-            // P2-1: Pass sob_id=0 when wait_sob=false so ABI v2 chains with SM1 pools do not fail bounds.
             const uint16_t wait_sob_id  = need_op9_wait_sob ? sob_id_for_slot(op9_tpc_slot) : 0u;
             const uint16_t wait_sob_tgt = need_op9_wait_sob
                                               ? static_cast<uint16_t>(mme_wait_sob[op9_tpc_slot] & 0x7FFFu)
                                               : 0u;
-            const uint32_t max_sob_id   = (spec.abi_version == 2u) ? kBanzArcMaxSobIdV2 : kBanzArcMaxSobIdV3;
+            const uint32_t max_sob_id   = (eff_abi_ver == 2u) ? kBanzArcMaxSobIdV2 : kBanzArcMaxSobIdV3;
             if (need_op9_wait_sob && (wait_sob_id > max_sob_id || wait_sob_tgt > kBanzArcMaxSobTarget)) {
                 if (err_msg) {
-                    *err_msg = "kWaveMmeOp9 SOB target out of ABI v" + std::to_string(spec.abi_version) +
+                    *err_msg = "kWaveMmeOp9 SOB target out of ABI v" + std::to_string(eff_abi_ver) +
                                " bounds (sob_id=" + std::to_string(wait_sob_id) +
                                ", max=" + std::to_string(max_sob_id) + ")";
                 }
@@ -3377,21 +4691,24 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
             }
 
             WaveOp9CompiledBinding binding{};
-            binding.op_index       = oi;
-            binding.ctrl_core_addr = spec.act_ctrl_core_addrs.empty() ? spec.ctrl_core_addr
-                                                                      : spec.act_ctrl_core_addrs[0];
-            binding.sob_dcore      = wait_dcore;
-            binding.sob_id         = wait_sob_id;
-            binding.sob_target     = wait_sob_tgt;
-            binding.wait_sob       = need_op9_wait_sob;
-            binding.wave_epoch     = spec.wave_epoch;
-            binding.abi_version    = spec.abi_version;
-            binding.num_slots      = static_cast<uint32_t>(spec.slot_bufs.size());
+            binding.op_index            = oi;
+            binding.ctrl_core_addr      = spec.act_ctrl_core_addrs.empty() ? spec.ctrl_core_addr
+                                                                           : spec.act_ctrl_core_addrs[0];
+            binding.sob_dcore           = wait_dcore;
+            binding.sob_id              = wait_sob_id;
+            binding.sob_target          = wait_sob_tgt;
+            binding.wait_sob            = need_op9_wait_sob;
+            binding.wave_epoch          = spec.wave_epoch;
+            binding.abi_version         = eff_abi_ver;
+            binding.num_slots           = static_cast<uint32_t>(num_slots);
+            binding.v5_flags            = (eff_abi_ver == 5u) ? spec.v5_flags : 0u;
+            binding.active_slots_hbm_va = spec.active_slots_hbm_va;
+            binding.tier_tmpl_table_va  = spec.tier_tmpl_table_va;
             out.wave_op9_bindings.push_back(binding);
 
             bool any_eng_will_wait = need_op9_wait_sob;
             for (uint32_t e = 0u; e < n_mme && !any_eng_will_wait; ++e) {
-                if (!per_eng[e].empty() && has_pending_wait(mme_waited[e], mme_wait_sob, want_wait_tpc, want_wait_mme)) {
+                if (!per_eng[e].empty() && has_pending_wait_mask(mme_waited[e], mme_wait_sob, wait_mask)) {
                     any_eng_will_wait = true;
                 }
             }
@@ -3400,28 +4717,44 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
                                     (opts.in_chain_sob_reset && any_eng_will_wait) ||
                                     (opts.in_chain_sob_reset && oi == last_mme_idx && any_prior_sob)) &&
                                    (active_mmes > 0u);
-            if (do_signal && static_cast<uint32_t>(sob_counts[cur_mme_slot]) + active_mmes > kG2MaxSobValue) {
+            uint32_t sig_slot = cur_mme_slot;
+            if (explicit_sobs) {
+                sig_slot = ChainSyncConfig::kNumTpcSobs + static_cast<uint32_t>(op.signal_sob_slot);
+                if (do_signal && static_cast<uint32_t>(sob_counts[sig_slot]) + active_mmes > kG2MaxSobValue) {
+                    if (err_msg) {
+                        *err_msg = "prepare_chain explicit kWaveMmeOp9 MME SOB slot " +
+                                   std::to_string(op.signal_sob_slot) + " overflowed at op " + std::to_string(oi);
+                    }
+                    return false;
+                }
+            } else if (do_signal && static_cast<uint32_t>(sob_counts[cur_mme_slot]) + active_mmes > kG2MaxSobValue) {
                 if (cur_mme_slot + 1u >= kTotalSobSlots) {
-                    if (err_msg) *err_msg = "prepare_chain exceeded 2-SOB MME hardware barrier capacity (~32700 MME barriers)";
+                    if (err_msg) *err_msg = "prepare_chain exceeded 8-SOB MME hardware barrier capacity";
                     return false;
                 }
                 ++cur_mme_slot;
+                sig_slot = cur_mme_slot;
             }
-            const uint16_t sig_sob = sob_id_for_slot(cur_mme_slot);
+            const uint16_t sig_sob = sob_id_for_slot(sig_slot);
 
             bool op_had_wait = need_op9_wait_sob;
-            const size_t num_slots = spec.slot_bufs.size();
             for (uint32_t e = 0u; e < n_mme; ++e) {
-                const auto& list = per_eng[e];
-                if (list.empty()) continue;
+                if (per_eng[e].empty()) continue;
 
-                // P1-3: Keep QMAN queue-level MON_ARM+FENCE3 on ALL pending TPC and MME SOB slots
-                // (including the firmware-waited op9_tpc_slot) so MME HW execution is doubly protected
-                // by both Engine ARC WAIT_SOB and QMAN CQ fence.
+                // Drain any pending auto-signaled MME op and emit QMAN queue-level MON_ARM+FENCE3
+                // before op9 STATIC_DESC_V2 setup steps.
                 {
                     auto& pre = qman_seg(e);
-                    if (emit_wait_slots(pre.qman_bytes, pre.qman_bounds, sync_cfg.mon_mme[e],
-                                        mme_waited[e], mme_wait_sob, want_wait_tpc, want_wait_mme)) {
+                    if (mme_pending_eb[e]) {
+                        pre.last_ctl_off = pre.qman_bytes.size() + 4u;
+                        append_qman_nop(pre.qman_bytes, /*eb=*/true, /*mb=*/true, /*swtc=*/false);
+                        mark_bound(pre.qman_bytes, pre.qman_bounds);
+                        mme_pending_eb[e] = false;
+                        mme_pending_b2b_op[e] = nullptr;
+                        mme_inflight[e].clear();
+                    }
+                    if (emit_wait_mask(pre.qman_bytes, pre.qman_bounds, sync_cfg.mon_mme[e],
+                                       mme_waited[e], mme_wait_sob, wait_mask)) {
                         op_had_wait = true;
                     }
                     if (pre.qman_bytes.empty()) {
@@ -3434,53 +4767,72 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
 
                 for (size_t s = 0u; s < num_slots; ++s) {
                     const auto& sb = spec.slot_bufs[s];
+                    const MmeDescriptorTemplate& st = *slot_eff_tmpls[s];
+                    const auto& slot_list = is_heterogeneous ? slot_descs[s].per_eng[e] : per_eng[e];
                     const bool rmw_boundary = sb.rmw_bf16_add ||
                                               (s + 1u < num_slots && spec.slot_bufs[s + 1u].rmw_bf16_add);
-                    for (size_t ai = 0u; ai < list.size(); ++ai) {
-                        MmeDescriptorTemplate tmp = tmpl;
-                        tmp.dwords = list[ai]->dwords;
-                        std::array<uint32_t, kGaudi2MmeDescDwords> patched{};
-                        if (!tmp.patch_into(sb.addr_a, spec.fallback_b_va, sb.addr_c, /*sob_addr=*/0u, patched,
-                                            sb.addr_cout1,
-                                            list[ai]->delta_a, list[ai]->delta_b,
-                                            list[ai]->delta_c, list[ai]->delta_cout1)) {
-                            if (err_msg) *err_msg = "kWaveMmeOp9 patch_into failed (dual-output without addr_cout1)";
+                    for (size_t ai = 0u; ai < slot_list.size(); ++ai) {
+                        if (!spec.skip_static_desc_for_v5_dyn) {
+                            MmeDescriptorTemplate tmp = st;
+                            tmp.dwords = slot_list[ai]->dwords;
+                            std::array<uint32_t, kGaudi2MmeDescDwords> patched{};
+                            if (!tmp.patch_into(sb.addr_a, spec.fallback_b_va, sb.addr_c, /*sob_addr=*/0u, patched,
+                                                sb.addr_cout1,
+                                                slot_list[ai]->delta_a, slot_list[ai]->delta_b,
+                                                slot_list[ai]->delta_c, slot_list[ai]->delta_cout1)) {
+                                if (err_msg) *err_msg = "kWaveMmeOp9 patch_into failed (dual-output without addr_cout1)";
+                                return false;
+                            }
+                            if (sb.rmw_bf16_add) {
+                                MmeDescriptorTemplate::enable_rmw_bf16_add(patched);
+                            } else {
+                                patched[166] = 0u;
+                            }
+                            patched[80] &= ~(0x40u | 0x4000u | 0x20000u);
+
+                            // Dedicated STATIC_DESC_V2 setup step (ZERO 0xB004 writes!).
+                            MmeEcbStep setup_step{};
+                            setup_step.is_op9 = false;
+                            setup_step.qman_bytes.reserve(800u);
+                            if (!opts.omit_mme_qman_delay) {
+                                const uint32_t qd[4] = {0x00000001u, 0x81a2c800u, 0x80010001u, 0x08000000u};
+                                const auto* dp = reinterpret_cast<const uint8_t*>(qd);
+                                setup_step.qman_bytes.insert(setup_step.qman_bytes.end(), dp, dp + sizeof(qd));
+                            }
+                            if (opts.enable_qman_compaction) {
+                                if (spec.fallback_b_va == 0ULL) {
+                                    // Still strictly skip 0xB020/0xB024 (patched[6..7]), collapsing Cout1+Cout0+A into 1 WREG_BULK(3 QW).
+                                    append_qman_wreg_bulk(setup_step.qman_bytes, kRegMmeBaseAddrCout1Lo,
+                                                          patched.data() + 0, 3u, false);
+                                    append_qman_wreg_bulk(setup_step.qman_bytes, kRegMmeBaseAddrCout1Lo + 0x20u,
+                                                          patched.data() + 8, 87u, false);
+                                } else {
+                                    append_qman_wreg_bulk(setup_step.qman_bytes, kRegMmeBaseAddrCout1Lo,
+                                                          patched.data() + 0, 91u, false);
+                                }
+                            } else {
+                                append_qman_wreg_bulk(setup_step.qman_bytes, kRegMmeBaseAddrCout1Lo,
+                                                      patched.data() + 0, 1u, false);
+                                if (spec.fallback_b_va == 0ULL) {
+                                    // Skip 0xB020/0xB024 completely; op9 writes B_LO/B_HI directly before 0xB004.
+                                    append_qman_wreg_bulk(setup_step.qman_bytes, kRegMmeBaseAddrCout1Lo + 0x8u,
+                                                          patched.data() + 2, 2u, false);
+                                } else {
+                                    append_qman_wreg_bulk(setup_step.qman_bytes, kRegMmeBaseAddrCout1Lo + 0x8u,
+                                                          patched.data() + 2, 3u, false);
+                                }
+                                append_qman_wreg_bulk(setup_step.qman_bytes, kRegMmeBaseAddrCout1Lo + 0x20u,
+                                                      patched.data() + 8, 87u, false);
+                            }
+                            mark_bound(setup_step.qman_bytes, setup_step.qman_bounds);
+                            mme_steps[e].push_back(std::move(setup_step));
+                        } else if (slot_list.size() != 1u) {
+                            if (err_msg) *err_msg = "kWaveMmeOp9 skip_static_desc_for_v5_dyn requires acts==1 per engine";
                             return false;
                         }
-                        if (sb.rmw_bf16_add) {
-                            MmeDescriptorTemplate::enable_rmw_bf16_add(patched);
-                        } else {
-                            patched[166] = 0u;
-                        }
-                        patched[80] &= ~(0x40u | 0x4000u | 0x20000u);
-
-                        // Dedicated STATIC_DESC_V2 setup step (ZERO 0xB004 writes!).
-                        MmeEcbStep setup_step{};
-                        setup_step.is_op9 = false;
-                        setup_step.qman_bytes.reserve(800u);
-                        if (!opts.omit_mme_qman_delay) {
-                            const uint32_t qd[4] = {0x00000001u, 0x81a2c800u, 0x80010001u, 0x08000000u};
-                            const auto* dp = reinterpret_cast<const uint8_t*>(qd);
-                            setup_step.qman_bytes.insert(setup_step.qman_bytes.end(), dp, dp + sizeof(qd));
-                        }
-                        append_qman_wreg_bulk(setup_step.qman_bytes, kRegMmeBaseAddrCout1Lo,
-                                              patched.data() + 0, 1u, false);
-                        if (spec.fallback_b_va == 0ULL) {
-                            // Skip 0xB020/0xB024 completely; op9 writes B_LO/B_HI directly before 0xB004.
-                            append_qman_wreg_bulk(setup_step.qman_bytes, kRegMmeBaseAddrCout1Lo + 0x8u,
-                                                  patched.data() + 2, 2u, false);
-                        } else {
-                            append_qman_wreg_bulk(setup_step.qman_bytes, kRegMmeBaseAddrCout1Lo + 0x8u,
-                                                  patched.data() + 2, 3u, false);
-                        }
-                        append_qman_wreg_bulk(setup_step.qman_bytes, kRegMmeBaseAddrCout1Lo + 0x20u,
-                                              patched.data() + 8, 87u, false);
-                        mark_bound(setup_step.qman_bytes, setup_step.qman_bounds);
-                        mme_steps[e].push_back(std::move(setup_step));
 
                         // Immediately paired 8-byte ECB_CMD_BANZ_MOE_EXEC (op9) command.
-                        // NEVER sets SWTC/YIELD mid-chain: trailing QMAN step handles EB+SOB+SWTC.
-                        const bool is_last_slot_act = (s + 1u == num_slots) && (ai + 1u == list.size());
+                        const bool is_last_slot_act = (s + 1u == num_slots) && (ai + 1u == slot_list.size());
                         const bool use_inter_eb = !is_last_slot_act && (spec.inter_eb_all_slots || rmw_boundary);
                         const bool use_wait_sob = (s == 0u && ai == 0u && need_op9_wait_sob);
                         uint32_t w0 = kEcbCmdBanzMoeExec;
@@ -3493,9 +4845,11 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
                         MmeEcbStep op9_step{};
                         op9_step.is_op9             = true;
                         op9_step.op9_word0          = w0;
-                        op9_step.op9_ctrl_core_addr = spec.act_ctrl_core_addrs.empty()
-                                                          ? spec.ctrl_core_addr
-                                                          : spec.act_ctrl_core_addrs[ai];
+                        op9_step.op9_ctrl_core_addr = (spec.eng_ctrl_core_addrs[e] != 0u)
+                                                          ? spec.eng_ctrl_core_addrs[e]
+                                                          : (spec.act_ctrl_core_addrs.empty()
+                                                                 ? spec.ctrl_core_addr
+                                                                 : spec.act_ctrl_core_addrs[ai]);
                         mme_steps[e].push_back(std::move(op9_step));
                         ++op9_cmds_per_eng[e];
                     }
@@ -3512,13 +4866,21 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
                     post.last_ctl_off = post.qman_bytes.size() + 4u;
                     append_qman_nop(post.qman_bytes, /*eb=*/true, /*mb=*/true, /*swtc=*/false);
                 }
+                mme_pending_eb[e] = false;
+                mme_pending_b2b_op[e] = nullptr;
+                mme_inflight[e].clear();
                 mark_bound(post.qman_bytes, post.qman_bounds);
+                // Wave 24 T1-04 fail-closed: op9 firmware mutates MME registers outside QMAN stream;
+                // invalidate shadow state so the next normal MME op re-emits full 182-DW descriptor.
+                if (opts.enable_qman_delta_compaction) {
+                    mme_shadow_valid[e].fill(0u);
+                }
             }
             if (op_had_wait) ++total_barriers;
             if (do_signal) {
-                sob_counts[cur_mme_slot] = static_cast<uint16_t>(sob_counts[cur_mme_slot] + active_mmes);
+                sob_counts[sig_slot] = static_cast<uint16_t>(sob_counts[sig_slot] + active_mmes);
                 if (active_mmes == n_mme) {
-                    bind_unreleased_op9s_to_mme_signal(cur_mme_slot, sob_counts[cur_mme_slot]);
+                    bind_unreleased_op9s_to_mme_signal(sig_slot, sob_counts[sig_slot]);
                 }
             }
             if (need_op9_wait_sob) {
@@ -3527,18 +4889,31 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
                 uw.tpc_target     = wait_sob_tgt;
                 uw.max_sob_before = static_cast<uint32_t>(sob_counts[op9_tpc_slot]);
                 if (do_signal && active_mmes == n_mme) {
-                    uw.mme_slot   = cur_mme_slot;
-                    uw.mme_target = sob_counts[cur_mme_slot];
+                    uw.mme_slot   = sig_slot;
+                    uw.mme_target = sob_counts[sig_slot];
                 }
                 unretired_op9s.push_back(uw);
             }
         }
     }
 
-    // Collect touched SOBs.
+    // Collect touched SOBs and verify all touched SOBs share a single 2048-SOB `msb_sid` group
+    // (so hardware MON_CONFIG never needs reconfiguration at runtime).
     std::vector<uint16_t> used_sobs;
     for (uint32_t sl = 0u; sl < kTotalSobSlots; ++sl) {
         if (sob_counts[sl] > 0u) used_sobs.push_back(sob_id_for_slot(sl));
+    }
+    if (used_sobs.size() > 1u) {
+        const uint16_t ref_msb = static_cast<uint16_t>(used_sobs[0] >> 11);
+        for (size_t ui = 1u; ui < used_sobs.size(); ++ui) {
+            if ((used_sobs[ui] >> 11) != ref_msb) {
+                if (err_msg) {
+                    *err_msg = "compile_chain_images: touched SOBs span multiple 2048-SOB msb_sid groups (" +
+                               std::to_string(used_sobs[0]) + " vs " + std::to_string(used_sobs[ui]) + ")";
+                }
+                return false;
+            }
+        }
     }
 
     // Re-entrant in-chain tail reset: wait for ALL touched SOBs to hit their final count on engine 0,
@@ -3547,34 +4922,78 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
         if (mme_op_cnt > 0u) {
             auto& tail = qman_seg(0u);
             emit_wait_slots(tail.qman_bytes, tail.qman_bounds, sync_cfg.mon_mme[0], mme_waited[0], sob_counts, true, true);
-            for (uint16_t sid : used_sobs) {
+            for (size_t ui = 0u; ui < used_sobs.size(); ++ui) {
+                const bool need_eb = (ui == 0u) && mme_pending_eb[0];
                 tail.last_ctl_off = tail.qman_bytes.size() + 4u;
-                append_qman_msg_long(tail.qman_bytes, sob_addr64(sid), 0u,
-                                     /*eb=*/false, /*mb=*/true, /*swtc=*/false);
+                append_qman_msg_long(tail.qman_bytes, sob_addr64(used_sobs[ui]), 0u,
+                                     /*eb=*/need_eb, /*mb=*/true, /*swtc=*/false);
                 mark_bound(tail.qman_bytes, tail.qman_bounds);
             }
+            mme_pending_eb[0] = false;
         } else if (tpc_op_cnt > 0u) {
-            emit_wait_slots(tpc_streams[0], tpc_bounds[0], sync_cfg.mon_tpc[0], tpc_waited[0], sob_counts, true, false);
-            for (uint16_t sid : used_sobs) {
-                tpc_last_ctl[0] = tpc_streams[0].size() + 4u;
-                append_qman_msg_long(tpc_streams[0], sob_addr64(sid), 0u,
-                                     /*eb=*/false, /*mb=*/true, /*swtc=*/false);
-                mark_bound(tpc_streams[0], tpc_bounds[0]);
+            if (opts.enable_qman_delta_compaction) {
+                auto& tail = tpc_priv_seg(0u);
+                emit_wait_slots(tail.qman_bytes, tail.qman_bounds, sync_cfg.mon_tpc[0], tpc_waited[0], sob_counts, true, false);
+                for (size_t ui = 0u; ui < used_sobs.size(); ++ui) {
+                    const bool need_eb = (ui == 0u) && tpc_pending_eb[0];
+                    tail.last_ctl_off = tail.qman_bytes.size() + 4u;
+                    append_qman_msg_long(tail.qman_bytes, sob_addr64(used_sobs[ui]), 0u,
+                                         /*eb=*/need_eb, /*mb=*/true, /*swtc=*/false);
+                    mark_bound(tail.qman_bytes, tail.qman_bounds);
+                }
+                tpc_pending_eb[0] = false;
+            } else {
+                emit_wait_slots(tpc_streams[0], tpc_bounds[0], sync_cfg.mon_tpc[0], tpc_waited[0], sob_counts, true, false);
+                for (size_t ui = 0u; ui < used_sobs.size(); ++ui) {
+                    const bool need_eb = (ui == 0u) && tpc_pending_eb[0];
+                    tpc_last_ctl[0] = tpc_streams[0].size() + 4u;
+                    append_qman_msg_long(tpc_streams[0], sob_addr64(used_sobs[ui]), 0u,
+                                         /*eb=*/need_eb, /*mb=*/true, /*swtc=*/false);
+                    mark_bound(tpc_streams[0], tpc_bounds[0]);
+                }
+                tpc_pending_eb[0] = false;
             }
         }
     }
 
     // Finalize SWTC=1 on exactly the last packet of every TPC engine.
     auto finalize_tpc_swtc = [&]() {
+        if (opts.enable_qman_delta_compaction) {
+            for (uint32_t e = 0u; e < n_tpc; ++e) {
+                bool set_done = false;
+                if (!tpc_delta_steps[e].empty() && !tpc_delta_steps[e].back().is_shared &&
+                    tpc_delta_steps[e].back().last_ctl_off != SIZE_MAX) {
+                    auto& back = tpc_delta_steps[e].back();
+                    uint32_t ctl = 0u;
+                    std::memcpy(&ctl, back.qman_bytes.data() + back.last_ctl_off, sizeof(ctl));
+                    ctl |= (1u << 30); // QMAN swtc bit
+                    if (tpc_pending_eb[e]) ctl |= (1u << 29); // QMAN eng_barrier bit
+                    std::memcpy(back.qman_bytes.data() + back.last_ctl_off, &ctl, sizeof(ctl));
+                    tpc_pending_eb[e] = false;
+                    set_done = true;
+                }
+                if (!set_done) {
+                    auto& tail = tpc_priv_seg(e);
+                    tail.last_ctl_off = tail.qman_bytes.size() + 4u;
+                    append_qman_nop(tail.qman_bytes, /*eb=*/tpc_pending_eb[e], /*mb=*/true, /*swtc=*/true);
+                    mark_bound(tail.qman_bytes, tail.qman_bounds);
+                    tpc_pending_eb[e] = false;
+                }
+            }
+            return;
+        }
         for (size_t e = 0u; e < tpc_streams.size(); ++e) {
             if (tpc_streams[e].empty() || tpc_last_ctl[e] == SIZE_MAX) {
-                append_qman_nop(tpc_streams[e], /*eb=*/false, /*mb=*/true, /*swtc=*/true);
+                append_qman_nop(tpc_streams[e], /*eb=*/tpc_pending_eb[e], /*mb=*/true, /*swtc=*/true);
                 mark_bound(tpc_streams[e], tpc_bounds[e]);
+                tpc_pending_eb[e] = false;
             } else {
                 uint32_t ctl = 0u;
                 std::memcpy(&ctl, tpc_streams[e].data() + tpc_last_ctl[e], sizeof(ctl));
                 ctl |= (1u << 30); // QMAN swtc bit
+                if (tpc_pending_eb[e]) ctl |= (1u << 29); // QMAN eng_barrier bit
                 std::memcpy(tpc_streams[e].data() + tpc_last_ctl[e], &ctl, sizeof(ctl));
+                tpc_pending_eb[e] = false;
             }
         }
     };
@@ -3589,14 +5008,17 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
                 uint32_t ctl = 0u;
                 std::memcpy(&ctl, back.qman_bytes.data() + back.last_ctl_off, sizeof(ctl));
                 ctl |= (1u << 30);
+                if (mme_pending_eb[e]) ctl |= (1u << 29);
                 std::memcpy(back.qman_bytes.data() + back.last_ctl_off, &ctl, sizeof(ctl));
+                mme_pending_eb[e] = false;
                 set_done = true;
             }
             if (!set_done) {
                 auto& tail = qman_seg(e);
                 tail.last_ctl_off = tail.qman_bytes.size() + 4u;
-                append_qman_nop(tail.qman_bytes, /*eb=*/false, /*mb=*/true, /*swtc=*/true);
+                append_qman_nop(tail.qman_bytes, /*eb=*/mme_pending_eb[e], /*mb=*/true, /*swtc=*/true);
                 mark_bound(tail.qman_bytes, tail.qman_bounds);
+                mme_pending_eb[e] = false;
             }
         }
     };
@@ -3606,6 +5028,106 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
                                    uint16_t& out_eng_off_ch,
                                    bool& out_single_stat) -> bool {
         constexpr size_t kMaxChunk = 8160u;
+        if (opts.enable_qman_delta_compaction) {
+            struct DeltaChunk {
+                bool     is_shared = false;
+                uint32_t rel_off   = 0u;
+                size_t   step_idx  = 0u;
+                size_t   src_off   = 0u;
+                size_t   len       = 0u;
+            };
+            const size_t ne = n_tpc;
+            std::vector<uint32_t> shared_rel_off(shared_tpc_chunks.size(), 0u);
+            uint64_t cur_rel = 0ULL;
+            for (size_t si = 0u; si < shared_tpc_chunks.size(); ++si) {
+                if (shared_tpc_chunks[si].empty() || shared_tpc_chunks[si].size() > kMaxChunk ||
+                    cur_rel > 0xFFFFFFFFULL) {
+                    return false;
+                }
+                shared_rel_off[si] = static_cast<uint32_t>(cur_rel);
+                cur_rel = align_up_u64(cur_rel + shared_tpc_chunks[si].size(), 64ULL);
+            }
+            std::vector<std::vector<DeltaChunk>> chunks(ne);
+            for (size_t e = 0u; e < ne; ++e) {
+                for (size_t st_i = 0u; st_i < tpc_delta_steps[e].size(); ++st_i) {
+                    const auto& step = tpc_delta_steps[e][st_i];
+                    if (step.is_shared) {
+                        chunks[e].push_back(DeltaChunk{
+                            true, shared_rel_off[step.shared_idx], step.shared_idx, 0u,
+                            shared_tpc_chunks[step.shared_idx].size()});
+                    } else {
+                        if (step.qman_bytes.empty()) continue;
+                        size_t pos = 0u;
+                        const auto& bd = step.qman_bounds;
+                        for (size_t bi = 0u; bi < bd.size(); ) {
+                            size_t end_pos = pos;
+                            while (bi < bd.size() && (bd[bi] - pos) <= kMaxChunk) {
+                                end_pos = bd[bi];
+                                ++bi;
+                            }
+                            if (end_pos == pos || cur_rel > 0xFFFFFFFFULL) return false;
+                            chunks[e].push_back(DeltaChunk{
+                                false, static_cast<uint32_t>(cur_rel), st_i, pos, end_pos - pos});
+                            cur_rel = align_up_u64(cur_rel + (end_pos - pos), 64ULL);
+                            pos = end_pos;
+                        }
+                        if (pos != step.qman_bytes.size()) return false;
+                    }
+                }
+            }
+            uint32_t max_ch = 1u;
+            for (size_t e = 0u; e < ne; ++e) {
+                EngineEcbBuilder pr;
+                pr.begin(true);
+                for (const auto& c : chunks[e]) {
+                    pr.emit_static_desc(static_cast<uint8_t>(e), 1u, 0u, static_cast<uint16_t>(c.len), false);
+                }
+                pr.finish_256();
+                if (pr.has_error()) return false;
+                max_ch = std::max(max_ch, pr.chunk_count());
+            }
+            if (max_ch > 0xFFFFu) return false;
+            const uint32_t per_eng_bytes = max_ch * kEcbChunkBytes;
+            const uint32_t payload_base  = kEcbChunkBytes + static_cast<uint32_t>(ne) * per_eng_bytes;
+            const uint64_t total_bytes64 = align_up_u64(static_cast<uint64_t>(payload_base) + cur_rel,
+                                                        static_cast<uint64_t>(kEcbChunkBytes));
+            if (total_bytes64 > (64ULL * 1024ULL * 1024ULL)) return false;
+            out_img.assign(static_cast<size_t>(total_bytes64), 0u);
+
+            EngineEcbBuilder dyn;
+            dyn.begin(true);
+            dyn.emit_nop(/*switch_cq=*/true, /*yield=*/false);
+            dyn.finish_256();
+            if (dyn.has_error() || dyn.size() != kEcbChunkBytes) return false;
+            std::memcpy(out_img.data(), dyn.bytes().data(), kEcbChunkBytes);
+
+            for (size_t si = 0u; si < shared_tpc_chunks.size(); ++si) {
+                std::memcpy(out_img.data() + payload_base + shared_rel_off[si],
+                            shared_tpc_chunks[si].data(), shared_tpc_chunks[si].size());
+            }
+            for (size_t e = 0u; e < ne; ++e) {
+                EngineEcbBuilder sb;
+                sb.begin(true);
+                for (const auto& c : chunks[e]) {
+                    sb.emit_static_desc(static_cast<uint8_t>(e), 1u,
+                                        payload_base + c.rel_off,
+                                        static_cast<uint16_t>(c.len), false);
+                }
+                sb.pad_to_chunks(max_ch);
+                if (sb.has_error() || sb.size() != per_eng_bytes) return false;
+                std::memcpy(out_img.data() + kEcbChunkBytes + e * per_eng_bytes, sb.bytes().data(), per_eng_bytes);
+                for (const auto& c : chunks[e]) {
+                    if (!c.is_shared) {
+                        std::memcpy(out_img.data() + payload_base + c.rel_off,
+                                    tpc_delta_steps[e][c.step_idx].qman_bytes.data() + c.src_off, c.len);
+                    }
+                }
+            }
+            out_stat_ch     = 1u;
+            out_eng_off_ch  = static_cast<uint16_t>(max_ch);
+            out_single_stat = (max_ch == 1u);
+            return true;
+        }
         struct Chunk { uint32_t rel_off; size_t src_off; size_t len; };
         const size_t ne = tpc_streams.size();
         std::vector<std::vector<Chunk>> chunks(ne);
@@ -3798,7 +5320,17 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
     out.mme_op_count       = mme_op_cnt;
     out.wave_op9_count     = wave_op9_cnt;
     out.barrier_count      = total_barriers;
+    if (folded_boxes)
+        std::fprintf(stderr, "[INLINE_BOX] ops=%u boxes=%llu saved_bytes=%llu\n", out.op_count,
+                     static_cast<unsigned long long>(folded_boxes),
+                     static_cast<unsigned long long>(folded_boxes * (opts.enable_qman_compaction ? 56u : 80u)));
+    if (group_equal_waits && merged_waits)
+        std::fprintf(stderr, "[GROUP_WAIT] ops=%u emitted=%u merged=%u\n",
+                     out.op_count, emitted_waits, merged_waits);
     out.tpc_sob_rollovers  = tpc_sob_rollovers;
+    out.mme_eb_emitted     = mme_eb_emitted_cnt;
+    out.mme_eb_elided      = mme_eb_elided_cnt;
+    out.mme_eb_deferred    = mme_eb_deferred_cnt;
     out.in_chain_sob_reset = opts.in_chain_sob_reset;
     out.used_sobs          = std::move(used_sobs);
 
@@ -3821,7 +5353,8 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
                 return false;
             }
             if (!verify_chain_mme_op9_ecb_image(out.mme_img, out.mme_stat_chunks, out.mme_eng_off_chunks,
-                                                n_mme, op9_cmds_per_eng[0], op9_abi_ver, err_msg)) {
+                                                n_mme, op9_cmds_per_eng[0], op9_abi_ver, err_msg,
+                                                any_op9_skip_static_desc)) {
                 return false;
             }
         }
@@ -3907,6 +5440,15 @@ bool DirectScalCard::prepare_chain(const std::vector<ChainOpSpec>& ops,
     for (uint32_t i = 0u; i < chain_sync_.num_tpc && i < 24u; ++i) sync_cfg.mon_tpc[i] = chain_sync_.mon_tpc[i];
     for (uint32_t j = 0u; j < chain_sync_.num_mme && j < 2u; ++j) sync_cfg.mon_mme[j] = chain_sync_.mon_mme[j];
 
+#ifdef BANZ_DEVICE_TIMELINE
+    if (module_id()<8) {
+        auto& timeline = timelines[module_id()];
+        const auto first = timeline.samples.size();
+        queue_probe.base = timeline.reserve(*this,ops,err_msg);
+        if (queue_probe.base) queue_probe.samples = timeline.samples.data()+first;
+    }
+    struct ResetQueueProbe { ~ResetQueueProbe(){ queue_probe = {}; } } reset_queue_probe;
+#endif
     CompiledChainImages compiled{};
     if (!compile_chain_images(ops, sync_cfg, opts, compiled, err_msg)) {
         return false;
@@ -3957,6 +5499,9 @@ bool DirectScalCard::prepare_chain(const std::vector<ChainOpSpec>& ops,
     out.mme_op_count       = compiled.mme_op_count;
     out.wave_op9_count     = compiled.wave_op9_count;
     out.barrier_count      = compiled.barrier_count;
+    out.mme_eb_emitted     = compiled.mme_eb_emitted;
+    out.mme_eb_elided      = compiled.mme_eb_elided;
+    out.mme_eb_deferred    = compiled.mme_eb_deferred;
     out.in_chain_sob_reset = compiled.in_chain_sob_reset;
     out.used_sobs          = std::move(compiled.used_sobs);
 
@@ -4003,7 +5548,7 @@ bool DirectScalCard::enqueue_chain_impl(CommandStreamBuilder& ccb,
         if (err_msg) *err_msg = "PreparedChain is invalid";
         return false;
     }
-    // Forbid unguarded scheduler LBW_WRITE SOB zeroing in async/pipelined enqueue_chain.
+    // Opus P1-4: Forbid unguarded scheduler LBW_WRITE SOB zeroing in async/pipelined enqueue_chain.
     if (!ch.in_chain_sob_reset && !allow_host_sob_reset) {
         if (err_msg) {
             *err_msg = "enqueue_chain requires in_chain_sob_reset=true for async/pipelined safety; "
@@ -4071,7 +5616,7 @@ bool DirectScalCard::finalize_chain_sync_ccb(CommandStreamBuilder& ccb,
     ccb.emit_dispatch_barrier(all_grps, 4u);
     ccb.pad_to_256();
     if (ccb.has_error()) {
-        // clear unsubmitted chain recipe_base0 trackers on finalization error.
+        // Opus #44a P1-1: clear unsubmitted chain recipe_base0 trackers on finalization error.
         reset_recipe_base_trackers();
         if (err_msg) *err_msg = "CommandStreamBuilder error finalizing PreparedChain CCB";
         return false;
@@ -4088,7 +5633,7 @@ bool DirectScalCard::launch_chain_sync(const PreparedChain& ch,
         if (err_msg) *err_msg = "DirectScalCard is not open";
         return false;
     }
-    // Drain any prior async compute0 CCB before emitting scheduler LBW_WRITE SOB zeroes.
+    // Drain any prior async compute0 CCB before emitting scheduler LBW_WRITE SOB zeroes (Opus P1-4).
     if (ch.valid() && !ch.in_chain_sob_reset && !compute_.inflight.empty()) {
         if (!wait_compute_cg(compute_.inflight.back().first, timeout_ms, err_msg)) {
             return false;
@@ -4100,7 +5645,7 @@ bool DirectScalCard::launch_chain_sync(const PreparedChain& ch,
     ccb.emit_alloc_barrier_v2(static_cast<uint8_t>(compute_.cg_index),
                               compute_all_barrier_target(), all_grps, 4u, true, true, 1u);
     // Pass-7 P0-1: standalone sync chain launch also unconditionally emits UPDATE_RECIPE_BASE_V2.
-    // reset trackers on every failure return so unsubmitted bases never linger.
+    // Opus #44a P1-1: reset trackers on every failure return so unsubmitted bases never linger.
     reset_recipe_base_trackers();
     if (!enqueue_chain_impl(ccb, ch, /*allow_host_sob_reset=*/true, err_msg)) {
         reset_recipe_base_trackers();
@@ -4123,6 +5668,65 @@ bool DirectScalCard::launch_chain_sync(const PreparedChain& ch,
         timing->submit_us = sub_us;
         timing->total_us  = std::chrono::duration<double, std::micro>(t1 - t0).count();
     }
+    return true;
+}
+
+bool build_v5_tier_qman_blob(const MmeDescriptorTemplate& tmpl,
+                             uint32_t engine_id,
+                             std::vector<uint8_t>& out_qman_bytes,
+                             int64_t& out_eff_delta_a,
+                             int64_t& out_eff_delta_c,
+                             std::string* err_msg) {
+    out_qman_bytes.clear();
+    out_eff_delta_a = 0;
+    out_eff_delta_c = 0;
+    if (engine_id >= 2u) {
+        if (err_msg) *err_msg = "build_v5_tier_qman_blob: unsupported engine_id";
+        return false;
+    }
+    MmeEngineDesc fallback{};
+    const MmeEngineDesc* ed = nullptr;
+    if (!tmpl.descs.empty()) {
+        uint32_t found = 0u;
+        for (const auto& d : tmpl.descs) {
+            if (d.engine_id == engine_id) {
+                ed = &d;
+                ++found;
+            }
+        }
+        if (found != 1u || ed == nullptr) {
+            if (err_msg) {
+                *err_msg = "build_v5_tier_qman_blob: requires acts==1 for engine " +
+                           std::to_string(engine_id) + " (found " + std::to_string(found) + ")";
+            }
+            return false;
+        }
+    } else {
+        fallback.dwords = tmpl.dwords;
+        ed = &fallback;
+    }
+    MmeDescriptorTemplate tmp = tmpl;
+    tmp.dwords = ed->dwords;
+    std::array<uint32_t, kGaudi2MmeDescDwords> patched{};
+    // Use aligned dummy non-zero base addresses so patch_into validates non-null bounds;
+    // only dw[8..181] (0xB028..0xB2DC) are emitted here (Cout1/Cout0/A/B are written by fw_v1.2b).
+    constexpr uint64_t kDummyBase = 0x100100000000ULL;
+    if (!tmp.patch_into(kDummyBase, kDummyBase, kDummyBase, /*sob_addr=*/0u, patched,
+                        /*cout1=*/0ULL, ed->delta_a, ed->delta_b, ed->delta_c, ed->delta_cout1)) {
+        if (err_msg) *err_msg = "build_v5_tier_qman_blob: patch_into failed";
+        return false;
+    }
+    patched[166] = 0u; // non-RMW
+    patched[80] &= ~(0x40u | 0x4000u | 0x20000u); // disable MME HW auto-signal inside op9 slot
+    out_qman_bytes.reserve(704u);
+    append_qman_wreg_bulk(out_qman_bytes, kRegMmeBaseAddrCout1Lo + 0x20u,
+                          patched.data() + 8, 87u, /*swtc=*/false);
+    if (out_qman_bytes.size() != 704u) {
+        if (err_msg) *err_msg = "build_v5_tier_qman_blob: unexpected QMAN blob size";
+        return false;
+    }
+    out_eff_delta_a = tmpl.delta_a + ed->delta_a;
+    out_eff_delta_c = tmpl.delta_c + ed->delta_c;
     return true;
 }
 

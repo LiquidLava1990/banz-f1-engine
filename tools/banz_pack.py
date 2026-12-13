@@ -20,10 +20,10 @@ and packs each rank's shard into a compact 256-byte-aligned `.bnzw` binary arena
     checkpoints are preserved unless text-only serving is explicitly selected; saves ~0.83 GiB on Qwen4)
 
 Usage:
-  python3 banz_pack.py --model /data/models/GLM-5.3-Flash-FP8 --spec models/glm53_flash.json --tp 4 --inspect
-  python3 banz_pack.py --model /data/models/GLM-5.3-Flash-FP8 --spec models/glm53_flash.json --tp 4 --pack --out /data/packs/glm53f_tp4 --jobs 8
-  python3 banz_pack.py --verify /data/packs/glm53f_tp4
-  python3 banz_pack.py --self-test "/var/tmp/banz-scratch/default/bnzw_selftest"
+  python3 banz_pack.py --model /mnt/fastmodels/GLM-5.3-Flash-FP8 --spec models/glm53_flash.json --tp 4 --inspect
+  python3 banz_pack.py --model /mnt/fastmodels/GLM-5.3-Flash-FP8 --spec models/glm53_flash.json --tp 4 --pack --out /mnt/fastmodels/banz-packs/glm53f_tp4 --jobs 8
+  python3 banz_pack.py --verify /mnt/fastmodels/banz-packs/glm53f_tp4
+  python3 banz_pack.py --self-test "/mnt/data2/Deletable Test/gemini/bnzw_selftest"
 """
 from __future__ import annotations
 
@@ -1705,7 +1705,10 @@ def apply_pack_transforms(
             fp8_plus_scale_after += rows * cols + nr * nc * 4
 
         plan.extend(new_scales)
-        plan.sort(key=lambda x: _natural_key(x["name"]))
+        # Group all FP8 scale tensors strictly after weight tensors so synthetic `*_scale_inv`
+        # entries NEVER physically split contiguous paired weight runs (e.g. `in_proj_qkv` +
+        # `in_proj_z`, `shared_expert.gate_proj` + `up_proj`, `experts.{e}.gate_proj` + `up_proj`).
+        plan.sort(key=lambda x: (1 if is_fp8_scale_tensor(x["name"]) else 0, _natural_key(x["name"])))
         meta["quant_dense_fp8_plan"] = {
             "quant_lm_head": bool(quant_lm_head),
             "quantized_tensors": sorted(quantized_names, key=_natural_key),
@@ -2009,6 +2012,35 @@ def pack_engram_host_table(
     }
 
 
+def _group_conv_weights(plan: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Keep equal BF16 Q/K/V filters in one tensor-descriptor stride."""
+    groups: dict[str, dict[str, int]] = {}
+    for i, item in enumerate(plan):
+        match = re.fullmatch(r"(.*\.)([qkv])_conv1d\.weight", item["name"])
+        if match and item["dtype"] == "BF16":
+            groups.setdefault(match[1], {})[match[2]] = i
+    blocks = {}
+    moved = set()
+    for indices in groups.values():
+        if len(indices) != 3:
+            continue
+        block = [plan[indices[key]] for key in "qkv"]
+        if any(any(t.get(k) != block[0].get(k) for k in
+                   ("shape", "mode", "axis", "transpose_mode")) for t in block[1:]):
+            continue
+        blocks[min(indices.values())] = block
+        moved.update(indices.values())
+    if not blocks:
+        return plan
+    ordered = []
+    for i, item in enumerate(plan):
+        if i in blocks:
+            ordered.extend(blocks[i])
+        elif i not in moved:
+            ordered.append(item)
+    return ordered
+
+
 def pack_single_rank(
     rank: int,
     world_size: int,
@@ -2038,7 +2070,7 @@ def pack_single_rank(
     )
     np = _require_numpy() if needs_np else None
 
-    for item in hbm_plan:
+    for item in _group_conv_weights(hbm_plan):
         local = _local_raw_shape_and_bytes(item, rank, world_size)
         if local is None:
             continue
@@ -2358,6 +2390,56 @@ def _stream_file_crc32(f: Any, file_offset: int, nbytes: int) -> int:
     return crc
 
 
+def verify_c2_broadcast(path: Path, rank: int, world: int) -> int:
+    """Validate the scale invariant of BANZ_C2_BROADCAST_SCALES on one rank."""
+    with path.open("rb") as f:
+        magic, version, flags, r, tp, _, count, off, length, data, size = struct.unpack(
+            HEADER_FMT, f.read(HEADER_SIZE))
+        if (magic != MAGIC or version != VERSION or not flags & 8 or (r, tp) != (rank, world)
+                or not 0 < length <= data - off or data + size > path.stat().st_size):
+            raise ValueError(f"{path}: expected a complete C2 rank")
+        f.seek(off)
+        toc = json.loads(f.read(length))
+        c2 = toc["c2_pack"]
+        fused = c2["fused_gate_up"]
+        if (c2["version"] != 1 or c2["scale_mode"] != "per_nblk128" or c2["splitk"] != 0
+                or fused != bool(flags & 16)):
+            raise ValueError(f"{path}: unsupported C2 layout")
+        items = {t["name"]: t for t in toc["tensors"]}
+        if len(items) != count or len(toc["tensors"]) != count:
+            raise ValueError(f"{path}: invalid tensor directory")
+        first, layers, experts = c2["first_moe_layer"], c2["moe_layers"], c2["num_experts"]
+        hidden, inter = c2["hidden"], c2["moe_inter"]
+        if min(layers, experts, hidden, inter) <= 0 or hidden % 128 or inter % 128:
+            raise ValueError(f"{path}: invalid expert shape")
+        for layer in range(first, first + layers):
+            for expert in range(experts):
+                gate_block = b""
+                gate_end = 0
+                for proj in ("gate", "up", "down"):
+                    name = f"model.language_model.layers.{layer}.mlp.experts.{expert}.{proj}_proj.weight_scale_inv"
+                    t = items[name]
+                    k, n = (inter, hidden) if proj == "down" else (hidden, inter)
+                    stride = (n // 128) * 4
+                    # A fused gate/up stream interleaves both output blocks.
+                    if fused and proj != "down":
+                        stride *= 2
+                    total = (k // 128) * (n // 128) * 4
+                    if (t["dtype"] != "F32" or t["shape"] != [k // 128, n // 128]
+                            or t["nbytes"] != total or not 0 <= t["offset"] <= size - total):
+                        raise ValueError(f"{path}: bad scale layout for {name}")
+                    f.seek(data + t["offset"])
+                    raw = f.read(total)
+                    if len(raw) != total or raw != raw[:stride] * (total // stride):
+                        raise ValueError(f"{path}: scales vary across K for {name}")
+                    if fused and proj == "gate":
+                        gate_block = raw[:stride]
+                        gate_end = t["offset"] + total
+                    if fused and proj == "up" and (t["offset"] != gate_end or raw[:stride] != gate_block):
+                        raise ValueError(f"{path}: discontinuous fused gate/up scales for {name}")
+        return layers * experts * 3
+
+
 def verify_bnzw_file(path: Path, compute_fnv1a: bool = False) -> dict[str, Any]:
     fsize = path.stat().st_size
     if fsize < HEADER_SIZE:
@@ -2571,8 +2653,38 @@ def write_synthetic_safetensors(path: Path, tensors: dict[str, tuple[str, list[i
         f.write(payload)
 
 
+def _test_c2_broadcast(work_dir: Path) -> None:
+    path = work_dir / "synthetic_c2_scales.bnzw"
+    for fused in (False, True):
+        meta = dict(version=1, scale_mode="per_nblk128", splitk=0, fused_gate_up=fused,
+                    first_moe_layer=0, moe_layers=1, num_experts=1, hidden=512, moe_inter=256)
+        tensors = [
+            dict(name=f"model.language_model.layers.0.mlp.experts.0.{p}_proj.weight_scale_inv",
+                 shape=[2, 4] if p == "down" else [4, 2], dtype="F32", nbytes=32, offset=i * 32)
+            for i, p in enumerate(("gate", "up", "down"))
+        ]
+        toc = json.dumps(dict(c2_pack=meta, tensors=tensors)).encode()
+        offset = HEADER_SIZE + HEADER_V2_EXT_SIZE
+        header = struct.pack(HEADER_FMT, MAGIC, VERSION, 24 if fused else 8, 0, 1, ALIGN,
+                             3, offset, len(toc), 2048, 96)
+        prefix = (header.ljust(offset, b"\0") + toc).ljust(2048, b"\0")
+        data = struct.pack("<2f", 1, 2) * 8 + struct.pack("<4f", 3, 4, 5, 6) * 2
+        path.write_bytes(prefix + data)
+        _require(verify_c2_broadcast(path, 0, 1) == 3, "valid broadcast scales")
+        different_up = data[:32] + struct.pack("<2f", 4, 5) * 4 + data[64:]
+        for sample, valid in ((data[:-1] + b"\0", False), (different_up, not fused)):
+            path.write_bytes(prefix + sample)
+            try:
+                verify_c2_broadcast(path, 0, 1)
+            except ValueError:
+                _require(not valid, "rejected independent unfused scales")
+            else:
+                _require(valid, "accepted mismatched C2 scales")
+
+
 def run_self_test(work_dir: Path) -> int:
     work_dir.mkdir(parents=True, exist_ok=True)
+    _test_c2_broadcast(work_dir)
     src_dir = work_dir / "synthetic_hf"
     out_tp2 = work_dir / "packed_tp2"
     out_ep2 = work_dir / "packed_ep2"
@@ -2957,6 +3069,10 @@ def run_self_test(work_dir: Path) -> int:
         hdr = struct.unpack(HEADER_FMT, f.read(HEADER_SIZE))
         f.seek(hdr[7])
         by_name = {t["name"]: t for t in json.loads(f.read(hdr[8]).decode("utf-8"))["tensors"]}
+        q, k, v = (by_name[f"model.language_model.layers.0.self_attn.{key}_conv1d.weight"]
+                   for key in "qkv")
+        _require(k["offset"] - q["offset"] == v["offset"] - k["offset"] == align_up(q["nbytes"], ALIGN),
+                 "fused recurrence requires equal positive Q/K/V strides")
         _require(by_name["model.language_model.layers.0.self_attn.q_conv1d.weight"]["shape"] == [8, 1, 4], 'by_name["model.language_model.layers.0.self_attn.q_conv1d.weight"]["shape"] == [8, 1, 4]')
         _require(by_name["model.language_model.layers.0.self_attn.k_conv1d.weight"]["shape"] == [8, 1, 4], 'by_name["model.language_model.layers.0.self_attn.k_conv1d.weight"]["shape"] == [8, 1, 4]')
         _require(by_name["model.language_model.layers.0.self_attn.v_conv1d.weight"]["shape"] == [8, 1, 4], 'by_name["model.language_model.layers.0.self_attn.v_conv1d.weight"]["shape"] == [8, 1, 4]')
@@ -3380,7 +3496,57 @@ def run_self_test(work_dir: Path) -> int:
     m_lmh = json.loads((out_fp_lmh / "manifest.json").read_text(encoding="utf-8"))
     _require("lm_head.weight" in m_lmh["quant_dense_fp8"]["quantized_tensors"], '"lm_head.weight" in m_lmh["quant_dense_fp8"]["quantized_tensors"]')
     _require(m_lmh["quant_dense_fp8"]["tensor_count"] == 6, 'm_lmh["quant_dense_fp8"]["tensor_count"] == 6')
+    _require(m_lmh.get("scales_grouped_after_weights") is True, 'm_lmh["scales_grouped_after_weights"] is True')
     _require(verify_bnzw_file(out_fp_lmh / "rank0.bnzw")["crc32_mode"] == "full", 'verify_bnzw_file(out_fp_lmh / "rank0.bnzw")["crc32_mode"] == "full"')
+    with (out_fp_lmh / "rank0.bnzw").open("rb") as f:
+        hdr = struct.unpack(HEADER_FMT, f.read(HEADER_SIZE))
+        f.seek(hdr[7])
+        tlist_lmh = json.loads(f.read(hdr[8]).decode("utf-8"))["tensors"]
+        seen_scale_lmh = False
+        for te in tlist_lmh:
+            if is_fp8_scale_tensor(te["name"]):
+                seen_scale_lmh = True
+            else:
+                _require(not seen_scale_lmh, f"Weight tensor {te['name']} appeared after scale tensor (quant_dense_fp8 only)!")
+
+    # Regression test (W23-B4): `--quant-dense-fp8` WITHOUT `--pretranspose-moe-n-fast` must NEVER
+    # interleave synthetic `*_scale_inv` between contiguous paired weights (`in_proj_qkv`+`in_proj_z`,
+    # `shared_expert.gate_proj`+`shared_expert.up_proj`).
+    contig_dir = work_dir / "synthetic_contig_pairs"
+    contig_dir.mkdir(parents=True, exist_ok=True)
+    write_synthetic_safetensors(
+        contig_dir / "model-00001-of-00001.safetensors",
+        {
+            "model.language_model.layers.0.linear_attn.in_proj_qkv.weight": ("BF16", [256, 256], _f32_to_bf16_bytes(q_proj_f32)),
+            "model.language_model.layers.0.linear_attn.in_proj_z.weight": ("BF16", [128, 256], _f32_to_bf16_bytes(mix_dn_f32)),
+            "model.language_model.layers.0.mlp.shared_expert.gate_proj.weight": ("BF16", [256, 256], _f32_to_bf16_bytes(sh_gate_f32)),
+            "model.language_model.layers.0.mlp.shared_expert.up_proj.weight": ("BF16", [256, 256], _f32_to_bf16_bytes(sh_gate_f32)),
+        },
+    )
+    (contig_dir / "config.json").write_text(json.dumps({"model_type": "qwen4_moe", "hidden_size": 256}), encoding="utf-8")
+    out_contig = work_dir / "packed_contig_pairs_fp8"
+    _require(execute_pack(
+        contig_dir, out_contig, tp=1, spec_path="", jobs=1, extra_engram_patterns=[],
+        quant_dense_fp8=True,
+    ) == 0, "execute_pack(contig_dir, quant_dense_fp8=True)")
+    _require(verify_bnzw_file(out_contig / "rank0.bnzw")["crc32_mode"] == "full", "verify_bnzw_file(out_contig)")
+    with (out_contig / "rank0.bnzw").open("rb") as f:
+        hdr = struct.unpack(HEADER_FMT, f.read(HEADER_SIZE))
+        f.seek(hdr[7])
+        tlist_c = json.loads(f.read(hdr[8]).decode("utf-8"))["tensors"]
+        by_c = {t["name"]: t for t in tlist_c}
+        seen_sc_c = False
+        for te in tlist_c:
+            if is_fp8_scale_tensor(te["name"]):
+                seen_sc_c = True
+            else:
+                _require(not seen_sc_c, f"Scale interleaved before weight {te['name']}!")
+        qkv_e = by_c["model.language_model.layers.0.linear_attn.in_proj_qkv.weight"]
+        z_e   = by_c["model.language_model.layers.0.linear_attn.in_proj_z.weight"]
+        sg_e  = by_c["model.language_model.layers.0.mlp.shared_expert.gate_proj.weight"]
+        su_e  = by_c["model.language_model.layers.0.mlp.shared_expert.up_proj.weight"]
+        _require(z_e["offset"] == qkv_e["offset"] + qkv_e["nbytes"], "in_proj_qkv + in_proj_z not contiguous!")
+        _require(su_e["offset"] == sg_e["offset"] + sg_e["nbytes"], "shared_expert gate_proj + up_proj not contiguous!")
 
     # 6c: Asymmetric GDN TP2 & TP4 grouped `[Q_r | K_r | V_r]` on BOTH `in_proj_qkv` AND `conv1d`!
     # Also include explicit `"conv1d"` inside spec `replicated` (matching `models/qwen4_35b_a3b.json`!)
@@ -3627,6 +3793,7 @@ def execute_pack(
         qp = xform_meta.get("quant_dense_fp8_plan", {})
         b_before = int(qp.get("bf16_bytes_before", 0))
         b_after = int(qp.get("fp8_plus_scale_bytes_after", 0))
+        manifest["scales_grouped_after_weights"] = True
         if not ocp_to_g2_fp8:
             manifest["dense_fp8_format"] = "gaudi2_ieee_143"
             if int(xform_meta.get("existing_unquantized_fp8_count", 0)) == 0:
@@ -3675,8 +3842,8 @@ def execute_pack(
 
 def default_selftest_dir() -> Path:
     if os.name == "nt":
-        return Path("C:/banz-scratch/default/Temporary/banz_pack_selftest")
-    return Path("/var/tmp/banz-scratch/default/banz_pack_selftest")
+        return Path("C:/AI Test/Gemini Test/Temporary/banz_pack_selftest")
+    return Path("/mnt/data2/Deletable Test/gemini/banz_pack_selftest")
 
 
 def main() -> int:
@@ -3730,6 +3897,7 @@ def main() -> int:
         help="Include lm_head.weight when --quant-dense-fp8 is set",
     )
     ap.add_argument("--verify", default="", help="Verify an existing packed .bnzw directory (ranks + engram host table)")
+    ap.add_argument("--verify-c2-broadcast", type=Path, help="Check every routed scale before using C2 decode kernels")
     ap.add_argument("--fnv1a", action="store_true", help="Also compute sample_fnv1a alongside full zlib.crc32 during --verify")
     ap.add_argument("--self-test", nargs="?", const="__DEFAULT__", default=None, help="Run synthetic pack+verify self-test (optional directory)")
     args = ap.parse_args()
@@ -3737,6 +3905,15 @@ def main() -> int:
     if args.self_test is not None:
         st_dir = default_selftest_dir() if args.self_test == "__DEFAULT__" else Path(args.self_test).resolve()
         return run_self_test(st_dir)
+
+    if args.verify_c2_broadcast:
+        root = args.verify_c2_broadcast
+        world = json.loads((root / "manifest.json").read_text(encoding="utf-8"))["world_size"]
+        if world not in (1, 2, 4, 8):
+            raise ValueError("Unsupported C2 rank count")
+        total = sum(verify_c2_broadcast(root / f"rank{r}.bnzw", r, world) for r in range(world))
+        print(f"C2 broadcast verified on {world} ranks across {total} scale tensors")
+        return 0
 
     if args.verify:
         vdir = Path(args.verify).resolve()

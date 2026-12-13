@@ -5,7 +5,7 @@
   "hf_reference": {
     "model_type": "qwen4_moe_text",
     "architectures": ["Qwen4MoeForConditionalGeneration"],
-    "checkpoint_hint": "/data/models/Qwen4-35B-A3B-FP8-Abliterated",
+    "checkpoint_hint": "/mnt/fastmodels/Qwen4-35B-A3B-FP8-Abliterated",
     "quantization": "fp8_e4m3_experts_block128_bf16_dense_fp8_host_ddr_ple",
     "multimodal_vision": true
   },
@@ -328,8 +328,8 @@
     "prmoe_f8mac_grp": false,
     "prmoe_f8mac_reg2_t8": false,
     "prefix_prefill_skip": true,
-    "lm_head_fp8": true,
-    "fused_swiglu_f8": true,
+    "lm_head_fp8": false,
+    "fused_swiglu_f8": false,
     "fused_moe_epilogue": true,
     "fused_gdn_norm_sig": true,
     "fused_qsa_norm_rope": true,

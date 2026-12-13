@@ -75,6 +75,10 @@ void main(tensor a,
           int mode,
           int param0,
           float scale) {
+#ifdef BANZ_HC_MODE
+  // Isolated decode objects retain the generic tensor and scalar ABI.
+  if (mode != BANZ_HC_MODE) return;
+#endif
   const int5 begin = get_index_space_offset();
   const int5 end   = begin + get_index_space_size();
 
@@ -85,10 +89,15 @@ void main(tensor a,
     if (width <= 0 || rows <= 0) return;
     const int r_end = s_i32_min(end[1], rows);
     const int t_end = s_i32_min(end[0], (width + 127) >> 7);
+#ifdef BANZ_HC_MODE
+    if (width & 127) return;
+#else
     const int fast_t_end = s_i32_min(t_end, width >> 7);
+#endif
     #pragma clang loop unroll(disable)
     for (int r = begin[1]; r < r_end; ++r) {
       int tile = begin[0];
+#ifndef BANZ_HC_MODE
       #pragma clang loop unroll(disable)
       for (; tile + 1 < fast_t_end; tile += 2) {
         const int c0 = tile << 7;
@@ -108,15 +117,24 @@ void main(tensor a,
         v_bf16_st_tnsr((int5){c1, r, 0, 0, 0}, out,
                        convert_float128_to_bfloat128((float128){z10 * s10, z11 * s11}, SW_RHNE));
       }
+#endif
       #pragma clang loop unroll(disable)
       for (; tile < t_end; ++tile) {
         const int col = tile << 7;
+#ifdef BANZ_HC_MODE
+        const int valid = 128;
+#else
         const int valid = s_i32_min(128, width - col);
+#endif
         if (valid <= 0) continue;
         const int5 pos = {col, r, 0, 0, 0};
         const float128 xf = q4_ld_bf16_f32(a, pos, valid);
         float64 o0 = 0.0f, o1 = 0.0f;
+#ifdef BANZ_HC_MODE
+        #pragma clang loop unroll(full)
+#else
         #pragma clang loop unroll(disable)
+#endif
         for (int h = 0; h < 2; ++h) {
           const float64 z = ((h == 0) ? xf.v1 : xf.v2) * scale;
           const float64 y = z * tpc_sigmoid_f32_safe(z);
@@ -140,6 +158,9 @@ void main(tensor a,
     if (H <= 0 || rows <= 0 || o_w < H || a_w < H * 4 || b_w < H * 4) return;
     const int r_end = s_i32_min(end[1], rows);
     const int t_end = s_i32_min(end[0], (H + 127) >> 7);
+#ifdef BANZ_HC_MODE
+    if ((H & 127) != 0) return;
+#endif
     if ((H & 127) == 0) {
       #pragma clang loop unroll(disable)
       for (int r = begin[1]; r < r_end; ++r) {

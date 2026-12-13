@@ -14,7 +14,7 @@ use axum::{
         sse::{Event, KeepAlive, Sse},
     },
 };
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::sync::{mpsc, oneshot};
 
@@ -279,58 +279,130 @@ fn chat_stream(
         let created = unix_seconds();
         let mut has_tool_calls = false;
         while let Some(event) = receiver.recv().await {
-            let value = match event {
-                GenerationEvent::Started { .. } => chat_chunk(&request, created, json!({"role": "assistant", "content": ""}), None),
-                GenerationEvent::ReasoningDelta(delta) => chat_chunk(&request, created, json!({"reasoning_content": delta}), None),
+            let payload = match event {
+                GenerationEvent::Started { .. } => serialize_chat_chunk(
+                    &request,
+                    created,
+                    OpenAiRoleDelta {
+                        role: "assistant",
+                        content: "",
+                    },
+                    None,
+                    None,
+                    None,
+                ),
+                GenerationEvent::ReasoningDelta(delta) => serialize_chat_chunk(
+                    &request,
+                    created,
+                    OpenAiReasoningDelta {
+                        reasoning_content: &delta,
+                    },
+                    None,
+                    None,
+                    None,
+                ),
                 GenerationEvent::TextDelta { delta, logprobs } => {
-                    let mut chunk = chat_chunk(&request, created, json!({"content": delta}), None);
-                    chunk["choices"][0]["logprobs"] = chat_logprobs(&request, &logprobs);
-                    chunk
+                    let lp = request.logprobs.then_some(OpenAiChatLogprobs {
+                        content: &logprobs,
+                        refusal: None,
+                    });
+                    serialize_chat_chunk(
+                        &request,
+                        created,
+                        OpenAiContentDelta { content: &delta },
+                        None,
+                        lp,
+                        None,
+                    )
                 }
                 GenerationEvent::ToolCallStart { index, id, name } => {
                     has_tool_calls = true;
-                    chat_chunk(&request, created, json!({"tool_calls": [{
-                        "index": index, "id": id, "type": "function",
-                        "function": {"name": name, "arguments": ""}
-                    }]}), None)
+                    serialize_chat_chunk(
+                        &request,
+                        created,
+                        OpenAiToolCallStartDelta {
+                            tool_calls: [OpenAiToolCallStartItem {
+                                index,
+                                id: &id,
+                                kind: "function",
+                                function: OpenAiToolCallStartFunction {
+                                    name: &name,
+                                    arguments: "",
+                                },
+                            }],
+                        },
+                        None,
+                        None,
+                        None,
+                    )
                 }
-                GenerationEvent::ToolCallArgumentsDelta { index, delta } => chat_chunk(&request, created, json!({"tool_calls": [{
-                    "index": index, "function": {"arguments": delta}
-                }]}), None),
-                GenerationEvent::Logprobs(tokens) => {
-                    let mut chunk = chat_chunk(&request, created, json!({}), None);
-                    chunk["resin"] = json!({"generation_logprobs": tokens});
-                    chunk
-                }
+                GenerationEvent::ToolCallArgumentsDelta { index, delta } => serialize_chat_chunk(
+                    &request,
+                    created,
+                    OpenAiToolCallArgsDelta {
+                        tool_calls: [OpenAiToolCallArgsItem {
+                            index,
+                            function: OpenAiToolCallArgsFunction { arguments: &delta },
+                        }],
+                    },
+                    None,
+                    None,
+                    None,
+                ),
+                GenerationEvent::Logprobs(tokens) => serialize_chat_chunk(
+                    &request,
+                    created,
+                    OpenAiEmptyDelta {},
+                    None,
+                    None,
+                    Some(OpenAiChatResin::GenerationLogprobs {
+                        generation_logprobs: &tokens,
+                    }),
+                ),
                 GenerationEvent::FirstToken | GenerationEvent::StopSequence(_) => continue,
-                GenerationEvent::PromptLogprobs(tokens) => {
-                    let mut chunk = chat_chunk(&request, created, json!({}), None);
-                    chunk["resin"] = json!({"prompt_logprobs": tokens});
-                    chunk
-                }
+                GenerationEvent::PromptLogprobs(tokens) => serialize_chat_chunk(
+                    &request,
+                    created,
+                    OpenAiEmptyDelta {},
+                    None,
+                    None,
+                    Some(OpenAiChatResin::PromptLogprobs {
+                        prompt_logprobs: &tokens,
+                    }),
+                ),
                 GenerationEvent::Finished { reason, input_tokens, cached_tokens, output_tokens, elapsed_ms, generation_elapsed_ms, time_to_first_token_ms } => {
                     terminated = true;
-                    let mut chunk = chat_chunk(&request, created, json!({}), Some(reason.openai(has_tool_calls)));
-                    let tokens_per_second = if generation_elapsed_ms > 0.0 { output_tokens as f64 * 1000.0 / generation_elapsed_ms } else { 0.0 };
-                    chunk["resin"] = json!({
-                        "prompt_tokens": input_tokens,
-                        "cached_tokens": cached_tokens,
-                        "completion_tokens": output_tokens,
-                        "elapsed_ms": elapsed_ms,
-                        "generation_elapsed_ms": generation_elapsed_ms,
-                        "time_to_first_token_ms": time_to_first_token_ms,
-                        "tokens_per_second": tokens_per_second,
-                    });
-                    yield Ok(Event::default().data(chunk.to_string()));
+                    let tokens_per_second = if generation_elapsed_ms > 0.0 {
+                        output_tokens as f64 * 1000.0 / generation_elapsed_ms
+                    } else {
+                        0.0
+                    };
+                    let finished = serialize_chat_chunk(
+                        &request,
+                        created,
+                        OpenAiEmptyDelta {},
+                        Some(reason.openai(has_tool_calls)),
+                        None,
+                        Some(OpenAiChatResin::Finished {
+                            prompt_tokens: input_tokens,
+                            cached_tokens,
+                            completion_tokens: output_tokens,
+                            elapsed_ms,
+                            generation_elapsed_ms,
+                            time_to_first_token_ms,
+                            tokens_per_second,
+                        }),
+                    );
+                    yield Ok(Event::default().data(finished));
                     if include_usage {
-                        yield Ok(Event::default().data(json!({
-                            "id": request.id,
-                            "object": "chat.completion.chunk",
-                            "created": created,
-                            "model": request.model,
-                            "choices": [],
-                            "usage": usage(input_tokens, cached_tokens, output_tokens),
-                        }).to_string()));
+                        let usage_chunk = serialize_chat_usage_chunk(
+                            &request,
+                            created,
+                            input_tokens,
+                            cached_tokens,
+                            output_tokens,
+                        );
+                        yield Ok(Event::default().data(usage_chunk));
                     }
                     break;
                 }
@@ -341,7 +413,7 @@ fn chat_stream(
                     break;
                 }
             };
-            yield Ok(Event::default().data(value.to_string()));
+            yield Ok(Event::default().data(payload));
         }
         if !terminated {
             errored = true;
@@ -354,19 +426,183 @@ fn chat_stream(
     Sse::new(output).keep_alive(KeepAlive::default())
 }
 
-fn chat_chunk(
+#[derive(Serialize)]
+struct OpenAiChatChunk<'a, D: Serialize> {
+    id: &'a str,
+    object: &'static str,
+    created: u64,
+    model: &'a str,
+    choices: [OpenAiChatChoice<'a, D>; 1],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    resin: Option<OpenAiChatResin<'a>>,
+}
+
+#[derive(Serialize)]
+struct OpenAiChatChoice<'a, D: Serialize> {
+    index: u32,
+    delta: D,
+    finish_reason: Option<&'a str>,
+    logprobs: Option<OpenAiChatLogprobs<'a>>,
+}
+
+#[derive(Serialize)]
+struct OpenAiChatLogprobs<'a> {
+    content: &'a [crate::GeneratedTokenLogprob],
+    refusal: Option<()>,
+}
+
+#[derive(Serialize)]
+struct OpenAiEmptyDelta {}
+
+#[derive(Serialize)]
+struct OpenAiRoleDelta {
+    role: &'static str,
+    content: &'static str,
+}
+
+#[derive(Serialize)]
+struct OpenAiReasoningDelta<'a> {
+    reasoning_content: &'a str,
+}
+
+#[derive(Serialize)]
+struct OpenAiContentDelta<'a> {
+    content: &'a str,
+}
+
+#[derive(Serialize)]
+struct OpenAiToolCallStartDelta<'a> {
+    tool_calls: [OpenAiToolCallStartItem<'a>; 1],
+}
+
+#[derive(Serialize)]
+struct OpenAiToolCallStartItem<'a> {
+    index: usize,
+    id: &'a str,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    function: OpenAiToolCallStartFunction<'a>,
+}
+
+#[derive(Serialize)]
+struct OpenAiToolCallStartFunction<'a> {
+    name: &'a str,
+    arguments: &'static str,
+}
+
+#[derive(Serialize)]
+struct OpenAiToolCallArgsDelta<'a> {
+    tool_calls: [OpenAiToolCallArgsItem<'a>; 1],
+}
+
+#[derive(Serialize)]
+struct OpenAiToolCallArgsItem<'a> {
+    index: usize,
+    function: OpenAiToolCallArgsFunction<'a>,
+}
+
+#[derive(Serialize)]
+struct OpenAiToolCallArgsFunction<'a> {
+    arguments: &'a str,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum OpenAiChatResin<'a> {
+    GenerationLogprobs {
+        generation_logprobs: &'a [crate::GeneratedTokenLogprob],
+    },
+    PromptLogprobs {
+        prompt_logprobs: &'a [Option<crate::TokenLogprob>],
+    },
+    Finished {
+        prompt_tokens: usize,
+        cached_tokens: usize,
+        completion_tokens: usize,
+        elapsed_ms: f64,
+        generation_elapsed_ms: f64,
+        time_to_first_token_ms: f64,
+        tokens_per_second: f64,
+    },
+}
+
+#[derive(Serialize)]
+struct OpenAiChatUsageChunk<'a> {
+    id: &'a str,
+    object: &'static str,
+    created: u64,
+    model: &'a str,
+    choices: [(); 0],
+    usage: OpenAiUsagePayload,
+}
+
+#[derive(Serialize)]
+struct OpenAiUsagePayload {
+    prompt_tokens: usize,
+    completion_tokens: usize,
+    total_tokens: usize,
+    prompt_tokens_details: OpenAiPromptTokensDetails,
+    completion_tokens_details: OpenAiCompletionTokensDetails,
+}
+
+#[derive(Serialize)]
+struct OpenAiPromptTokensDetails {
+    cached_tokens: usize,
+}
+
+#[derive(Serialize)]
+struct OpenAiCompletionTokensDetails {
+    reasoning_tokens: usize,
+}
+
+fn serialize_chat_chunk<D: Serialize>(
     request: &ResponseMetadata,
     created: u64,
-    delta: Value,
+    delta: D,
     finish_reason: Option<&str>,
-) -> Value {
-    json!({
-        "id": request.id,
-        "object": "chat.completion.chunk",
-        "created": created,
-        "model": request.model,
-        "choices": [{"index": 0, "delta": delta, "finish_reason": finish_reason, "logprobs": null}],
-    })
+    logprobs: Option<OpenAiChatLogprobs<'_>>,
+    resin: Option<OpenAiChatResin<'_>>,
+) -> String {
+    let chunk = OpenAiChatChunk {
+        id: &request.id,
+        object: "chat.completion.chunk",
+        created,
+        model: &request.model,
+        choices: [OpenAiChatChoice {
+            index: 0,
+            delta,
+            finish_reason,
+            logprobs,
+        }],
+        resin,
+    };
+    serde_json::to_string(&chunk).expect("typed OpenAI SSE chunk serialization cannot fail")
+}
+
+fn serialize_chat_usage_chunk(
+    request: &ResponseMetadata,
+    created: u64,
+    input_tokens: usize,
+    cached_tokens: usize,
+    output_tokens: usize,
+) -> String {
+    let chunk = OpenAiChatUsageChunk {
+        id: &request.id,
+        object: "chat.completion.chunk",
+        created,
+        model: &request.model,
+        choices: [],
+        usage: OpenAiUsagePayload {
+            prompt_tokens: input_tokens,
+            completion_tokens: output_tokens,
+            total_tokens: input_tokens + output_tokens,
+            prompt_tokens_details: OpenAiPromptTokensDetails { cached_tokens },
+            completion_tokens_details: OpenAiCompletionTokensDetails {
+                reasoning_tokens: 0,
+            },
+        },
+    };
+    serde_json::to_string(&chunk).expect("typed OpenAI usage SSE chunk serialization cannot fail")
 }
 
 pub async fn responses(
@@ -621,6 +857,8 @@ fn responses_stream(
         let mut accumulator = ResponseAccumulator::default();
         let mut text_open = false;
         let mut reasoning_open = false;
+        let rs_item_id = format!("rs_{}", &request.id[5..]);
+        let msg_item_id = format!("msg_{}", &request.id[5..]);
         let skeleton = json!({"id": request.id, "object": "response", "created_at": unix_seconds(), "status": "in_progress", "model": request.model, "output": []});
         yield Ok(Event::default().data(event_json("response.created", sequence, json!({"response": skeleton})).to_string())); sequence += 1;
         while let Some(event) = receiver.recv().await {
@@ -633,20 +871,39 @@ fn responses_stream(
                     let output_index = accumulator.output_index(ResponseOutput::Reasoning);
                     if !reasoning_open {
                         reasoning_open = true;
-                        yield Ok(Event::default().data(event_json("response.output_item.added", sequence, json!({"output_index": output_index, "item": {"id": format!("rs_{}", &request.id[5..]), "type": "reasoning", "status": "in_progress", "summary": []}})).to_string())); sequence += 1;
-                        yield Ok(Event::default().data(event_json("response.reasoning_summary_part.added", sequence, json!({"item_id": format!("rs_{}", &request.id[5..]), "output_index": output_index, "summary_index": 0, "part": {"type": "summary_text", "text": ""}})).to_string())); sequence += 1;
+                        yield Ok(Event::default().data(event_json("response.output_item.added", sequence, json!({"output_index": output_index, "item": {"id": rs_item_id, "type": "reasoning", "status": "in_progress", "summary": []}})).to_string())); sequence += 1;
+                        yield Ok(Event::default().data(event_json("response.reasoning_summary_part.added", sequence, json!({"item_id": rs_item_id, "output_index": output_index, "summary_index": 0, "part": {"type": "summary_text", "text": ""}})).to_string())); sequence += 1;
                     }
-                    yield Ok(Event::default().data(event_json("response.reasoning_summary_text.delta", sequence, json!({"item_id": format!("rs_{}", &request.id[5..]), "output_index": output_index, "summary_index": 0, "delta": delta})).to_string())); sequence += 1;
+                    let data = serde_json::to_string(&ResponsesReasoningDeltaEvent {
+                        item_id: &rs_item_id,
+                        output_index,
+                        summary_index: 0,
+                        delta: &delta,
+                        kind: "response.reasoning_summary_text.delta",
+                        sequence_number: sequence,
+                    })
+                    .expect("typed Responses reasoning delta serialization cannot fail");
+                    yield Ok(Event::default().data(data)); sequence += 1;
                 }
                 GenerationEvent::TextDelta { delta, logprobs } => {
                     if !text_open {
                         text_open = true;
                         let output_index = accumulator.output_index(ResponseOutput::Text);
-                        yield Ok(Event::default().data(event_json("response.output_item.added", sequence, json!({"output_index": output_index, "item": {"id": format!("msg_{}", &request.id[5..]), "type": "message", "status": "in_progress", "role": "assistant", "content": []}})).to_string())); sequence += 1;
-                        yield Ok(Event::default().data(event_json("response.content_part.added", sequence, json!({"item_id": format!("msg_{}", &request.id[5..]), "output_index": output_index, "content_index": 0, "part": {"type": "output_text", "text": "", "annotations": [], "logprobs": []}})).to_string())); sequence += 1;
+                        yield Ok(Event::default().data(event_json("response.output_item.added", sequence, json!({"output_index": output_index, "item": {"id": msg_item_id, "type": "message", "status": "in_progress", "role": "assistant", "content": []}})).to_string())); sequence += 1;
+                        yield Ok(Event::default().data(event_json("response.content_part.added", sequence, json!({"item_id": msg_item_id, "output_index": output_index, "content_index": 0, "part": {"type": "output_text", "text": "", "annotations": [], "logprobs": []}})).to_string())); sequence += 1;
                     }
                     let output_index = accumulator.output_index(ResponseOutput::Text);
-                    yield Ok(Event::default().data(event_json("response.output_text.delta", sequence, json!({"item_id": format!("msg_{}", &request.id[5..]), "output_index": output_index, "content_index": 0, "delta": delta, "logprobs": logprobs})).to_string())); sequence += 1;
+                    let data = serde_json::to_string(&ResponsesTextDeltaEvent {
+                        item_id: &msg_item_id,
+                        output_index,
+                        content_index: 0,
+                        delta: &delta,
+                        logprobs: &logprobs,
+                        kind: "response.output_text.delta",
+                        sequence_number: sequence,
+                    })
+                    .expect("typed Responses text delta serialization cannot fail");
+                    yield Ok(Event::default().data(data)); sequence += 1;
                 }
                 GenerationEvent::ToolCallStart { index, id, name } => {
                     let output_index = accumulator.output_index(ResponseOutput::Tool(index));
@@ -654,7 +911,16 @@ fn responses_stream(
                 }
                 GenerationEvent::ToolCallArgumentsDelta { index, delta } => {
                     let output_index = accumulator.output_index(ResponseOutput::Tool(index));
-                    yield Ok(Event::default().data(event_json("response.function_call_arguments.delta", sequence, json!({"item_id": format!("fc_{}_{index}", &request.id[5..]), "output_index": output_index, "delta": delta})).to_string())); sequence += 1;
+                    let item_id = format!("fc_{}_{index}", &request.id[5..]);
+                    let data = serde_json::to_string(&ResponsesToolArgsDeltaEvent {
+                        item_id: &item_id,
+                        output_index,
+                        delta: &delta,
+                        kind: "response.function_call_arguments.delta",
+                        sequence_number: sequence,
+                    })
+                    .expect("typed Responses tool args delta serialization cannot fail");
+                    yield Ok(Event::default().data(data)); sequence += 1;
                 }
                 GenerationEvent::Logprobs(tokens) => {
                     yield Ok(Event::default().data(event_json("resin.generation_logprobs.delta", sequence, json!({"logprobs": tokens})).to_string())); sequence += 1;
@@ -705,6 +971,39 @@ fn responses_stream(
         }
     };
     Sse::new(output).keep_alive(KeepAlive::default())
+}
+
+#[derive(Serialize)]
+struct ResponsesReasoningDeltaEvent<'a> {
+    item_id: &'a str,
+    output_index: usize,
+    summary_index: u32,
+    delta: &'a str,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    sequence_number: u64,
+}
+
+#[derive(Serialize)]
+struct ResponsesTextDeltaEvent<'a> {
+    item_id: &'a str,
+    output_index: usize,
+    content_index: u32,
+    delta: &'a str,
+    logprobs: &'a [crate::GeneratedTokenLogprob],
+    #[serde(rename = "type")]
+    kind: &'static str,
+    sequence_number: u64,
+}
+
+#[derive(Serialize)]
+struct ResponsesToolArgsDeltaEvent<'a> {
+    item_id: &'a str,
+    output_index: usize,
+    delta: &'a str,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    sequence_number: u64,
 }
 
 fn event_json(event_type: &str, sequence_number: u64, fields: Value) -> Value {

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Banz F1 Engine: LUT-Free Fused `dn_scale + scatter_acc` TPC Kernel
+// Banz F1 Engine (W20 Die Lever #4): LUT-Free Fused `dn_scale + scatter_acc` TPC Kernel
 // (`banz_moe_dn_scale_scatter_bf16.c`).
 //
 // Fuses `dn_scale_m2` (per-N-block-128 weight dequant scale + per-slot mid_sc) directly with

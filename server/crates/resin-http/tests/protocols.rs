@@ -1758,3 +1758,163 @@ async fn anthropic_sse_monotonic_block_indices_and_signature_delta() {
     assert!(saw_signature_delta, "expected signature_delta on thinking close");
     assert_eq!(stop_order, vec![0, 1, 2, 3]);
 }
+
+#[tokio::test]
+async fn r57_14_typed_openai_and_anthropic_sse_chunks_match_exact_json_schema() {
+    let (jobs, mut receiver) = mpsc::channel::<GenerationJob>(8);
+    tokio::spawn(async move {
+        while let Some(job) = receiver.recv().await {
+            let _ = job.events.try_send(GenerationEvent::Started {
+                input_tokens: 12,
+                cached_tokens: 4,
+            });
+            let _ = job.events.try_send(GenerationEvent::FirstToken);
+            let _ = job
+                .events
+                .try_send(GenerationEvent::ReasoningDelta("plan ".to_owned()));
+            let _ = job.events.try_send(GenerationEvent::TextDelta {
+                delta: "hello 🦀".to_owned(),
+                logprobs: vec![GeneratedTokenLogprob {
+                    token: TokenLogprob {
+                        token_id: 42,
+                        token: "hello 🦀".to_owned(),
+                        bytes: Some("hello 🦀".as_bytes().to_vec()),
+                        logprob: -0.25,
+                    },
+                    token_index: 0,
+                    channel: Some("content".to_owned()),
+                    top_logprobs: vec![],
+                }],
+            });
+            let _ = job.events.try_send(GenerationEvent::ToolCallStart {
+                index: 0,
+                id: "call_1".to_owned(),
+                name: "lookup".to_owned(),
+            });
+            let _ = job.events.try_send(GenerationEvent::ToolCallArgumentsDelta {
+                index: 0,
+                delta: r#"{"k":"v"}"#.to_owned(),
+            });
+            let _ = job.events.try_send(GenerationEvent::Finished {
+                reason: FinishReason::Stop,
+                input_tokens: 12,
+                cached_tokens: 4,
+                output_tokens: 5,
+                elapsed_ms: 25.0,
+                generation_elapsed_ms: 20.0,
+                time_to_first_token_ms: 5.0,
+            });
+        }
+    });
+    let app = router("test-model", jobs, None, RouteConfig::default(), None);
+
+    // 1) OpenAI chat completions streaming (with logprobs + stream_options.include_usage).
+    let oai_req = Request::post("/v1/chat/completions")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "model": "test-model",
+                "stream": true,
+                "logprobs": true,
+                "stream_options": {"include_usage": true},
+                "messages": [{"role": "user", "content": "hi"}]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let oai_resp = app.clone().oneshot(oai_req).await.unwrap();
+    assert_eq!(oai_resp.status(), StatusCode::OK);
+    let oai_body = String::from_utf8(
+        oai_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    let oai_datas: Vec<&str> = oai_body
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .collect();
+    assert_eq!(oai_datas.last(), Some(&"[DONE]"));
+    assert_eq!(oai_datas.len(), 8, "expected 7 JSON chunks + [DONE]: {oai_datas:?}");
+
+    let c0: Value = serde_json::from_str(oai_datas[0]).unwrap();
+    let req_id = c0["id"].as_str().unwrap();
+    let created = c0["created"].as_u64().unwrap();
+    let expected_oai = [
+        json!({"id": req_id, "object": "chat.completion.chunk", "created": created, "model": "test-model", "choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}, "finish_reason": null, "logprobs": null}]}).to_string(),
+        json!({"id": req_id, "object": "chat.completion.chunk", "created": created, "model": "test-model", "choices": [{"index": 0, "delta": {"reasoning_content": "plan "}, "finish_reason": null, "logprobs": null}]}).to_string(),
+        json!({"id": req_id, "object": "chat.completion.chunk", "created": created, "model": "test-model", "choices": [{"index": 0, "delta": {"content": "hello 🦀"}, "finish_reason": null, "logprobs": {"content": [{"token_id": 42, "token": "hello 🦀", "bytes": "hello 🦀".as_bytes().to_vec(), "logprob": -0.25, "token_index": 0, "channel": "content", "top_logprobs": []}], "refusal": null}}]}).to_string(),
+        json!({"id": req_id, "object": "chat.completion.chunk", "created": created, "model": "test-model", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "id": "call_1", "type": "function", "function": {"name": "lookup", "arguments": ""}}]}, "finish_reason": null, "logprobs": null}]}).to_string(),
+        json!({"id": req_id, "object": "chat.completion.chunk", "created": created, "model": "test-model", "choices": [{"index": 0, "delta": {"tool_calls": [{"index": 0, "function": {"arguments": "{\"k\":\"v\"}"}}]}, "finish_reason": null, "logprobs": null}]}).to_string(),
+        json!({"id": req_id, "object": "chat.completion.chunk", "created": created, "model": "test-model", "choices": [{"index": 0, "delta": {}, "finish_reason": "tool_calls", "logprobs": null}], "resin": {"prompt_tokens": 12, "cached_tokens": 4, "completion_tokens": 5, "elapsed_ms": 25.0, "generation_elapsed_ms": 20.0, "time_to_first_token_ms": 5.0, "tokens_per_second": 250.0}}).to_string(),
+        json!({"id": req_id, "object": "chat.completion.chunk", "created": created, "model": "test-model", "choices": [], "usage": {"prompt_tokens": 12, "completion_tokens": 5, "total_tokens": 17, "prompt_tokens_details": {"cached_tokens": 4}, "completion_tokens_details": {"reasoning_tokens": 0}}}).to_string(),
+    ];
+    for (idx, exp) in expected_oai.iter().enumerate() {
+        assert_eq!(
+            oai_datas[idx],
+            exp.as_str(),
+            "OpenAI SSE chunk {idx} must be 100% byte-identical"
+        );
+    }
+
+    // 2) Anthropic Messages streaming (message_start -> thinking + signature -> text -> tool_use -> message_delta -> message_stop).
+    let ant_req = Request::post("/v1/messages")
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(
+            json!({
+                "model": "test-model",
+                "max_tokens": 32,
+                "stream": true,
+                "messages": [{"role": "user", "content": "hi"}]
+            })
+            .to_string(),
+        ))
+        .unwrap();
+    let ant_resp = app.oneshot(ant_req).await.unwrap();
+    assert_eq!(ant_resp.status(), StatusCode::OK);
+    let ant_body = String::from_utf8(
+        ant_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec(),
+    )
+    .unwrap();
+    let ant_datas: Vec<&str> = ant_body
+        .lines()
+        .filter_map(|l| l.strip_prefix("data: "))
+        .collect();
+    assert_eq!(ant_datas.len(), 13, "expected 13 Anthropic SSE events: {ant_datas:?}");
+    let m0: Value = serde_json::from_str(ant_datas[0]).unwrap();
+    let msg_id = m0["message"]["id"].as_str().unwrap();
+    let sig_ev: Value = serde_json::from_str(ant_datas[3]).unwrap();
+    let sig = sig_ev["delta"]["signature"].as_str().unwrap();
+    let expected_ant = [
+        json!({"type": "message_start", "message": {"id": msg_id, "type": "message", "role": "assistant", "model": "test-model", "content": [], "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 8, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 4, "output_tokens": 0}}}).to_string(),
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}}).to_string(),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "plan "}}).to_string(),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": sig}}).to_string(),
+        json!({"type": "content_block_stop", "index": 0}).to_string(),
+        json!({"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}}).to_string(),
+        json!({"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "hello 🦀"}}).to_string(),
+        json!({"type": "content_block_stop", "index": 1}).to_string(),
+        json!({"type": "content_block_start", "index": 2, "content_block": {"type": "tool_use", "id": "call_1", "name": "lookup", "input": {}}}).to_string(),
+        json!({"type": "content_block_delta", "index": 2, "delta": {"type": "input_json_delta", "partial_json": "{\"k\":\"v\"}"}}).to_string(),
+        json!({"type": "content_block_stop", "index": 2}).to_string(),
+        json!({"type": "message_delta", "delta": {"stop_reason": "tool_use", "stop_sequence": null}, "usage": {"input_tokens": 8, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 4, "output_tokens": 5}}).to_string(),
+        json!({"type": "message_stop"}).to_string(),
+    ];
+    for (idx, exp) in expected_ant.iter().enumerate() {
+        assert_eq!(
+            ant_datas[idx],
+            exp.as_str(),
+            "Anthropic SSE event {idx} must be 100% byte-identical"
+        );
+    }
+}

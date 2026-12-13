@@ -47,7 +47,9 @@ import hmac
 import json
 import math
 import os
+import re
 import signal
+import socket
 import sys
 import time
 from collections import OrderedDict
@@ -78,13 +80,15 @@ HOP_BY_HOP_HEADERS = frozenset(
 
 MAX_HEADER_BYTES = 64 * 1024
 MAX_HEADER_LINES = 256
-STREAM_READ_BYTES = 8192
+STREAM_READ_BYTES = 65536  # W23-R4 Area 7: 64 KiB raw pass-through read chunk
 MAX_INTERIM_1XX_RESPONSES = 8
 ASYNC_HASH_OFFLOAD_BYTES = 256 * 1024
+_HEX_BYTES = b"0123456789abcdefABCDEF"
+_HAS_ASYNCIO_TIMEOUT = hasattr(asyncio, "timeout")
 
 ALLOWED_HTTP_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
 
-# Public inference routes exposed via:18274.
+# Public inference routes exposed via :18274 (Opus #44d P2-12: admin /v1/engine/* is blocked 403).
 ALLOWED_PROXY_PATHS = frozenset(
     {
         "/v1/chat/completions",
@@ -109,19 +113,75 @@ PREFIX_ROUTED_PATHS = frozenset(
 
 BILLING_HEADER_PREFIX = "x-anthropic-billing-header"
 
-DEFAULT_PREFIX_USER_BYTES = 1024 * 1024  # 1 MiB
+DEFAULT_PREFIX_USER_BYTES = 1024 * 1024  # 1 MiB (Opus #44d-2 P1-3)
 DEFAULT_PREFIX_SYSTEM_BYTES = 65536
+DEFAULT_PREFIX_LEADING_SYSTEM_BYTES = 8192  # W23-R3: stable leading system-prefix cap (head-only)
 DEFAULT_PREFIX_TOOLS_BYTES = 16384
 DEFAULT_PREFIX_TAIL_BYTES = 4096
 DEFAULT_SYSTEM_PREFIX_MIN_BYTES = 512  # Wave-7: min normalized system+tools UTF-8 bytes for secondary affinity
-DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB
-DEFAULT_SPILL_MAX_BODY_BYTES = 32 * 1024  # 32 KiB (Audit P0-2: keep long prompts on warm card)
+DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB (Opus #44d-2 P2-N2)
+DEFAULT_STICKY_SLACK = 2  # W23-R3: keep multi-turn Auto-Team bursts on warm card
+DEFAULT_SPILL_MAX_BODY_BYTES = 8 * 1024  # 8 KiB (W23-R3: keep <8K-token Auto-Team turns warm)
 DEFAULT_UNHEALTHY_THRESHOLD = 3  # Audit P1-3: hysteresis against single slow /ready probe
 DEFAULT_RECOVERY_THRESHOLD = 2  # Audit P1-3: require 2 consecutive good probes to recover
 
+# W23-R3: volatile system-prompt metadata stripped when computing the tertiary leading-system-prefix hash.
+_SYSTEM_REMINDER_RE = re.compile(
+    r"<system-reminder\b[^>]*>.*?</system-reminder>",
+    re.IGNORECASE | re.DOTALL,
+)
+_SYSTEM_REMINDER_UNCLOSED_RE = re.compile(
+    r"<system-reminder\b[^>]*>.*\Z",
+    re.IGNORECASE | re.DOTALL,
+)
+_ISO_DATETIME_RE = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?"
+    r"(?:\s*(?:Z|UTC|GMT|EST|EDT|PST|PDT|CST|CDT|MST|MDT|[+-]\d{2}:?\d{2}))?\b",
+    re.IGNORECASE,
+)
+_ISO_DATE_RE = re.compile(r"\b\d{4}-\d{2}-\d{2}\b")
+_MONTH_NAMES_PAT = (
+    r"(?:January|February|March|April|May|June|July|August|September|October|November|December|"
+    r"Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sep|Sept|Oct|Nov|Dec)"
+)
+_WEEKDAY_NAMES_PAT = (
+    r"(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|"
+    r"Mon|Tue|Wed|Thu|Fri|Sat|Sun)"
+)
+_PROSE_DATE_MDY_RE = re.compile(
+    rf"\b(?:{_WEEKDAY_NAMES_PAT},?\s+)?{_MONTH_NAMES_PAT}\.?\s+\d{{1,2}},?\s+\d{{4}}\b",
+    re.IGNORECASE,
+)
+_PROSE_DATE_DMY_RE = re.compile(
+    rf"\b\d{{1,2}}\s+{_MONTH_NAMES_PAT}\.?\s+\d{{4}}\b",
+    re.IGNORECASE,
+)
+_CLOCK_TIME_RE = re.compile(
+    r"\b\d{2}:\d{2}:\d{2}(?:\.\d+)?"
+    r"(?:\s*(?:Z|UTC|GMT|EST|EDT|PST|PDT|CST|CDT|MST|MDT|[+-]\d{2}:?\d{2}))?\b",
+    re.IGNORECASE,
+)
+
+
+def _strip_volatile_system_text(text: str) -> str:
+    """Strip volatile `<system-reminder>` blocks and ISO/per-turn timestamps for tertiary hashing."""
+    if not text:
+        return text
+    out = text
+    if "<system-reminder" in out.lower():
+        out = _SYSTEM_REMINDER_RE.sub(" ", out)
+        if "<system-reminder" in out.lower():
+            out = _SYSTEM_REMINDER_UNCLOSED_RE.sub(" ", out)
+    out = _ISO_DATETIME_RE.sub(" ", out)
+    out = _ISO_DATE_RE.sub(" ", out)
+    out = _PROSE_DATE_MDY_RE.sub(" ", out)
+    out = _PROSE_DATE_DMY_RE.sub(" ", out)
+    out = _CLOCK_TIME_RE.sub(" ", out)
+    return out
+
 
 def _is_ascii_digits(val: str) -> bool:
-    """Strict ASCII decimal digit check (rejects Latin-1 superscripts like '²')."""
+    """Strict ASCII decimal digit check (rejects Latin-1 superscripts like '²'; Opus #44d P2-8)."""
     return bool(val) and val.isascii() and val.isdigit()
 
 
@@ -173,12 +233,14 @@ class RouterConfig:
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES
     prefix_bytes: int = DEFAULT_PREFIX_USER_BYTES
     prefix_system_bytes: int = DEFAULT_PREFIX_SYSTEM_BYTES
+    prefix_leading_system_bytes: int = DEFAULT_PREFIX_LEADING_SYSTEM_BYTES
     prefix_tools_bytes: int = DEFAULT_PREFIX_TOOLS_BYTES
     prefix_tail_bytes: int = DEFAULT_PREFIX_TAIL_BYTES
     prefix_max_entries: int = 4096
     prefix_ttl_s: float = 1800.0
-    sticky_slack: int = 1
+    sticky_slack: int = DEFAULT_STICKY_SLACK
     sticky_allow_colocate_over_idle: bool = False
+    sticky_allow_colocate_over_idle_for_full_hit: bool = False
     spill_max_body_bytes: int = DEFAULT_SPILL_MAX_BODY_BYTES
     unhealthy_threshold: int = DEFAULT_UNHEALTHY_THRESHOLD
     recovery_threshold: int = DEFAULT_RECOVERY_THRESHOLD
@@ -219,12 +281,12 @@ def resolve_api_key(cli_api_key: str | None) -> str:
 def is_request_authorized(req_headers: list[tuple[str, str]], expected_key: str) -> bool:
     """Constant-time API key check matching `Authorization: Bearer <key>` or `x-api-key: <key>`.
 
-    matches `banz-f1-server` (`http_server.rs:2879`) semantics:
+    Opus Deep Audit #1 P0-2: matches `banz-f1-server` (`http_server.rs:2879`) semantics:
       - Accepts if EITHER `Authorization: Bearer <key>` (case-insensitive `Bearer` scheme)
         OR `x-api-key: <key>` equals `expected_key` via `hmac.compare_digest`.
       - Rejects duplicate `Authorization` or duplicate `x-api-key` headers (anti-smuggling).
       - Evaluates both headers without short-circuiting so timing does not leak which matched.
-"""
+    """
     if not expected_key:
         return True
     expected_b = expected_key.encode("utf-8")
@@ -317,14 +379,14 @@ def parse_backend_url(raw_url: str, index: int, *, initial_healthy: bool = False
 class _NormalizedSectionHasher:
     """Incremental whitespace-normalizing UTF-8 SHA-256 hasher with strict byte caps.
 
-    budgets strictly in UTF-8 bytes (never mixing character counts
+    Opus #44d-2 P1-3 + NIT 8: budgets strictly in UTF-8 bytes (never mixing character counts
     with byte counts), streams across every block of a multi-block content list in O(N) time
-    and O(tail_bytes) RAM, and matches `sha256(" ".join(text.strip.split).encode("utf-8"))`
+    and O(tail_bytes) RAM, and matches `sha256(" ".join(text.strip().split()).encode("utf-8"))`
     when within `max_bytes`. If normalized UTF-8 output exceeds `max_bytes`, also digests the
     total normalized byte length and rolling last `tail_bytes` normalized UTF-8 bytes so prompts
     sharing massive leading boilerplate (e.g. > 20 KB `<system-reminder>` or > 1 MiB prefix)
     still separate cleanly.
-"""
+    """
 
     def __init__(
         self,
@@ -332,10 +394,14 @@ class _NormalizedSectionHasher:
         tail_bytes: int = DEFAULT_PREFIX_TAIL_BYTES,
         *,
         skip_billing_header: bool = False,
+        strip_volatile: bool = False,
+        head_only: bool = False,
     ) -> None:
         self.max_bytes = max(0, max_bytes)
-        self.tail_bytes = max(0, tail_bytes)
+        self.tail_bytes = 0 if head_only else max(0, tail_bytes)
         self.skip_billing_header = skip_billing_header
+        self.strip_volatile = strip_volatile
+        self.head_only = head_only
         self._sha = hashlib.sha256()
         self._head_used = 0
         self._total_bytes = 0
@@ -358,7 +424,7 @@ class _NormalizedSectionHasher:
         else:
             self._truncated = True
 
-        if self.tail_bytes > 0 and self._total_bytes + self.tail_bytes >= self.max_bytes:
+        if not self.head_only and self.tail_bytes > 0 and self._total_bytes + self.tail_bytes >= self.max_bytes:
             if n >= self.tail_bytes:
                 self._tail = bytearray(data[-self.tail_bytes :])
             else:
@@ -375,8 +441,12 @@ class _NormalizedSectionHasher:
     def feed_text(self, text: str) -> None:
         if not text or self.max_bytes <= 0:
             return
+        if self.head_only and self._head_used >= self.max_bytes:
+            return
         chunk_chars = 65536
         for start in range(0, len(text), chunk_chars):
+            if self.head_only and self._head_used >= self.max_bytes:
+                return
             part = text[start : start + chunk_chars]
             lead_ws = part[0].isspace()
             trail_ws = part[-1].isspace()
@@ -388,27 +458,31 @@ class _NormalizedSectionHasher:
             if self._has_any_token and (self._pending_space or lead_ws):
                 self._feed_bytes(b" ")
             for idx, tok in enumerate(tokens):
+                if self.head_only and self._head_used >= self.max_bytes:
+                    return
                 if idx > 0:
                     self._feed_bytes(b" ")
                 self._feed_bytes(tok.encode("utf-8", errors="replace"))
-            self._has_any_token = True
+                self._has_any_token = True
             self._pending_space = trail_ws
 
     def _clean_text(self, text: str) -> str:
-        """Drop per-request Claude Code billing header lines when hashing system prompts (P0-1)."""
-        if not self.skip_billing_header or not text:
+        """Drop per-request Claude Code billing headers and (optionally) volatile metadata."""
+        if not text:
             return text
-        if BILLING_HEADER_PREFIX not in text.lower():
-            return text
-        lines = text.splitlines(keepends=True)
-        idx = 0
-        dropped = False
-        while idx < len(lines) and lines[idx].lstrip().lower().startswith(BILLING_HEADER_PREFIX):
-            idx += 1
-            dropped = True
-        if not dropped:
-            return text
-        return "".join(lines[idx:])
+        out = text
+        if self.skip_billing_header and BILLING_HEADER_PREFIX in out.lower():
+            lines = out.splitlines(keepends=True)
+            idx = 0
+            dropped = False
+            while idx < len(lines) and lines[idx].lstrip().lower().startswith(BILLING_HEADER_PREFIX):
+                idx += 1
+                dropped = True
+            if dropped:
+                out = "".join(lines[idx:])
+        if self.strip_volatile and out:
+            out = _strip_volatile_system_text(out)
+        return out
 
     def feed_content(self, content: object, _depth: int = 0) -> None:
         """Stream OpenAI/Anthropic string or multi-block list content without early block drop."""
@@ -451,7 +525,7 @@ class _NormalizedSectionHasher:
         if not self._has_any_token:
             return b""
         out = self._sha.copy()
-        if self._truncated:
+        if self._truncated and not self.head_only:
             out.update(b"\x00tail\x00")
             out.update(str(self._total_bytes).encode("ascii"))
             out.update(b"\x00")
@@ -496,14 +570,15 @@ def _feed_leading_turn_items(
     items: list[Any],
     sys_hasher: _NormalizedSectionHasher,
     user_hasher: _NormalizedSectionHasher,
+    leading_sys_hasher: _NormalizedSectionHasher | None = None,
 ) -> None:
     """Hash all system/developer and leading non-assistant items before the first assistant turn.
 
-    works identically for Chat/Anthropic `messages` lists and
+    Opus #44d-3 P1-4 + P2-N6: works identically for Chat/Anthropic `messages` lists and
     Responses API `input` lists (including multi-message leading user boilerplate such as
     environment context followed by the user's real prompt, while staying Turn-N stable once
     the model emits an `assistant` message, `reasoning`, or tool call).
-"""
+    """
     for item in items:
         if isinstance(item, str):
             if item:
@@ -519,6 +594,9 @@ def _feed_leading_turn_items(
         if role in ("system", "developer"):
             sys_hasher.feed_boundary()
             sys_hasher.feed_content(item.get("content"))
+            if leading_sys_hasher is not None:
+                leading_sys_hasher.feed_boundary()
+                leading_sys_hasher.feed_content(item.get("content"))
         elif "content" in item and item["content"] is not None:
             user_hasher.feed_boundary()
             user_hasher.feed_content(item["content"])
@@ -530,50 +608,59 @@ def _feed_leading_turn_items(
             user_hasher.feed_text(item["output"])
 
 
-def extract_prefix_hashes(
+def extract_all_prefix_hashes(
     body: bytes,
     max_prefix_bytes: int = DEFAULT_PREFIX_USER_BYTES,
     *,
     max_system_bytes: int = DEFAULT_PREFIX_SYSTEM_BYTES,
+    max_leading_system_bytes: int = DEFAULT_PREFIX_LEADING_SYSTEM_BYTES,
     max_tools_bytes: int = DEFAULT_PREFIX_TOOLS_BYTES,
     tail_bytes: int = DEFAULT_PREFIX_TAIL_BYTES,
     min_system_bytes: int = DEFAULT_SYSTEM_PREFIX_MIN_BYTES,
-) -> tuple[str | None, str | None]:
-    """Compute `(full_hash, system_hash)` SHA-256 prefix keys for OpenAI, Responses, and Anthropic JSON.
+) -> tuple[str | None, str | None, str | None]:
+    """Compute `(full_hash, system_hash, leading_system_hash)` SHA-256 prefix keys.
 
     Supports `/v1/chat/completions` (`messages`), `/v1/messages` (`system` + `messages`),
     `/v1/responses` (`instructions` + `input` string or item list), and `/v1/completions`
-    (`prompt`). Hashes each logical part (system/developer instructions with leading
-    `x-anthropic-billing-header` lines stripped, declared tool names, and every leading
-    non-assistant message before the first assistant/model output item across ALL content blocks)
-    incrementally using strict, independent UTF-8 byte caps (default: 64 KiB system, 16 KiB tools,
-    1 MiB first user turn) plus a 4 KiB rolling tail hash whenever any section exceeds its head cap.
+    (`prompt`).
 
-    Wave-7 secondary `system_hash`: hashes `system + tools` alone (skipping `x-anthropic-billing-header`)
-    whenever their combined normalized UTF-8 byte length is `>= min_system_bytes` (default 512 B),
-    so brand-new sessions and spawned subagents sharing an ~18K-token system+tools prompt land on
-    warm cards when `full_hash` misses.
+    Tier 1 (`full_hash`): system + tools + leading non-assistant user turn (billing header stripped).
+    Tier 2 (`system_hash`): exact `system + tools` (>= `min_system_bytes`, billing header stripped).
+    Tier 3 (`leading_system_hash`, W23-R3): stable leading `max_leading_system_bytes` (default 8 KiB,
+      head-only) of normalized system prompt with billing headers, `<system-reminder>...</system-reminder>`
+      blocks, and ISO timestamps / per-turn dates stripped so Auto-Team agent turns sharing a base
+      system prompt still hit the warm radix-prefix card when volatile trailers diverge.
 
     Passing `max_prefix_bytes <= 0` (`--prefix-bytes 0`) disables all prefix hashing and returns
-    `(None, None)`.
+    `(None, None, None)`.
     """
     if not body or max_prefix_bytes <= 0:
-        return None, None
+        return None, None, None
     try:
         payload = json.loads(body)
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
-        return None, None
+        return None, None, None
     if not isinstance(payload, dict):
-        return None, None
+        return None, None, None
 
     sys_hasher = _NormalizedSectionHasher(
         max_system_bytes, tail_bytes=tail_bytes, skip_billing_header=True
     )
+    leading_sys_hasher = _NormalizedSectionHasher(
+        max_leading_system_bytes,
+        tail_bytes=0,
+        skip_billing_header=True,
+        strip_volatile=True,
+        head_only=True,
+    )
     if "system" in payload and payload["system"] is not None:
         sys_hasher.feed_content(payload["system"])
+        leading_sys_hasher.feed_content(payload["system"])
     if "instructions" in payload and payload["instructions"] is not None:
         sys_hasher.feed_boundary()
         sys_hasher.feed_content(payload["instructions"])
+        leading_sys_hasher.feed_boundary()
+        leading_sys_hasher.feed_content(payload["instructions"])
 
     tools_hasher = _NormalizedSectionHasher(max_tools_bytes, tail_bytes=tail_bytes)
     tool_names = _extract_tool_names(payload.get("tools"))
@@ -586,11 +673,11 @@ def extract_prefix_hashes(
     messages = payload.get("messages")
     resp_input = payload.get("input")
     if isinstance(messages, list):
-        _feed_leading_turn_items(messages, sys_hasher, user_hasher)
+        _feed_leading_turn_items(messages, sys_hasher, user_hasher, leading_sys_hasher)
     elif isinstance(resp_input, str):
         user_hasher.feed_text(resp_input)
     elif isinstance(resp_input, list):
-        _feed_leading_turn_items(resp_input, sys_hasher, user_hasher)
+        _feed_leading_turn_items(resp_input, sys_hasher, user_hasher, leading_sys_hasher)
     elif isinstance(payload.get("prompt"), str):
         is_legacy_prompt = True
         user_hasher.feed_text(payload["prompt"])
@@ -600,7 +687,7 @@ def extract_prefix_hashes(
     user_digest = user_hasher.digest()
 
     if not (sys_digest or tools_digest or user_digest):
-        return None, None
+        return None, None, None
 
     combined = hashlib.sha256()
     if sys_digest:
@@ -628,6 +715,36 @@ def extract_prefix_hashes(
             st_sha.update(tools_digest)
         system_hash = st_sha.hexdigest()
 
+    leading_system_hash: str | None = None
+    leading_sys_digest = leading_sys_hasher.digest()
+    min_lead_bytes = min(max(0, min_system_bytes), leading_sys_hasher.max_bytes)
+    if leading_sys_digest and leading_sys_hasher._head_used >= min_lead_bytes:
+        ls_sha = hashlib.sha256()
+        ls_sha.update(b"leadsys\x00")
+        ls_sha.update(leading_sys_digest)
+        leading_system_hash = ls_sha.hexdigest()
+
+    return full_hash, system_hash, leading_system_hash
+
+
+def extract_prefix_hashes(
+    body: bytes,
+    max_prefix_bytes: int = DEFAULT_PREFIX_USER_BYTES,
+    *,
+    max_system_bytes: int = DEFAULT_PREFIX_SYSTEM_BYTES,
+    max_tools_bytes: int = DEFAULT_PREFIX_TOOLS_BYTES,
+    tail_bytes: int = DEFAULT_PREFIX_TAIL_BYTES,
+    min_system_bytes: int = DEFAULT_SYSTEM_PREFIX_MIN_BYTES,
+) -> tuple[str | None, str | None]:
+    """Compute `(full_hash, system_hash)` SHA-256 prefix keys (2-tuple wrapper over `extract_all_prefix_hashes`)."""
+    full_hash, system_hash, _ = extract_all_prefix_hashes(
+        body,
+        max_prefix_bytes,
+        max_system_bytes=max_system_bytes,
+        max_tools_bytes=max_tools_bytes,
+        tail_bytes=tail_bytes,
+        min_system_bytes=min_system_bytes,
+    )
     return full_hash, system_hash
 
 
@@ -639,8 +756,8 @@ def extract_prefix_hash(
     max_tools_bytes: int = DEFAULT_PREFIX_TOOLS_BYTES,
     tail_bytes: int = DEFAULT_PREFIX_TAIL_BYTES,
 ) -> str | None:
-    """Compute the primary full SHA-256 prefix key (wrapper over `extract_prefix_hashes`)."""
-    full_hash, _ = extract_prefix_hashes(
+    """Compute the primary full SHA-256 prefix key (wrapper over `extract_all_prefix_hashes`)."""
+    full_hash, _, _ = extract_all_prefix_hashes(
         body,
         max_prefix_bytes,
         max_system_bytes=max_system_bytes,
@@ -700,14 +817,47 @@ _STATUS_REASONS: dict[int, str] = {
 }
 
 
-async def _drain_client(writer: asyncio.StreamWriter, timeout_s: float) -> bool:
-    """Bounded client drain preventing stalled sockets from pinning `inflight`."""
+def _enable_tcp_nodelay(writer: asyncio.StreamWriter) -> bool:
+    """Enable `TCP_NODELAY` on a StreamWriter socket (W23-R4 Area 7: kills 40 ms Nagle stalls)."""
+    sock = writer.get_extra_info("socket")
+    if sock is None:
+        return False
     try:
-        await asyncio.wait_for(writer.drain(), timeout=timeout_s)
+        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        return True
+    except (OSError, AttributeError):
+        return False
+
+
+async def _await_with_timeout(coro: Any, timeout_s: float) -> Any:
+    """Await `coro` bounded by `timeout_s` via zero-Task `asyncio.timeout()` (Python 3.11+)."""
+    if _HAS_ASYNCIO_TIMEOUT:
+        async with asyncio.timeout(timeout_s):
+            return await coro
+    return await asyncio.wait_for(coro, timeout=timeout_s)
+
+
+async def _drain_client(writer: asyncio.StreamWriter, timeout_s: float) -> bool:
+    """Bounded client drain preventing stalled sockets from pinning `inflight` (Opus #44d P2-11).
+
+    W23-R4 Area 7 fast path: skips `await writer.drain()` when the open transport write buffer
+    is already empty (`get_write_buffer_size() == 0`), avoiding per-chunk Task/timer churn.
+    """
+    transport = getattr(writer, "transport", None)
+    if transport is not None:
+        is_closing = getattr(transport, "is_closing", None)
+        get_buf_size = getattr(transport, "get_write_buffer_size", None)
+        if (
+            (not callable(is_closing) or not is_closing())
+            and callable(get_buf_size)
+            and get_buf_size() == 0
+        ):
+            return True
+    try:
+        await _await_with_timeout(writer.drain(), timeout_s)
         return True
     except asyncio.TimeoutError:
-        # abort buffered transport immediately so it cannot outlive the slot.
-        transport = getattr(writer, "transport", None)
+        # Opus #44d-2 NIT 6: abort buffered transport immediately so it cannot outlive the slot.
         if transport is not None:
             with contextlib.suppress(Exception):
                 transport.abort()
@@ -742,6 +892,21 @@ async def _write_simple_response(
     await _drain_client(writer, drain_timeout_s)
 
 
+@dataclass
+class ProvisionalAffinity:
+    """In-flight pre-TTFT affinity reservation created in `acquire_backend`.
+
+    Promoted into confirmed LRU tables on HTTP 2xx via `confirm_provisional_affinity`, or
+    immediately rolled back on connect error / 503 failover / timeout / abort / non-2xx.
+    """
+
+    backend_index: int
+    prefix_key: str | None = None
+    system_key: str | None = None
+    leading_system_key: str | None = None
+    active: bool = True
+
+
 class Dp4RouterState:
     """Thread-single-loop router scheduler tracking inflight counts, health, and prefix LRU."""
 
@@ -758,16 +923,28 @@ class Dp4RouterState:
         self.prefix_lru: OrderedDict[str, tuple[int, float]] = OrderedDict()
         # Wave-7: maps system+tools sha256 -> {backend_index: last_touch_monotonic_s}
         self.system_prefix_lru: OrderedDict[str, dict[int, float]] = OrderedDict()
+        # W23-R3: tertiary stable leading-system-prefix sha256 -> {backend_index: last_touch_monotonic_s}
+        self.leading_system_prefix_lru: OrderedDict[str, dict[int, float]] = OrderedDict()
+        # W23-R3: pre-TTFT provisional affinity refcounts {key -> {backend_index: (refcount, last_ts)}}
+        self._provisional_prefix: OrderedDict[str, dict[int, tuple[int, float]]] = OrderedDict()
+        self._provisional_system_prefix: OrderedDict[str, dict[int, tuple[int, float]]] = OrderedDict()
+        self._provisional_leading_system_prefix: OrderedDict[str, dict[int, tuple[int, float]]] = OrderedDict()
+        self._backend_provisional: dict[int, list[ProvisionalAffinity]] = {}
         self._rr_cursor: int = 0
         self.requests_total: int = 0
         self.prefix_hits_total: int = 0
         self.system_prefix_hits_total: int = 0
+        self.leading_system_prefix_hits_total: int = 0
+        self.provisional_affinity_hits_total: int = 0
+        self.provisional_affinity_rollbacks_total: int = 0
         self.prefix_misses_total: int = 0
         self.failovers_total: int = 0
         self.client_aborts_total: int = 0
         self.auth_rejections_total: int = 0
         self.last_acquire_q4_spill: bool = False
         self.last_acquire_hit_kind: str = "miss"
+        self.last_acquire_was_provisional: bool = False
+        self.last_provisional_affinity: ProvisionalAffinity | None = None
         self.started_at: float = float(clock())
 
     def healthy_count(self) -> int:
@@ -788,13 +965,41 @@ class Dp4RouterState:
                 self.prefix_lru.popitem(last=False)
             else:
                 break
-        while self.system_prefix_lru:
-            _sk, card_map = next(iter(self.system_prefix_lru.items()))
-            newest = max(card_map.values()) if card_map else 0.0
-            if not card_map or (now - newest) > ttl:
-                self.system_prefix_lru.popitem(last=False)
-            else:
-                break
+        for multi_lru in (self.system_prefix_lru, self.leading_system_prefix_lru):
+            while multi_lru:
+                _sk, card_map = next(iter(multi_lru.items()))
+                newest = max(card_map.values()) if card_map else 0.0
+                if not card_map or (now - newest) > ttl:
+                    multi_lru.popitem(last=False)
+                else:
+                    break
+
+    def _record_multi_card_prefix(
+        self,
+        table: OrderedDict[str, dict[int, float]],
+        key: str | None,
+        backend_index: int,
+    ) -> bool:
+        if not key or self.cfg.prefix_max_entries <= 0:
+            return False
+        if not (0 <= backend_index < len(self.backends)):
+            return False
+        now = float(self._clock())
+        self._evict_expired_prefix(now)
+        card_map = table.get(key)
+        if card_map is None:
+            card_map = {}
+            table[key] = card_map
+        elif self.cfg.prefix_ttl_s > 0:
+            ttl = self.cfg.prefix_ttl_s
+            stale = [idx for idx, ts in card_map.items() if (now - ts) > ttl]
+            for idx in stale:
+                card_map.pop(idx, None)
+        card_map[backend_index] = now
+        table.move_to_end(key)
+        while len(table) > self.cfg.prefix_max_entries:
+            table.popitem(last=False)
+        return True
 
     def record_system_prefix(
         self,
@@ -802,26 +1007,151 @@ class Dp4RouterState:
         backend_index: int,
     ) -> bool:
         """Record secondary `system+tools` affinity (multi-card set per key for subagent fan-out)."""
-        if not system_key or self.cfg.prefix_max_entries <= 0:
-            return False
-        if not (0 <= backend_index < len(self.backends)):
-            return False
-        now = float(self._clock())
-        self._evict_expired_prefix(now)
-        card_map = self.system_prefix_lru.get(system_key)
+        return self._record_multi_card_prefix(self.system_prefix_lru, system_key, backend_index)
+
+    def record_leading_system_prefix(
+        self,
+        leading_system_key: str | None,
+        backend_index: int,
+    ) -> bool:
+        """Record tertiary volatile-stripped leading-system-prefix affinity (multi-card set per key)."""
+        return self._record_multi_card_prefix(
+            self.leading_system_prefix_lru, leading_system_key, backend_index
+        )
+
+    def _add_provisional_entry(
+        self,
+        table: OrderedDict[str, dict[int, tuple[int, float]]],
+        key: str | None,
+        backend_index: int,
+        now: float,
+    ) -> None:
+        if not key or self.cfg.prefix_max_entries <= 0:
+            return
+        card_map = table.get(key)
         if card_map is None:
             card_map = {}
-            self.system_prefix_lru[system_key] = card_map
-        elif self.cfg.prefix_ttl_s > 0:
-            ttl = self.cfg.prefix_ttl_s
-            stale = [idx for idx, ts in card_map.items() if (now - ts) > ttl]
-            for idx in stale:
-                card_map.pop(idx, None)
-        card_map[backend_index] = now
-        self.system_prefix_lru.move_to_end(system_key)
-        while len(self.system_prefix_lru) > self.cfg.prefix_max_entries:
-            self.system_prefix_lru.popitem(last=False)
+            table[key] = card_map
+        prev_cnt, _prev_ts = card_map.get(backend_index, (0, 0.0))
+        card_map[backend_index] = (prev_cnt + 1, now)
+        table.move_to_end(key)
+        cap = max(16, self.cfg.prefix_max_entries)
+        while len(table) > cap:
+            table.popitem(last=False)
+
+    def _remove_provisional_entry(
+        self,
+        table: OrderedDict[str, dict[int, tuple[int, float]]],
+        key: str | None,
+        backend_index: int,
+    ) -> None:
+        if not key:
+            return
+        card_map = table.get(key)
+        if not card_map or backend_index not in card_map:
+            return
+        prev_cnt, prev_ts = card_map[backend_index]
+        if prev_cnt <= 1:
+            card_map.pop(backend_index, None)
+            if not card_map:
+                table.pop(key, None)
+        else:
+            card_map[backend_index] = (prev_cnt - 1, prev_ts)
+
+    def _register_provisional(
+        self,
+        backend_index: int,
+        *,
+        prefix_key: str | None,
+        system_key: str | None,
+        leading_system_key: str | None,
+        now: float,
+    ) -> ProvisionalAffinity | None:
+        if self.cfg.prefix_max_entries <= 0:
+            return None
+        if prefix_key is None and system_key is None and leading_system_key is None:
+            return None
+        if not (0 <= backend_index < len(self.backends)):
+            return None
+        self._add_provisional_entry(self._provisional_prefix, prefix_key, backend_index, now)
+        self._add_provisional_entry(self._provisional_system_prefix, system_key, backend_index, now)
+        self._add_provisional_entry(
+            self._provisional_leading_system_prefix, leading_system_key, backend_index, now
+        )
+        res = ProvisionalAffinity(
+            backend_index=backend_index,
+            prefix_key=prefix_key,
+            system_key=system_key,
+            leading_system_key=leading_system_key,
+            active=True,
+        )
+        self._backend_provisional.setdefault(backend_index, []).append(res)
+        return res
+
+    def _deactivate_provisional(self, reservation: ProvisionalAffinity | None) -> bool:
+        if reservation is None or not reservation.active:
+            return False
+        reservation.active = False
+        b_idx = reservation.backend_index
+        self._remove_provisional_entry(self._provisional_prefix, reservation.prefix_key, b_idx)
+        self._remove_provisional_entry(
+            self._provisional_system_prefix, reservation.system_key, b_idx
+        )
+        self._remove_provisional_entry(
+            self._provisional_leading_system_prefix, reservation.leading_system_key, b_idx
+        )
+        b_list = self._backend_provisional.get(b_idx)
+        if b_list:
+            with contextlib.suppress(ValueError):
+                b_list.remove(reservation)
+            if not b_list:
+                self._backend_provisional.pop(b_idx, None)
         return True
+
+    def confirm_provisional_affinity(
+        self,
+        reservation: ProvisionalAffinity | None,
+        *,
+        prefix_key: str | None = None,
+        system_key: str | None = None,
+        leading_system_key: str | None = None,
+        backend_index: int | None = None,
+        preserve_existing_healthy: bool = False,
+    ) -> None:
+        """Promote pre-TTFT provisional affinity into confirmed LRU tables on HTTP 2xx."""
+        b_idx = (
+            backend_index
+            if backend_index is not None
+            else (reservation.backend_index if reservation is not None else -1)
+        )
+        eff_prefix = prefix_key if prefix_key is not None else (
+            reservation.prefix_key if reservation is not None else None
+        )
+        eff_system = system_key if system_key is not None else (
+            reservation.system_key if reservation is not None else None
+        )
+        eff_leading = leading_system_key if leading_system_key is not None else (
+            reservation.leading_system_key if reservation is not None else None
+        )
+        if 0 <= b_idx < len(self.backends):
+            if eff_prefix is not None:
+                self.record_prefix(
+                    eff_prefix,
+                    b_idx,
+                    preserve_existing_healthy=preserve_existing_healthy,
+                )
+            if eff_system is not None:
+                self.record_system_prefix(eff_system, b_idx)
+            if eff_leading is not None:
+                self.record_leading_system_prefix(eff_leading, b_idx)
+        self._deactivate_provisional(reservation)
+
+    def rollback_provisional_affinity(self, reservation: ProvisionalAffinity | None) -> bool:
+        """Immediately remove an unconfirmed provisional reservation on pre-200 failure."""
+        if self._deactivate_provisional(reservation):
+            self.provisional_affinity_rollbacks_total += 1
+            return True
+        return False
 
     def record_prefix(
         self,
@@ -832,11 +1162,11 @@ class Dp4RouterState:
     ) -> bool:
         """Record prefix -> backend affinity.
 
-        audit P2-1: When `preserve_existing_healthy=True` (used after a Q4 spill off a busy
+        Opus audit P2-1: When `preserve_existing_healthy=True` (used after a Q4 spill off a busy
         warm card onto an idle card), keep an existing live, non-expired, healthy mapping intact
         so a short side request cannot pull a long session's affinity off its warm card.
         Returns `True` if `backend_index` was written, `False` if skipped/preserved.
-"""
+        """
         if not prefix_key or self.cfg.prefix_max_entries <= 0:
             return False
         if not (0 <= backend_index < len(self.backends)):
@@ -864,22 +1194,26 @@ class Dp4RouterState:
         prefix_key: str | None,
         *,
         system_key: str | None = None,
+        leading_system_key: str | None = None,
         exclude: set[int] | None = None,
         body_bytes: int = 0,
     ) -> tuple[BackendState, bool] | None:
-        """Select a healthy backend using two-tier prefix-aware least-busy scoring and increment `inflight`.
+        """Select a healthy backend using three-tier prefix-aware least-busy scoring and increment `inflight`.
 
-        Priority 1: `prefix_key` (`full_hash` = system + tools + leading user turn).
-        Priority 2: `system_key` (`system_hash` = system + tools >= 512 B), selecting the least-busy
-                    warm card (with round-robin tie-break) within `sticky_slack` so spawned subagents
-                    reuse warm system prompts and fan out cleanly across warm cards.
-        Priority 3: Least-busy eligible backend with round-robin tie-break.
+        Priority 1: `prefix_key` (`full_hash` = system + tools + leading user turn; confirmed or provisional).
+        Priority 2: `system_key` (`system_hash` = exact system + tools >= 512 B; confirmed or provisional).
+        Priority 3: `leading_system_key` (W23-R3 volatile-stripped leading system prefix; confirmed or provisional).
+        Priority 4: Least-busy eligible backend with round-robin tie-break.
 
-        Returns `(backend, is_prefix_hit)` or `None` if zero eligible healthy backends exist.
-        Caller MUST pair every non-None return with `release_backend(backend)`.
+        Records pre-TTFT provisional affinity immediately on acquisition (`self.last_provisional_affinity`)
+        so concurrent Auto-Team bursts coalesce onto the same warming card before turn #1 finishes prefill.
+        Caller MUST pair every non-None return with `release_backend(backend)` (and on HTTP 2xx call
+        `confirm_provisional_affinity`, or on pre-200 failure call `rollback_provisional_affinity`).
         """
         self.last_acquire_q4_spill = False
         self.last_acquire_hit_kind = "miss"
+        self.last_acquire_was_provisional = False
+        self.last_provisional_affinity = None
         candidates = [
             b for b in self.backends if b.healthy and (exclude is None or b.index not in exclude)
         ]
@@ -895,83 +1229,183 @@ class Dp4RouterState:
         )
         n = len(self.backends)
 
-        def _can_colocate(sb: BackendState) -> bool:
+        def _can_colocate(sb: BackendState, *, is_full_hit: bool = False) -> bool:
             return (
                 sb.inflight == 0
                 or min_inflight > 0
                 or large_prompt
                 or self.cfg.sticky_allow_colocate_over_idle
+                or (is_full_hit and self.cfg.sticky_allow_colocate_over_idle_for_full_hit)
             )
 
-        # Priority 1: exact full conversation prefix hit.
-        if prefix_key is not None and prefix_key in self.prefix_lru:
-            sticky_idx, ts = self.prefix_lru[prefix_key]
-            if self.cfg.prefix_ttl_s > 0 and (now - ts) > self.cfg.prefix_ttl_s:
-                self.prefix_lru.pop(prefix_key, None)
-            elif exclude is None or sticky_idx not in exclude:
-                sb = self.backends[sticky_idx]
-                # spill off a busy warm card onto an idle card ONLY for
-                # small prompts (`body_bytes < spill_max_body_bytes`). Long-context turns stay on
-                # the warm card within `sticky_slack` to avoid a full 23-100K cold re-prefill.
-                can_colocate = _can_colocate(sb)
+        def _finalize(
+            chosen_b: BackendState,
+            *,
+            is_hit: bool,
+            hit_kind: str,
+            is_provisional_hit: bool,
+        ) -> tuple[BackendState, bool]:
+            chosen_b.inflight += 1
+            chosen_b.requests_total += 1
+            if is_hit:
+                chosen_b.prefix_hits_total += 1
+                self.prefix_hits_total += 1
+                if hit_kind == "system":
+                    self.system_prefix_hits_total += 1
+                elif hit_kind == "leading_system":
+                    self.leading_system_prefix_hits_total += 1
+                if is_provisional_hit:
+                    self.provisional_affinity_hits_total += 1
+            elif (
+                prefix_key is not None
+                or system_key is not None
+                or leading_system_key is not None
+            ):
+                self.prefix_misses_total += 1
+            self.last_acquire_hit_kind = hit_kind
+            self.last_acquire_was_provisional = is_provisional_hit
+            prov_prefix = prefix_key if not self.last_acquire_q4_spill else None
+            self.last_provisional_affinity = self._register_provisional(
+                chosen_b.index,
+                prefix_key=prov_prefix,
+                system_key=system_key,
+                leading_system_key=leading_system_key,
+                now=now,
+            )
+            return chosen_b, is_hit
+
+        def _pick_multi_card_tier(
+            key: str | None,
+            confirmed_lru: OrderedDict[str, dict[int, float]],
+            provisional_map: OrderedDict[str, dict[int, tuple[int, float]]],
+        ) -> tuple[BackendState, bool] | None:
+            if key is None:
+                return None
+            confirmed_idxs: set[int] = set()
+            card_map = confirmed_lru.get(key)
+            if card_map is not None:
+                ttl = self.cfg.prefix_ttl_s
+                if ttl > 0:
+                    stale = [idx for idx, ts in card_map.items() if (now - ts) > ttl]
+                    for idx in stale:
+                        card_map.pop(idx, None)
+                if not card_map:
+                    confirmed_lru.pop(key, None)
+                    card_map = None
+                else:
+                    confirmed_idxs.update(card_map.keys())
+            prov_cards = provisional_map.get(key)
+            all_idxs: set[int] = set(confirmed_idxs)
+            if prov_cards:
+                all_idxs.update(prov_cards.keys())
+            if not all_idxs:
+                return None
+            warm_eligible: list[BackendState] = []
+            for b_idx in all_idxs:
+                if not (0 <= b_idx < n):
+                    continue
+                if exclude is not None and b_idx in exclude:
+                    continue
+                sb = self.backends[b_idx]
                 if (
                     sb.healthy
-                    and can_colocate
+                    and _can_colocate(sb)
                     and sb.inflight <= min_inflight + self.cfg.sticky_slack
                 ):
-                    self.prefix_lru[prefix_key] = (sticky_idx, now)
-                    self.prefix_lru.move_to_end(prefix_key)
-                    sb.inflight += 1
-                    sb.requests_total += 1
-                    sb.prefix_hits_total += 1
-                    self.prefix_hits_total += 1
-                    self.last_acquire_hit_kind = "full"
-                    return sb, True
-                if sb.healthy and not can_colocate:
-                    self.last_acquire_q4_spill = True
+                    warm_eligible.append(sb)
+            if not warm_eligible:
+                return None
+            warm_min = min(b.inflight for b in warm_eligible)
+            # Prefer confirmed over provisional on exact inflight tie, with RR tie-break.
+            chosen_warm = min(
+                (b for b in warm_eligible if b.inflight == warm_min),
+                key=lambda b: (0 if b.index in confirmed_idxs else 1, (b.index - self._rr_cursor) % n),
+            )
+            self._rr_cursor = (chosen_warm.index + 1) % n
+            is_prov = chosen_warm.index not in confirmed_idxs
+            if not is_prov and card_map is not None:
+                card_map[chosen_warm.index] = now
+                confirmed_lru.move_to_end(key)
+            return chosen_warm, is_prov
 
-        # Priority 2 (Wave-7): secondary system+tools warm-card affinity (least-busy among warm cards).
-        if system_key is not None and system_key in self.system_prefix_lru:
-            card_map = self.system_prefix_lru[system_key]
-            ttl = self.cfg.prefix_ttl_s
-            if ttl > 0:
-                stale = [idx for idx, ts in card_map.items() if (now - ts) > ttl]
-                for idx in stale:
-                    card_map.pop(idx, None)
-            if not card_map:
-                self.system_prefix_lru.pop(system_key, None)
-            else:
-                warm_eligible: list[BackendState] = []
-                for b_idx in card_map:
+        # Priority 1: exact full conversation prefix hit (confirmed LRU, then pre-TTFT provisional).
+        if prefix_key is not None:
+            if prefix_key in self.prefix_lru:
+                sticky_idx, ts = self.prefix_lru[prefix_key]
+                if self.cfg.prefix_ttl_s > 0 and (now - ts) > self.cfg.prefix_ttl_s:
+                    self.prefix_lru.pop(prefix_key, None)
+                elif exclude is None or sticky_idx not in exclude:
+                    sb = self.backends[sticky_idx]
+                    can_colocate = _can_colocate(sb, is_full_hit=True)
+                    if (
+                        sb.healthy
+                        and can_colocate
+                        and sb.inflight <= min_inflight + self.cfg.sticky_slack
+                    ):
+                        self.prefix_lru[prefix_key] = (sticky_idx, now)
+                        self.prefix_lru.move_to_end(prefix_key)
+                        return _finalize(
+                            sb, is_hit=True, hit_kind="full", is_provisional_hit=False
+                        )
+                    if sb.healthy and not can_colocate:
+                        self.last_acquire_q4_spill = True
+
+            prov_full = self._provisional_prefix.get(prefix_key)
+            if prov_full and not self.last_acquire_q4_spill:
+                prov_eligible: list[BackendState] = []
+                prov_spilled = False
+                for b_idx in prov_full:
                     if not (0 <= b_idx < n):
                         continue
                     if exclude is not None and b_idx in exclude:
                         continue
                     sb = self.backends[b_idx]
-                    if (
-                        sb.healthy
-                        and _can_colocate(sb)
-                        and sb.inflight <= min_inflight + self.cfg.sticky_slack
-                    ):
-                        warm_eligible.append(sb)
-                if warm_eligible:
-                    warm_min = min(b.inflight for b in warm_eligible)
-                    chosen_warm = min(
-                        (b for b in warm_eligible if b.inflight == warm_min),
+                    if not sb.healthy:
+                        continue
+                    can_colocate = _can_colocate(sb, is_full_hit=True)
+                    if can_colocate and sb.inflight <= min_inflight + self.cfg.sticky_slack:
+                        prov_eligible.append(sb)
+                    elif not can_colocate:
+                        prov_spilled = True
+                if prov_eligible:
+                    warm_min = min(b.inflight for b in prov_eligible)
+                    chosen_prov = min(
+                        (b for b in prov_eligible if b.inflight == warm_min),
                         key=lambda b: (b.index - self._rr_cursor) % n,
                     )
-                    self._rr_cursor = (chosen_warm.index + 1) % n
-                    card_map[chosen_warm.index] = now
-                    self.system_prefix_lru.move_to_end(system_key)
-                    chosen_warm.inflight += 1
-                    chosen_warm.requests_total += 1
-                    chosen_warm.prefix_hits_total += 1
-                    self.prefix_hits_total += 1
-                    self.system_prefix_hits_total += 1
-                    self.last_acquire_hit_kind = "system"
-                    return chosen_warm, True
+                    self._rr_cursor = (chosen_prov.index + 1) % n
+                    return _finalize(
+                        chosen_prov, is_hit=True, hit_kind="full", is_provisional_hit=True
+                    )
+                if prov_spilled:
+                    self.last_acquire_q4_spill = True
 
-        # Priority 3: least-busy with fair round-robin tie-break across backends at `min_inflight`.
+        # Priority 2 (Wave-7): exact system+tools warm-card affinity (confirmed + provisional).
+        sys_pick = _pick_multi_card_tier(
+            system_key, self.system_prefix_lru, self._provisional_system_prefix
+        )
+        if sys_pick is not None:
+            chosen_sys, is_prov_sys = sys_pick
+            return _finalize(
+                chosen_sys, is_hit=True, hit_kind="system", is_provisional_hit=is_prov_sys
+            )
+
+        # Priority 3 (W23-R3): tertiary volatile-stripped leading-system-prefix affinity.
+        lead_pick = _pick_multi_card_tier(
+            leading_system_key,
+            self.leading_system_prefix_lru,
+            self._provisional_leading_system_prefix,
+        )
+        if lead_pick is not None:
+            chosen_lead, is_prov_lead = lead_pick
+            return _finalize(
+                chosen_lead,
+                is_hit=True,
+                hit_kind="leading_system",
+                is_provisional_hit=is_prov_lead,
+            )
+
+        # Priority 4: least-busy with fair round-robin tie-break across backends at `min_inflight`.
         chosen: BackendState | None = None
         for offset in range(n):
             idx = (self._rr_cursor + offset) % n
@@ -982,15 +1416,14 @@ class Dp4RouterState:
                 break
         if chosen is None:
             raise RuntimeError("No eligible backend selected in acquire_backend")
-        chosen.inflight += 1
-        chosen.requests_total += 1
-        if prefix_key is not None or system_key is not None:
-            self.prefix_misses_total += 1
-        return chosen, False
+        return _finalize(chosen, is_hit=False, hit_kind="miss", is_provisional_hit=False)
 
     def release_backend(self, backend: BackendState) -> None:
         if backend.inflight > 0:
             backend.inflight -= 1
+        if backend.inflight == 0 and backend.index in self._backend_provisional:
+            for res in list(self._backend_provisional.get(backend.index, ())):
+                self._deactivate_provisional(res)
 
     def status_payload(self) -> dict[str, Any]:
         healthy = self.healthy_count()
@@ -1003,11 +1436,16 @@ class Dp4RouterState:
             "requests_total": self.requests_total,
             "prefix_hits_total": self.prefix_hits_total,
             "system_prefix_hits_total": self.system_prefix_hits_total,
+            "leading_system_prefix_hits_total": self.leading_system_prefix_hits_total,
+            "provisional_affinity_hits_total": self.provisional_affinity_hits_total,
+            "provisional_affinity_rollbacks_total": self.provisional_affinity_rollbacks_total,
             "prefix_misses_total": self.prefix_misses_total,
             "prefix_cache_entries": len(self.prefix_lru),
             "system_prefix_cache_entries": len(self.system_prefix_lru),
+            "leading_system_prefix_cache_entries": len(self.leading_system_prefix_lru),
             "sticky_slack": self.cfg.sticky_slack,
             "sticky_allow_colocate_over_idle": self.cfg.sticky_allow_colocate_over_idle,
+            "sticky_allow_colocate_over_idle_for_full_hit": self.cfg.sticky_allow_colocate_over_idle_for_full_hit,
             "spill_max_body_bytes": self.cfg.spill_max_body_bytes,
             "unhealthy_threshold": self.cfg.unhealthy_threshold,
             "recovery_threshold": self.cfg.recovery_threshold,
@@ -1031,12 +1469,21 @@ class Dp4RouterState:
             "# HELP banz_dp4_router_requests_total Total proxied HTTP requests.",
             "# TYPE banz_dp4_router_requests_total counter",
             f"banz_dp4_router_requests_total {self.requests_total}",
-            "# HELP banz_dp4_router_prefix_hits_total Sticky prefix-cache route hits (full + system).",
+            "# HELP banz_dp4_router_prefix_hits_total Sticky prefix-cache route hits (full + system + leading_system).",
             "# TYPE banz_dp4_router_prefix_hits_total counter",
             f"banz_dp4_router_prefix_hits_total {self.prefix_hits_total}",
             "# HELP banz_dp4_router_system_prefix_hits_total Secondary system+tools warm-card affinity hits.",
             "# TYPE banz_dp4_router_system_prefix_hits_total counter",
             f"banz_dp4_router_system_prefix_hits_total {self.system_prefix_hits_total}",
+            "# HELP banz_dp4_router_leading_system_prefix_hits_total Tertiary volatile-stripped leading-system-prefix affinity hits.",
+            "# TYPE banz_dp4_router_leading_system_prefix_hits_total counter",
+            f"banz_dp4_router_leading_system_prefix_hits_total {self.leading_system_prefix_hits_total}",
+            "# HELP banz_dp4_router_provisional_affinity_hits_total Pre-TTFT provisional affinity hits.",
+            "# TYPE banz_dp4_router_provisional_affinity_hits_total counter",
+            f"banz_dp4_router_provisional_affinity_hits_total {self.provisional_affinity_hits_total}",
+            "# HELP banz_dp4_router_provisional_affinity_rollbacks_total Pre-200 provisional affinity rollbacks.",
+            "# TYPE banz_dp4_router_provisional_affinity_rollbacks_total counter",
+            f"banz_dp4_router_provisional_affinity_rollbacks_total {self.provisional_affinity_rollbacks_total}",
             "# HELP banz_dp4_router_prefix_misses_total Prefix-keyed requests routed least-busy.",
             "# TYPE banz_dp4_router_prefix_misses_total counter",
             f"banz_dp4_router_prefix_misses_total {self.prefix_misses_total}",
@@ -1049,6 +1496,9 @@ class Dp4RouterState:
             "# HELP banz_dp4_router_system_prefix_cache_entries Active system+tools prefix LRU entries.",
             "# TYPE banz_dp4_router_system_prefix_cache_entries gauge",
             f"banz_dp4_router_system_prefix_cache_entries {len(self.system_prefix_lru)}",
+            "# HELP banz_dp4_router_leading_system_prefix_cache_entries Active leading-system-prefix LRU entries.",
+            "# TYPE banz_dp4_router_leading_system_prefix_cache_entries gauge",
+            f"banz_dp4_router_leading_system_prefix_cache_entries {len(self.leading_system_prefix_lru)}",
             "# HELP banz_dp4_router_failovers_total Pre-first-byte failovers across backends.",
             "# TYPE banz_dp4_router_failovers_total counter",
             f"banz_dp4_router_failovers_total {self.failovers_total}",
@@ -1056,7 +1506,7 @@ class Dp4RouterState:
             "# TYPE banz_dp4_router_client_aborts_total counter",
             f"banz_dp4_router_client_aborts_total {self.client_aborts_total}",
         ]
-        # strictly group all samples per metric family (Prometheus 0.0.4 spec).
+        # Opus #44d P2-13: strictly group all samples per metric family (Prometheus 0.0.4 spec).
         labels = [
             f'index="{b.index}",backend="{_prom_escape(b.url)}"' for b in self.backends
         ]
@@ -1118,6 +1568,7 @@ async def _http_probe_once(
             asyncio.open_connection(host, port),
             timeout=timeout_s,
         )
+        _enable_tcp_nodelay(writer)
         req = (
             f"GET {path} HTTP/1.1\r\n"
             f"Host: {host}:{port}\r\n"
@@ -1244,7 +1695,7 @@ async def _read_chunked_request_body(
     max_bytes: int,
     timeout_s: float,
 ) -> bytes | tuple[int, str]:
-    """Read HTTP/1.1 chunked request body under one total deadline."""
+    """Read HTTP/1.1 chunked request body under one total deadline (Opus #44d-2 P2-N3)."""
     deadline = time.monotonic() + max(0.05, timeout_s)
 
     def _rem() -> float:
@@ -1417,7 +1868,7 @@ class BanzDp4Router:
             self._probe_task = None
         if self._server is not None:
             self._server.close()
-            # bound wait_closed on Python 3.12+ so SIGTERM never hangs.
+            # Opus #44d P2-14: bound wait_closed() on Python 3.12+ so SIGTERM never hangs.
             with contextlib.suppress(asyncio.TimeoutError, Exception):
                 await asyncio.wait_for(
                     self._server.wait_closed(),
@@ -1430,6 +1881,7 @@ class BanzDp4Router:
         client_reader: asyncio.StreamReader,
         client_writer: asyncio.StreamWriter,
     ) -> None:
+        _enable_tcp_nodelay(client_writer)
         if self._active_connections >= max(1, self.cfg.max_connections):
             try:
                 await _write_simple_response(
@@ -1522,7 +1974,7 @@ class BanzDp4Router:
                 )
                 return
 
-            # enforce constant-time API key auth BEFORE route probing,
+            # Opus Deep Audit #1 P0-2: enforce constant-time API key auth BEFORE route probing,
             # `100 Continue`, or request-body buffering. Liveness probes `/health` and `/ready`
             # remain open unless `--auth-protect-health` is enabled.
             if self.cfg.api_key and (
@@ -1567,7 +2019,7 @@ class BanzDp4Router:
 
             body = b""
             if transfer_codings:
-                # `chunked` must be the exact final coding (and appear only once).
+                # Opus #44d P2-15: `chunked` must be the exact final coding (and appear only once).
                 if transfer_codings[-1] != "chunked" or transfer_codings.count("chunked") != 1:
                     await _write_simple_response(
                         client_writer,
@@ -1692,7 +2144,7 @@ class BanzDp4Router:
             try:
                 await asyncio.wait_for(client_writer.wait_closed(), timeout=0.25)
             except Exception:
-                # abort any lingering buffered transport on close timeout.
+                # Opus #44d-2 NIT 6: abort any lingering buffered transport on close timeout.
                 transport = getattr(client_writer, "transport", None)
                 if transport is not None:
                     with contextlib.suppress(Exception):
@@ -1713,30 +2165,33 @@ class BanzDp4Router:
         self.state.requests_total += 1
         prefix_key: str | None = None
         system_key: str | None = None
+        leading_system_key: str | None = None
         norm_path = path_only.rstrip("/") or "/"
         # Audit P2-4: only hash/record prefix affinity on generation paths (never /v1/messages/count_tokens).
         if method == "POST" and body and norm_path in PREFIX_ROUTED_PATHS:
             if len(body) > ASYNC_HASH_OFFLOAD_BYTES:
-                prefix_key, system_key = await asyncio.to_thread(
-                    extract_prefix_hashes,
+                prefix_key, system_key, leading_system_key = await asyncio.to_thread(
+                    extract_all_prefix_hashes,
                     body,
                     self.cfg.prefix_bytes,
                     max_system_bytes=self.cfg.prefix_system_bytes,
+                    max_leading_system_bytes=self.cfg.prefix_leading_system_bytes,
                     max_tools_bytes=self.cfg.prefix_tools_bytes,
                     tail_bytes=self.cfg.prefix_tail_bytes,
                 )
             else:
-                prefix_key, system_key = extract_prefix_hashes(
+                prefix_key, system_key, leading_system_key = extract_all_prefix_hashes(
                     body,
                     self.cfg.prefix_bytes,
                     max_system_bytes=self.cfg.prefix_system_bytes,
+                    max_leading_system_bytes=self.cfg.prefix_leading_system_bytes,
                     max_tools_bytes=self.cfg.prefix_tools_bytes,
                     tail_bytes=self.cfg.prefix_tail_bytes,
                 )
         peer = client_writer.get_extra_info("peername")
         peer_ip = str(peer[0]) if isinstance(peer, tuple) and peer else ""
 
-        # always strip `expect` so upstream never stalls on `100-continue`.
+        # Opus #44d P2-10: always strip `expect` so upstream never stalls on `100-continue`.
         skip_req_hdrs = (
             HOP_BY_HOP_HEADERS | connection_tokens | {"host", "content-length", "expect"}
         )
@@ -1769,6 +2224,7 @@ class BanzDp4Router:
                 acquired = self.state.acquire_backend(
                     prefix_key,
                     system_key=system_key,
+                    leading_system_key=leading_system_key,
                     exclude=tried,
                     body_bytes=len(body),
                 )
@@ -1777,6 +2233,7 @@ class BanzDp4Router:
                 backend, is_prefix_hit = acquired
                 was_q4_spill = self.state.last_acquire_q4_spill
                 hit_kind = self.state.last_acquire_hit_kind
+                provisional_res = self.state.last_provisional_affinity
                 tried.add(backend.index)
                 up_writer: asyncio.StreamWriter | None = None
                 abort_cb: Any = None
@@ -1795,6 +2252,7 @@ class BanzDp4Router:
                         self.state.client_aborts_total += 1
                         return
                     up_reader, up_writer = conn
+                    _enable_tcp_nodelay(up_writer)
                     abort_cb = _bind_abort_callback(client_watch, up_writer)
 
                     up_target = f"{backend.base_path}{target}"
@@ -1819,7 +2277,7 @@ class BanzDp4Router:
                         self.state.client_aborts_total += 1
                         return
 
-                    # skip interim 1xx responses (e.g. 100 Continue, 102, 103).
+                    # Opus #44d P2-10: skip interim 1xx responses (e.g. 100 Continue, 102, 103).
                     # Audit P2-6: bound response header wait with dedicated first_byte_timeout_s.
                     first_byte_to = self.cfg.effective_first_byte_timeout_s()
                     status_line = ""
@@ -1849,7 +2307,7 @@ class BanzDp4Router:
                     else:
                         raise ConnectionError("too many interim 1xx upstream responses")
 
-                    # pre-first-byte retry on backend 503 when another healthy card exists.
+                    # Opus #44d P2-16: pre-first-byte retry on backend 503 when another healthy card exists.
                     if (
                         up_status == 503
                         and attempt + 1 < max_attempts
@@ -1861,16 +2319,16 @@ class BanzDp4Router:
                         continue
 
                     if 200 <= up_status < 300:
-                        if prefix_key is not None:
-                            # audit P2-1: do not overwrite live warm-card affinity after a Q4 spill!
-                            self.state.record_prefix(
-                                prefix_key,
-                                backend.index,
-                                preserve_existing_healthy=was_q4_spill,
-                            )
-                        if system_key is not None:
-                            # Wave-7: track every card warmed with this system+tools prefix for subagent fan-out.
-                            self.state.record_system_prefix(system_key, backend.index)
+                        # W23-R3: promote pre-TTFT provisional affinity into confirmed LRU tables
+                        # (Opus audit P2-1: preserve existing healthy warm-card full_hash on Q4 spill).
+                        self.state.confirm_provisional_affinity(
+                            provisional_res,
+                            prefix_key=prefix_key,
+                            system_key=system_key,
+                            leading_system_key=leading_system_key,
+                            backend_index=backend.index,
+                            preserve_existing_healthy=was_q4_spill,
+                        )
 
                     # Detect framing (chunked vs Content-Length vs EOF) and SSE mode.
                     is_chunked = False
@@ -1897,7 +2355,7 @@ class BanzDp4Router:
 
                     skip_resp = (HOP_BY_HOP_HEADERS - {"transfer-encoding"}) | resp_conn_tokens
                     if is_chunked:
-                        # (RFC 9112 sec 6.3): never forward both TE and Content-Length.
+                        # Opus #44d P2-15 (RFC 9112 sec 6.3): never forward both TE and Content-Length.
                         skip_resp = skip_resp | {"content-length"}
                         resp_content_length = None
                     out_lines = [status_line]
@@ -1919,7 +2377,7 @@ class BanzDp4Router:
                         if not has_cache_ctrl:
                             out_lines.append("Cache-Control: no-cache")
 
-                    # isolate client write/drain failures from upstream
+                    # Opus #44d P2-9 & P2-11: isolate client write/drain failures from upstream
                     # errors so a disconnected/stalled client NEVER marks a healthy backend down!
                     sent_headers_to_client = True
                     try:
@@ -1987,6 +2445,8 @@ class BanzDp4Router:
                         up_writer.close()
                         with contextlib.suppress(Exception):
                             await asyncio.wait_for(up_writer.wait_closed(), timeout=0.25)
+                    if provisional_res is not None and provisional_res.active:
+                        self.state.rollback_provisional_affinity(provisional_res)
                     self.state.release_backend(backend)
 
             await _write_simple_response(
@@ -2007,77 +2467,122 @@ class BanzDp4Router:
         client_watch: asyncio.Task[bytes],
         backend: BackendState,
     ) -> bool:
-        """Forward HTTP/1.1 chunked framing immediately on arrival (Audit P2-5: zero per-chunk Tasks)."""
+        """Forward HTTP/1.1 chunked framing bit-exact via 64 KiB raw pass-through (W23-R4 Area 7).
+
+        Uses zero-Task `asyncio.timeout()` (Python 3.11+ with `wait_for` fallback), single raw
+        `read(65536)` + single `write(data)` per arrival, incremental byte-level chunk-header
+        validation (preserving P2-N5 malformed-hex hardening without split writes or decoding),
+        and empty-buffer `_drain_client()` fast path.
+        """
         read_to = self.cfg.read_timeout_s
+        drain_to = self.cfg.client_drain_timeout_s
+        use_timeout = _HAS_ASYNCIO_TIMEOUT
+        state = 0  # 0=chunk-size line, 1=chunk payload+CRLF, 2=trailers
+        remaining = 0
+        line_buf = bytearray()
+        trailer_lines = 0
+        finished = False
+
         while True:
             if client_watch.done():
                 return True
             try:
-                size_line = await asyncio.wait_for(up_reader.readline(), timeout=read_to)
-            except ValueError as exc:
-                raise ConnectionError("upstream chunk size line exceeds limit") from exc
+                if use_timeout:
+                    async with asyncio.timeout(read_to):
+                        data = await up_reader.read(STREAM_READ_BYTES)
+                else:
+                    data = await asyncio.wait_for(
+                        up_reader.read(STREAM_READ_BYTES), timeout=read_to
+                    )
             except (ConnectionError, OSError):
                 if client_watch.done():
                     return True
                 raise
             if client_watch.done():
                 return True
-            if not size_line:
+            if not data:
+                await _drain_client(client_writer, drain_to)
                 return False
-            size_tok = size_line.split(b";", 1)[0].strip()
-            if not size_tok or not all(b in b"0123456789abcdefABCDEF" for b in size_tok):
-                raise ConnectionError(f"malformed upstream chunk size: {size_tok[:32]!r}")
-            try:
-                chunk_len = int(size_tok, 16)
-            except ValueError as exc:
-                raise ConnectionError("malformed upstream chunk size") from exc
-            if chunk_len < 0:
-                raise ConnectionError("negative upstream chunk size")
-            client_writer.write(size_line)
-            if chunk_len == 0:
-                while True:
-                    if client_watch.done():
-                        return True
-                    try:
-                        tline = await asyncio.wait_for(up_reader.readline(), timeout=read_to)
-                    except ValueError as exc:
-                        raise ConnectionError("upstream chunk trailer exceeds limit") from exc
-                    except (ConnectionError, OSError):
-                        if client_watch.done():
-                            return True
-                        raise
-                    if client_watch.done():
-                        return True
-                    if not tline:
-                        break
-                    client_writer.write(tline)
-                    if tline in (b"\r\n", b"\n"):
-                        break
-                return not await _drain_client(client_writer, self.cfg.client_drain_timeout_s)
 
-            remaining = chunk_len + 2  # payload bytes + trailing CRLF
-            while remaining > 0:
-                if client_watch.done():
-                    return True
-                try:
-                    data = await asyncio.wait_for(
-                        up_reader.read(min(remaining, STREAM_READ_BYTES)),
-                        timeout=read_to,
-                    )
-                except (ConnectionError, OSError):
-                    if client_watch.done():
-                        return True
-                    raise
-                if client_watch.done():
-                    return True
-                if not data:
-                    await _drain_client(client_writer, self.cfg.client_drain_timeout_s)
-                    return False
-                remaining -= len(data)
-                backend.bytes_streamed_total += len(data)
-                client_writer.write(data)
-                if not await _drain_client(client_writer, self.cfg.client_drain_timeout_s):
-                    return True
+            n = len(data)
+            pos = 0
+            while pos < n and not finished:
+                if state == 1:
+                    avail = n - pos
+                    if avail < remaining:
+                        remaining -= avail
+                        pos = n
+                        break
+                    pos += remaining
+                    remaining = 0
+                    state = 0
+                    continue
+
+                nl = data.find(b"\n", pos)
+                if nl == -1:
+                    frag = data[pos:]
+                    if len(line_buf) + len(frag) > MAX_HEADER_BYTES:
+                        raise ConnectionError(
+                            "upstream chunk size line exceeds limit"
+                            if state == 0
+                            else "upstream chunk trailer exceeds limit"
+                        )
+                    line_buf.extend(frag)
+                    pos = n
+                    break
+
+                line_end = nl + 1
+                if line_buf:
+                    if len(line_buf) + (line_end - pos) > MAX_HEADER_BYTES:
+                        raise ConnectionError(
+                            "upstream chunk size line exceeds limit"
+                            if state == 0
+                            else "upstream chunk trailer exceeds limit"
+                        )
+                    line_buf.extend(data[pos:line_end])
+                    line = bytes(line_buf)
+                    line_buf.clear()
+                else:
+                    if (line_end - pos) > MAX_HEADER_BYTES:
+                        raise ConnectionError(
+                            "upstream chunk size line exceeds limit"
+                            if state == 0
+                            else "upstream chunk trailer exceeds limit"
+                        )
+                    line = data[pos:line_end]
+                pos = line_end
+
+                if state == 0:
+                    semi = line.find(b";")
+                    size_tok = (line if semi == -1 else line[:semi]).strip(b" \t\r\n")
+                    if not size_tok or size_tok.translate(None, _HEX_BYTES):
+                        raise ConnectionError(
+                            f"malformed upstream chunk size: {size_tok[:32]!r}"
+                        )
+                    chunk_len = int(size_tok, 16)
+                    if chunk_len == 0:
+                        state = 2
+                    else:
+                        remaining = chunk_len + 2  # payload bytes + trailing CRLF
+                        state = 1
+                else:
+                    if line in (b"\r\n", b"\n"):
+                        finished = True
+                        break
+                    trailer_lines += 1
+                    if trailer_lines > MAX_HEADER_LINES:
+                        raise ConnectionError("too many upstream chunk trailer headers")
+
+            out = data if pos == n else data[:pos]
+            backend.bytes_streamed_total += len(out)
+            try:
+                client_writer.write(out)
+            except (ConnectionError, OSError):
+                return True
+            if not await _drain_client(client_writer, drain_to):
+                return True
+            if finished:
+                return False
 
     async def _stream_fixed_body(
         self,
@@ -2088,14 +2593,18 @@ class BanzDp4Router:
         remaining: int,
     ) -> bool:
         read_to = self.cfg.read_timeout_s
+        drain_to = self.cfg.client_drain_timeout_s
+        use_timeout = _HAS_ASYNCIO_TIMEOUT
         while remaining > 0:
             if client_watch.done():
                 return True
+            to_read = remaining if remaining < STREAM_READ_BYTES else STREAM_READ_BYTES
             try:
-                data = await asyncio.wait_for(
-                    up_reader.read(min(remaining, STREAM_READ_BYTES)),
-                    timeout=read_to,
-                )
+                if use_timeout:
+                    async with asyncio.timeout(read_to):
+                        data = await up_reader.read(to_read)
+                else:
+                    data = await asyncio.wait_for(up_reader.read(to_read), timeout=read_to)
             except (ConnectionError, OSError):
                 if client_watch.done():
                     return True
@@ -2106,8 +2615,11 @@ class BanzDp4Router:
                 break
             remaining -= len(data)
             backend.bytes_streamed_total += len(data)
-            client_writer.write(data)
-            if not await _drain_client(client_writer, self.cfg.client_drain_timeout_s):
+            try:
+                client_writer.write(data)
+            except (ConnectionError, OSError):
+                return True
+            if not await _drain_client(client_writer, drain_to):
                 return True
         return False
 
@@ -2119,11 +2631,19 @@ class BanzDp4Router:
         backend: BackendState,
     ) -> bool:
         read_to = self.cfg.read_timeout_s
+        drain_to = self.cfg.client_drain_timeout_s
+        use_timeout = _HAS_ASYNCIO_TIMEOUT
         while True:
             if client_watch.done():
                 return True
             try:
-                data = await asyncio.wait_for(up_reader.read(STREAM_READ_BYTES), timeout=read_to)
+                if use_timeout:
+                    async with asyncio.timeout(read_to):
+                        data = await up_reader.read(STREAM_READ_BYTES)
+                else:
+                    data = await asyncio.wait_for(
+                        up_reader.read(STREAM_READ_BYTES), timeout=read_to
+                    )
             except (ConnectionError, OSError):
                 if client_watch.done():
                     return True
@@ -2133,8 +2653,11 @@ class BanzDp4Router:
             if not data:
                 break
             backend.bytes_streamed_total += len(data)
-            client_writer.write(data)
-            if not await _drain_client(client_writer, self.cfg.client_drain_timeout_s):
+            try:
+                client_writer.write(data)
+            except (ConnectionError, OSError):
+                return True
+            if not await _drain_client(client_writer, drain_to):
                 return True
         return False
 
@@ -2218,6 +2741,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
         help="Independent max UTF-8 head bytes hashed for system prompt(s) (default: 65536)",
     )
     ap.add_argument(
+        "--prefix-leading-system-bytes",
+        type=int,
+        default=DEFAULT_PREFIX_LEADING_SYSTEM_BYTES,
+        help=(
+            "Max leading UTF-8 bytes hashed for tertiary volatile-stripped system-prefix affinity "
+            f"(0 disables tertiary hash; default: {DEFAULT_PREFIX_LEADING_SYSTEM_BYTES})"
+        ),
+    )
+    ap.add_argument(
         "--prefix-tools-bytes",
         type=int,
         default=DEFAULT_PREFIX_TOOLS_BYTES,
@@ -2238,11 +2770,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--sticky-slack",
         type=int,
-        default=1,
+        default=DEFAULT_STICKY_SLACK,
         help=(
             "Stick to warm backend while inflight <= min_inflight + sticky_slack when the warm "
-            "backend is idle, all healthy backends are busy (min_inflight > 0), or "
-            "--sticky-allow-colocate-over-idle is set (default: 1)"
+            "backend is idle, all healthy backends are busy (min_inflight > 0), body_bytes >= "
+            "--spill-max-body-bytes, or colocation-over-idle is enabled "
+            f"(default: {DEFAULT_STICKY_SLACK})"
         ),
     )
     ap.add_argument(
@@ -2250,8 +2783,17 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         default=False,
         help=(
-            "Allow prefix stickiness to co-locate onto a busy warm backend even when another "
-            "healthy backend is idle (default: disabled for small prompts < --spill-max-body-bytes)"
+            "Allow prefix stickiness (all tiers) to co-locate onto a busy warm backend even when "
+            "another healthy backend is idle (default: disabled for small prompts < --spill-max-body-bytes)"
+        ),
+    )
+    ap.add_argument(
+        "--sticky-allow-colocate-over-idle-for-full-hit",
+        action="store_true",
+        default=False,
+        help=(
+            "Allow exact full_hash prefix hits to co-locate onto a busy warm backend over idle "
+            "backends even when body_bytes < --spill-max-body-bytes (default: False)"
         ),
     )
     ap.add_argument(
@@ -2350,6 +2892,7 @@ def main(argv: list[str] | None = None) -> int:
         or args.max_retries < 0
         or args.prefix_bytes < 0
         or args.prefix_system_bytes < 0
+        or args.prefix_leading_system_bytes < 0
         or args.prefix_tools_bytes < 0
         or args.prefix_max_entries < 0
         or not math.isfinite(args.prefix_ttl_secs)
@@ -2379,11 +2922,13 @@ def main(argv: list[str] | None = None) -> int:
         max_body_bytes=args.max_body_bytes,
         prefix_bytes=args.prefix_bytes,
         prefix_system_bytes=args.prefix_system_bytes,
+        prefix_leading_system_bytes=args.prefix_leading_system_bytes,
         prefix_tools_bytes=args.prefix_tools_bytes,
         prefix_max_entries=args.prefix_max_entries,
         prefix_ttl_s=args.prefix_ttl_secs,
         sticky_slack=args.sticky_slack,
         sticky_allow_colocate_over_idle=args.sticky_allow_colocate_over_idle,
+        sticky_allow_colocate_over_idle_for_full_hit=args.sticky_allow_colocate_over_idle_for_full_hit,
         spill_max_body_bytes=args.spill_max_body_bytes,
         unhealthy_threshold=args.unhealthy_threshold,
         recovery_threshold=args.recovery_threshold,

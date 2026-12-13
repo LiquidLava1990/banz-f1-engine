@@ -39,9 +39,9 @@ Gaudi 2 FP8_143 pre-shift note:
 Usage:
   python3 tools/banz_fwht_fp8_audit.py --self-test
   python3 tools/banz_fwht_fp8_audit.py \\
-    --glm /data/packs/glm53_flash_tp4/rank0.bnzw \\
-    --qwen /data/packs/qwen4_tp1_g2fp8_nfast/rank0.bnzw \\
-    --out-json "/var/tmp/banz-scratch/default/p5_fwht_fp6/fwht_audit.json"
+    --glm /mnt/fastmodels/banz-packs/glm53_flash_tp4/rank0.bnzw \\
+    --qwen /mnt/fastmodels/banz-packs/qwen4_tp1_g2fp8_nfast/rank0.bnzw \\
+    --out-json "/mnt/data2/Deletable Test/gemini/p5_fwht_fp6/fwht_audit.json"
 """
 from __future__ import annotations
 

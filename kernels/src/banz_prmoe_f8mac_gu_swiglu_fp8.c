@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Banz F1 Engine: Clean-Room Fused Native FP8xFP8 Per-Route MoE Gate+Up GEMV +
 // SwiGLU + Dynamic Per-Route FP8_143 Quantization Kernel
-// (`kernels/src/banz_prmoe_f8mac_gu_swiglu_fp8.c` -).
+// (`kernels/src/banz_prmoe_f8mac_gu_swiglu_fp8.c` - Fable Wave 5).
 //
 // Folds routed SwiGLU -> dynamic FP8_143 directly into the `prmoe_gu` epilogue,
 // removing 40 barriers + 40 launches + 100% of `s_exp_gu` HBM traffic on Qwen4-35B-A3B
@@ -92,8 +92,11 @@
 static __local__ float64  g_y_buf[F8GU_Y_VECS];          // 16 KiB: SwiGLU FP32 cache
 static __local__ float64  g_acc[2 * F8GU_MAX_GRP * 4];   //  8 KiB: [0..15]=gate, [16..31]=up
 static __local__ float64  g_vmax[F8GU_MAX_GRP];          //  1 KiB: per-route absmax
+#ifndef BANZ_PACKED_GU_BF16
 static __local__ uchar256 g_grp_x[F8GU_MAX_GRP];         //  1 KiB: 256-B x_in chunks
 static __local__ uchar256 g_grp_sg[F8GU_MAX_GRP];        //  1 KiB: 32-B replicated x_in groups
+
+#endif
 
 struct f8gu_cfg {
   int valid;
@@ -205,6 +208,12 @@ static inline struct f8gu_cfg f8gu_validate(tensor x_in,
   if (c.n_inter <= 1024) c.max_grp = 4;
   else if (c.n_inter <= 2048) c.max_grp = 2;
   else c.max_grp = 1;
+#ifdef BANZ_GU_INDEPENDENT_ROUTES
+  // One output row per route. Keep the original row addresses even when
+  // adjacent routes share an expert, so no run leader or group body is needed.
+  c.exp_group = 0;
+  c.max_grp = 1;
+#endif
   c.valid = 1;
   return c;
 }
@@ -245,37 +254,7 @@ static inline uchar256 f8gu_load_x_chunk(tensor x_in, int kb, int tok, int full_
   return v_u8_ld_tnsr_partial_b(cx, x_in, 127, 0, 0);
 }
 
-// Exact 8-lane group-local zip mapping `v_f8_mac_acc32_b` raw layout
-// `(vec = col % 4, lane = col / 4)` to `(lo_ev, lo_od, hi_ev, hi_od)`.
-static inline float64 f8gu_spread_lo(float64 a) {
-  float64 t = v_f32_mov_dual_group_all_b(a, 0xFFFFFFFFu, 0, 0, 1, 1, MkWrA(1, 2, 1, 2), 0);
-  t = v_f32_mov_group_b(t, 0xFFFFFFFFu, SW_GROUP1_EN | SW_DUAL_GROUP0_EN | SW_DUAL_GROUP2_EN, t);
-  return v_f32_mov_group_b(t, 0xFFFFFFFFu, SW_GROUP0_EN | SW_DUAL_GROUP1_EN | SW_DUAL_GROUP3_EN, t);
-}
-
-static inline float64 f8gu_spread_hi(float64 a) {
-  float64 t = v_f32_mov_dual_group_all_b(a, 0xFFFFFFFFu, 2, 2, 3, 3, MkWrA(1, 2, 1, 2), 0);
-  t = v_f32_mov_group_b(t, 0xFFFFFFFFu, SW_GROUP1_EN | SW_DUAL_GROUP0_EN | SW_DUAL_GROUP2_EN, t);
-  return v_f32_mov_group_b(t, 0xFFFFFFFFu, SW_GROUP0_EN | SW_DUAL_GROUP1_EN | SW_DUAL_GROUP3_EN, t);
-}
-
-static inline float64 f8gu_zip_pair(float64 a_sp, float64 b_sp, uchar256 idx_half, uint64 odd_mask) {
-  const float64 as = v_f32_shuffle_b(a_sp, idx_half, 0, a_sp);
-  const float64 bs = v_f32_shuffle_b(b_sp, idx_half, 0, b_sp);
-  return v_f32_sel_eq_u32_b(odd_mask, 0u, as, bs);
-}
-
-static inline float256 f8gu_fixed_zip(float256 f) {
-  const uint64 lid = read_lane_id_4b_b();
-  const uint64 odd_mask = lid & 1u;
-  const uchar256 idx_half = (uchar256)((0x80u | ((lid & 15u) >> 1u)) * 0x01010101u);
-  return (float256){
-      f8gu_zip_pair(f8gu_spread_lo(f.v1), f8gu_spread_lo(f.v3), idx_half, odd_mask),
-      f8gu_zip_pair(f8gu_spread_lo(f.v2), f8gu_spread_lo(f.v4), idx_half, odd_mask),
-      f8gu_zip_pair(f8gu_spread_hi(f.v1), f8gu_spread_hi(f.v3), idx_half, odd_mask),
-      f8gu_zip_pair(f8gu_spread_hi(f.v2), f8gu_spread_hi(f.v4), idx_half, odd_mask),
-  };
-}
+#include "../common/tpc_fp8_zip.h"
 
 static inline float64 f8gu_reduce_max_f32(float64 x) {
   const uint64 lid = read_lane_id_4b_b();
@@ -324,6 +303,13 @@ static inline void f8gu_emit_zero_row(tensor out_fp8, tensor out_scales, int n_i
   v_f32_st_tnsr_partial((int5){r, 0, 0, 0, 0}, out_scales, (float64)F8GU_SCALE_FLOOR, 0, 0, 0);
 }
 
+#ifdef BANZ_PACKED_GU_BF16
+#define f8m_bcast_u8_grp f8gu_bcast_u8_grp
+#include "../common/banz_fp8_k128.h"
+#undef f8m_bcast_u8_grp
+#undef F8M_LD4
+#undef F8M_MAC1
+#else
 #define F8GU_LD2_P(CW, WT, W0, W1, PRED) do {                                            \
   (W0) = (minifloat256)v_u8_ld_tnsr_b((CW), (WT), SW_L0CS, (uchar256)(W0), (PRED), 0);   \
   (CW)[1] += 1;                                                                          \
@@ -379,13 +365,29 @@ static inline void f8gu_k128_g1_pair(int khalf,
   for (int g = 0; g < 4; ++g) {
     const uchar256 sg = f8gu_bcast_u8_grp(g_grp_x[0], (khalf << 1) + (g >> 1), g & 1);
     uchar256 idx = (uchar256)(unsigned char)0x80u;
+#ifdef BANZ_GU_TWO_STEPS
+    const int stride = 2;
+#else
+    const int stride = 1;
+#endif
     #pragma clang loop unroll(disable)
-    for (int s = 0; s < 8; ++s) {
+    for (int s = 0; s < 8; s += stride) {
+#ifdef BANZ_GU_TWO_STEPS
+      // The second step always follows, so its first load needs no predicate.
       F8GU_LD2(cg, w_fp8, bg0, bg1);
       F8GU_LD2(cu, w_fp8, bu0, bu1);
       F8GU_PAIR1(ag0, au0, sg, idx, tg0, tu0);
       F8GU_PAIR1(ag1, au1, sg, idx, tg1, tu1);
-      const bool more = ((s < 7) | (g < 3)) != 0;
+      F8GU_LD2(cg, w_fp8, ag0, ag1);
+      F8GU_LD2(cu, w_fp8, au0, au1);
+      F8GU_PAIR1(bg0, bu0, sg, idx, tg0, tu0);
+      F8GU_PAIR1(bg1, bu1, sg, idx, tg1, tu1);
+#endif
+      F8GU_LD2(cg, w_fp8, bg0, bg1);
+      F8GU_LD2(cu, w_fp8, bu0, bu1);
+      F8GU_PAIR1(ag0, au0, sg, idx, tg0, tu0);
+      F8GU_PAIR1(ag1, au1, sg, idx, tg1, tu1);
+      const bool more = ((s < 8 - stride) | (g < 3)) != 0;
       F8GU_LD2_P(cg, w_fp8, ag0, ag1, more);
       F8GU_LD2_P(cu, w_fp8, au0, au1, more);
       F8GU_PAIR1(bg0, bu0, sg, idx, tg0, tu0);
@@ -530,6 +532,8 @@ static inline void f8gu_k128_g4_side(int is_up,
 #undef F8GU_LD2_P
 #undef F8GU_LD2
 
+#endif
+
 // Execute 1..4 valid routes sharing `expert`: all N_inter/256 tiles -> VLM SwiGLU ->
 // exact per-route absmax -> dynamic FP8_143 store + FP32 scale store.
 static inline void f8gu_run_group(struct f8gu_cfg cfg,
@@ -552,11 +556,100 @@ static inline void f8gu_run_group(struct f8gu_cfg cfg,
     g_vmax[j] = zf;
   }
 
+#ifdef BANZ_PACKED_GU_BF16
+  // Packed C2 rows have one scale per 128 output columns, broadcast across K.
+  // Compute both sides with the same reduction tree as the standalone GEMV.
+  if (g_cnt != 1 || cfg.split_dim3 || cfg.swz4 || (cfg.k_blocks & 1)) return;
+  #pragma clang loop unroll(disable)
+  for (int nt = 0; nt < cfg.n_tiles; ++nt) {
+#ifdef BANZ_PACKED_GU_SHARED_X
+    // Share each shuffled activation across gate and up. Keeping all eight
+    // FP32 accumulators live spills in the MAC loop. Visit K mod 4 = {0,1}
+    // then {2,3} to preserve the original (s0+s1)+(s2+s3) reduction tree.
+    const int ng = nt << 8, nu = ng + cfg.n_inter;
+    const float gl = s_f32_ld_g(gen_addr((int5){ng >> 7,0,expert,0,0}, w_scales));
+    const float gh = s_f32_ld_g(gen_addr((int5){(ng >> 7)+1,0,expert,0,0}, w_scales));
+    const float ul = s_f32_ld_g(gen_addr((int5){nu >> 7,0,expert,0,0}, w_scales));
+    const float uh = s_f32_ld_g(gen_addr((int5){(nu >> 7)+1,0,expert,0,0}, w_scales));
+    for (int j = 0; j < 4; ++j) { g_acc[j] = zf; g_acc[16+j] = zf; }
+    #pragma clang loop unroll(disable)
+    for (int kb = 0; kb < cfg.k_blocks; kb += 2) {
+      const uchar256 x = f8gu_load_x_chunk(x_in, kb, grp.t[0], 1);
+      #pragma clang loop unroll(disable)
+      for (int kh = 0; kh < 2; ++kh) {
+        float256 partg, partu;
+        #pragma clang loop unroll(disable)
+        for (int phase = 0; phase < 4; phase += 2) {
+          int5 cg = {ng, ((kb+kh)<<7)+phase, expert, 0, 0};
+          int5 cu = {nu, ((kb+kh)<<7)+phase, expert, 0, 0};
+          float256 g0 = {zf,zf,zf,zf}, g1 = {zf,zf,zf,zf};
+          float256 u0 = {zf,zf,zf,zf}, u1 = {zf,zf,zf,zf};
+          #pragma clang loop unroll(disable)
+          for (int g = 0; g < 4; ++g) {
+            const uchar256 sg = f8gu_bcast_u8_grp(x, (kh << 1) + (g >> 1), g & 1);
+            uchar256 idx = (uchar256)(unsigned char)(128 + phase);
+            #define F8GU_SHARED_STEP(GATE, UP, STEP) do {                             \
+              const minifloat256 wg = (minifloat256)v_u8_ld_tnsr_b(cg,w_fp8,SW_L0CS); \
+              cg[1] += STEP;                                                          \
+              const minifloat256 wu = (minifloat256)v_u8_ld_tnsr_b(cu,w_fp8,SW_L0CS); \
+              cu[1] += STEP;                                                          \
+              const minifloat256 a = (minifloat256)v_u8_shuffle_b(sg,idx,0,0);        \
+              idx = v_u8_add_b(idx,(unsigned char)STEP);                               \
+              GATE = v_f8_mac_acc32_b(wg,a,GATE,0);                                   \
+              UP = v_f8_mac_acc32_b(wu,a,UP,0);                                       \
+            } while (0)
+            #pragma clang loop unroll(disable)
+            for (int i = 0; i < 16; i += 4) {
+              F8GU_SHARED_STEP(g0, u0, 1);
+              F8GU_SHARED_STEP(g1, u1, 3);
+              F8GU_SHARED_STEP(g0, u0, 1);
+              F8GU_SHARED_STEP(g1, u1, 3);
+            }
+            #undef F8GU_SHARED_STEP
+          }
+          const float256 sumg = {g0.v1+g1.v1,g0.v2+g1.v2,g0.v3+g1.v3,g0.v4+g1.v4};
+          if (phase == 0) partg = sumg;
+          else f8gu_accum_vlm(0, 0, (float256){partg.v1+sumg.v1,partg.v2+sumg.v2,
+                                               partg.v3+sumg.v3,partg.v4+sumg.v4}, gl, gh, 0);
+          const float256 sumu = {u0.v1+u1.v1,u0.v2+u1.v2,u0.v3+u1.v3,u0.v4+u1.v4};
+          if (phase == 0) partu = sumu;
+          else f8gu_accum_vlm(1, 0, (float256){partu.v1+sumu.v1,partu.v2+sumu.v2,
+                                               partu.v3+sumu.v3,partu.v4+sumu.v4}, ul, uh, 0);
+        }
+      }
+    }
+#else
+    #pragma clang loop unroll(disable)
+    for (int side = 0; side < 2; ++side) {
+      const int n0 = (nt << 8) + side * cfg.n_inter;
+      const int nb = n0 >> 7;
+      const float sl = s_f32_ld_g(gen_addr((int5){nb,0,expert,0,0},w_scales));
+      const float sh = s_f32_ld_g(gen_addr((int5){nb+1,0,expert,0,0},w_scales));
+      for (int j = 0; j < 4; ++j) g_acc[side*16+j] = zf;
+      #pragma clang loop unroll(disable)
+      for (int kb = 0; kb < cfg.k_blocks; kb += 2) {
+        const uchar256 x = f8gu_load_x_chunk(x_in, kb, grp.t[0], 1);
+        #pragma clang loop unroll(disable)
+        for (int kh = 0; kh < 2; ++kh) {
+          const float256 block = f8m_k128_g1(x, kh, w_fp8, expert, n0, (kb+kh)<<7);
+          f8gu_accum_vlm(side, 0, block, sl, sh, 0);
+        }
+      }
+    }
+#endif
+#else
   const int n_inter_nb = cfg.n_inter >> 7;
   const int d3_u = cfg.split_dim3;
 
+#ifdef BANZ_GU_SPLIT_N
+  // Independent 256-column tiles write pre-quantization FP32. The second
+  // launch restores the route-wide maximum before choosing a single scale.
+  const int nt0 = get_index_space_offset()[1];
+  for (int nt = nt0; nt < nt0 + 1; ++nt) {
+#else
   #pragma clang loop unroll(disable)
   for (int nt = 0; nt < cfg.n_tiles; ++nt) {
+#endif
     const int n0_g = nt << 8;
     const int n0_u = cfg.split_dim3 ? n0_g : (n0_g + cfg.n_inter);
     const int nb_g = nt << 1;
@@ -570,6 +663,13 @@ static inline void f8gu_run_group(struct f8gu_cfg cfg,
       g_acc[16 + b + 2] = zf; g_acc[16 + b + 3] = zf;
     }
 
+#ifdef BANZ_C2_BROADCAST_SCALES
+    // The C2 layout broadcasts each output block's scale across K.
+    const float sg_lo = s_f32_ld_g(gen_addr((int5){nb_g, 0, expert, 0, 0}, w_scales));
+    const float sg_hi = s_f32_ld_g(gen_addr((int5){nb_g + 1, 0, expert, 0, 0}, w_scales));
+    const float su_lo = s_f32_ld_g(gen_addr((int5){nb_u, 0, expert, d3_u, 0}, w_scales));
+    const float su_hi = s_f32_ld_g(gen_addr((int5){nb_u + 1, 0, expert, d3_u, 0}, w_scales));
+#endif
     #pragma clang loop unroll(disable)
     for (int kb = 0; kb < cfg.k_blocks; kb += 2) {
       const int n_halves = (kb + 1 < cfg.k_blocks) ? 2 : 1;
@@ -584,10 +684,12 @@ static inline void f8gu_run_group(struct f8gu_cfg cfg,
       for (int kh = 0; kh < n_halves; ++kh) {
         const int kbi = kb + kh;
         const int k0 = kbi << 7;
+#ifndef BANZ_C2_BROADCAST_SCALES
         const float sg_lo = s_f32_ld_g(gen_addr((int5){nb_g, kbi, expert, 0, 0}, w_scales));
         const float sg_hi = s_f32_ld_g(gen_addr((int5){nb_g + 1, kbi, expert, 0, 0}, w_scales));
         const float su_lo = s_f32_ld_g(gen_addr((int5){nb_u, kbi, expert, d3_u, 0}, w_scales));
         const float su_hi = s_f32_ld_g(gen_addr((int5){nb_u + 1, kbi, expert, d3_u, 0}, w_scales));
+#endif
         if (g_cnt == 1) {
           f8gu_k128_g1_pair(kh, w_fp8, expert, n0_g, n0_u, d3_u, k0,
                             sg_lo, sg_hi, su_lo, su_hi, cfg.swz4);
@@ -606,6 +708,7 @@ static inline void f8gu_run_group(struct f8gu_cfg cfg,
       }
     }
 
+#endif
     // Fused elementwise SwiGLU (single tpc_sigmoid_f32_safe call site!) BEFORE f8gu_fixed_zip.
     #pragma clang loop unroll(disable)
     for (int j = 0; j < g_cnt; ++j) {
@@ -617,18 +720,51 @@ static inline void f8gu_run_group(struct f8gu_cfg cfg,
       for (int v = 0; v < 4; ++v) {
         float64 gv = f8gu_san_f32(g_acc[ab + v] * xs);
         float64 uv = f8gu_san_f32(g_acc[16 + ab + v] * xs);
+#ifdef BANZ_PACKED_GU_BF16
+        // Keep the old BF16 tensor boundary without writing it to device memory.
+        const float128 rounded = v_convert_bf16_to_f32_all_b(
+            convert_float128_to_bfloat128((float128){gv, uv}, SW_RHNE));
+        gv = rounded.v1;
+        uv = rounded.v2;
+#endif
         if (cfg.do_clamp) {
           gv = v_f32_min_b(gv, cfg.limit);
           uv = v_f32_min_b(v_f32_max_b(uv, cfg.neg_limit), cfg.limit);
         }
         const float64 yv = f8gu_san_f32((gv * tpc_sigmoid_f32_safe(gv)) * uv);
+#ifdef BANZ_GU_SPLIT_N
+        v_f32_st_tnsr((int5){(yb + v) << 6, grp.r[j], 0, 0, 0}, out_fp8, yv);
+#else
         g_y_buf[yb + v] = yv;
+#endif
         vm = v_f32_max_b(vm, v_f32_abs_b(yv));
       }
       g_vmax[j] = vm;
     }
   }
 
+#ifdef BANZ_GU_SPLIT_N
+  (void)out_scales;
+}
+static inline void f8gu_finish_tiles(tensor partial, tensor out_fp8, tensor out_scales,
+                                     int route, int flags) {
+  struct f8gu_cfg cfg;
+  cfg.n_inter = get_dim_size(partial, 0);
+  cfg.n_vecs = cfg.n_inter >> 6;
+  cfg.n_tiles = cfg.n_inter >> 8;
+  cfg.swz4 = flags & F8GU_FLAG_SWZ4;
+  const int g_cnt = 1;
+  struct f8gu_grp grp;
+  grp.r[0] = route;
+  float64 vm = 0.0f;
+  #pragma clang loop unroll(disable)
+  for (int v = 0; v < cfg.n_vecs; ++v) {
+    const float64 y = v_f32_ld_tnsr_b((int5){v << 6, route, 0, 0, 0}, partial);
+    g_y_buf[v] = y;
+    vm = v_f32_max_b(vm, v_f32_abs_b(y));
+  }
+  g_vmax[0] = vm;
+#endif
   // Exact per-route dynamic FP8_143 scale + quantize + linear store.
   #pragma clang loop unroll(disable)
   for (int j = 0; j < g_cnt; ++j) {
@@ -674,11 +810,43 @@ void main(tensor x_in,
           float x_scale,
           int use_dyn_xscale,
           float swiglu_limit) {
+#ifdef BANZ_GU_SPLIT_N
+  const int5 tile = get_index_space_offset();
+  const int r0 = tile[0];
+  if (r0 >= num_routes || get_index_space_size()[0] != 1 || get_index_space_size()[1] != 1) return;
+  if (use_dyn_xscale == 2) {
+    const int n = get_dim_size(x_in, 0);
+    if (tile[1] || n <= 0 || n > F8GU_MAX_N_INTER || (n & 255) ||
+        r0 >= (int)get_dim_size(x_in, 1) || n != (int)get_dim_size(out_fp8, 0) ||
+        r0 >= (int)get_dim_size(out_fp8, 1) || r0 >= (int)get_dim_size(out_scales, 0)) return;
+    f8gu_finish_tiles(x_in, out_fp8, out_scales, r0, flags);
+    return;
+  }
+#endif
   const struct f8gu_cfg cfg = f8gu_validate(
       x_in, w_fp8, w_scales, route_expert, route_tok, x_scales, out_fp8, out_scales,
       num_routes, flags, x_scale, use_dyn_xscale, swiglu_limit);
   if (!cfg.valid) return;
+#ifdef BANZ_PACKED_GU_BF16
+  if (cfg.exp_group || cfg.split_dim3 || cfg.swz4 || (cfg.k_blocks & 1)) return;
+#endif
 
+#ifdef BANZ_GU_SPLIT_N
+  if (tile[1] >= cfg.n_tiles || r0 >= cfg.eff_routes) return;
+  const int expert = s_i32_ld_g(gen_addr((int5){r0, 0, 0, 0, 0}, route_expert));
+  const int tok = s_i32_ld_g(gen_addr((int5){r0, 0, 0, 0, 0}, route_tok));
+  if (expert < 0 || expert >= cfg.num_exp || tok < 0 || tok >= cfg.x_r_max ||
+      (cfg.use_dyn_xsc && tok >= cfg.x_sc_max)) {
+    for (int v = 0; v < 4; ++v)
+      v_f32_st_tnsr((int5){tile[1]*256 + v*64, r0, 0, 0, 0}, out_fp8, (float64)0.0f);
+    return;
+  }
+  struct f8gu_grp single;
+  single.r[0] = r0;
+  single.t[0] = tok;
+  f8gu_run_group(cfg, x_in, w_fp8, w_scales, x_scales, out_fp8, out_scales, expert, 1, single);
+  return;
+#endif
   const int5 beg = get_index_space_offset();
   const int5 end = beg + get_index_space_size();
   const int r_b = s_i32_max(beg[0], 0);
@@ -715,6 +883,24 @@ void main(tensor x_in,
       }
     }
 
+#ifdef BANZ_GU_DIRECT_ROUTE
+    // Expose group size one to the compiler, including run leaders with
+    // no followers. Leave the grouped reduction and rounding unchanged.
+    if (run_end == r + 1) {
+      const int tok = s_i32_ld_g(gen_addr((int5){r, 0, 0, 0, 0}, route_tok));
+      if (tok >= 0 && tok < tok_lim) {
+        struct f8gu_grp single;
+        single.r[0] = r;
+        single.t[0] = tok;
+        f8gu_run_group(cfg, x_in, w_fp8, w_scales, x_scales, out_fp8, out_scales,
+                       e, 1, single);
+      } else {
+        f8gu_emit_zero_row(out_fp8, out_scales, cfg.n_inter, r);
+      }
+      ++r;
+      continue;
+    }
+#endif
     int rc = r;
     #pragma clang loop unroll(disable)
     while (rc < run_end) {

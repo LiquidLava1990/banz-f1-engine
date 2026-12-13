@@ -132,11 +132,6 @@ constexpr int32_t i32_from_u32(uint32_t v) noexcept {
     return static_cast<int32_t>(v);
 }
 
-// Clamps a 64-bit positive element count safely into uint32_t / int32_t.
-bool fits_i32(uint64_t v) noexcept {
-    return v <= static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
-}
-
 void write_tensor(std::array<uint32_t, kGaudi2MmeDescDwords>& dw,
                   uint32_t base_dw,
                   const DecodedMmeTensor& t) noexcept {
@@ -388,9 +383,9 @@ MmeGeometry select_gaudi2_mme_geometry(const MmeShapeKey& key) noexcept {
     return best;
 }
 
-NativeMmeCompileResult compile_gaudi2_mme_descriptor(
+static NativeMmeCompileResult compile_mme_impl(
     const MmeShapeKey& key,
-    const NativeMmeOptions& opts) {
+    const NativeMmeOptions& opts, bool compact_tail, bool coalesce_wide = false) {
     NativeMmeCompileResult res{};
     if (key.m == 0u || key.k == 0u || key.n == 0u) {
         res.error = "Invalid GEMM shape: M, K, and N must all be > 0";
@@ -404,17 +399,16 @@ NativeMmeCompileResult compile_gaudi2_mme_descriptor(
     const uint64_t a_mat = static_cast<uint64_t>(M) * K;
     const uint64_t b_mat = static_cast<uint64_t>(K) * N;
     const uint64_t c_mat = static_cast<uint64_t>(M) * N;
+    // Three 32-bit factors can wrap even a 64-bit product. Check before
+    // multiplying by the batch count or allocating any activation vectors.
+    const uint64_t max_matrix = static_cast<uint64_t>(std::numeric_limits<int32_t>::max()) / B;
+    if (a_mat > max_matrix || b_mat > max_matrix || c_mat > max_matrix) {
+        res.error = "Tensor element count exceeds 32-bit Gaudi 2 MME coordinate range";
+        return res;
+    }
     const uint64_t a_tot = a_mat * B;
     const uint64_t b_tot = b_mat * B;
     const uint64_t c_tot = c_mat * B;
-    // Ensure element counts fit signed 32-bit AGU/tensor coordinate fields.
-    if (!fits_i32(a_tot * 8u) || !fits_i32(b_tot * 8u) || !fits_i32(c_tot * 8u)) {
-        // Check unpadded totals before failing (large shapes with B>=1 don't need 8x padding).
-        if (!fits_i32(a_tot) || !fits_i32(b_tot) || !fits_i32(c_tot)) {
-            res.error = "Tensor element count exceeds 32-bit Gaudi 2 MME coordinate range";
-            return res;
-        }
-    }
 
     const MmeGeometry chosen_geo = (opts.geometry == MmeGeometry::Auto)
                                        ? select_gaudi2_mme_geometry(key)
@@ -427,7 +421,7 @@ NativeMmeCompileResult compile_gaudi2_mme_descriptor(
     const bool fp8_in     = is_fp8_dtype(key.dtype);
     const uint32_t P      = input_port_elems(key.dtype);
 
-    // Fail closed on unverified transpose / FP8 AGU interleave modes
+    // [W12-Audit P0-3] Fail closed on unverified transpose / FP8 AGU interleave modes
     // until their exact hardware AGU/interleave tables are golden-verified.
     if (key.trans_a != 0u &&
         (chosen_geo == MmeGeometry::Sym2x2_H || chosen_geo == MmeGeometry::Tall1x4)) {
@@ -453,7 +447,21 @@ NativeMmeCompileResult compile_gaudi2_mme_descriptor(
     const bool reuse_m_1d  = allow_reuse && !reuse_n_1d && (m_steps_total > 1u);
     const bool any_reuse_possible = reuse_n_1d || reuse_m_1d;
 
-    const uint32_t k_limit = any_reuse_possible ? max_k_1d_sb_reuse(key.dtype) : K;
+    // Compact prefill schedules use both scratch buffers. Keep legacy selection
+    // unchanged unless a plan explicitly requests the compact layout.
+    const bool tiled = compact_tail && allow_reuse && key.dtype == MmeDType::BF16 &&
+        trans_a_hw && trans_b_hw && (M == 1024u || M == 2048u);
+    const bool reverse_split = tiled && chosen_geo == MmeGeometry::Sym2x2_W &&
+        K == 4096u && N == 1536u;
+    const bool dual_split = reverse_split || (tiled && K > 2752u &&
+        m_steps_total % 2u == 0 && n_steps_total % 2u == 0 &&
+        (chosen_geo == MmeGeometry::Sym2x2_W || chosen_geo == MmeGeometry::Sym2x2_H));
+    const bool short_k = tiled && K == 128u && N == 2048u &&
+        chosen_geo == (M == 1024u ? MmeGeometry::Sym2x2_W : MmeGeometry::Sym2x2_H);
+    const bool reverse = reverse_split || (short_k && M == 1024u);
+    const bool stripe = tiled && chosen_geo == MmeGeometry::Sym2x2_H &&
+        N == 4096u && K <= 2048u;
+    const uint32_t k_limit = dual_split ? 1024u : (any_reuse_possible ? max_k_1d_sb_reuse(key.dtype) : K);
     const std::vector<uint32_t> k_chunks = build_k_chunks(K, k_limit, common_dim_align(key.dtype));
     const uint32_t num_k_splits = static_cast<uint32_t>(k_chunks.size());
     res.k_splits = num_k_splits;
@@ -477,7 +485,14 @@ NativeMmeCompileResult compile_gaudi2_mme_descriptor(
             // No K-split: 1 activation up to 7 steps, 2 activations at 8 steps, 3 balanced
             // activations for >= 9 steps (capped at 256 steps per conv loop byte).
             uint32_t n_acts = 1u;
-            if (n_steps_total == 8u) {
+            // Reuse A through the entire output width, keeping K and each dot
+            // product intact. Restrict to full tiles validated on the device.
+            if (coalesce_wide && chosen_geo == MmeGeometry::Wide4x1 &&
+                M <= 32u && B == 1u && K == 2048u && (N == 8192u || N == 12288u) &&
+                key.dtype == MmeDType::BF16 && key.out_dtype == MmeDType::BF16 &&
+                !key.trans_a && key.trans_b) {
+                n_acts = 1u;
+            } else if (n_steps_total == 8u) {
                 n_acts = 2u;
             } else if (n_steps_total >= 9u) {
                 n_acts = std::max<uint32_t>(3u, div_ceil_u32(n_steps_total, 256u));
@@ -494,6 +509,20 @@ NativeMmeCompileResult compile_gaudi2_mme_descriptor(
         m_act_steps = build_balanced_steps(m_steps_total, m_acts);
     } else {
         m_act_steps.assign(m_steps_total, 1u);
+    }
+
+    if (dual_split) {
+        m_act_steps.assign(m_steps_total / 2u, 2u);
+        n_act_steps = reverse ? std::vector<uint32_t>{2, 1}
+                              : std::vector<uint32_t>(n_steps_total / 2u, 2u);
+    } else if (short_k) {
+        m_act_steps = reverse ? std::vector<uint32_t>{4} : std::vector<uint32_t>{2, 1, 1};
+        n_act_steps = reverse ? std::vector<uint32_t>{2, 1, 1} : std::vector<uint32_t>{8};
+    } else if (stripe && M == 2048u) {
+        n_act_steps = {16};
+        m_act_steps = {2, 1, 1};
+    } else if (stripe) {
+        n_act_steps = {8, 8};
     }
 
     // Precompute FP8 bias register (dw[164]): a=[3:0], b=[7:4], out=[12:8].
@@ -600,14 +629,14 @@ NativeMmeCompileResult compile_gaudi2_mme_descriptor(
                                uint32_t k_off, uint32_t k_tile,
                                bool accum_en, bool store_en0) {
         const uint32_t m_rem_act = (m_off < M) ? (M - m_off) : 0u;
-        const bool a_reused = (n_steps_act > 1u);
-        const bool b_reused = (m_steps_act > 1u);
+        const bool a_reused = n_steps_act > 1u || dual_split || short_k;
+        const bool b_reused = (m_steps_act > 1u && !stripe) || dual_split || short_k;
 
         // Brains (dw[8..9]):
         //   dw[8]: byte0=aguA, byte1=aguB, byte2=aguOut0, byte3=aguOut1
         //   dw[9]: byte0=eu (0xC0), byte1=eu/ap_lo (0xC0), byte2=ap (0xC2/0xC6/0xC8/0xC0), byte3=0
-        const uint8_t br_agu_a   = static_cast<uint8_t>(0xC0u | (a_reused ? 1u : 0u));
-        const uint8_t br_agu_b   = static_cast<uint8_t>(0xC0u | (b_reused ? 2u : 0u));
+        const uint8_t br_agu_a   = static_cast<uint8_t>(0xC0u | (a_reused ? (reverse ? 2u : 1u) : 0u));
+        const uint8_t br_agu_b   = static_cast<uint8_t>(0xC0u | (b_reused ? (reverse ? 1u : 2u) : 0u));
         const uint8_t br_agu_out = store_en0 ? 0xC0u : 0x00u;
         const uint32_t brains_lo =
             static_cast<uint32_t>(br_agu_a) |
@@ -621,9 +650,10 @@ NativeMmeCompileResult compile_gaudi2_mme_descriptor(
         // During K-split accumulation with 2..3 reused tiles, Gaudi 2 advances the 8-bank
         // accumulator ring by 2 * (4 - reuse_steps) so the next K-slice lands on bank 0.
         uint8_t act_roll_accums = roll_accums;
-        const uint32_t reuse_steps = std::max<uint32_t>(n_steps_act, m_steps_act);
+        const uint32_t reuse_steps = n_steps_act * m_steps_act;
         if (num_k_splits > 1u && !prof.tiny_double_accum && reuse_steps >= 2u && reuse_steps <= 4u) {
             act_roll_accums = static_cast<uint8_t>(2u * (4u - reuse_steps));
+            if (compact_tail && store_en0) act_roll_accums = 0;
         }
 
         uint32_t header_lo = 0u;
@@ -638,17 +668,18 @@ NativeMmeCompileResult compile_gaudi2_mme_descriptor(
         header_lo |= (static_cast<uint32_t>(dt_in_hw & 0xFu) << 24);
         header_lo |= (static_cast<uint32_t>(dt_out_hw & 0xFu) << 28);
 
-        uint32_t header_hi = 0x01020000u; // partialHeightLoopA=2, partialHeightLoopB=1
+        uint32_t header_hi = reverse ? 0x02010000u : 0x01020000u;
         if (hx2) {
             header_hi |= (1u << 10);
         }
 
         // Conv loop counts & SB repeat.
         const uint32_t conv_kernel =
-            ((n_steps_act - 1u) & 0xFFu) |
-            (((m_steps_act - 1u) & 0xFFu) << 8) |
+            (((reverse ? m_steps_act : n_steps_act) - 1u) & 0xFFu) |
+            ((((reverse ? n_steps_act : m_steps_act) - 1u) & 0xFFu) << 8) |
             (((b_steps_act - 1u) & 0xFFu) << 16);
         const uint32_t sb_repeat =
+            ((dual_split || short_k) ? (reverse ? 0x01030000u : 0x03010000u) : 0u) |
             (a_reused ? ((n_steps_act - 1u) & 0xFFu) : 0u) |
             (b_reused ? (((m_steps_act - 1u) & 0xFFu) << 8) : 0u);
 
@@ -671,7 +702,8 @@ NativeMmeCompileResult compile_gaudi2_mme_descriptor(
 
             // Loop / SBRepeat / Tail registers.
             dw[kDwConvKernel]  = conv_kernel;
-            dw[kDwConvAssoc01] = static_cast<uint32_t>(assoc0) | (static_cast<uint32_t>(assoc1) << 16);
+            dw[kDwConvAssoc01] = static_cast<uint32_t>(reverse ? assoc1 : assoc0) |
+                (static_cast<uint32_t>(reverse ? assoc0 : assoc1) << 16);
             dw[kDwConvAssoc23] = static_cast<uint32_t>(assoc2) | (static_cast<uint32_t>(assoc3) << 16);
             dw[kDwOuterLoop]   = static_cast<uint32_t>(assoc_outer);
             dw[kDwNumIterM1]   = 0u;
@@ -887,6 +919,13 @@ NativeMmeCompileResult compile_gaudi2_mme_descriptor(
 
                     // C: 2 ports per core (out0, out1), Master=cols+0..255, Slave=cols+256..511.
                     tc.roi_size[0]        = 256u;
+                    if (compact_tail && B == 1u && trans_b_hw) {
+                        const uint32_t last_col = n_off + (n_steps_act - 1u) * prof.n_step + eng_col;
+                        const uint32_t live = N > last_col ? N - last_col : 0u;
+                        // An empty engine still needs a legal one-element descriptor.
+                        tc.roi_size[0] = std::clamp(live, 1u, 256u);
+                        if (live == 0u) sp_m1_b = 0u;
+                    }
                     tc.roi_size[1]        = static_cast<uint32_t>(static_cast<uint64_t>(m_pad2) * N);
                     tc.spatial_strides[0] = static_cast<int32_t>(N);
                     const uint32_t m_rem_pad2 = align_up_u32(std::min<uint32_t>(m_rem_act, 128u), 2u);
@@ -1204,6 +1243,51 @@ NativeMmeCompileResult compile_gaudi2_mme_descriptor(
                     break;
             }
 
+            if (compact_tail && B == 1u && trans_b_hw) {
+                if (chosen_geo == MmeGeometry::Sym2x2_W || chosen_geo == MmeGeometry::Sym2x2_H ||
+                    chosen_geo == MmeGeometry::Tall1x4) {
+                    const uint32_t col = n_off + (n_steps_act - 1u) * prof.n_step +
+                        (chosen_geo == MmeGeometry::Sym2x2_W ? eng * 256u : 0u);
+                    const uint32_t live = N > col ? N - col : 1u;
+                    tc.roi_size[0] = std::min(tc.roi_size[0], live);
+                    sp_m1_b = std::min(sp_m1_b, live - 1u);
+                }
+                if (chosen_geo == MmeGeometry::Small2x1_Bgemm4x && !prof.tiny_double_accum && trans_a_hw) {
+                    // The two interleaved rows share a full aligned ROI even at M=1.
+                    ta.roi_size[1] = align_up_u32(M, 2u) * K;
+                    tc.roi_size[1] = align_up_u32(M, 2u) * N;
+                }
+            }
+            // Four independent batch lanes. Each engine owns two matrices,
+            // with the master and slave addressing consecutive batch items.
+            // C uses a singleton dimension before the row dimension so the
+            // odd lane can start one element earlier in the interleaved ROI.
+            if (compact_tail && chosen_geo == MmeGeometry::Wide4x1 &&
+                B == 16u && M <= 32u && K == 512u && N == 256u && trans_a_hw && trans_b_hw &&
+                key.dtype == MmeDType::BF16 && key.out_dtype == MmeDType::BF16) {
+                ta.loop_stride[2] = 4 * a_mat;
+                ta.roi_size[1] = a_mat;
+                ta.spatial_strides[0] = K;
+                tb.loop_stride[1] = b_mat;
+                tb.loop_stride[2] = 4 * b_mat;
+                tc.valid_elements = {N, 1u, c_v1, c_v2, c_v2};
+                tc.loop_stride = {int32_t(N), 0, int32_t(prof.m_step*N), int32_t(4*c_mat), int32_t(c_tot)};
+                tc.roi_size = {N, 2u, c_v1, c_v2};
+                tc.spatial_strides = {1, int32_t(N), int32_t(c_mat), int32_t(c_tot)};
+                const int32_t lane = 2 * eng;
+                set_agu_in(dw, 0, false, 0, 0, lane*a_mat);
+                set_agu_in(dw, 0, true, 0, 0, (lane+1)*a_mat);
+                config_b_4ports(0, 0, lane*b_mat, (lane+1)*b_mat);
+                for (uint32_t port = 0; port < 2; ++port) {
+                    set_agu_out(dw, port, false, port*128, 0, 0, lane*c_mat);
+                    set_agu_out(dw, port, true, port*128, -1, 0, (lane+1)*c_mat);
+                }
+                sp_m1_a = M - 1;
+                sp_m1_c = 2*M - 1;
+                dw[kDwConvKernel] = (B/4u - 1u) << 16;
+                dw[kDwConvAssoc23] = pack_assoc(2,2,3) | (uint32_t(assoc_outer) << 16);
+                dw[kDwOuterLoop] = 0;
+            }
             write_tensor(dw, kDwTensorA, ta);
             write_tensor(dw, kDwTensorB, tb);
             write_tensor(dw, kDwTensorC, tc);
@@ -1227,13 +1311,14 @@ NativeMmeCompileResult compile_gaudi2_mme_descriptor(
     for (const uint32_t b_steps_act : b_act_steps) {
         const uint32_t b_off = b_step_idx * prof.b_step;
 
-        uint32_t m_step_idx = 0u;
-        for (const uint32_t m_steps_act : m_act_steps) {
-            const uint32_t m_off = m_step_idx * prof.m_step;
-
-            uint32_t n_step_idx = 0u;
-            for (const uint32_t n_steps_act : n_act_steps) {
-                const uint32_t n_off = n_step_idx * prof.n_step;
+        uint32_t outer = 0u;
+        for (const uint32_t outer_steps : (reverse ? n_act_steps : m_act_steps)) {
+            uint32_t inner = 0u;
+            for (const uint32_t inner_steps : (reverse ? m_act_steps : n_act_steps)) {
+                const uint32_t m_off = (reverse ? inner : outer) * prof.m_step;
+                const uint32_t n_off = (reverse ? outer : inner) * prof.n_step;
+                const uint32_t m_steps_act = reverse ? inner_steps : outer_steps;
+                const uint32_t n_steps_act = reverse ? outer_steps : inner_steps;
 
                 uint32_t k_off = 0u;
                 for (size_t ks = 0u; ks < k_chunks.size(); ++ks) {
@@ -1247,9 +1332,9 @@ NativeMmeCompileResult compile_gaudi2_mme_descriptor(
                                     accum_en, store_en0);
                     k_off += k_tile;
                 }
-                n_step_idx += n_steps_act;
+                inner += inner_steps;
             }
-            m_step_idx += m_steps_act;
+            outer += outer_steps;
         }
         b_step_idx += b_steps_act;
     }
@@ -1264,6 +1349,21 @@ NativeMmeCompileResult compile_gaudi2_mme_descriptor(
     res.tmpl = std::move(tmpl);
     res.ok = true;
     return res;
+}
+
+NativeMmeCompileResult compile_gaudi2_mme_descriptor(
+    const MmeShapeKey& key, const NativeMmeOptions& opts) {
+    return compile_mme_impl(key, opts, false);
+}
+
+NativeMmeCompileResult compile_gaudi2_mme_compact_tail(
+    const MmeShapeKey& key, const NativeMmeOptions& opts) {
+    return compile_mme_impl(key, opts, true);
+}
+
+NativeMmeCompileResult compile_gaudi2_mme_wide_decode(
+    const MmeShapeKey& key, const NativeMmeOptions& opts, bool compact_tail) {
+    return compile_mme_impl(key, opts, compact_tail, true);
 }
 
 std::optional<MmeDescriptorTemplate> synthesize_gaudi2_mme_template(
