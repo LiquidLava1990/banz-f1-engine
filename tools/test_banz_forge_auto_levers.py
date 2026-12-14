@@ -911,7 +911,7 @@ def test_exact_cpp_parse_kv_and_cli_flags_cross_check() -> None:
         "banz_glm53_runner": glm_cpp.read_text(encoding="utf-8", errors="replace"),
     }
 
-    # Explicit Opus P1-2 regression exclusion checks
+    # Explicit Audit P1-2 regression exclusion checks
     assert {"prmoe_1box", "device_route_sort", "prmoe_reg2_t8", "mme_moe_lossy_oracle_verified",
             "mme_attn_fast_f8", "flash_exp2_poly"}.isdisjoint(real_acc["banz_qwen4_runner"])
     assert {"cross_layer_mme_tpc_overlap", "h2d_coalesce", "roce_zero_copy_post",

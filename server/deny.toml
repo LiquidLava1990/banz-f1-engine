@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-# Banz F1 Server — cargo-deny policy (closes Opus Track C P1-31 / P1-T3-5).
+# Banz F1 Server — cargo-deny policy (closes Audit Track C P1-31 / P1-T3-5).
 #
 # Minimum required toolchain: `cargo-deny >= 0.16` (pinned in CI).
 # `[licenses] version = 2` is set explicitly so older `cargo-deny` 0.14/0.15

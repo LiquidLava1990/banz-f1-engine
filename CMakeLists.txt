@@ -38,7 +38,7 @@ add_library(banz_f1 SHARED
     engine/src/c_abi.cpp
 )
 
-# Guard against orphaned C++20 engine sources (Opus Track C P1-30).
+# Guard against orphaned C++20 engine sources (Audit Track C P1-30).
 add_library(banz_hbm_stream_scheduler STATIC engine/src/hbm_stream_scheduler.cpp)
 get_target_property(_BANZ_SCHED_SRCS banz_hbm_stream_scheduler SOURCES)
 file(GLOB _BANZ_ENGINE_SRCS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/*.cpp")

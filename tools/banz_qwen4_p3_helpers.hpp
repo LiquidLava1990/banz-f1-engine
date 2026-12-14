@@ -175,7 +175,7 @@ inline bool check_hbm_safety_floor(uint64_t total_hbm_bytes,
     return (already_used_bytes + pending_alloc_bytes) <= (total_hbm_bytes - floor_bytes);
 }
 
-// [Opus #41 P2-5] Exact Apache-2.0 `struct hlthunk_dram_usage_info` ABI (`/usr/include/habanalabs/hlthunk.h:166`).
+// [Audit P2-5] Exact Apache-2.0 `struct hlthunk_dram_usage_info` ABI (`/usr/include/habanalabs/hlthunk.h:166`).
 struct HlThunkDramUsageInfoAbi {
     uint64_t dram_free_mem = 0ULL;
     uint64_t ctx_dram_mem  = 0ULL;
@@ -205,7 +205,7 @@ inline bool query_card_dram_usage(const ge::DirectScalCard& card,
         return out;
     }();
     if (!fn) {
-        // [Opus #41b NIT-2] Log once when a live driver fd falls back to assumed 96 GiB budget.
+        // [Audit NIT-2] Log once when a live driver fd falls back to assumed 96 GiB budget.
         static std::atomic<bool> logged_missing{false};
         if (!logged_missing.exchange(true, std::memory_order_acq_rel)) {
             std::fprintf(stderr,
@@ -234,7 +234,7 @@ inline bool query_card_dram_usage(const ge::DirectScalCard& card,
 #endif
 }
 
-// [Opus #41 P2-5] Returns live driver-reported `dram_free_mem` when available, falling back to
+// [Audit P2-5] Returns live driver-reported `dram_free_mem` when available, falling back to
 // `fallback_total_bytes - tracked_used_bytes` ONLY when no live driver fd is open.
 inline uint64_t estimate_card_free_hbm_bytes(const ge::DirectScalCard& card,
                                              uint64_t tracked_used_bytes,
@@ -246,7 +246,7 @@ inline uint64_t estimate_card_free_hbm_bytes(const ge::DirectScalCard& card,
     return (fallback_total_bytes > tracked_used_bytes) ? (fallback_total_bytes - tracked_used_bytes) : 0ULL;
 }
 
-// [Opus #41 P2-5] Driver-backed 2 GiB HBM safety-floor gate (falls back to tracked budget only if fd < 0).
+// [Audit P2-5] Driver-backed 2 GiB HBM safety-floor gate (falls back to tracked budget only if fd < 0).
 inline bool check_card_hbm_safety_floor(const ge::DirectScalCard& card,
                                         uint64_t tracked_used_bytes,
                                         uint64_t pending_alloc_bytes,
@@ -260,7 +260,7 @@ inline bool check_card_hbm_safety_floor(const ge::DirectScalCard& card,
     return check_hbm_safety_floor(fallback_total_bytes, tracked_used_bytes, pending_alloc_bytes, floor_bytes);
 }
 
-// [Opus #41 P1-5 / #41b NIT-3] Collision-free ECB template cache key incorporating `T`,
+// [Audit P1-5 / #41b NIT-3] Collision-free ECB template cache key incorporating `T`,
 // `total_routes`, total scratch `off`, and every scratch sub-buffer offset (incl. Split-K offsets).
 inline uint64_t compute_grouped_moe_ecb_key(uint32_t H,
                                             uint32_t I_local,
@@ -499,7 +499,7 @@ inline bool validate_prmoe_gu_swiglu_fp8_host(const ge::TpcLaunchParams& p,
 }
 
 // [Wave 8 W8-QWEN4-1] Host precondition constants & validator for `banz_qwen4_hc_pre_mix_t8_bf16.o`
-// (5 tensors, 6 SRFs, 52 KiB static VLM -> small_vlm MUST be false; Opus P2-5/P2-7/NIT enforced).
+// (5 tensors, 6 SRFs, 52 KiB static VLM -> small_vlm MUST be false; Audit P2-5/P2-7/NIT enforced).
 inline constexpr uint32_t kHcPreMixT8FlagWriteTap = 1u << 0u;
 inline constexpr uint32_t kHcPreMixT8MaxBoxRows   = 8u;
 
@@ -516,7 +516,7 @@ inline bool can_use_hc_pre_mix_t8(bool lever_on,
     if (!lever_on || !has_elf || !has_w_up_t) return false;
     if (num_rows == 0u) return false;
     if (hidden_dim == 0u || (hidden_dim & 127u) != 0u || hidden_dim > 4096u) return false;
-    // Opus W8 P2-5: hc_rank=128 has no CPU golden yet; restrict production Qwen4 path to 256.
+    // Audit W8 P2-5: hc_rank=128 has no CPU golden yet; restrict production Qwen4 path to 256.
     if (hc_rank != 256u) return false;
     return true;
 }
@@ -581,8 +581,8 @@ inline bool validate_hc_pre_mix_t8_host(const ge::TpcLaunchParams& p,
     if (H == 0u || (H & 127u) != 0u || H > 4096u) {
         return fail("hc_pre_mix_t8: H must be positive multiple of 128 in [128, 4096]");
     }
-    if (hc_rank != 256u) return fail("hc_pre_mix_t8: hc_rank must be 256 (Opus W8 P2-5)");
-    if (num_rows == 0u)  return fail("hc_pre_mix_t8: num_rows must be explicit > 0 (Opus W8 NIT)");
+    if (hc_rank != 256u) return fail("hc_pre_mix_t8: hc_rank must be 256 (Audit W8 P2-5)");
+    if (num_rows == 0u)  return fail("hc_pre_mix_t8: num_rows must be explicit > 0 (Audit W8 NIT)");
     if ((flags & ~kHcPreMixT8FlagWriteTap) != 0u) {
         return fail("hc_pre_mix_t8: reserved flag bits set");
     }
@@ -643,15 +643,15 @@ inline bool validate_hc_pre_mix_t8_host(const ge::TpcLaunchParams& p,
     if (p.grid_size[0] != (H >> 7u) || p.grid_size[1] != num_rows || p.grid_size[2] != 1u) {
         return fail("hc_pre_mix_t8: grid must be {H/128, num_rows, 1}");
     }
-    // Opus W8 P2-7: box[1] MUST be min(8, T) so T>1 uses weight-stationary register tile (8x less HBM!).
+    // Audit W8 P2-7: box[1] MUST be min(8, T) so T>1 uses weight-stationary register tile (8x less HBM!).
     if (p.box_size[0] != 1u || p.box_size[1] != exp_b1 || p.box_size[2] != 1u) {
-        return fail("hc_pre_mix_t8: box must be {1, min(8, num_rows), 1} (Opus W8 P2-7)");
+        return fail("hc_pre_mix_t8: box must be {1, min(8, num_rows), 1} (Audit W8 P2-7)");
     }
     return true;
 }
 
 // [Wave 8 W8-QWEN4-2] Host precondition constants & validator for `banz_df2_topk_merge_sel_bf16.o`
-// (10 tensors, 9 SRFs; enforces Opus W8 P2-2 vocab coverage + 128-align & P2-3 padded hproj dim1==B*blk).
+// (10 tensors, 9 SRFs; enforces Audit W8 P2-2 vocab coverage + 128-align & P2-3 padded hproj dim1==B*blk).
 inline constexpr uint32_t kDf2MergeFlagFp8Scale = 1u << 0u;
 inline constexpr uint32_t kDf2MergeFlagSkipAnch = 1u << 1u;
 inline constexpr uint32_t kDf2MergeFlagWrMerged = 1u << 2u;
@@ -659,7 +659,7 @@ inline constexpr uint32_t kDf2MergeFlagsAll     = 0x7u;
 inline constexpr uint32_t kDf2MergeMaxK         = 64u;
 inline constexpr uint32_t kDf2MergeMaxRank      = 2048u;
 
-// Exact 2-step BF16 RHNE FP8 scale matching `banz_df2_topk_merge_sel_bf16.c:268-274` (for Opus P2-8 tests).
+// Exact 2-step BF16 RHNE FP8 scale matching `banz_df2_topk_merge_sel_bf16.c:268-274` (for Audit P2-8 tests).
 inline uint16_t df2_fp8_scale_bf16_2step_host(uint16_t raw_bf, float x_sc, float w_scale) noexcept {
     auto u_to_f = [](uint32_t u) noexcept {
         float f = 0.0f;
@@ -701,11 +701,11 @@ inline bool validate_df2_topk_merge_sel_host(const ge::TpcLaunchParams& p,
     if (mode > 1u) return fail("df2_topk_merge_sel: mode must be 0 or 1");
     if (splits == 0u || active_vocab == 0u) return fail("df2_topk_merge_sel: splits and active_vocab must be > 0");
     if (shard_chunk_128 == 0u || (shard_chunk_128 & 127u) != 0u) {
-        return fail("df2_topk_merge_sel: shard_chunk_128 must be positive multiple of 128 (Opus W8 P2-2)");
+        return fail("df2_topk_merge_sel: shard_chunk_128 must be positive multiple of 128 (Audit W8 P2-2)");
     }
     if (static_cast<uint64_t>(splits) * static_cast<uint64_t>(shard_chunk_128) <
         static_cast<uint64_t>(active_vocab)) {
-        return fail("df2_topk_merge_sel: splits * shard_chunk_128 < active_vocab (Opus W8 P2-2)");
+        return fail("df2_topk_merge_sel: splits * shard_chunk_128 < active_vocab (Audit W8 P2-2)");
     }
     if (k_per_shard == 0u || k_per_shard > kDf2MergeMaxK || k_out == 0u || k_out > kDf2MergeMaxK) {
         return fail("df2_topk_merge_sel: k_per_shard and k_out must be in [1, 64]");
@@ -772,7 +772,7 @@ inline bool validate_df2_topk_merge_sel_host(const ge::TpcLaunchParams& p,
         }
         if (dt_of(t_hp) != uint32_t(ge::kTpcDtBf16) || tpc_tensor_base_va(t_hp) == 0ULL ||
             t_hp.dim_1_size != hp_req) {
-            return fail("df2_topk_merge_sel: hproj.dim1 must equal B*blk (Opus W8 P2-3)");
+            return fail("df2_topk_merge_sel: hproj.dim1 must equal B*blk (Audit W8 P2-3)");
         }
         const uint32_t rank = t_hp.dim_0_size;
         if (rank < 128u || rank > kDf2MergeMaxRank || (rank & 127u) != 0u) {
@@ -804,7 +804,7 @@ inline bool validate_df2_topk_merge_sel_host(const ge::TpcLaunchParams& p,
     return true;
 }
 
-// [Wave 8 W8-QWEN4-3 / Wave 8.1 Opus W8 P1-1] Shared Gaudi 2 SRAM upper-bound & unmapped bottom DRAM guard.
+// [Wave 8 W8-QWEN4-3 / Wave 8.1 Audit W8 P1-1] Shared Gaudi 2 SRAM upper-bound & unmapped bottom DRAM guard.
 // Rejects null VAs (when `reject_null == true`), uint64 address wrap, any VA/range overlapping the unmapped
 // bottom 64 MiB DRAM gap (`[0x1001000000000000, 0x1001000004000000)`), and any SRAM extent overflowing past
 // `sram_base + sram_bytes` (wrapping across `0x1000fffffffff800` into HMMU!).
@@ -983,7 +983,7 @@ inline bool validate_mme_launch_va_bounds(uint32_t m,
     return true;
 }
 
-// [Wave 8.1 / Opus W8 P2-4] Pure decomposition for bitwise FP32 QSA scale D2D copy via BF16 `k_hc_ops` mode 3:
+// [Wave 8.1 / Audit W8 P2-4] Pure decomposition for bitwise FP32 QSA scale D2D copy via BF16 `k_hc_ops` mode 3:
 // each token holds 2 FP32 scales = 8 B = 4 BF16 elements, packed into 32-token (256 B = 128 BF16) full rows
 // plus an exact partial tail (< 128 BF16) copied via `v_bf16_{ld,st}_tnsr_partial_b`.
 struct QsaScaleCopyPlan {
@@ -1310,7 +1310,7 @@ inline const char* moe_scale_mode_name(banz_moe_mme::BlockScaleMode m) noexcept 
     return "splitk128";
 }
 
-// [Opus #44c P2-2 / #44c-2 P2-NEW-3] Strict unsigned 32-bit decimal parser (no whitespace, no sign, noexcept).
+// [Audit P2-2 / #44c-2 P2-NEW-3] Strict unsigned 32-bit decimal parser (no whitespace, no sign, noexcept).
 inline bool parse_strict_u32(std::string_view v, uint32_t& out) noexcept {
     if (v.empty()) return false;
     uint64_t acc = 0ULL;
@@ -1323,7 +1323,7 @@ inline bool parse_strict_u32(std::string_view v, uint32_t& out) noexcept {
     return true;
 }
 
-// [Opus #44c-2 P2-NEW-1] Strict finite float parser (no leading/trailing whitespace or trailing garbage, noexcept).
+// [Audit P2-NEW-1] Strict finite float parser (no leading/trailing whitespace or trailing garbage, noexcept).
 inline bool parse_strict_f32(const std::string& v, float& out) noexcept {
     if (v.empty()) return false;
     const unsigned char c0 = static_cast<unsigned char>(v[0]);
@@ -1336,7 +1336,7 @@ inline bool parse_strict_f32(const std::string& v, float& out) noexcept {
     return true;
 }
 
-// [Opus #44c P2-1] Enforce permanent production policy locks on canonical `levers` merged from a model spec.
+// [Audit P2-1] Enforce permanent production policy locks on canonical `levers` merged from a model spec.
 inline bool validate_model_spec_policy_locks(const banz::SpeedLevers& reg,
                                              std::string* err = nullptr) {
     if (!reg.preserve_thinking) {
@@ -2348,7 +2348,7 @@ struct GroupedMoeRunOpts {
 };
 
 // [P6-40] Qwen4-tuned MME MoE crossover gate (read-only `banz_moe_mme_dispatch.hpp` kept T>=256 for
-// SramBf16, leaving T=128 on 192.3 ms TPC vs ~30 ms MME!). Keeps Opus lossy-oracle gate intact.
+// SramBf16, leaving T=128 on 192.3 ms TPC vs ~30 ms MME!). Keeps Audit lossy-oracle gate intact.
 inline uint32_t resolve_qwen4_sram_bf16_min_t(uint32_t override_val = 0u) noexcept {
     if (override_val > 0u) return override_val;
     if (const char* env = std::getenv("BANZ_QWEN4_SRAM_BF16_MIN_T"); env && env[0]) {
@@ -2705,7 +2705,7 @@ public:
         if (opts.scale_mode == banz_moe_mme::BlockScaleMode::kSramBf16Dequant && !opts.fast_dequant_mode1) {
             return false;
         }
-        // Mandatory Opus oracle gate & silicon crossover check!
+        // Mandatory Audit oracle gate & silicon crossover check!
         const bool is_lossy_mode =
             (opts.scale_mode == banz_moe_mme::BlockScaleMode::kPerExpertFp8 ||
              opts.scale_mode == banz_moe_mme::BlockScaleMode::kPerNBlock128Fp8);
@@ -2801,7 +2801,7 @@ public:
 
         std::string err;
         if (!scratch.valid() || scratch.bytes < off) {
-            // [Opus #41 P1-5] Invalidate cached static ECB images before reallocating scratch HBM.
+            // [Audit P1-5] Invalidate cached static ECB images before reallocating scratch HBM.
             clear_ecb_cache();
             if (scratch.valid()) card.free_hbm(scratch);
             scratch = card.alloc_hbm((off + 4095ULL) & ~4095ULL, &err);
@@ -2881,7 +2881,7 @@ public:
         const bool cacheable_ecb = use_fast_patch && is_sram_bf && !do_rmw_direct && !do_dual_out;
         bool borrowed_from_cache = false;
         if (cacheable_ecb) {
-            // [Opus #41 P1-5 / #41b NIT-3] Include T, total_routes, total scratch off, and all sub-buffer offsets.
+            // [Audit P1-5 / #41b NIT-3] Include T, total_routes, total scratch off, and all sub-buffer offsets.
             ecb_key = compute_grouped_moe_ecb_key(
                 H, I_local, use_decode_builder, opts.prefer_hbm_ecb, sb, v_deq,
                 T, total_routes, off, o_tok_slot, o_x_bkt, o_gu_bkt, o_mid_bkt, o_dn_bkt,
@@ -3364,7 +3364,7 @@ public:
     std::unordered_map<uint64_t, banz_wy::WyPlan> plan_cache{};
     std::unordered_map<uint64_t, bool>            plan_has_init{};
     LruKeyTracker                                 plan_lru{}; // [Wave 9 W9-05] LRU eviction order for WY plans
-    // [Opus W7 P2-4] Never free a WY plan whose `run_sync` failed/timed out while device may still read it;
+    // [Audit W7 P2-4] Never free a WY plan whose `run_sync` failed/timed out while device may still read it;
     // quarantine here and release only on teardown (`destroy`).
     std::vector<banz_wy::WyPlan>                  quarantined_plans{};
 
@@ -3720,7 +3720,7 @@ public:
             card.reset_recipe_base_trackers();
             if (!ok) {
                 std::fprintf(stderr, "[P3-WY-GDN] run_sync error (quarantining plan): %s\n", err.c_str());
-                // [Opus W7 P2-4] Detach failed/timed-out WY plan so evict_cold_init_plans / clear_plan_cache
+                // [Audit W7 P2-4] Detach failed/timed-out WY plan so evict_cold_init_plans / clear_plan_cache
                 // cannot free ECB memory while hardware may still be executing it.
                 quarantined_plans.push_back(std::move(pit->second));
                 plan_has_init.erase(pkey);
@@ -3741,7 +3741,7 @@ public:
 
 // ============================================================================
 // 8. Card 5 Tiled SRAM+MME Attention, Cascade Shared-Prefix & Pure3Bit KV
-//    (Finalized `tools/banz_mme_attn_dispatch.hpp`, 48/48 live PASS, Opus #23)
+//    (Finalized `tools/banz_mme_attn_dispatch.hpp`, 48/48 live PASS, Audit)
 // ============================================================================
 
 inline constexpr uint32_t kQwen4AttnDHead             = 256u;
@@ -4382,7 +4382,7 @@ struct Card5AttnHookArgs {
     bool                          prefer_fp8_cascade    = false;  // BF16 T=16384 (2.127 ms/L) vs FP8 T=16384 (2.280 ms/L)
     bool                          cache_is_swizzled     = true;
     bool                          cache_is_pure3bit     = false;  // True only when KV was quantized via banz_kv_pure3bit_bf16.o
-    bool                          kv_direct_int4_layout = false;  // [Opus 3A P0-1] True when direct INT4 arena (--no-kv-deq-buf) is active; Qwen4 TP1 h_kv=2 INT4 KV is ALWAYS token-major [256, max_seq]!
+    bool                          kv_direct_int4_layout = false;  // [Audit P0-1] True when direct INT4 arena (--no-kv-deq-buf) is active; Qwen4 TP1 h_kv=2 INT4 KV is ALWAYS token-major [256, max_seq]!
     bool                          q_already_rotated     = false;  // True when caller already ran Q/O FWHT-128 around hook
     bool                          need_internal_qo_fwht = false;  // True for pure3bit when caller didn't pre-rotate Q/O
     int32_t                       fwht_sign_mode        = 1;      // Knuth sign flip matching pure3bit quant
@@ -4432,7 +4432,7 @@ struct Card5AttnBuildInfo {
     uint32_t max_seq_bucket  = 0u;
 };
 
-// [Opus 3A P0-1 / P2-1] Shared pure-CPU `LongCtxConfig` builders used verbatim by the cache key,
+// [Audit P0-1 / P2-1] Shared pure-CPU `LongCtxConfig` builders used verbatim by the cache key,
 // SharedM64 builder, independent/cascade builder, and CPU-only hook stride unit tests.
 // Qwen4 TP1 (`h_kv == 2`) INT4 KV is ALWAYS token-major `[256, max_seq]` packed + `[2, max_seq]` FP32 scales,
 // so `kv_token_major_h2` MUST be `true` whenever `h_kv == 2` (forcing `flat_scales=false`, `use_fast_f8_interior=false`,
@@ -4598,7 +4598,7 @@ inline uint64_t compute_card5_attn_cache_key(const Card5AttnHookArgs& args,
     return k;
 }
 
-// [Opus P23-FINAL P1-1 / 3A P1-2] Never store a plain length-bucketed fallback plan under a
+// [Audit P23-FINAL P1-1 / 3A P1-2] Never store a plain length-bucketed fallback plan under a
 // position-free SharedM64 cache key (which stays invariant across ~2,048 generated positions).
 inline uint64_t resolve_card5_store_cache_key(const Card5AttnHookArgs& args,
                                               uint64_t lookup_key,
@@ -4710,7 +4710,7 @@ inline bool try_build_card5_mme_attn_plan(const Card5AttnHookArgs& args,
         args.num_blocks == 0u || args.max_blocks_per_seq == 0u) {
         return warn_fc("rows/kv_len/num_blocks outside MME tile envelope (rows must be 1..32)");
     }
-    // [Opus 3A P0-1] Layout guard: h_kv==1 (TP2/TP4) is dense 4D `[row_bytes, 128, 1, num_blocks]`.
+    // [Audit P0-1] Layout guard: h_kv==1 (TP2/TP4) is dense 4D `[row_bytes, 128, 1, num_blocks]`.
     // Qwen4 TP1 (`h_kv==2`) INT4 KV is ALWAYS token-major `[256, max_seq]` (read with strided
     // `LongCtxConfig::kv_token_major_h2 = true`: packed strides `(1,256,128,32768)`, scale strides
     // `(1,2,1,256)`). Enabled when caller opts into direct INT4 (`kv_direct_int4_layout`) OR
@@ -5246,7 +5246,7 @@ inline bool apply_model_spec_runner_levers_json(
         }
         return s;
     };
-    // [Opus #44c-2 P1-NEW-1] Match engine/src/speed_levers.cpp normalize_key (trim + lowercase + '-' -> '_').
+    // [Audit P1-NEW-1] Match engine/src/speed_levers.cpp normalize_key (trim + lowercase + '-' -> '_').
     auto normalize_lever_key = [&](std::string_view sv) {
         std::string s = trim_lower_ascii(sv);
         for (char& ch : s) {
@@ -5254,7 +5254,7 @@ inline bool apply_model_spec_runner_levers_json(
         }
         return s;
     };
-    // [Opus #44c P1-1] Fail-closed allowlists matching engine/src/speed_levers.cpp bool parsing.
+    // [Audit P1-1] Fail-closed allowlists matching engine/src/speed_levers.cpp bool parsing.
     auto is_recognized_true = [](const std::string& s) noexcept {
         return s == "1" || s == "true" || s == "on" || s == "yes" || s == "enable" || s == "enabled";
     };
@@ -5297,7 +5297,7 @@ inline bool apply_model_spec_runner_levers_json(
             return false;
         }
         const std::string lv = trim_lower_ascii(val_s);
-        // [Opus #44c P1-1 / #44c-2 P1-NEW-1] Fail-closed permanent policy locks on normalized key `nk`:
+        // [Audit P1-1 / #44c-2 P1-NEW-1] Fail-closed permanent policy locks on normalized key `nk`:
         if (nk == "preserve_thinking") {
             if (!is_recognized_true(lv)) {
                 if (err) *err = "policy lock: runner_levers.preserve_thinking must be a recognized true value";
@@ -5477,10 +5477,10 @@ struct StdioGenerateReq {
     uint64_t                    id = 0ULL;
     std::string                 req_id;                 // [P6-01] NDJSON v2 numeric/string request identifier
     std::string                 checkpoint_id;          // [P6-01/P1-2] Optional prefix checkpoint tag/u64
-    uint64_t                    checkpoint_id_u64 = 0ULL; // [Opus #41 P1-2] Numeric u64 checkpoint_id when parseable
-    uint32_t                    checkpoint_tokens = 0u; // [Opus #41 P2-4] Requested leading checkpoint prefix length
-    int32_t                     slot_affinity     = -1; // [Opus #41 P2-4] Optional preferred continuous-batch slot index
-    uint32_t                    prefill_budget_tokens = 0u; // [Opus #41 P2-4] Per-chunk preemption cap (P6-23)
+    uint64_t                    checkpoint_id_u64 = 0ULL; // [Audit P1-2] Numeric u64 checkpoint_id when parseable
+    uint32_t                    checkpoint_tokens = 0u; // [Audit P2-4] Requested leading checkpoint prefix length
+    int32_t                     slot_affinity     = -1; // [Audit P2-4] Optional preferred continuous-batch slot index
+    uint32_t                    prefill_budget_tokens = 0u; // [Audit P2-4] Per-chunk preemption cap (P6-23)
     bool                        is_v2_enqueue = false;
     std::vector<int32_t>        prompt_ids;
     uint32_t                    max_tokens = 128u;
@@ -5509,7 +5509,7 @@ struct StdioDoneStats {
     double   decode_tok_s           = 0.0;
     uint64_t free_hbm_bytes         = 0ULL;
     double   free_hbm_gib           = 0.0;
-    // [Opus #41 P1-2] Wire-connected prefix checkpoint telemetry matching Rust `RunnerEventStats`.
+    // [Audit P1-2] Wire-connected prefix checkpoint telemetry matching Rust `RunnerEventStats`.
     uint64_t checkpoint_id          = 0ULL;
     size_t   checkpoint_tokens      = 0u;
     uint64_t checkpoint_bytes       = 0ULL;
@@ -5517,7 +5517,7 @@ struct StdioDoneStats {
     bool     spec_compatible        = false;
 };
 
-// [Opus #41 P0-1] Strict ASCII unsigned integer parser (rejects empty, sign, leading zeros, overflow).
+// [Audit P0-1] Strict ASCII unsigned integer parser (rejects empty, sign, leading zeros, overflow).
 inline bool is_all_ascii_digits_u64(std::string_view s, uint64_t& out) noexcept {
     out = 0ULL;
     if (s.empty()) return false;
@@ -5531,7 +5531,7 @@ inline bool is_all_ascii_digits_u64(std::string_view s, uint64_t& out) noexcept 
     return true;
 }
 
-// [Opus #41 P0-1] Emit `,"<key>":42` as a bare JSON u64 integer whenever all-digits (required by
+// [Audit P0-1] Emit `,"<key>":42` as a bare JSON u64 integer whenever all-digits (required by
 // Rust `RunnerTokenEvent.req_id: Option<u64>` at `server/src/runner_bridge.rs:491`!).
 inline void append_json_id_field(std::string& s, std::string_view key, std::string_view val) {
     if (val.empty()) return;
@@ -5546,11 +5546,11 @@ inline void append_json_id_field(std::string& s, std::string_view key, std::stri
     }
 }
 
-// [Opus #41b N-6] High bit reserves runner-allocated checkpoint IDs strictly disjoint from
+// [Audit N-6] High bit reserves runner-allocated checkpoint IDs strictly disjoint from
 // server-supplied IDs `[1 .. (1ULL << 63) - 1]` so `evict_by_id` can never collide and wipe both!
 inline constexpr uint64_t kRunnerCheckpointIdTag = (1ULL << 63);
 
-// [Opus #41 P1-2 / #41b N-6] Strict positive `u64` parser for `checkpoint_id`:
+// [Audit P1-2 / #41b N-6] Strict positive `u64` parser for `checkpoint_id`:
 // accepts JSON `u64` (> 0) OR canonical decimal ASCII `u64` string (`"1".."18446744073709551615"`).
 // Rejects 0, "0", empty strings, leading zeros, and non-numeric strings (e.g. "ck1") so
 // a checkpoint is never silently saved under a string key and reported back as `id: 0`!
@@ -5719,7 +5719,7 @@ public:
         send_line(o.str());
     }
 
-    // [Opus #33b N-P2-C] & [P6-01] & [Opus #41 P0-1] Mid-prefill / queued progress heartbeat.
+    // [Audit N-P2-C] & [P6-01] & [Audit P0-1] Mid-prefill / queued progress heartbeat.
     static std::string format_progress_line(uint64_t id,
                                             uint64_t done_tokens,
                                             std::string_view req_id_opt = {},
@@ -5740,7 +5740,7 @@ public:
         send_line(format_progress_line(id, done_tokens, req_id_opt, queued));
     }
 
-    // [Opus #41 P1-2 / P2-4] Only advertise sub-capabilities that are genuinely wired end-to-end.
+    // [Audit P1-2 / P2-4] Only advertise sub-capabilities that are genuinely wired end-to-end.
     void send_ready(std::string_view model,
                     uint32_t tp,
                     bool preserve_thinking,
@@ -5764,7 +5764,7 @@ public:
         send_line(o.str());
     }
 
-    // [Opus #41 P1-2] Matches `server/src/runner_bridge.rs:1966` (`"slot_evicted"`).
+    // [Audit P1-2] Matches `server/src/runner_bridge.rs:1966` (`"slot_evicted"`).
     static std::string format_slot_evicted_line(std::string_view checkpoint_id,
                                                 size_t evicted_count,
                                                 std::optional<uint64_t> cmd_seq = std::nullopt) {
@@ -5784,7 +5784,7 @@ public:
         send_line(format_slot_evicted_line(checkpoint_id, evicted_count, cmd_seq));
     }
 
-    // [Opus #41 P0-1 / P2-4] Matches `server/src/runner_bridge.rs:1973` (`"cancelled"` zombie release).
+    // [Audit P0-1 / P2-4] Matches `server/src/runner_bridge.rs:1973` (`"cancelled"` zombie release).
     static std::string format_cancelled_line(uint64_t id,
                                              std::string_view req_id_opt = {},
                                              uint64_t checkpoint_id = 0ULL) {
@@ -5803,7 +5803,7 @@ public:
         send_line(format_cancelled_line(id, req_id_opt, checkpoint_id));
     }
 
-    // [Opus #41 P1-2] Non-fatal id-less command error matching `handle_idless_runner_error` (`:1929`).
+    // [Audit P1-2] Non-fatal id-less command error matching `handle_idless_runner_error` (`:1929`).
     static std::string format_idless_error_line(std::string_view msg,
                                                 bool fatal = false,
                                                 std::optional<uint64_t> cmd_seq = std::nullopt) {
@@ -6064,7 +6064,7 @@ inline bool parse_generate_req(const JsonVal& root, StdioGenerateReq& out, std::
         if (err) *err = "missing numeric 'id' or 'req_id'";
         return false;
     }
-    // [Opus #41 P1-2 / P2-4 / #41b N-6 / #41c R-1] Parse `checkpoint_id` strictly as positive u64
+    // [Audit P1-2 / P2-4 / #41b N-6 / #41c R-1] Parse `checkpoint_id` strictly as positive u64
     // (or canonical decimal u64 string). Accepts BOTH server-originated IDs `[1 .. (1<<63)-1]` AND
     // runner-allocated bit-63 tagged IDs `[1<<63 .. UINT64_MAX]` returned in prior `done` frames so
     // `server/src/http_server.rs:3831` & `radix_prefix.rs:475-477` round-trip hits cleanly as a
@@ -6259,7 +6259,7 @@ struct ContinuousBatchSlot {
     uint32_t             spec_draft_k           = 0u;
     uint64_t             spec_acc_tot           = 0ULL;
     uint32_t             spec_ver_steps         = 0u;
-    // [Opus #41 P1-2 / P2-4] Saved checkpoint metadata + live sibling decode count for preemption.
+    // [Audit P1-2 / P2-4] Saved checkpoint metadata + live sibling decode count for preemption.
     uint64_t             checkpoint_id          = 0ULL;
     size_t               checkpoint_tokens      = 0u;
     uint64_t             checkpoint_bytes       = 0ULL;
@@ -6269,7 +6269,7 @@ struct ContinuousBatchSlot {
 };
 
 struct ContinuousBatchCallbacks {
-    // [Opus #41b N-4] Optional compatibility predicate called before admitting a queued request
+    // [Audit N-4] Optional compatibility predicate called before admitting a queued request
     // while `active_count() > 0`. Returning `false` keeps `req` safely queued (FIFO) until active
     // slots drain instead of failing it with a hard error!
     std::function<bool(const StdioGenerateReq& req)> can_admit_concurrent;
@@ -6441,7 +6441,7 @@ public:
                     std::string ckpt_id;
                     uint64_t ckpt_u64 = 0ULL;
                     if (!parse_u64_or_str_id(root.get("checkpoint_id"), ckpt_id, ckpt_u64)) {
-                        // [Opus #41 P1-2 / #41b N-6] NEVER enqueue empty/non-numeric id or wipe checkpoints!
+                        // [Audit P1-2 / #41b N-6] NEVER enqueue empty/non-numeric id or wipe checkpoints!
                         ch.send_ctrl_idless_error_direct("evict_slot requires positive u64 'checkpoint_id'",
                                                          /*fatal=*/false, cmd_seq);
                         continue;
@@ -6628,7 +6628,7 @@ public:
             }
             for (size_t ai = 0u; ai < to_admit.size(); ++ai) {
                 auto& req = to_admit[ai];
-                // [Opus #41b N-4] Defer conflicting per-request levers in FIFO order while sibling
+                // [Audit N-4] Defer conflicting per-request levers in FIFO order while sibling
                 // slots are active instead of hard-failing the request with `done:error`!
                 if (active_count() > 0u && cb.can_admit_concurrent && !cb.can_admit_concurrent(req)) {
                     std::lock_guard<std::mutex> lk(q_mtx);
@@ -6638,7 +6638,7 @@ public:
                     break;
                 }
                 uint32_t free_idx = cap_slots;
-                // [Opus #41 P2-4] Honor requested `slot_affinity` when that slot is currently free.
+                // [Audit P2-4] Honor requested `slot_affinity` when that slot is currently free.
                 if (req.slot_affinity >= 0 &&
                     static_cast<uint32_t>(req.slot_affinity) < cap_slots &&
                     !slots[static_cast<uint32_t>(req.slot_affinity)]) {
@@ -7071,7 +7071,7 @@ inline int run_stdio_dry_run(StdioJsonlChannel& ch,
         }
         eff.preserve_thinking = true;
         if (!rq.levers_json.empty()) {
-            // [Opus #41 P1-6] Strict production policy on per-request levers (rejects fp6/sub4/experimental).
+            // [Audit P1-6] Strict production policy on per-request levers (rejects fp6/sub4/experimental).
             const auto lr = eff.merge_levers_json(rq.levers_json, banz::LeverSource::RuntimeApi,
                                                   banz::LeverApplyOptions::strict_production());
             if (!lr.ok()) { err = lr.error; return false; }
@@ -7101,7 +7101,7 @@ inline int run_stdio_dry_run(StdioJsonlChannel& ch,
             }
             if (active_slots == 0u) live_lv_json = eff_json;
         }
-        // [Opus #41c R-1] Incoming `enqueue.checkpoint_id` (including bit-63 runner-tagged IDs echoed
+        // [Audit R-1] Incoming `enqueue.checkpoint_id` (including bit-63 runner-tagged IDs echoed
         // by `http_server.rs:3831` / `radix_prefix.rs:475-477`) is strictly a prefix lookup/restore hint.
         slot.restored_prefix = 0u;
         slot.prefix_prefill_skipped = false;
@@ -7138,14 +7138,14 @@ inline int run_stdio_dry_run(StdioJsonlChannel& ch,
     cb.on_release = [&](ContinuousBatchSlot&) {
         if (active_slots > 0u) --active_slots;
         if (active_slots == 0u) {
-            // [Opus #41b N-4] Restore `base_levers` once all active slots drain!
+            // [Audit N-4] Restore `base_levers` once all active slots drain!
             std::lock_guard<std::mutex> lk(lv_mtx);
             live_lv_json = base_lv_json;
         }
     };
     cb.on_prefill_chunk = [&](ContinuousBatchSlot& slot, StdioJsonlChannel& out, std::string&) -> bool {
         size_t chunk_cap = 2048u;
-        // [Opus #41 P2-4] Honor per-request `prefill_budget_tokens` chunk cap (P6-23 preemption).
+        // [Audit P2-4] Honor per-request `prefill_budget_tokens` chunk cap (P6-23 preemption).
         if (slot.req.prefill_budget_tokens > 0u) {
             chunk_cap = std::max<size_t>(1u, std::min<size_t>(chunk_cap, slot.req.prefill_budget_tokens));
         }
@@ -7198,7 +7198,7 @@ inline int run_stdio_dry_run(StdioJsonlChannel& ch,
         return true;
     };
     cb.on_evict_slot = [&](std::string_view ckpt_id) -> size_t {
-        // [Opus #41 P1-2] NEVER wipe cache on empty id!
+        // [Audit P1-2] NEVER wipe cache on empty id!
         if (ckpt_id.empty()) return 0u;
         return dry_ckpts.erase(std::string(ckpt_id));
     };
@@ -7398,7 +7398,7 @@ inline bool selftest_p3_helpers(bool verbose = false) {
         }
     }
 
-    // 10. JSON parser, preserve_thinking=true lock (Opus #25 P2-2), & ThinkStateTracker
+    // 10. JSON parser, preserve_thinking=true lock (Audit P2-2), & ThinkStateTracker
     {
         const char* js = "{\"cmd\":\"generate\",\"id\":42,\"prompt_ids\":[248068,760],\"max_tokens\":16,"
                          "\"temperature\":0.7,\"top_k\":40,\"top_p\":0.95,\"min_p\":0.05,"
@@ -7413,7 +7413,7 @@ inline bool selftest_p3_helpers(bool verbose = false) {
             req.reasoning_effort != "xhigh" || !req.preserve_thinking || req.levers_json.empty()) {
             return fail("parsed generate request fields mismatch");
         }
-        // Opus #25 P2-2: preserve_thinking=false and clear_thinking=true must be rejected!
+        // Audit P2-2: preserve_thinking=false and clear_thinking=true must be rejected!
         StdioGenerateReq bad_req{};
         JsonVal vbad{};
         if (!JsonParser("{\"cmd\":\"generate\",\"id\":43,\"prompt_ids\":[760],\"preserve_thinking\":false}").parse(vbad, &jerr) ||
@@ -8125,7 +8125,7 @@ struct Qwen4PrefillFlashContext {
     std::unordered_map<uint64_t, banz_mme_flash::OwnedFlashPlan>  plan_cache{};
     LruKeyTracker                                                 plan_lru{};
     // [Phase 2 #14] Opt-in resident reusable FlashAttn template cache (399x-506x faster host build!).
-    // Cleared deterministically via `clear_plan_cache(card)` before card close (Opus 5.5 P2-1).
+    // Cleared deterministically via `clear_plan_cache(card)` before card close (Audit P2-1).
     banz_mme_flash::PrefillFlashTemplateCache                     tmpl_cache{24ULL << 20};
     mutable std::unordered_map<uint64_t, TilePickMemoEntry>       tile_pick_memo{};
     uint64_t                                                      layers_dispatched       = 0ULL;
@@ -8207,7 +8207,7 @@ struct Qwen4PrefillFlashContext {
         return false;
     }
 
-    // [Opus P23-FINAL P2-d] Non-teardown reload / lever-invalidation cleanup: frees non-resident
+    // [Audit P23-FINAL P2-d] Non-teardown reload / lever-invalidation cleanup: frees non-resident
     // `plan_cache` and evicts only IDLE resident template slots so any quarantined slot after a
     // timeout stays protected until process teardown (`clear_plan_cache` before `card.close()`).
     void clear_idle_caches(ge::DirectScalCard& card) noexcept {
@@ -8318,7 +8318,7 @@ struct Qwen4PrefillFlashContext {
         cfg.head_major    = false; // Token-major [256, H, T] matches Qwen4 runners 1:1
         cfg.write_ml      = false;
         cfg.softmax_scale = kQwen4AttnSoftmaxScale; // 0.0625f == 1 / sqrt(256)
-        // [Opus 3A P0-2] NEVER route token-major `h_kv == 2` INT4 KV into `kInt4*Paged`
+        // [Audit P0-2] NEVER route token-major `h_kv == 2` INT4 KV into `kInt4*Paged`
         // (which assumes 4D block-major `[128, 128, 2, nb]`, scrambles heads, and leaks up to 64
         // future tokens inside a block!). TP1 `h_kv == 2` uses dense token-major `kInt4*Linear`
         // (`head_major = false`, `[128, 2, T]`, zero dequant buffer needed, per-slot base address!).
@@ -8688,7 +8688,7 @@ inline Qwen4SramBudgetPlan plan_qwen4_sram_overlay(
     const uint64_t pf_res  = (prefill_flash_reserve_bytes < out.usable_bytes) ? prefill_flash_reserve_bytes : 0ULL;
     const uint64_t ovl_cap = share_decode_attn_window ? out.usable_bytes : (out.usable_bytes - dec_res);
 
-    // [Opus #36 P1-1] Floor every candidate down to a valid shared kMBuckets entry so MME
+    // [Audit P1-1] Floor every candidate down to a valid shared kMBuckets entry so MME
     // bucket-padded writes (`pick_m_bucket(rows)`) can NEVER overflow the compact SRAM overlay.
     static constexpr uint32_t kSharedMBuckets[] = {
         1u, 2u, 3u, 4u, 6u, 8u, 9u, 10u, 12u, 16u, 32u, 64u, 128u, 256u, 512u, 1024u, 1536u, 2048u, 3072u, 4096u
@@ -9136,7 +9136,7 @@ struct HybridPrefixCheckpoint {
     std::vector<uint8_t>     gdn_conv;      // 30 * gdn_qkv_dim * 3 * 2 B
     std::vector<uint8_t>     ple_conv;      // 8192 * 9 * 2 B (147,456 B)
     std::array<int64_t, 2>   ple_prev_ctx{kQwen4PleEosTokId, kQwen4PleEosTokId};
-    // [P6-01] & [P6-18] & [Opus #41b N-6] Numeric checkpoint_id tag + namespace ownership flag
+    // [P6-01] & [P6-18] & [Audit N-6] Numeric checkpoint_id tag + namespace ownership flag
     // (`server_supplied_id == false` uses bit-63 tagged IDs; `true` uses untagged `[1..(1<<63)-1]`).
     std::string              checkpoint_id;
     bool                     server_supplied_id = false;
@@ -9322,7 +9322,7 @@ public:
         const size_t need = ckpt.payload_bytes();
         if (need > max_bytes_) return false;
 
-        // [Opus #41b N-6] Guard against cross-namespace ID collision; supersede same-namespace duplicate ID.
+        // [Audit N-6] Guard against cross-namespace ID collision; supersede same-namespace duplicate ID.
         if (!ckpt.checkpoint_id.empty()) {
             for (size_t i = 0u; i < entries_.size(); ) {
                 if (entries_[i].checkpoint_id == ckpt.checkpoint_id) {
@@ -9447,7 +9447,7 @@ public:
         return &entries_[best_idx];
     }
 
-    // [Wave 8 W8-QWEN4-3 / Opus W8 NIT-1] Non-mutating idle-slot preference selector: picks the idle slot
+    // [Wave 8 W8-QWEN4-3 / Audit W8 NIT-1] Non-mutating idle-slot preference selector: picks the idle slot
     // whose live KV epoch/tokens match the longest cached strict prefix. When `prefer_df2_ring == true`,
     // DF2-ring compatibility intentionally outranks `seq_len` (a longer non-ring checkpoint cannot restore
     // DFlash2 speculative decoding because `on_admit` calls `restore_prefix_checkpoint(..., require_df2_ring=true)`).
@@ -9519,7 +9519,7 @@ public:
         return false;
     }
 
-    // [P6-01 / Opus #41 P1-2] Evict cached checkpoint(s) matching `checkpoint_id`.
+    // [P6-01 / Audit P1-2] Evict cached checkpoint(s) matching `checkpoint_id`.
     // Empty id returns 0 (NEVER wipes cache; call `clear()` explicitly to drop all entries).
     size_t evict_by_id(std::string_view checkpoint_id) noexcept {
         if (checkpoint_id.empty()) {
@@ -9539,7 +9539,7 @@ public:
         return removed;
     }
 
-    // [Opus #41b N-6] Runner-allocated IDs strictly use `kRunnerCheckpointIdTag` (bit 63),
+    // [Audit N-6] Runner-allocated IDs strictly use `kRunnerCheckpointIdTag` (bit 63),
     // disjoint from server-supplied IDs `[1 .. (1ULL << 63) - 1]`. Returns 0 if a server-supplied
     // `requested_u64` sets the reserved runner tag bit!
     uint64_t alloc_checkpoint_id(uint64_t requested_u64 = 0ULL) noexcept {
@@ -9664,14 +9664,14 @@ inline bool run_p5_audit_cpu_selftests(bool verbose = true, std::string* err = n
             p_tp4.min_decode_tail < (36ULL << 20) || p_tp4.min_prefill_flash < (34ULL << 20)) {
             return fail("[A-P1-3] TP4 256K B=16 splitkv=on SRAM overlay broke decode/flash reserves");
         }
-        // [Opus #36 P1-1] Non-bucket candidate (e.g. max_spec_batch=3 -> spec_rows=24) must round down to valid bucket!
+        // [Audit P1-1] Non-bucket candidate (e.g. max_spec_batch=3 -> spec_rows=24) must round down to valid bucket!
         auto tight_ovl = [](uint32_t t) -> uint64_t {
             return uint64_t(t) * 200ULL * 1024ULL; // t=32 -> 6.4 MiB > 5 MiB, t=24 -> 4.8 MiB, t=16 -> 3.2 MiB
         };
         const auto p_nb = plan_qwen4_sram_overlay(
             sb, sc, true, 4096u, 3u, 3u, tight_ovl, 0ULL, true, 42ULL << 20, 0ULL);
         if (!p_nb.sram_active || p_nb.hot_max_t != 16u) {
-            return fail("[Opus #36 P1-1] non-bucket spec_rows=24 did not floor down to valid bucket 16 (got " +
+            return fail("[Audit P1-1] non-bucket spec_rows=24 did not floor down to valid bucket 16 (got " +
                         std::to_string(p_nb.hot_max_t) + ")");
         }
         // Disabled flag must stay off
@@ -10138,26 +10138,26 @@ inline bool run_p5_audit_cpu_selftests(bool verbose = true, std::string* err = n
             return fail("FlashAttention must reject Q overlapping SRAM scratch window");
         }
         fa.q_bf16_va = 0x20000000ULL;
-        // [Opus #36 P2-7] Fail-closed: K/V scales overlap, window past sram_end, and pinned-weight overlap
+        // [Audit P2-7] Fail-closed: K/V scales overlap, window past sram_end, and pinned-weight overlap
         fa.k_scales_va = fa.sram_base + 8192ULL;
         if (Qwen4PrefillFlashContext::validate_preconditions(fa)) {
-            return fail("[Opus #36 P2-7] FlashAttention must reject K scales overlapping SRAM window");
+            return fail("[Audit P2-7] FlashAttention must reject K scales overlapping SRAM window");
         }
         fa.k_scales_va = 0x23000000ULL;
         fa.v_scales_va = fa.sram_base + 8192ULL;
         if (Qwen4PrefillFlashContext::validate_preconditions(fa)) {
-            return fail("[Opus #36 P2-7] FlashAttention must reject V scales overlapping SRAM window");
+            return fail("[Audit P2-7] FlashAttention must reject V scales overlapping SRAM window");
         }
         fa.v_scales_va = 0x25000000ULL;
         fa.sram_total_end = fa.sram_base + (32ULL << 20);
         if (Qwen4PrefillFlashContext::validate_preconditions(fa)) {
-            return fail("[Opus #36 P2-7] FlashAttention must reject SRAM window exceeding sram_end");
+            return fail("[Audit P2-7] FlashAttention must reject SRAM window exceeding sram_end");
         }
         fa.sram_total_end = ge::kGaudi2SramBaseAddr + (48ULL << 20);
         fa.pinned_base = fa.sram_base;
         fa.pinned_bytes = 1ULL << 20;
         if (Qwen4PrefillFlashContext::validate_preconditions(fa)) {
-            return fail("[Opus #36 P2-7] FlashAttention must reject SRAM window overlapping pinned weights");
+            return fail("[Audit P2-7] FlashAttention must reject SRAM window overlapping pinned weights");
         }
         fa.pinned_base = 0ULL;
         fa.pinned_bytes = 0ULL;
@@ -10277,7 +10277,7 @@ struct Qwen4SparseIndexerWeights {
 inline constexpr uint32_t kQwen4MtpOncardMaxBatch = 16u;
 
 // Reusable per-engine device buffer bundle for the 10 QSA layers + shared L39->MTP top-2048 table.
-// [Opus #41b N-1] Fully zeroed on lazy allocation, strictly indexed per `(qs, slot)` so concurrent
+// [Audit N-1] Fully zeroed on lazy allocation, strictly indexed per `(qs, slot)` so concurrent
 // continuous-batch slots never collide, and tracks contiguous prefix coverage + a 4-pool (16-token)
 // exact FP32 raw-key window per `(qs, slot)` for boundary pool recomputation and rollback safety.
 struct Qwen4SparseIndexerArena {
@@ -10319,7 +10319,7 @@ struct Qwen4SparseIndexerArena {
     std::vector<uint8_t>       shared_l39_valid_slot;
     std::vector<uint32_t>      shared_l39_kv_len_slot;
     std::vector<SlotPoolState> slot_states; // [10 * max_batch]
-    std::vector<uint32_t>      slot_init_pools; // [Opus #41c NIT-e] High-water initialized pools per (qs, slot)
+    std::vector<uint32_t>      slot_init_pools; // [Audit NIT-e] High-water initialized pools per (qs, slot)
     uint64_t     layers_dispatched = 0ULL;
     uint64_t     pool_updates      = 0ULL;
     uint64_t     mtp_shares        = 0ULL;
@@ -10397,7 +10397,7 @@ struct Qwen4SparseIndexerArena {
         shared_l39_kv_len = 0u;
     }
 
-    // [Opus #41c NIT-e] Zero only any untouched pool prefix [init_hi, pool_start) for this (qs, slot)
+    // [Audit NIT-e] Zero only any untouched pool prefix [init_hi, pool_start) for this (qs, slot)
     // instead of stalling first prefill to zero the entire 5.4 GiB 256K x B=32 arena upfront!
     bool ensure_slot_pools_zeroed(ge::DirectScalCard& card,
                                   uint32_t qs,
@@ -10475,7 +10475,7 @@ struct Qwen4SparseIndexerArena {
         s_tau_meta     = bump(4ULL * max_b * 4ULL);
         idx_table      = bump(uint64_t(kQwen4IndexerBudget) * max_b * 4ULL);
         shared_l39_idx = bump(uint64_t(kQwen4IndexerBudget) * max_b * 4ULL);
-        // [Opus #41c NIT-e] Zero only the compact scratch/index tail (a few MiB) on lazy alloc;
+        // [Audit NIT-e] Zero only the compact scratch/index tail (a few MiB) on lazy alloc;
         // `k_pool` slots are strictly gated by `SlotPoolState::valid_tokens` and initialized on demand
         // via `ensure_slot_pools_zeroed` so first long prefill never stalls zeroing 5.4 GiB!
         if (!zero_arena_hbm(card, meta_start, cur - meta_start)) {
@@ -10529,7 +10529,7 @@ struct Qwen4SparseIndexerArena {
     }
 };
 
-// [Opus #41b N-1] Exact incremental boundary-aware mean-pool update for arbitrary `(pos0, rows)`
+// [Audit N-1] Exact incremental boundary-aware mean-pool update for arbitrary `(pos0, rows)`
 // chunks (handles multi-chunk prefill T > 1, unaligned decode pos0 % 4 != 0, rollback within the
 // 16-token raw-key ring, and detects unpopulated prefix gaps via `out_coverage_complete`).
 // Emits contiguous pooled keys `[out_pool_start .. out_pool_start + return_value)` in `out_pools_f32`.
@@ -10741,7 +10741,7 @@ struct Qwen4MtpDenseWeights {
     }
 };
 
-// [Opus #41b N-2] Exact locked math contract (`QWEN4_EXACT_MATH_CONTRACT.md:448-450`):
+// [Audit N-2] Exact locked math contract (`QWEN4_EXACT_MATH_CONTRACT.md:448-450`):
 //   r_mtp[b, s, d] = bf16_rne(f32(h_n[b, s, d]) + f32(e_n[b, d]))  for s in 0..3, d in 0..H-1.
 // Preserves all 4 distinct `fc_hidden` output streams while broadcast-adding `e_n`.
 inline void mtp_fuse_4stream_broadcast_add_bf16(uint16_t* h_n_4s,
@@ -11162,7 +11162,7 @@ inline bool run_p6_cpu_selftests(bool verbose = true,
                     return fail(std::string("[P7] policy lock failed to reject: ") + bj);
                 }
             }
-            // [Opus #44c P1-1] Positive recognized aliases normalize cleanly.
+            // [Audit P1-1] Positive recognized aliases normalize cleanly.
             applied.clear();
             const char* ok_aliases =
                 "{\"runner_levers\":{\"preserve_thinking\":\"ENABLED\","
@@ -11175,7 +11175,7 @@ inline bool run_p6_cpu_selftests(bool verbose = true,
                 applied[4] != "dynamic_edma_wd_ctxt=off" || applied[5] != "mme_moe_lossy_oracle_verified=off") {
                 return fail("[P7 P1-1] recognized policy-lock alias normalization failed: " + rerr);
             }
-            // [Opus #44c P2-1] Canonical `levers` block enforces the same permanent locks atomically.
+            // [Audit P2-1] Canonical `levers` block enforces the same permanent locks atomically.
             const char* bad_canon[] = {
                 "{\"levers\":{\"preserve_thinking\":false}}",
                 "{\"levers\":{\"enforce_4bit_kv_policy\":false}}",
@@ -11198,7 +11198,7 @@ inline bool run_p6_cpu_selftests(bool verbose = true,
                     return fail(std::string("[P7 P2-1] canonical merge mutated reg on failure: ") + cj);
                 }
             }
-            // [Opus #44c P2-2 / #44c-2 P2-NEW-3] Strict u32/f32 parsers reject ws, signs, garbage, and overflow.
+            // [Audit P2-2 / #44c-2 P2-NEW-3] Strict u32/f32 parsers reject ws, signs, garbage, and overflow.
             uint32_t pu = 0u;
             if (!parse_strict_u32("0", pu) || pu != 0u ||
                 !parse_strict_u32("4096", pu) || pu != 4096u ||
@@ -11262,14 +11262,14 @@ inline bool run_p6_cpu_selftests(bool verbose = true,
             return fail("[P6-18] save_checkpoint with DFlash2/MTP metadata failed");
         }
         if (pc.evict_by_id("") != 0u || pc.size() != 1u) {
-            return fail("[Opus #41 P1-2] evict_by_id(\"\") must NOT wipe prefix cache!");
+            return fail("[Audit P1-2] evict_by_id(\"\") must NOT wipe prefix cache!");
         }
         if (pc.evict_by_id("nonexistent") != 0u || pc.evict_by_id("sess_alpha") != 1u || pc.size() != 0u) {
             return fail("[P6-18] evict_by_id failed");
         }
     }
 
-    // 10. [Opus 3A P0-1 / P0-2 / P1-2 / P1-3] Card5 token-major h_kv=2 wiring, exact TPC strides,
+    // 10. [Audit P0-1 / P0-2 / P1-2 / P1-3] Card5 token-major h_kv=2 wiring, exact TPC strides,
     //     prefill FlashAttn linear guard, and SharedM64 non-OOM fallback cache-key isolation.
     {
         Card5AttnHookArgs a{};
@@ -11289,7 +11289,7 @@ inline bool run_p6_cpu_selftests(bool verbose = true,
         banz_mme_attn::OwnedAttnPlan pl{};
         bool warned = true; // quiet in selftest
         if (try_build_card5_mme_attn_plan(a, pl, warned, "st_h2_off")) {
-            return fail("[Opus 3A P0-1] h_kv=2 without direct INT4 or SharedM64 opt-in must fail closed");
+            return fail("[Audit P0-1] h_kv=2 without direct INT4 or SharedM64 opt-in must fail closed");
         }
         // Verify hook config builders ALWAYS enable kv_token_major_h2 for h_kv==2 and disable fast_f8/flat_scales.
         banz_mme_attn::SharedM64VerifyTilePick pk_d{};
@@ -11306,7 +11306,7 @@ inline bool run_p6_cpu_selftests(bool verbose = true,
             ic_h2.use_causal_verify_suffix ||
             ic_h2.flat_scales || ic_h2.use_fast_f8_interior ||
             ic_h2.group_size != 256u) {
-            return fail("[Opus 3A P0-1] h_kv=2 hook config must set kv_token_major_h2=true, vec_sc=false, causal_ver=false, flat_scales=false, fast_f8=false, g=256");
+            return fail("[Audit P0-1] h_kv=2 hook config must set kv_token_major_h2=true, vec_sc=false, causal_ver=false, flat_scales=false, fast_f8=false, g=256");
         }
         a.tok_major_vec_sc = true;
         a.causal_ver_suf   = true;
@@ -11325,11 +11325,11 @@ inline bool run_p6_cpu_selftests(bool verbose = true,
             ic_h1.kv_token_major_h2 || ic_h1.kv_token_major_h2_vec_scales ||
             ic_h1.use_causal_verify_suffix ||
             !ic_h1.flat_scales || !ic_h1.use_fast_f8_interior) {
-            return fail("[Opus 3A P0-1] h_kv=1 hook config unexpectedly flipped kv_token_major_h2/vec_sc/flat_scales/fast_f8/causal_ver_suf");
+            return fail("[Audit P0-1] h_kv=1 hook config unexpectedly flipped kv_token_major_h2/vec_sc/flat_scales/fast_f8/causal_ver_suf");
         }
         a.tok_major_vec_sc = false;
         a.causal_ver_suf   = false;
-        // [Opus 3A P0-2] Prefill FlashAttn MUST select kInt4*Linear (NEVER kInt4*Paged) for h_kv==2!
+        // [Audit P0-2] Prefill FlashAttn MUST select kInt4*Linear (NEVER kInt4*Paged) for h_kv==2!
         Qwen4PrefillFlashArgs fa_h2{};
         fa_h2.h_q = 16u; fa_h2.h_kv = 2u; fa_h2.t_q = 512u; fa_h2.t_kv = 4096u;
         fa_h2.kv_is_bf16_linear = false;
@@ -11343,14 +11343,14 @@ inline bool run_p6_cpu_selftests(bool verbose = true,
         if (fc_swz.kv_format != banz_mme_flash::PrefillKvFormat::kInt4SwzLinear ||
             fc_lin.kv_format != banz_mme_flash::PrefillKvFormat::kInt4LinLinear ||
             fc_swz.head_major || fc_lin.head_major) {
-            return fail("[Opus 3A P0-2] h_kv=2 prefill FlashAttn must ALWAYS use linear token-major KV, never paged");
+            return fail("[Audit P0-2] h_kv=2 prefill FlashAttn must ALWAYS use linear token-major KV, never paged");
         }
         fa_h2.h_q = 8u; fa_h2.h_kv = 1u; fa_h2.int4_kv_swizzled = true;
         const auto fc_h1 = Qwen4PrefillFlashContext::build_config(fa_h2, false);
         if (fc_h1.kv_format != banz_mme_flash::PrefillKvFormat::kInt4SwzPaged) {
-            return fail("[Opus 3A P0-2] h_kv=1 paged prefill FlashAttn unexpectedly lost kInt4SwzPaged");
+            return fail("[Audit P0-2] h_kv=1 paged prefill FlashAttn unexpectedly lost kInt4SwzPaged");
         }
-        // [Opus 3A P1-2 / P23-FINAL P1-1] Non-OOM SharedM64 fallback key isolation check.
+        // [Audit P1-2 / P23-FINAL P1-1] Non-OOM SharedM64 fallback key isolation check.
         Card5AttnHookArgs fb_a{};
         fb_a.h_q = 16u; fb_a.h_kv = 2u; fb_a.rows = 8u;
         fb_a.num_blocks = 2048u; fb_a.max_blocks_per_seq = 2048u;
@@ -11372,7 +11372,7 @@ inline bool run_p6_cpu_selftests(bool verbose = true,
         fb_a.verify_seq_pos = 262000u; fb_a.kv_len = 262008u;
         const uint64_t sk_fb2 = resolve_card5_store_cache_key(fb_a, fake_sm64, true, false, &rem2);
         if (sk_ok != fake_sm64 || !rem1 || !rem2 || sk_fb1 == fake_sm64 || sk_fb1 == sk_fb2) {
-            return fail("[Opus 3A P1-2] resolve_card5_store_cache_key failed to isolate SharedM64 fallback key");
+            return fail("[Audit P1-2] resolve_card5_store_cache_key failed to isolate SharedM64 fallback key");
         }
         // [R4] Verify SCAL hbm_shared headroom-aware pchain budget math across B=1..9 ramp & 260K SharedM64.
         {
@@ -11390,7 +11390,7 @@ inline bool run_p6_cpu_selftests(bool verbose = true,
                 return fail("[R4] compute_scal_pchain_budget_bytes headroom invariant failed");
             }
         }
-        // [Opus 3A P0-1 / P1-3 / R2 P2 / R3 vec_sc] Hook-level TPC descriptor stride audit (fail closed, never silent skip!).
+        // [Audit P0-1 / P1-3 / R2 P2 / R3 vec_sc] Hook-level TPC descriptor stride audit (fail closed, never silent skip!).
         if (mme_cache != nullptr) {
             fb_a.mme_cache = mme_cache;
             fb_a.use_fast_f8_interior = true;
@@ -11437,13 +11437,13 @@ inline bool run_p6_cpu_selftests(bool verbose = true,
             banz_mme_attn::BuiltSharedM64VerifyOps bops{};
             std::string berr;
             if (!plan_card5_shared_m64_ops_cpu(fb_a, bops, &berr)) {
-                return fail("[Opus R2 P2] plan_card5_shared_m64_ops_cpu failed (no silent skip): " + berr);
+                return fail("[Audit R2 P2] plan_card5_shared_m64_ops_cpu failed (no silent skip): " + berr);
             }
             uint32_t ck_pre = 0u, cv_pre = 0u, ck_suf = 0u, cv_suf = 0u;
             if (!check_segs(bops.stage1_prefix, /*expect_vec_sc=*/false, fb_a.num_blocks, ck_pre, cv_pre) ||
                 !check_segs(bops.stage2_suffix, /*expect_vec_sc=*/false, fb_a.num_blocks, ck_suf, cv_suf) ||
                 ck_pre == 0u || cv_pre == 0u) {
-                return fail("[Opus 3A P0-1] SharedM64 hook unpack descriptor strides mismatch (want packed 1,256,128,32768 and 4D scale 1,2,1,256, flag=0)");
+                return fail("[Audit P0-1] SharedM64 hook unpack descriptor strides mismatch (want packed 1,256,128,32768 and 4D scale 1,2,1,256, flag=0)");
             }
             // [R3] Verify tok_major_vec_sc=true switches scales to 2D [256, nb] + kFlagTokMajorH2Scales (0x80000) and mutates cache key!
             const uint64_t hk_sc4d = compute_card5_attn_cache_key(fb_a, nullptr);
@@ -11537,7 +11537,7 @@ inline bool run_p6_cpu_selftests(bool verbose = true,
                     suf_sm_on >= suf_sm_off) {
                     return fail("[W4-R2] causal_ver_suf=true must cut Stage-2 suffix ops 8x and set kFlagCausalVerify (0x40000) on all Stage-2 Mode-2 softmax ops");
                 }
-                // [Opus Sweep #3 P2 #11] Assert non-decreasing host seq_lens guard fails closed before staging MAT_FLAG_CAUSAL_VERIFY!
+                // [Audit Sweep #3 P2 #11] Assert non-decreasing host seq_lens guard fails closed before staging MAT_FLAG_CAUSAL_VERIFY!
                 {
                     const int32_t ok_sl[8] = {16385, 16386, 16387, 16388, 16389, 16390, 16391, 16392};
                     const int32_t eq_sl[4] = {10, 10, 12, 12};
@@ -11570,7 +11570,7 @@ inline bool run_p6_cpu_selftests(bool verbose = true,
                 }
                 fb_a.causal_ver_suf = false;
             }
-            // [Opus Sweep #3 NIT] Inspect independent long-context h_kv=2 hook strides (both 4D default and 2D vec_sc)
+            // [Audit Sweep #3 NIT] Inspect independent long-context h_kv=2 hook strides (both 4D default and 2D vec_sc)
             // unconditionally (no silent skip when a real Qwen4 MME cache is provided!).
             bool indep_fp8 = true;
             uint32_t itile = pick_best_qwen4_mme_attn_tile(
@@ -11613,19 +11613,19 @@ inline bool run_p6_cpu_selftests(bool verbose = true,
                     std::string ierr;
                     if (!banz_mme_attn::detail::build_longctx_segment_ops(
                             *mme_cache, ia.kernels, icfg, ibuf, isp, iseg, &ierr)) {
-                        return fail("[Opus 3A P0-1] indep h_kv=2 build_longctx_segment_ops failed: " + ierr);
+                        return fail("[Audit P0-1] indep h_kv=2 build_longctx_segment_ops failed: " + ierr);
                     }
                     uint32_t ik = 0u, iv = 0u;
                     if (!check_segs(iseg, vsc, ia.num_blocks, ik, iv) || ik == 0u || iv == 0u) {
                         return fail(vsc ? "[R3] indep h_kv=2 tok_major_vec_sc=true 2D scale / 0x80000 flag mismatch"
-                                        : "[Opus 3A P0-1] indep h_kv=2 default 4D scale stride mismatch");
+                                        : "[Audit P0-1] indep h_kv=2 default 4D scale stride mismatch");
                     }
                 }
             }
         }
     }
 
-    // 11. [P6-01 / Opus #41 P0-1, P1-2, P2-4] NDJSON v2 request parsing + bare u64 req_id + slot_evicted + cancelled + done ckpt fields
+    // 11. [P6-01 / Audit P0-1, P1-2, P2-4] NDJSON v2 request parsing + bare u64 req_id + slot_evicted + cancelled + done ckpt fields
     {
         JsonVal v2{};
         std::string pe;
@@ -11636,27 +11636,27 @@ inline bool run_p6_cpu_selftests(bool verbose = true,
             req.id != 42ULL || req.req_id != "42" || req.checkpoint_id != "100" ||
             req.checkpoint_id_u64 != 100ULL || req.checkpoint_tokens != 2u ||
             req.slot_affinity != 3 || req.prefill_budget_tokens != 512u || req.prompt_ids.size() != 2u) {
-            return fail("[Opus #41 P1-2/P2-4] numeric NDJSON v2 enqueue parse failed: " + pe);
+            return fail("[Audit P1-2/P2-4] numeric NDJSON v2 enqueue parse failed: " + pe);
         }
-        // [Opus #41b N-6 / #41c R-1] Non-numeric string checkpoint_id ("ck1") MUST be rejected,
+        // [Audit N-6 / #41c R-1] Non-numeric string checkpoint_id ("ck1") MUST be rejected,
         // while runner-tagged bit-63 IDs echoed back by `http_server.rs:3831` MUST be accepted
         // as prefix lookup/restore hints with full 64-bit precision!
         JsonVal v2s{}, v2r{}, v2dec{};
         JsonParser jps("{\"cmd\":\"enqueue\",\"req_id\":\"r-abc-1\",\"checkpoint_id\":\"ck1\",\"prompt_ids\":[760,6511],\"max_tokens\":8}");
         if (!jps.parse(v2s, &pe) || parse_generate_req(v2s, req, &pe)) {
-            return fail("[Opus #41b N-6] non-numeric string checkpoint_id 'ck1' must be rejected");
+            return fail("[Audit N-6] non-numeric string checkpoint_id 'ck1' must be rejected");
         }
         JsonParser jpr("{\"cmd\":\"enqueue\",\"req_id\":43,\"checkpoint_id\":9223372036854775809,\"prompt_ids\":[760,6511],\"max_tokens\":8}");
         if (!jpr.parse(v2r, &pe) || !parse_generate_req(v2r, req, &pe) ||
             req.checkpoint_id_u64 != (kRunnerCheckpointIdTag | 1ULL) ||
             req.checkpoint_id != "9223372036854775809") {
-            return fail("[Opus #41c R-1] runner-tagged bit-63 checkpoint_id hint must be accepted exact: " + pe);
+            return fail("[Audit R-1] runner-tagged bit-63 checkpoint_id hint must be accepted exact: " + pe);
         }
         // Decimal u64 string checkpoint_id ("250") is still accepted cleanly alongside bare u64.
         JsonParser jpd("{\"cmd\":\"enqueue\",\"req_id\":\"r-abc-1\",\"checkpoint_id\":\"250\",\"prompt_ids\":[760,6511],\"max_tokens\":8}");
         if (!jpd.parse(v2dec, &pe) || !parse_generate_req(v2dec, req, &pe) ||
             req.req_id != "r-abc-1" || req.checkpoint_id != "250" || req.checkpoint_id_u64 != 250ULL) {
-            return fail("[Opus #41b N-6] decimal string checkpoint_id '250' parse failed: " + pe);
+            return fail("[Audit N-6] decimal string checkpoint_id '250' parse failed: " + pe);
         }
         JsonVal rawp{};
         JsonParser jp_raw("{\"id\":9,\"prompt\":\"hello\"}");
@@ -11667,19 +11667,19 @@ inline bool run_p6_cpu_selftests(bool verbose = true,
         // Bare u64 integer req_id (MUST NOT be quoted `"42"`!)
         const std::string p_num = StdioJsonlChannel::format_progress_line(42ULL, 4096ULL, "42");
         if (p_num.find("\"req_id\":42,") == std::string::npos || p_num.find("\"req_id\":\"42\"") != std::string::npos) {
-            return fail("[Opus #41 P0-1] format_progress_line quoted numeric req_id: " + p_num);
+            return fail("[Audit P0-1] format_progress_line quoted numeric req_id: " + p_num);
         }
         const std::string p_q = StdioJsonlChannel::format_progress_line(42ULL, 0ULL, "42", true);
         if (p_q.find("\"queued\":true") == std::string::npos) {
-            return fail("[Opus #41 P2-4] queued progress line missing queued:true: " + p_q);
+            return fail("[Audit P2-4] queued progress line missing queued:true: " + p_q);
         }
         const std::string ev_l = StdioJsonlChannel::format_slot_evicted_line("100", 1u, 7ULL);
         if (ev_l != "{\"event\":\"slot_evicted\",\"checkpoint_id\":100,\"evicted\":1,\"cmd_seq\":7}") {
-            return fail("[Opus #41 P1-2] slot_evicted format mismatch: " + ev_l);
+            return fail("[Audit P1-2] slot_evicted format mismatch: " + ev_l);
         }
         const std::string c_l = StdioJsonlChannel::format_cancelled_line(42ULL, "42", 100ULL);
         if (c_l != "{\"event\":\"cancelled\",\"id\":42,\"req_id\":42,\"checkpoint_id\":100}") {
-            return fail("[Opus #41 P0-1] cancelled format mismatch: " + c_l);
+            return fail("[Audit P0-1] cancelled format mismatch: " + c_l);
         }
         StdioDoneStats dst{};
         dst.prompt_tokens = 10u;
@@ -11694,7 +11694,7 @@ inline bool run_p6_cpu_selftests(bool verbose = true,
             d_l.find("\"checkpoint_tokens\":10") == std::string::npos ||
             d_l.find("\"checkpoint_bytes\":65536") == std::string::npos ||
             d_l.find("\"slot_id\":3") == std::string::npos) {
-            return fail("[Opus #41 P0-1/P1-2] format_done_line wire contract mismatch: " + d_l);
+            return fail("[Audit P0-1/P1-2] format_done_line wire contract mismatch: " + d_l);
         }
         // Zero / empty checkpoint_id rejected by parse_u64_or_str_id
         JsonVal znum{}, zstr{};
@@ -11702,11 +11702,11 @@ inline bool run_p6_cpu_selftests(bool verbose = true,
         JsonParser jpz1("0"), jpz2("\"\"");
         (void)jpz1.parse(znum); (void)jpz2.parse(zstr);
         if (parse_u64_or_str_id(&znum, cs, cn) || parse_u64_or_str_id(&zstr, cs, cn)) {
-            return fail("[Opus #41 P1-2] zero/empty checkpoint_id must be rejected");
+            return fail("[Audit P1-2] zero/empty checkpoint_id must be rejected");
         }
     }
 
-    // 12. [Opus #41 P1-5] ECB key must distinguish T=8 vs T=9 with identical padded bucket list
+    // 12. [Audit P1-5] ECB key must distinguish T=8 vs T=9 with identical padded bucket list
     {
         std::vector<banz_moe_mme::ExpertBucket> bks(2u);
         bks[0].slot_start = 0u; bks[0].m_pad = 8u;
@@ -11718,9 +11718,9 @@ inline bool run_p6_cpu_selftests(bool verbose = true,
             2048u, 512u, false, true, 0x100000ULL, 0x200000ULL,
             9u, 72ULL, 100512ULL, 768ULL, 2560ULL, 4608ULL, 8704ULL, 16896ULL, 16ULL, bks);
         if (k8 == k9) {
-            return fail("[Opus #41 P1-5] ECB template cache key collided between T=8 and T=9!");
+            return fail("[Audit P1-5] ECB template cache key collided between T=8 and T=9!");
         }
-        // [Opus #41b NIT-3] Split-K sub-buffer offsets o_x_k128, o_mid_k128, o_part must affect key!
+        // [Audit NIT-3] Split-K sub-buffer offsets o_x_k128, o_mid_k128, o_part must affect key!
         const uint64_t kx = compute_grouped_moe_ecb_key(
             2048u, 512u, false, true, 0x100000ULL, 0x200000ULL,
             8u, 64ULL, 100000ULL, 768ULL, 2048ULL, 4096ULL, 8192ULL, 16384ULL, 16ULL, bks, 512ULL, 0ULL, 0ULL);
@@ -11731,7 +11731,7 @@ inline bool run_p6_cpu_selftests(bool verbose = true,
             2048u, 512u, false, true, 0x100000ULL, 0x200000ULL,
             8u, 64ULL, 100000ULL, 768ULL, 2048ULL, 4096ULL, 8192ULL, 16384ULL, 16ULL, bks, 0ULL, 0ULL, 2048ULL);
         if (kx == k8 || km == k8 || kp == k8 || kx == km || km == kp) {
-            return fail("[Opus #41b NIT-3] ECB key failed to mix o_x_k128/o_mid_k128/o_part!");
+            return fail("[Audit NIT-3] ECB key failed to mix o_x_k128/o_mid_k128/o_part!");
         }
     }
 
@@ -11783,7 +11783,7 @@ inline bool run_p6_cpu_selftests(bool verbose = true,
         }
     }
 
-    // 14. [Opus #41b N-1] Sparse indexer incremental multi-chunk prefill + unaligned decode + slot offsets + gap fail-closed
+    // 14. [Audit N-1] Sparse indexer incremental multi-chunk prefill + unaligned decode + slot offsets + gap fail-closed
     {
         constexpr uint32_t kD = kQwen4IndexerHeadDim;
         constexpr uint32_t kR = kQwen4IndexerCompressRatio;
@@ -11801,7 +11801,7 @@ inline bool run_p6_cpu_selftests(bool verbose = true,
         a.k_pool[0] = 0x1000000ULL;
         if (a.k_pool_slot_va(0u, 0u) == a.k_pool_slot_va(0u, 1u) ||
             a.k_pool_slot_va(0u, 2u) - a.k_pool_slot_va(0u, 1u) != 64ULL * kD * 2ULL) {
-            return fail("[Opus #41b N-1] per-slot k_pool VA stride mismatch");
+            return fail("[Audit N-1] per-slot k_pool VA stride mismatch");
         }
         auto* st0 = a.state_for(0u, 0u);
         auto* st1 = a.state_for(0u, 1u);
@@ -11820,11 +11820,11 @@ inline bool run_p6_cpu_selftests(bool verbose = true,
         if (!apply_chunk(*st0, 0u, 10u) || !apply_chunk(*st0, 10u, 5u) ||
             !apply_chunk(*st0, 15u, 1u) || !apply_chunk(*st0, 16u, 1u) ||
             !apply_chunk(*st0, 17u, 1u) || !apply_chunk(*st0, 18u, 1u)) {
-            return fail("[Opus #41b N-1] incremental k_pool update failed");
+            return fail("[Audit N-1] incremental k_pool update failed");
         }
         for (size_t i = 0u; i < ref_pools.size(); ++i) {
             if (std::fabs(acc_pools[i] - ref_pools[i]) > 1e-5f) {
-                return fail("[Opus #41b N-1] incremental boundary pool mean diverged from full reference");
+                return fail("[Audit N-1] incremental boundary pool mean diverged from full reference");
             }
         }
         // Rollback within 16-token ring: rewrite pos 16 alone -> pool 4 equals full_k[16] exactly!
@@ -11833,7 +11833,7 @@ inline bool run_p6_cpu_selftests(bool verbose = true,
             const uint32_t np = qsa_sparse_indexer_update_kpools_host(
                 *st0, full_k.data() + size_t(16u) * kD, 1u, 16u, kD, kR, ps, out, cov);
             if (!cov || np != 1u || ps != 4u || std::fabs(out[0] - full_k[size_t(16u) * kD]) > 1e-6f) {
-                return fail("[Opus #41b N-1] boundary rollback within ring failed");
+                return fail("[Audit N-1] boundary rollback within ring failed");
             }
         }
         // Slot 1 untouched & gap detection fails closed to dense (coverage == false)!
@@ -11842,12 +11842,12 @@ inline bool run_p6_cpu_selftests(bool verbose = true,
             const uint32_t np = qsa_sparse_indexer_update_kpools_host(
                 *st1, full_k.data() + size_t(8u) * kD, 1u, 8u, kD, kR, ps, out, cov);
             if (cov || np != 0u || st1->valid_tokens != 0u) {
-                return fail("[Opus #41b N-1] unpopulated prefix gap did not fail closed");
+                return fail("[Audit N-1] unpopulated prefix gap did not fail closed");
             }
         }
     }
 
-    // 15. [Opus #41b N-2] Native MTP 4-stream distinct input broadcast-add (`r_mtp = h_n + e_n[None,:]`)
+    // 15. [Audit N-2] Native MTP 4-stream distinct input broadcast-add (`r_mtp = h_n + e_n[None,:]`)
     {
         constexpr uint32_t kH = 8u;
         std::vector<uint16_t> h4(4u * kH), e1(kH);
@@ -11859,19 +11859,19 @@ inline bool run_p6_cpu_selftests(bool verbose = true,
         }
         mtp_fuse_4stream_broadcast_add_bf16(h4.data(), e1.data(), 1u, kH);
         if (h4[0] == h4[kH] || h4[kH] == h4[2u * kH] || h4[2u * kH] == h4[3u * kH]) {
-            return fail("[Opus #41b N-2] MTP input streams collapsed to identical values");
+            return fail("[Audit N-2] MTP input streams collapsed to identical values");
         }
         for (uint32_t s = 0u; s < 4u; ++s) {
             for (uint32_t d = 0u; d < kH; ++d) {
                 const float exp_v = float((s + 1u) * 10u) + float(d) + 1.0f + 0.25f * float(d);
                 if (h4[size_t(s) * kH + d] != f32_to_bf16_rne_scalar(exp_v)) {
-                    return fail("[Opus #41b N-2] MTP 4-stream broadcast-add mismatch");
+                    return fail("[Audit N-2] MTP 4-stream broadcast-add mismatch");
                 }
             }
         }
     }
 
-    // 16. [Opus #41b N-6] Disjoint runner vs server checkpoint_id namespaces (never collides on evict_by_id)
+    // 16. [Audit N-6] Disjoint runner vs server checkpoint_id namespaces (never collides on evict_by_id)
     {
         HybridPrefixCheckpointCache cc(4u, 64ULL * 1024ULL * 1024ULL);
         const uint64_t r_id = cc.alloc_checkpoint_id(0ULL);
@@ -11880,7 +11880,7 @@ inline bool run_p6_cpu_selftests(bool verbose = true,
             HybridPrefixCheckpointCache::is_runner_allocated_id(s_id) ||
             r_id == s_id ||
             cc.alloc_checkpoint_id(kRunnerCheckpointIdTag | 1ULL) != 0ULL) {
-            return fail("[Opus #41b N-6] runner/server checkpoint_id namespace isolation failed");
+            return fail("[Audit N-6] runner/server checkpoint_id namespace isolation failed");
         }
         auto mk_ck = [&](const std::string& cid, bool srv, int32_t tok0) {
             HybridPrefixCheckpoint c{};
@@ -11896,15 +11896,15 @@ inline bool run_p6_cpu_selftests(bool verbose = true,
         if (!cc.save_checkpoint(mk_ck(std::to_string(r_id), false, 10)) ||
             !cc.save_checkpoint(mk_ck(std::to_string(s_id), true, 20)) ||
             cc.size() != 2u) {
-            return fail("[Opus #41b N-6] failed to store runner + server checkpoints");
+            return fail("[Audit N-6] failed to store runner + server checkpoints");
         }
         // Cross-namespace identical string must be refused cleanly.
         if (cc.save_checkpoint(mk_ck(std::to_string(r_id), true, 30))) {
-            return fail("[Opus #41b N-6] cross-namespace checkpoint collision was allowed");
+            return fail("[Audit N-6] cross-namespace checkpoint collision was allowed");
         }
         if (cc.evict_by_id(std::to_string(s_id)) != 1u || cc.size() != 1u ||
             cc.evict_by_id(std::to_string(r_id)) != 1u || cc.size() != 0u) {
-            return fail("[Opus #41b N-6] evict_by_id removed wrong entry across namespaces");
+            return fail("[Audit N-6] evict_by_id removed wrong entry across namespaces");
         }
         // Verify full 64-bit precision in JsonParser + parse_u64_or_str_id (no double rounding on bit-63 IDs!).
         JsonVal j_hi{};
@@ -11914,7 +11914,7 @@ inline bool run_p6_cpu_selftests(bool verbose = true,
             !parse_u64_or_str_id(j_hi.get("a"), ps, pn) || pn != (kRunnerCheckpointIdTag | 1ULL) ||
             !parse_u64_or_str_id(j_hi.get("b"), ps, pn) || pn != std::numeric_limits<uint64_t>::max() ||
             parse_u64_or_str_id(j_hi.get("f"), ps, pn)) {
-            return fail("[Opus #41b N-6] full 64-bit JsonParser Uint round-trip failed");
+            return fail("[Audit N-6] full 64-bit JsonParser Uint round-trip failed");
         }
     }
 

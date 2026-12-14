@@ -161,7 +161,7 @@ extern "C" void banz_device_snapshot(unsigned module, unsigned batch, unsigned s
 namespace {
 
 // SCAL's reserved long-SO monitor workaround SOB on DCORE0 (`sos_pool_long_monitor_wa`,
-// index 8184 = 0xFC107FE0). Must NEVER be used as our TPC dummy completion sink (Opus A P0-3).
+// index 8184 = 0xFC107FE0). Must NEVER be used as our TPC dummy completion sink (Audit A P0-3).
 inline constexpr uint32_t kForbiddenLongMonWaSobLbw = 0xFC107FE0u;
 inline constexpr unsigned kScalHighPriorityStream   = 1u; // scal.h:32
 inline constexpr unsigned kScalLowPriorityStream    = 2u; // scal.h:33
@@ -406,7 +406,7 @@ inline uint64_t fnv1a_64_bytes(const uint8_t* p, size_t n) noexcept {
 
 std::atomic<uint64_t> g_next_scal_instance_id{1ULL};
 
-// Opus 3A P2-3: Fail-closed single-thread ownership guard for shared `ecb_host_` / HBM sync
+// Audit P2-3: Fail-closed single-thread ownership guard for shared `ecb_host_` / HBM sync
 // staging buffer (`stage_hbm_image`, `launch_tpc_sync`, `launch_mme_sync`).
 // Active in all build modes (including `-DNDEBUG`); steady-state cost is one atomic load + cmp.
 bool check_ecb_owner_thread(std::atomic<std::thread::id>& slot,
@@ -809,7 +809,7 @@ TpcBinningInfo probe_tpc_binning_info(int compute_fd, uint32_t module_id) noexce
 bool DirectScalCard::open(uint32_t module_id, std::string* err_msg) {
     close();
 
-    // Opus A P1-11: fail-closed Node B guard BEFORE touching libhl-thunk or `/dev/accel*`.
+    // Audit A P1-11: fail-closed Node B guard BEFORE touching libhl-thunk or `/dev/accel*`.
     if (!is_module_allowed(module_id, nullptr, err_msg)) {
         return false;
     }
@@ -830,7 +830,7 @@ bool DirectScalCard::open(uint32_t module_id, std::string* err_msg) {
         return false;
     }
 
-    // Opus A P0-2: query live SRAM base address & raw hardware SRAM size from driver.
+    // Audit A P0-2: query live SRAM base address & raw hardware SRAM size from driver.
     HlThunkHwIpInfoAbi hw_ip{};
     auto fn_hw_ip = reinterpret_cast<FnHltHwIpInfo>(hlt_api_.hlthunk_get_hw_ip_info);
     if (!fn_hw_ip || fn_hw_ip(fd_, &hw_ip) != 0 || hw_ip.sram_base_address == 0ULL || hw_ip.sram_size == 0u) {
@@ -871,7 +871,7 @@ bool DirectScalCard::open(uint32_t module_id, std::string* err_msg) {
         return false;
     }
 
-    // Opus A P0-3: reserve the last SOB from SCAL's `compute_gp_sos` pool instead of
+    // Audit A P0-3: reserve the last SOB from SCAL's `compute_gp_sos` pool instead of
     // hardcoding SCAL's `sos_pool_long_monitor_wa` SOB 8184 (0xFC107FE0).
     {
         auto fn_so_pool      = reinterpret_cast<FnScalGetByName>(scal_api_.scal_get_so_pool_handle_by_name);
@@ -910,7 +910,7 @@ bool DirectScalCard::open(uint32_t module_id, std::string* err_msg) {
     hbm_shared_pool_ = nullptr;
     (void)fn_pool(scal_, "hbm_shared", &hbm_shared_pool_);
 
-    // Opus A P1-2: dynamically query completion counts for ALL 4 compute clusters
+    // Audit A P1-2: dynamically query completion counts for ALL 4 compute clusters
     // (`compute_tpc`, `mme`, `compute_edma`, `rotator`) so binned cards never hang.
     auto fn_cluster      = reinterpret_cast<FnScalGetByName>(scal_api_.scal_get_cluster_handle_by_name);
     auto fn_cluster_info = reinterpret_cast<FnScalClusterInfo>(scal_api_.scal_cluster_get_info);
@@ -1166,7 +1166,7 @@ bool DirectScalCard::submit_stream_ccb(StreamCtx& ctx,
         return false;
     }
 
-    // Opus A P1-1: enforce CCB consumer credit check so outstanding bytes never wrap
+    // Audit A P1-1: enforce CCB consumer credit check so outstanding bytes never wrap
     // `(pi % ccb_size) / sub_align` back to 0 (which firmware treats as an empty ring).
     while (!ctx.inflight.empty() &&
            !native_ring_fits(ctx.ccb_pi, ctx.inflight.front().second, ctx.ccb_size,
@@ -1248,7 +1248,7 @@ bool DirectScalCard::wait_stream_cg(StreamCtx& ctx, uint64_t target, double time
         }
         cpu_relax();
         if ((++spins & 0xFFFu) == 0u) {
-            // Opus A P0-4: poll cross-rank AbortCoordinator inside spin-wait loop.
+            // Audit A P0-4: poll cross-rank AbortCoordinator inside spin-wait loop.
             if (abort_ && abort_->is_aborted(abort_epoch_)) {
                 poisoned_.store(true, std::memory_order_release);
                 if (err_msg) *err_msg = "peer abort detected during CG wait (card poisoned)";
@@ -1421,7 +1421,7 @@ bool DirectScalCard::build_tpc_image(const TpcLaunchParams& params,
         if (err_msg) *err_msg = "Invalid TpcLaunchParams";
         return false;
     }
-    // Opus A R3: rate_limit_rst_token == 0 deadlocks Gaudi 2 TPC!
+    // Audit A R3: rate_limit_rst_token == 0 deadlocks Gaudi 2 TPC!
     if (params.wr_rate_limit_rst_token == 0u || params.rd_rate_limit_rst_token == 0u) {
         if (err_msg) {
             *err_msg = "Invalid TpcLaunchParams: wr/rd rate_limit_rst_token must be non-zero (0 deadlocks TPC)";
@@ -1509,7 +1509,7 @@ bool DirectScalCard::build_tpc_image(const TpcLaunchParams& params,
         }
     }
 
-    // Opus A P0-3: route unconsumed TPC completion write (add +0) to our OWNED `compute_gp_sos` SOB.
+    // Audit A P0-3: route unconsumed TPC completion write (add +0) to our OWNED `compute_gp_sos` SOB.
     grp_tmp.clear();
     append_qman_wreg32(grp_tmp, kRegTpcSyncObjMessage, 0x80000000u, /*swtc=*/false);
     append_qman_wreg32(grp_tmp, kRegTpcSyncObjAddr,    tpc_sink_sob_lbw_, /*swtc=*/false);
@@ -1524,7 +1524,7 @@ bool DirectScalCard::build_tpc_image(const TpcLaunchParams& params,
     append_qman_wreg32(grp_tmp, kRegTpcNonTensorBase, nt_words[0], /*swtc=*/false);
     append_qman_wreg_bulk(grp_tmp, static_cast<uint16_t>(kRegTpcNonTensorBase + 4u), nt_words + 1, /*num_qwords=*/26u, /*swtc=*/false);
 
-    // H1 Tier 1 #4 / Opus A S3: invalidate D/L/T caches always (bits 1..3 = 0x0E);
+    // H1 Tier 1 #4 / Audit A S3: invalidate D/L/T caches always (bits 1..3 = 0x0E);
     // set bit 0 (`icache_invalidate`) ONLY on cold kernel switch or after `invalidate_tpc_icache()`.
     const uint32_t cmd_in_grp = static_cast<uint32_t>(grp_tmp.size());
     QmanPacketWreg32 cmd_pkt{};
@@ -1749,7 +1749,7 @@ bool DirectScalCard::build_mme_image(const MmeDescriptorTemplate& tmpl,
         MmeDescriptorTemplate tmp = tmpl;
         tmp.dwords = raw_dw;
         std::array<uint32_t, kGaudi2MmeDescDwords> patched{};
-        // Opus A P1-3: propagate per-activation base deltas and reject storeEn1=1 without Cout1!
+        // Audit A P1-3: propagate per-activation base deltas and reject storeEn1=1 without Cout1!
         if (!tmp.patch_into(addr_a, addr_b, addr_c, /*sob_addr=*/0u, patched,
                             addr_cout1, da, db, dc, dc1)) {
             if (err_msg) {
@@ -2108,7 +2108,7 @@ bool DirectScalCard::prepare_mme_launch(const MmeDescriptorTemplate& tmpl,
 }
 
 void DirectScalCard::free_prepared_launch(PreparedLaunch& pl) noexcept {
-    // Opus A R4: skip `scal_free_buffer` if owning `scal_` instance was already closed/reopened.
+    // Audit A R4: skip `scal_free_buffer` if owning `scal_` instance was already closed/reopened.
     if (pl.hbm_scal_buf && scal_api_.scal_free_buffer &&
         pl.owner_scal != nullptr && pl.owner_scal == scal_ &&
         pl.owner_instance_id != 0ULL && pl.owner_instance_id == scal_instance_id_) {
@@ -2126,7 +2126,7 @@ bool DirectScalCard::validate_and_select_prepared_chunks(const PreparedLaunch& p
         if (err_msg) *err_msg = "PreparedLaunch is invalid";
         return false;
     }
-    // Opus 3A P2-2: Never skip owner check when `pl.owner_scal == nullptr` (matches
+    // Audit P2-2: Never skip owner check when `pl.owner_scal == nullptr` (matches
     // `enqueue_chain_impl` verbatim). On any open card (`scal_ != nullptr`, `scal_instance_id_ != 0`),
     // an unowned `owner_scal == nullptr` or zero `owner_instance_id` always fails closed.
     if (pl.owner_scal != scal_ || pl.owner_instance_id != scal_instance_id_) {
@@ -2199,7 +2199,7 @@ bool DirectScalCard::enqueue_prepared(CommandStreamBuilder& ccb,
         if (err_msg) *err_msg = "CommandStreamBuilder error enqueuing PreparedLaunch";
         return false;
     }
-    // Opus A R1: keep recipe_base0 & TPC ISA trackers coherent after enqueuing a PreparedLaunch
+    // Audit A R1: keep recipe_base0 & TPC ISA trackers coherent after enqueuing a PreparedLaunch
     // so a subsequent normal launch can NEVER skip `UPDATE_RECIPE_BASE_V2` and run a stale ECB!
     if (last_base) *last_base = pl.exec_dev_va;
     if (pl.engine_group == kScalGroupTpc && pl.tpc_kernel_va != 0ULL) {
@@ -2233,7 +2233,7 @@ bool DirectScalCard::build_sync_launch_ccb(uint8_t engine_group,
     const uint8_t all_grps[4] = {kScalGroupMme, kScalGroupTpc, kScalGroupEdma, kScalGroupRtr};
     const uint16_t all_target = compute_all_barrier_target();
     out_ccb.set_command_alignment(compute_.cmd_align);
-    // Pass-7 P0-1 (Opus #43): ALWAYS emit `UPDATE_RECIPE_BASE_V2` unconditionally on standalone
+    // Pass-7 P0-1 (Audit): ALWAYS emit `UPDATE_RECIPE_BASE_V2` unconditionally on standalone
     // synchronous launches. External/async paths (runner raw `compute1` `scal_stream_submit`
     // streams and custom `submit_compute_ccb` callers: FlashAttn, WY, MoE, `PreparedChain`) move
     // the hardware recipe_base0 register without updating `last_recipe_base0_*_`; emitting 32B
@@ -2337,7 +2337,7 @@ bool DirectScalCard::launch_tpc_sync(const TpcLaunchParams& params,
     std::memcpy(ecb_host_, img.data(), img.size());
     __atomic_thread_fence(__ATOMIC_RELEASE);
 
-    // Opus A P0-1: honest timer starts BEFORE the synchronous `memcpy_h2d` staging PDMA!
+    // Audit A P0-1: honest timer starts BEFORE the synchronous `memcpy_h2d` staging PDMA!
     const auto t0 = std::chrono::steady_clock::now();
     double stage_us = 0.0;
 
@@ -2349,7 +2349,7 @@ bool DirectScalCard::launch_tpc_sync(const TpcLaunchParams& params,
         exec_core_addr = ecb_hbm_core_addr_;
     }
 
-    // Pass-7 P0-1 (Opus #43): unconditionally emit `UPDATE_RECIPE_BASE_V2` via `build_sync_launch_ccb`.
+    // Pass-7 P0-1 (Audit): unconditionally emit `UPDATE_RECIPE_BASE_V2` via `build_sync_launch_ccb`.
     CommandStreamBuilder ccb;
     if (!build_sync_launch_ccb(kScalGroupTpc,
                                exec_dev_va,
@@ -2412,7 +2412,7 @@ bool DirectScalCard::launch_mme_sync(const MmeDescriptorTemplate& tmpl,
     std::memcpy(ecb_host_, img.data(), img.size());
     __atomic_thread_fence(__ATOMIC_RELEASE);
 
-    // Opus A P0-1: honest timer starts BEFORE the synchronous `memcpy_h2d` staging PDMA!
+    // Audit A P0-1: honest timer starts BEFORE the synchronous `memcpy_h2d` staging PDMA!
     const auto t0 = std::chrono::steady_clock::now();
     double stage_us = 0.0;
 
@@ -2424,7 +2424,7 @@ bool DirectScalCard::launch_mme_sync(const MmeDescriptorTemplate& tmpl,
         exec_core_addr = ecb_hbm_core_addr_;
     }
 
-    // Pass-7 P0-1 (Opus #43): unconditionally emit `UPDATE_RECIPE_BASE_V2` via `build_sync_launch_ccb`.
+    // Pass-7 P0-1 (Audit): unconditionally emit `UPDATE_RECIPE_BASE_V2` via `build_sync_launch_ccb`.
     CommandStreamBuilder ccb;
     if (!build_sync_launch_ccb(kScalGroupMme,
                                exec_dev_va,
@@ -2522,7 +2522,7 @@ bool DirectScalCard::ensure_chain_sync_ready(std::string* err_msg) {
         st.mme_fence_addr[j] = kG2Dcore0MmeQmBase + dc * kG2DcoreStride + kG2QmCpFence3Rdata4;
     }
 
-    // Guard against co-residence with Intel HCL 1.24.2 (Opus P1-3): HCL claims all 3 arch stream
+    // Guard against co-residence with Intel HCL 1.24.2 (Audit P1-3): HCL claims all 3 arch stream
     // pools (numberOfArchsStreams=3), including network_gp_sos_2 and network_gp_monitors_2.
     // FastArShm does not load or initialize HCL streams and is unaffected.
     const char* allow_hcl_env = std::getenv("BANZ_ALLOW_PCHAIN_WITH_HCL");
@@ -2554,7 +2554,7 @@ bool DirectScalCard::ensure_chain_sync_ready(std::string* err_msg) {
     // (Gaudi 2 SM monitors can only observe SOBs within the same DCORE Sync Manager).
     // Note: in default.json, compute_gp_sos is on sm=0 while compute_gp_monitors is on sm=3;
     // network_gp_sos_2 + network_gp_monitors_2 share sm=1 (unused by compute0 and FastArShm).
-    // No fallback to network_gp_*_1 (Opus P1-3).
+    // No fallback to network_gp_*_1 (Audit P1-3).
     const struct { const char* so; const char* mon; } kPoolPairs[] = {
         {"network_gp_sos_2", "network_gp_monitors_2"},
     };
@@ -2616,7 +2616,7 @@ bool DirectScalCard::ensure_chain_sync_ready(std::string* err_msg) {
         st.mon_mme[j] = static_cast<uint16_t>(mon_start + st.num_tpc + j);
     }
 
-    // Two-pass hardware hygiene & pre-configuration (Opus P1-2):
+    // Two-pass hardware hygiene & pre-configuration (Audit P1-2):
     // Pass 1: Zero owned SOBs and force-disarm any stale armed owned monitors from a prior
     // timed-out/reopened session by directing their payload to a benign atomic +0 on tpc_sobs[0]
     // and arming GREQ >= 0 (fires immediately and disarms), then drain via barrier + CG wait.
@@ -2746,7 +2746,7 @@ TpcChainBoxAssignment assign_chain_tpc_engines(const ChainOpSpec& op,
     const bool explicit_start = (op.flags & kChainOpExplicitTpcStart) != 0u;
     if (explicit_start) {
         if (static_cast<uint32_t>(op.tpc_start_engine) >= n_tpc) {
-            // Fail closed (Opus 5.5 P1-1): never wrap an out-of-range explicit start engine silently.
+            // Fail closed (Audit P1-1): never wrap an out-of-range explicit start engine silently.
             out.active_engines = 0u;
             out.engine_mask    = 0u;
             out.out_of_range   = true;
@@ -2757,7 +2757,7 @@ TpcChainBoxAssignment assign_chain_tpc_engines(const ChainOpSpec& op,
         io_group_cursor  = (out.start_engine + out.active_engines) % n_tpc;
     } else if (rotate_single_box_tpc && explicit_same_grp && out.total_boxes == 1u) {
         // Rotate ONLY explicitly tagged independent same-group siblings (`kChainOpSameGroupAsPrev`)
-        // when `rotate_single_box_tpc` is enabled (Opus 5.5 P0-1).
+        // when `rotate_single_box_tpc` is enabled (Audit P0-1).
         out.start_engine = io_group_cursor % n_tpc;
         out.rotated      = (out.start_engine != 0u);
         io_group_cursor  = (out.start_engine + 1u) % n_tpc;
@@ -3075,7 +3075,7 @@ bool verify_chain_mme_op9_ecb_image_per_eng(const std::vector<uint8_t>& mme_img,
                 }
                 const uint32_t ctrl_ca = read_u32_le(mme_img.data() + base + pos + 4u);
                 if ((w0 & (kBanzMoeW0SwtcBit | kBanzMoeW0YieldBit)) != 0u) {
-                    return fail("verify_chain_mme_op9_ecb_image: forbidden mid-chain SWTC/YIELD on op9 (Opus P2-11)");
+                    return fail("verify_chain_mme_op9_ecb_image: forbidden mid-chain SWTC/YIELD on op9 (Audit P2-11)");
                 }
                 const uint32_t cpu_idx = (w0 >> 8) & 0xFFu;
                 if (cpu_idx != e) {
@@ -3510,7 +3510,7 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
     uint32_t mme_eb_deferred_cnt = 0u;
     std::vector<std::array<uint16_t, kTotalSobSlots>> mme_waited(n_mme);
     for (auto& a : mme_waited) a.fill(0u);
-    // Dedicated MME Engine ARC-level TPC SOB watermark (`op9` firmware WAIT_SOB only, Opus P1-1).
+    // Dedicated MME Engine ARC-level TPC SOB watermark (`op9` firmware WAIT_SOB only, Audit P1-1).
     // Strictly separate from `mme_waited` (QMAN CQ-level MON_ARM+FENCE3), because QMAN CQ fences
     // do not block the Engine ARC CPU from executing `op9` and reading `s_topk_ids_shared[L]`.
     std::vector<std::array<uint16_t, ChainSyncConfig::kNumTpcSobs>> arc_waited(n_mme);
@@ -5720,7 +5720,7 @@ bool DirectScalCard::enqueue_chain_impl(CommandStreamBuilder& ccb,
         if (err_msg) *err_msg = "PreparedChain is invalid";
         return false;
     }
-    // Opus P1-4: Forbid unguarded scheduler LBW_WRITE SOB zeroing in async/pipelined enqueue_chain.
+    // Audit P1-4: Forbid unguarded scheduler LBW_WRITE SOB zeroing in async/pipelined enqueue_chain.
     if (!ch.in_chain_sob_reset && !allow_host_sob_reset) {
         if (err_msg) {
             *err_msg = "enqueue_chain requires in_chain_sob_reset=true for async/pipelined safety; "
@@ -5788,7 +5788,7 @@ bool DirectScalCard::finalize_chain_sync_ccb(CommandStreamBuilder& ccb,
     ccb.emit_dispatch_barrier(all_grps, 4u);
     ccb.pad_to_256();
     if (ccb.has_error()) {
-        // Opus #44a P1-1: clear unsubmitted chain recipe_base0 trackers on finalization error.
+        // Audit P1-1: clear unsubmitted chain recipe_base0 trackers on finalization error.
         reset_recipe_base_trackers();
         if (err_msg) *err_msg = "CommandStreamBuilder error finalizing PreparedChain CCB";
         return false;
@@ -5805,7 +5805,7 @@ bool DirectScalCard::launch_chain_sync(const PreparedChain& ch,
         if (err_msg) *err_msg = "DirectScalCard is not open";
         return false;
     }
-    // Drain any prior async compute0 CCB before emitting scheduler LBW_WRITE SOB zeroes (Opus P1-4).
+    // Drain any prior async compute0 CCB before emitting scheduler LBW_WRITE SOB zeroes (Audit P1-4).
     if (ch.valid() && !ch.in_chain_sob_reset && !compute_.inflight.empty()) {
         if (!wait_compute_cg(compute_.inflight.back().first, timeout_ms, err_msg)) {
             return false;
@@ -5817,7 +5817,7 @@ bool DirectScalCard::launch_chain_sync(const PreparedChain& ch,
     ccb.emit_alloc_barrier_v2(static_cast<uint8_t>(compute_.cg_index),
                               compute_all_barrier_target(), all_grps, 4u, true, true, 1u);
     // Pass-7 P0-1: standalone sync chain launch also unconditionally emits UPDATE_RECIPE_BASE_V2.
-    // Opus #44a P1-1: reset trackers on every failure return so unsubmitted bases never linger.
+    // Audit P1-1: reset trackers on every failure return so unsubmitted bases never linger.
     reset_recipe_base_trackers();
     if (!enqueue_chain_impl(ccb, ch, /*allow_host_sob_reset=*/true, err_msg)) {
         reset_recipe_base_trackers();

@@ -1280,7 +1280,7 @@ inline bool should_use_mme_moe(ModelFamily fam, uint32_t num_tokens, BlockScaleM
                                uint32_t min_tokens_override = 0u) noexcept {
     if (!scale_mode_allowed(mode, lossy_oracle_verified)) return false;
     if (mode == BlockScaleMode::kPerExpertFp8 || mode == BlockScaleMode::kPerNBlock128Fp8) {
-        // Opus audit P1 gate (OPUS_VET_P3_MOE_MME.md): block lossy rescaled FP8 unless caller
+        // Review Audit P1 gate (AUDIT_VET_P3_MOE_MME.md): block lossy rescaled FP8 unless caller
         // explicitly certifies full-model oracle/C840 verification passed.
         return num_tokens >= (fam == ModelFamily::kQwen4_35B_TP1
                                   ? kCrossoverT_Qwen4_PerExpertFp8

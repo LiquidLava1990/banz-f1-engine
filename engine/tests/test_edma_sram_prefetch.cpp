@@ -288,7 +288,7 @@ void test_static_qman_5edma_ecb_and_sob_mon_40_layers() {
     std::string err;
     CHECK(check_edma_sob_pool_headroom(hr, scfg, edma_mons, mme_mons, &err),
           "realistic network_gp_sos_2/monitors_2 headroom succeeds");
-    // [Opus W16 P1-4] EDMA low-pool SOBs & MONs MUST start at base + 5 (strictly above wave fence slot base + 4)!
+    // [Audit W16 P1-4] EDMA low-pool SOBs & MONs MUST start at base + 5 (strictly above wave fence slot base + 4)!
     CHECK(scfg.edma_done_sob_bank_a == (2048u + kEdmaLowPoolSlotOffset) &&
               scfg.mme_release_sob_bank_b == (2048u + kEdmaLowPoolSlotOffset + 3u) &&
               scfg.edma_done_sob_bank_a > (2048u + kWaveFenceSlotOffsetCeiling),

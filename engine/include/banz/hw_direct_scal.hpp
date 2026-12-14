@@ -58,7 +58,7 @@ struct TpcLaunchParams {
 };
 
 // Persistent load-time built ECB + Static QMAN launch image living in HBM (`hbm_shared`).
-// Enables ZERO per-step PDMA staging copies (`stage_us == 0.0`, Opus A P0-1).
+// Enables ZERO per-step PDMA staging copies (`stage_us == 0.0`, Audit A P0-1).
 // Tracks `kernel_epoch` & `code_hash` so hot-swapped kernels fail closed against stale ECBs!
 struct PreparedLaunch {
     void*    hbm_scal_buf            = nullptr; // Allocated from `hbm_shared` (or `host_shared` fallback)
@@ -712,7 +712,7 @@ struct CompiledChainImages {
 // (`ECB_CMD_BANZ_MOE_EXEC`) commands. Proves:
 //   - Dynamic ECB chunk 0 is `NOP(yield=0, switch_cq=1)` with valid 256B LIST_SIZE,
 //   - Zero Static ECB commands straddle 256B chunk boundaries,
-//   - Every `op9` has `SWTC=0, YIELD=0` (no mid-chain SWTC per Opus P2-11), valid 8B-aligned
+//   - Every `op9` has `SWTC=0, YIELD=0` (no mid-chain SWTC per Audit P2-11), valid 8B-aligned
 //     `ctrl_core_addr` in `[0x40000000..0x7FFFFFFF]`, exact `cpu_index == e`, and is immediately
 //     preceded by a `STATIC_DESC_V2` with ZERO writes to `0xB004` (`MME_CTRL_LO_CMD`),
 //   - QMAN `SWTC=1` appears ONLY on the very last QMAN packet of each MME engine!
@@ -777,7 +777,7 @@ public:
     DirectScalCard(const DirectScalCard&) = delete;
     DirectScalCard& operator=(const DirectScalCard&) = delete;
 
-    // Default fail-closed module allowlist (Opus A P1-11): Node A ONLY (`4,5,6,7`).
+    // Default fail-closed module allowlist (Audit A P1-11): Node A ONLY (`4,5,6,7`).
     // Modules 0..3 (live Node B) are refused unless `BANZ_ALLOWED_MODULES` overrides explicitly.
     static constexpr const char* kDefaultAllowedModules = "4,5,6,7";
     static bool is_module_allowed(uint32_t module_id,
@@ -788,7 +788,7 @@ public:
     void close() noexcept;
     bool is_open() const noexcept { return fd_ >= 0 && scal_ != nullptr; }
 
-    // Cross-rank abort & poison control (Opus A P0-4).
+    // Cross-rank abort & poison control (Audit A P0-4).
     // Once a CG wait times out or observes peer abort, `poisoned_` latches true and all
     // subsequent `submit_*` / `launch_*` / `prepare_*` calls fail closed until `close()` + reopen.
     void set_abort(AbortCoordinator* ac, uint64_t epoch) noexcept {
@@ -874,7 +874,7 @@ public:
                                 std::string* err_msg = nullptr);
 
     // Persistent launch images: stage ECB + Static QMAN payload ONCE into HBM at prepare time,
-    // then dispatch repeatedly with ZERO per-step PDMA (`stage_us == 0.0`, Opus A P0-1).
+    // then dispatch repeatedly with ZERO per-step PDMA (`stage_us == 0.0`, Audit A P0-1).
     bool prepare_tpc_launch(const TpcLaunchParams& params,
                             PreparedLaunch& out,
                             std::string* err_msg = nullptr,
@@ -890,7 +890,7 @@ public:
 
     // Appends optional `UPDATE_RECIPE_BASE_V2` + `DISPATCH_COMPUTE_ECB_LIST_V3` into `ccb`
     // (zero PDMA). Updates `last_recipe_base0_*` (and `last_tpc_isa_va_` for TPC) so a
-    // following normal launch can never skip `UPDATE_RECIPE_BASE_V2` (Opus A R1).
+    // following normal launch can never skip `UPDATE_RECIPE_BASE_V2` (Audit A R1).
     // Fails closed if `poisoned_`, `pl.kernel_epoch != kernel_epoch_`, owning `scal_`
     // mismatch, cold launch on a warm-only TPC image, or non-zero `expected_code_hash` mismatch.
     bool enqueue_prepared(CommandStreamBuilder& ccb,
@@ -939,7 +939,7 @@ public:
 
     // Builds the 256B-padded synchronous single-op compute0 CCB used by `launch_tpc_sync`,
     // `launch_mme_sync`, and `launch_prepared_sync`.
-    // Pass-7 P0-1 (Opus #43): ALWAYS emits `UPDATE_RECIPE_BASE_V2` unconditionally before
+    // Pass-7 P0-1 (Audit): ALWAYS emits `UPDATE_RECIPE_BASE_V2` unconditionally before
     // `ALLOC_BARRIER_V2` / `DISPATCH_COMPUTE_ECB_LIST_V3` regardless of `last_recipe_base0_*_`
     // so external/async chains can never leave hardware `recipe_base0` pointing at another image.
     bool build_sync_launch_ccb(uint8_t engine_group,
@@ -953,7 +953,7 @@ public:
                                std::string* err_msg = nullptr) const;
 
     // Appends final `DISPATCH_BARRIER` + `pad_to_256()` for `launch_chain_sync`; if `ccb.has_error()`
-    // is set, resets `last_recipe_base0_*_` trackers fail-closed (Opus #44a P1-1) so unsubmitted
+    // is set, resets `last_recipe_base0_*_` trackers fail-closed (Audit P1-1) so unsubmitted
     // chain addresses can never suppress a subsequent `UPDATE_RECIPE_BASE_V2`.
     bool finalize_chain_sync_ccb(CommandStreamBuilder& ccb,
                                  std::string* err_msg = nullptr);
@@ -1117,11 +1117,11 @@ private:
     uint64_t scratch_dev_va_  = 0u;
     uint64_t scratch_bytes_   = 16u * 1024u * 1024u;
 
-    // Single-thread owner guard for shared `ecb_host_` / HBM sync staging buffer (Opus 3A P2-3).
+    // Single-thread owner guard for shared `ecb_host_` / HBM sync staging buffer (Audit P2-3).
     std::atomic<std::thread::id> owner_thread_{};
 };
 
-// Free helper matching Opus A P0-2 snippet.
+// Free helper matching Audit A P0-2 snippet.
 inline std::optional<SramWindow> query_sram_window(const DirectScalCard& card) noexcept {
     return card.query_sram_window();
 }

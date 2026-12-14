@@ -57,11 +57,11 @@ namespace banz_mme_flash {
 
 inline constexpr float kLog2E = 1.4426950408889634f;
 // Strict upper bound (< INT32_MAX / 2) for uint32 -> int32 TPC scalar args and
-// wrap-free `q_offset + t_q` / `q_offset + q_last + 1` arithmetic (Opus #31 P2-4).
+// wrap-free `q_offset + t_q` / `q_offset + q_last + 1` arithmetic (Audit P2-4).
 inline constexpr uint32_t kMaxFlashIndex = (1u << 30);
 
 // Typed build status stored on OwnedFlashPlan so callers (e.g. chunk auto-halving)
-// do not rely on raw error-message substring matching (Opus #31 P2-8).
+// do not rely on raw error-message substring matching (Audit P2-8).
 enum class FlashBuildError : uint8_t {
     kNone                  = 0,
     kInvalidConfig         = 1,
@@ -495,7 +495,7 @@ struct OwnedFlashPlan {
     void free(ge::DirectScalCard& card) noexcept {
         // After a submit/wait failure, deliberately quarantine (do not reclaim)
         // SCAL hbm_shared chain memory so the device cannot fetch reallocated ECBs
-        // while earlier packets may still be running (Opus #31 P2-7).
+        // while earlier packets may still be running (Audit P2-7).
         if (!quarantined) {
             for (auto& ch : chains) card.free_prepared_chain(ch);
         }
@@ -563,7 +563,7 @@ struct OwnedFlashPlan {
 namespace detail {
 
 // O(n_bq) tile counter with O(1) closed-form unmasked K-tile math per Q-block.
-// Saturates outputs at UINT32_MAX so tiny tile sizes on huge sequences cannot wrap (Opus 5.5 P2-4).
+// Saturates outputs at UINT32_MAX so tiny tile sizes on huge sequences cannot wrap (Audit P2-4).
 inline void count_active_tiles(uint32_t t_q, uint32_t t_kv, uint32_t q_offset,
                                uint32_t window_size, bool causal,
                                uint32_t bq, uint32_t bk,
@@ -1532,7 +1532,7 @@ inline bool validate_index_bounds(const PrefillFlashConfig& cfg,
     return true;
 }
 
-// Wave 7 (Opus Vet W6 R2 [P2]): Extract sparse KV-tile lookup & Q-tile segment emission
+// Wave 7 (Audit Vet W6 R2 [P2]): Extract sparse KV-tile lookup & Q-tile segment emission
 // helpers so `build_prefill_flash_plan` stays flat (max nesting <= 2).
 inline uint32_t collect_sparse_kv_tiles(const uint64_t* qt_tile_masks,
                                         uint32_t mask_words,
@@ -2589,7 +2589,7 @@ private:
 };
 
 // Guard preventing stale `unmap_host` / `free_prepared_chain` after card close/reopen
-// (Opus 5.5 P1-1 + R2). Matches `DirectScalCard::free_prepared_chain` ownership semantics:
+// (Audit P1-1 + R2). Matches `DirectScalCard::free_prepared_chain` ownership semantics:
 // even if `malloc` reuses the same SCAL handle address on reopen, `open()` assigns a fresh
 // non-zero `scal_instance_id_` while `invalidate_tpc_icache()` (ELF reload) keeps the same
 // `scal_instance_id_` so `clear()` properly unmaps host shadows and frees SCAL HBM.
@@ -2615,7 +2615,7 @@ inline void fnv1a_update_val(uint64_t& h, const T& v) noexcept {
     fnv1a_update_bytes(h, &v, sizeof(T));
 }
 
-// Deterministic 64-bit FNV-1a content hash of an `MmeDescriptorTemplate` (Opus 5.5 P1-2).
+// Deterministic 64-bit FNV-1a content hash of an `MmeDescriptorTemplate` (Audit P1-2).
 // Hashes explicit scalar fields (no struct padding) plus primary and per-engine descriptor
 // dword arrays so in-place retunes or binary reloads never alias cached templates.
 inline uint64_t hash_mme_descriptor_template(const ge::MmeDescriptorTemplate& t) noexcept {
@@ -2822,7 +2822,7 @@ inline bool copy_h2d_shadow_slice(ge::DirectScalCard& card,
 
 // Resident reusable FlashAttention template cache with optional 2-slot ping-pong double buffering
 // overlapping `pdma_tx` H2D descriptor patching against `compute0` execution (Fable Wave 2 #14).
-// Lifetime requirement (Opus 5.5 P2-1): the bound `DirectScalCard` must outlive this cache, or the
+// Lifetime requirement (Audit P2-1): the bound `DirectScalCard` must outlive this cache, or the
 // caller must invoke `clear(card)` before destroying or replacing that `DirectScalCard` instance.
 class PrefillFlashTemplateCache {
 public:
@@ -2884,7 +2884,7 @@ public:
     }
 
     // Call if an `MmeDescriptorCache` is mutated in-place or reloaded: drops memoized
-    // MME lookups AND evicts all idle cached templates (Opus 5.5 P1-2). Inflight or
+    // MME lookups AND evicts all idle cached templates (Audit P1-2). Inflight or
     // quarantined slots stay protected until drained or cleared.
     void invalidate_mme_memo(ge::DirectScalCard* card = nullptr) noexcept {
         mme_memo_.clear();
@@ -2947,7 +2947,7 @@ public:
     }
 
     // Clears cached templates. When `free_quarantined == false` (e.g. `reload_tpc_elfs` mid-run,
-    // Opus P2-d), idle slots are freed while active quarantined or inflight slots after a timeout
+    // Audit P2-d), idle slots are freed while active quarantined or inflight slots after a timeout
     // remain retained and accounted for until teardown (`free_quarantined == true`).
     void clear(ge::DirectScalCard& card, bool free_quarantined = true) noexcept {
         if (free_quarantined) {
@@ -3019,7 +3019,7 @@ public:
 
         // Invalidate cache cleanly if bound card, SCAL instance, or kernel ELF epoch changed.
         // Preserve active quarantined/inflight slots when only `kernel_epoch_` bumped on the
-        // same open card/SCAL instance (Opus P2-d).
+        // same open card/SCAL instance (Audit P2-d).
         if (owner_card_ != nullptr &&
             (owner_card_ != &card || owner_scal_ != card.scal_handle() ||
              kernel_epoch_ != card.kernel_epoch())) {
@@ -3084,14 +3084,14 @@ public:
         const ge::MmeDType mme_dt = cfg.use_fp8_mme ? ge::MmeDType::FP8_143 : ge::MmeDType::BF16;
         // Validate the single chosen `(m_tile, d_head, bk, mme_dt)` pair directly against
         // `mme_cache` once per layer call so in-place descriptor overwrites (same pointer and
-        // same `size()`) never silently alias a stale cached template (Opus 5.5 P1-2).
+        // same `size()`) never silently alias a stale cached template (Audit P1-2).
         const auto& mme_pair = refresh_mme_pair(mme_cache, m_tile, cfg.d_head, bk, mme_dt);
         if (!mme_pair.present) {
             return finish_fail(FlashBuildError::kMissingMmeTemplate,
                                "Missing MME template for resident FlashAttn tile");
         }
 
-        // Initialize PreparedChain sync state BEFORE reading `chain_num_tpc()` (Opus 5.5 P1-1).
+        // Initialize PreparedChain sync state BEFORE reading `chain_num_tpc()` (Audit P1-1).
         {
             std::string serr;
             if (!card.init_chain_sync(&serr)) {
@@ -3522,8 +3522,8 @@ private:
             card.free_prepared_chain(sl.ch);
             sl.shadow.reset();
         } else {
-            // Quarantine (Opus #31 P2-7) OR stale SCAL instance after close/reopen
-            // (Opus 5.5 P1-1): detach cleanly without calling `unmap_host` or
+            // Quarantine (Audit P2-7) OR stale SCAL instance after close/reopen
+            // (Audit P1-1): detach cleanly without calling `unmap_host` or
             // `free_prepared_chain` against a different driver context.
             if (sl.quarantined || sl.inflight || sl.shadow_dev_va != 0ULL) {
                 sl.shadow.detach_leaked();
@@ -3878,7 +3878,7 @@ inline bool run_prefill_flash_chunked_sync(ge::DirectScalCard& card,
                 built = true;
                 break;
             }
-            // Auto-halve chunk size if SCAL `hbm_shared` descriptor pool is full (Opus #31 P2-8).
+            // Auto-halve chunk size if SCAL `hbm_shared` descriptor pool is full (Audit P2-8).
             if (plan.last_error == FlashBuildError::kDescriptorAllocFailed && cur_q > 256u) {
                 cur_q = std::max(256u, (cur_q / 2u) & ~127u);
                 cq = cur_q;

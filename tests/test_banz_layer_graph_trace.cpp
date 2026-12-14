@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // CPU test: typed layer graph (ge::LayerPlan) drives the census, planner and prefetch pass with no
-// runner and no hand template (Astra F2 "one authoritative graph"; F4 gate 1 direction).
+// runner and no hand template (Audit F2 "one authoritative graph"; F4 gate 1 direction).
 #include "banz/hbm_stream_scheduler.hpp"
 #include "banz_layer_fusion_planner.hpp"
 #include "banz_layer_graph_trace.hpp"

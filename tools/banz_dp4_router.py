@@ -88,7 +88,7 @@ _HAS_ASYNCIO_TIMEOUT = hasattr(asyncio, "timeout")
 
 ALLOWED_HTTP_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
 
-# Public inference routes exposed via :18274 (Opus #44d P2-12: admin /v1/engine/* is blocked 403).
+# Public inference routes exposed via :18274 (Audit P2-12: admin /v1/engine/* is blocked 403).
 ALLOWED_PROXY_PATHS = frozenset(
     {
         "/v1/chat/completions",
@@ -113,13 +113,13 @@ PREFIX_ROUTED_PATHS = frozenset(
 
 BILLING_HEADER_PREFIX = "x-anthropic-billing-header"
 
-DEFAULT_PREFIX_USER_BYTES = 1024 * 1024  # 1 MiB (Opus #44d-2 P1-3)
+DEFAULT_PREFIX_USER_BYTES = 1024 * 1024  # 1 MiB (Audit P1-3)
 DEFAULT_PREFIX_SYSTEM_BYTES = 65536
 DEFAULT_PREFIX_LEADING_SYSTEM_BYTES = 8192  # W23-R3: stable leading system-prefix cap (head-only)
 DEFAULT_PREFIX_TOOLS_BYTES = 16384
 DEFAULT_PREFIX_TAIL_BYTES = 4096
 DEFAULT_SYSTEM_PREFIX_MIN_BYTES = 512  # Wave-7: min normalized system+tools UTF-8 bytes for secondary affinity
-DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB (Opus #44d-2 P2-N2)
+DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB (Audit P2-N2)
 DEFAULT_STICKY_SLACK = 2  # W23-R3: keep multi-turn Auto-Team bursts on warm card
 DEFAULT_SPILL_MAX_BODY_BYTES = 8 * 1024  # 8 KiB (W23-R3: keep <8K-token Auto-Team turns warm)
 DEFAULT_UNHEALTHY_THRESHOLD = 3  # Audit P1-3: hysteresis against single slow /ready probe
@@ -181,7 +181,7 @@ def _strip_volatile_system_text(text: str) -> str:
 
 
 def _is_ascii_digits(val: str) -> bool:
-    """Strict ASCII decimal digit check (rejects Latin-1 superscripts like '²'; Opus #44d P2-8)."""
+    """Strict ASCII decimal digit check (rejects Latin-1 superscripts like '²'; Audit P2-8)."""
     return bool(val) and val.isascii() and val.isdigit()
 
 
@@ -281,7 +281,7 @@ def resolve_api_key(cli_api_key: str | None) -> str:
 def is_request_authorized(req_headers: list[tuple[str, str]], expected_key: str) -> bool:
     """Constant-time API key check matching `Authorization: Bearer <key>` or `x-api-key: <key>`.
 
-    Opus Deep Audit #1 P0-2: matches `banz-f1-server` (`http_server.rs:2879`) semantics:
+    Deep Audit #1 P0-2: matches `banz-f1-server` (`http_server.rs:2879`) semantics:
       - Accepts if EITHER `Authorization: Bearer <key>` (case-insensitive `Bearer` scheme)
         OR `x-api-key: <key>` equals `expected_key` via `hmac.compare_digest`.
       - Rejects duplicate `Authorization` or duplicate `x-api-key` headers (anti-smuggling).
@@ -379,7 +379,7 @@ def parse_backend_url(raw_url: str, index: int, *, initial_healthy: bool = False
 class _NormalizedSectionHasher:
     """Incremental whitespace-normalizing UTF-8 SHA-256 hasher with strict byte caps.
 
-    Opus #44d-2 P1-3 + NIT 8: budgets strictly in UTF-8 bytes (never mixing character counts
+    Audit P1-3 + NIT 8: budgets strictly in UTF-8 bytes (never mixing character counts
     with byte counts), streams across every block of a multi-block content list in O(N) time
     and O(tail_bytes) RAM, and matches `sha256(" ".join(text.strip().split()).encode("utf-8"))`
     when within `max_bytes`. If normalized UTF-8 output exceeds `max_bytes`, also digests the
@@ -467,7 +467,7 @@ class _NormalizedSectionHasher:
             self._pending_space = trail_ws
 
     def _clean_text(self, text: str) -> str:
-        """Drop per-request Claude Code billing headers and (optionally) volatile metadata."""
+        """Drop per-request client billing headers and (optionally) volatile metadata."""
         if not text:
             return text
         out = text
@@ -574,7 +574,7 @@ def _feed_leading_turn_items(
 ) -> None:
     """Hash all system/developer and leading non-assistant items before the first assistant turn.
 
-    Opus #44d-3 P1-4 + P2-N6: works identically for Chat/Anthropic `messages` lists and
+    Audit P1-4 + P2-N6: works identically for Chat/Anthropic `messages` lists and
     Responses API `input` lists (including multi-message leading user boilerplate such as
     environment context followed by the user's real prompt, while staying Turn-N stable once
     the model emits an `assistant` message, `reasoning`, or tool call).
@@ -838,7 +838,7 @@ async def _await_with_timeout(coro: Any, timeout_s: float) -> Any:
 
 
 async def _drain_client(writer: asyncio.StreamWriter, timeout_s: float) -> bool:
-    """Bounded client drain preventing stalled sockets from pinning `inflight` (Opus #44d P2-11).
+    """Bounded client drain preventing stalled sockets from pinning `inflight` (Audit P2-11).
 
     W23-R4 Area 7 fast path: skips `await writer.drain()` when the open transport write buffer
     is already empty (`get_write_buffer_size() == 0`), avoiding per-chunk Task/timer churn.
@@ -857,7 +857,7 @@ async def _drain_client(writer: asyncio.StreamWriter, timeout_s: float) -> bool:
         await _await_with_timeout(writer.drain(), timeout_s)
         return True
     except asyncio.TimeoutError:
-        # Opus #44d-2 NIT 6: abort buffered transport immediately so it cannot outlive the slot.
+        # Audit NIT 6: abort buffered transport immediately so it cannot outlive the slot.
         if transport is not None:
             with contextlib.suppress(Exception):
                 transport.abort()
@@ -1162,7 +1162,7 @@ class Dp4RouterState:
     ) -> bool:
         """Record prefix -> backend affinity.
 
-        Opus audit P2-1: When `preserve_existing_healthy=True` (used after a Q4 spill off a busy
+        Review Audit P2-1: When `preserve_existing_healthy=True` (used after a Q4 spill off a busy
         warm card onto an idle card), keep an existing live, non-expired, healthy mapping intact
         so a short side request cannot pull a long session's affinity off its warm card.
         Returns `True` if `backend_index` was written, `False` if skipped/preserved.
@@ -1506,7 +1506,7 @@ class Dp4RouterState:
             "# TYPE banz_dp4_router_client_aborts_total counter",
             f"banz_dp4_router_client_aborts_total {self.client_aborts_total}",
         ]
-        # Opus #44d P2-13: strictly group all samples per metric family (Prometheus 0.0.4 spec).
+        # Audit P2-13: strictly group all samples per metric family (Prometheus 0.0.4 spec).
         labels = [
             f'index="{b.index}",backend="{_prom_escape(b.url)}"' for b in self.backends
         ]
@@ -1695,7 +1695,7 @@ async def _read_chunked_request_body(
     max_bytes: int,
     timeout_s: float,
 ) -> bytes | tuple[int, str]:
-    """Read HTTP/1.1 chunked request body under one total deadline (Opus #44d-2 P2-N3)."""
+    """Read HTTP/1.1 chunked request body under one total deadline (Audit P2-N3)."""
     deadline = time.monotonic() + max(0.05, timeout_s)
 
     def _rem() -> float:
@@ -1868,7 +1868,7 @@ class BanzDp4Router:
             self._probe_task = None
         if self._server is not None:
             self._server.close()
-            # Opus #44d P2-14: bound wait_closed() on Python 3.12+ so SIGTERM never hangs.
+            # Audit P2-14: bound wait_closed() on Python 3.12+ so SIGTERM never hangs.
             with contextlib.suppress(asyncio.TimeoutError, Exception):
                 await asyncio.wait_for(
                     self._server.wait_closed(),
@@ -1974,7 +1974,7 @@ class BanzDp4Router:
                 )
                 return
 
-            # Opus Deep Audit #1 P0-2: enforce constant-time API key auth BEFORE route probing,
+            # Deep Audit #1 P0-2: enforce constant-time API key auth BEFORE route probing,
             # `100 Continue`, or request-body buffering. Liveness probes `/health` and `/ready`
             # remain open unless `--auth-protect-health` is enabled.
             if self.cfg.api_key and (
@@ -2019,7 +2019,7 @@ class BanzDp4Router:
 
             body = b""
             if transfer_codings:
-                # Opus #44d P2-15: `chunked` must be the exact final coding (and appear only once).
+                # Audit P2-15: `chunked` must be the exact final coding (and appear only once).
                 if transfer_codings[-1] != "chunked" or transfer_codings.count("chunked") != 1:
                     await _write_simple_response(
                         client_writer,
@@ -2144,7 +2144,7 @@ class BanzDp4Router:
             try:
                 await asyncio.wait_for(client_writer.wait_closed(), timeout=0.25)
             except Exception:
-                # Opus #44d-2 NIT 6: abort any lingering buffered transport on close timeout.
+                # Audit NIT 6: abort any lingering buffered transport on close timeout.
                 transport = getattr(client_writer, "transport", None)
                 if transport is not None:
                     with contextlib.suppress(Exception):
@@ -2191,7 +2191,7 @@ class BanzDp4Router:
         peer = client_writer.get_extra_info("peername")
         peer_ip = str(peer[0]) if isinstance(peer, tuple) and peer else ""
 
-        # Opus #44d P2-10: always strip `expect` so upstream never stalls on `100-continue`.
+        # Audit P2-10: always strip `expect` so upstream never stalls on `100-continue`.
         skip_req_hdrs = (
             HOP_BY_HOP_HEADERS | connection_tokens | {"host", "content-length", "expect"}
         )
@@ -2277,7 +2277,7 @@ class BanzDp4Router:
                         self.state.client_aborts_total += 1
                         return
 
-                    # Opus #44d P2-10: skip interim 1xx responses (e.g. 100 Continue, 102, 103).
+                    # Audit P2-10: skip interim 1xx responses (e.g. 100 Continue, 102, 103).
                     # Audit P2-6: bound response header wait with dedicated first_byte_timeout_s.
                     first_byte_to = self.cfg.effective_first_byte_timeout_s()
                     status_line = ""
@@ -2307,7 +2307,7 @@ class BanzDp4Router:
                     else:
                         raise ConnectionError("too many interim 1xx upstream responses")
 
-                    # Opus #44d P2-16: pre-first-byte retry on backend 503 when another healthy card exists.
+                    # Audit P2-16: pre-first-byte retry on backend 503 when another healthy card exists.
                     if (
                         up_status == 503
                         and attempt + 1 < max_attempts
@@ -2320,7 +2320,7 @@ class BanzDp4Router:
 
                     if 200 <= up_status < 300:
                         # W23-R3: promote pre-TTFT provisional affinity into confirmed LRU tables
-                        # (Opus audit P2-1: preserve existing healthy warm-card full_hash on Q4 spill).
+                        # (Review Audit P2-1: preserve existing healthy warm-card full_hash on Q4 spill).
                         self.state.confirm_provisional_affinity(
                             provisional_res,
                             prefix_key=prefix_key,
@@ -2355,7 +2355,7 @@ class BanzDp4Router:
 
                     skip_resp = (HOP_BY_HOP_HEADERS - {"transfer-encoding"}) | resp_conn_tokens
                     if is_chunked:
-                        # Opus #44d P2-15 (RFC 9112 sec 6.3): never forward both TE and Content-Length.
+                        # Audit P2-15 (RFC 9112 sec 6.3): never forward both TE and Content-Length.
                         skip_resp = skip_resp | {"content-length"}
                         resp_content_length = None
                     out_lines = [status_line]
@@ -2377,7 +2377,7 @@ class BanzDp4Router:
                         if not has_cache_ctrl:
                             out_lines.append("Cache-Control: no-cache")
 
-                    # Opus #44d P2-9 & P2-11: isolate client write/drain failures from upstream
+                    # Audit P2-9 & P2-11: isolate client write/drain failures from upstream
                     # errors so a disconnected/stalled client NEVER marks a healthy backend down!
                     sent_headers_to_client = True
                     try:

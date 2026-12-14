@@ -670,7 +670,7 @@ inline uint64_t tpc_tensor_span_bytes_2d(const ge::BlockTpcTensor& t, uint32_t e
 }
 
 // ---------------------------------------------------------------------------
-// Opus OPUS_VET_PRMOE_FAST.md REQUIRED host precondition validator + bad-shape test
+// Audit AUDIT_VET_PRMOE_FAST.md REQUIRED host precondition validator + bad-shape test
 // ---------------------------------------------------------------------------
 bool validate_prmoe_fast_host(const ge::TpcLaunchParams& p, std::string* err_out = nullptr) noexcept {
     auto fail = [&](const std::string& msg) -> bool {
@@ -741,7 +741,7 @@ bool validate_prmoe_fast_host(const ge::TpcLaunchParams& p, std::string* err_out
     return true;
 }
 
-// Opus OPUS_VET_D1_KERNELS.md F2 assert for `qwen4_hc_post_norm_fused_bf16`.
+// Audit AUDIT_VET_D1_KERNELS.md F2 assert for `qwen4_hc_post_norm_fused_bf16`.
 inline bool validate_hc_post_norm_fused_host(uint64_t h_va, uint64_t h_out_va,
                                              uint64_t h_norm_out_va, float weight_offset,
                                              std::string* err_out = nullptr) noexcept {
@@ -756,7 +756,7 @@ inline bool validate_hc_post_norm_fused_host(uint64_t h_va, uint64_t h_out_va,
     return true;
 }
 
-// Opus OPUS_VET_Q3_KERNELS.md P1-3: host precondition validator for `qwen4_hc_pre_fused_bf16`.
+// Audit AUDIT_VET_Q3_KERNELS.md P1-3: host precondition validator for `qwen4_hc_pre_fused_bf16`.
 bool validate_hc_pre_fused_host(const ge::TpcLaunchParams& p, std::string* err_out = nullptr) noexcept {
     auto fail = [&](const std::string& msg) -> bool {
         if (err_out) *err_out = msg;
@@ -833,7 +833,7 @@ bool validate_hc_pre_fused_host(const ge::TpcLaunchParams& p, std::string* err_o
         if (std::min({t0.dim_1_size, t2.dim_1_size, out0.dim_1_size}) == 0u) {
             return fail("hc_pre_fused m1: batch dim B == 0");
         }
-        // Opus P1-3: z (t2) must not overlap out0.
+        // Audit P1-3: z (t2) must not overlap out0.
         if (va_ranges_overlap(tpc_tensor_va(t2), tpc_tensor_span_bytes_2d(t2, 2u),
                               tpc_tensor_va(out0), tpc_tensor_span_bytes_2d(out0, 2u))) {
             return fail("hc_pre_fused m1: z_gate (t2) overlaps gdn_out (out0)");
@@ -879,7 +879,7 @@ bool validate_hc_pre_fused_host(const ge::TpcLaunchParams& p, std::string* err_o
             out0.dim_0_size < uint32_t(half_n) || out0.dim_1_size < uint32_t(nr)) {
             return fail("hc_pre_fused m3: tensor dims too small");
         }
-        // Opus P1-3: out0 must not alias/overlap partials (t0).
+        // Audit P1-3: out0 must not alias/overlap partials (t0).
         if (va_ranges_overlap(tpc_tensor_va(t0), tpc_tensor_span_bytes_2d(t0, 2u),
                               tpc_tensor_va(out0), tpc_tensor_span_bytes_2d(out0, 2u))) {
             return fail("hc_pre_fused m3: output overlaps partials");
@@ -917,7 +917,7 @@ bool validate_hc_pre_fused_host(const ge::TpcLaunchParams& p, std::string* err_o
     return true;
 }
 
-// Opus OPUS_VET_Q4B_KERNELS.md host precondition validator for `banz_prmoe_f8mac_fast`
+// Audit AUDIT_VET_Q4B_KERNELS.md host precondition validator for `banz_prmoe_f8mac_fast`
 // (and Phase 3 `banz_prmoe_f8mac_dedup_t8` when `allow_worker_flags == true`).
 bool validate_prmoe_f8mac_host(const ge::TpcLaunchParams& p,
                                std::string* err_out = nullptr,
@@ -1016,7 +1016,7 @@ bool validate_prmoe_f8mac_host(const ge::TpcLaunchParams& p,
     return true;
 }
 
-// Opus OPUS_VET_Q4B_KERNELS.md host precondition validator for `banz_swiglu_f8quant_bf16`.
+// Audit AUDIT_VET_Q4B_KERNELS.md host precondition validator for `banz_swiglu_f8quant_bf16`.
 bool validate_swiglu_f8quant_host(const ge::TpcLaunchParams& p, std::string* err_out = nullptr) noexcept {
     auto fail = [&](const std::string& msg) -> bool {
         if (err_out) *err_out = msg;
@@ -1112,13 +1112,13 @@ bool selftest_prmoe_bad_shapes(bool verbose = false) {
     if (!expect_bad("x_in_route_small", [](auto& p){ p.srfs[2] = 1u; p.tensors[0].dim_1_size = 16u; })) return false;
     if (!expect_bad("w_sc_dim0_small",  [](auto& p){ p.tensors[2].dim_0_size = 4u; })) return false;
     if (!expect_bad("w_sc_dim2_small",  [](auto& p){ p.tensors[2].dim_2_size = 128u; })) return false;
-    // Also verify Opus F2 alias/weight_offset guards on hc_post_norm_fused:
+    // Also verify Audit F2 alias/weight_offset guards on hc_post_norm_fused:
     if (validate_hc_post_norm_fused_host(0x1000, 0x1000, 0x1000, 1.0f, &e)) return false;
     if (validate_hc_post_norm_fused_host(0x1000, 0x2000, 0x2000, 1.0f, &e)) return false;
     if (validate_hc_post_norm_fused_host(0x1000, 0x1000, 0x3000, 0.0f, &e)) return false;
     if (!validate_hc_post_norm_fused_host(0x1000, 0x1000, 0x3000, 1.0f, &e)) return false;
 
-    // Opus OPUS_VET_Q3_KERNELS.md P1-3 negative cases for validate_hc_pre_fused_host:
+    // Audit AUDIT_VET_Q3_KERNELS.md P1-3 negative cases for validate_hc_pre_fused_host:
     int hc_rejected = 0;
     auto mk_hc_base = []() {
         ge::TpcLaunchParams p{};
@@ -1189,7 +1189,7 @@ bool selftest_prmoe_bad_shapes(bool verbose = false) {
         if (!expect_hc_bad("m4_w_up_t_null", pz)) return false;
     }
 
-    // Opus OPUS_VET_Q4B_KERNELS.md negative cases for prmoe_f8mac & swiglu_f8quant + g2fp8_143 encoder:
+    // Audit AUDIT_VET_Q4B_KERNELS.md negative cases for prmoe_f8mac & swiglu_f8quant + g2fp8_143 encoder:
     int f8_rejected = 0;
     auto mk_f8m = []() {
         ge::TpcLaunchParams p{};
@@ -1251,7 +1251,7 @@ bool selftest_prmoe_bad_shapes(bool verbose = false) {
 // ---------------------------------------------------------------------------
 struct EngineLevers {
     bool     fp8_hw                    = true;
-    bool     swz_f8                    = false;  // [P7 P0-2] Disabled: loses on every exact cell (Opus #43)
+    bool     swz_f8                    = false;  // [P7 P0-2] Disabled: loses on every exact cell (Audit)
     bool     prmoe_f8mac               = true;   // [P7 P0-2] banz_prmoe_f8mac_fast.o (exact native FP8 MAC on linear [N,K,E])
     bool     prmoe_f8mac_grp           = false;  // flags=0x20 multi-token expert-grouped VRF reuse (T >= 2)
     bool     fused_swiglu_f8           = false;  // banz_swiglu_f8quant_bf16.o mode=0 fused SwiGLU->FP8 (arbitrary R!)
@@ -1326,7 +1326,7 @@ struct EngineLevers {
     bool     async_host_pipeline        = true;   // [Wave 12 Item #10] Lock-free SPSC AsyncEmitQueue overlapping token emit with step N+1 launch
     bool     async_step_ring            = false;  // [Wave 12 Item #13] Opt-in bounded multi-step decode ring (for Stage B silicon A/B)
     uint32_t async_step_ring_depth      = 4u;     // [Wave 12 Item #13] Consecutive decode steps per ring burst (1..8)
-    bool     allow_experimental         = false;  // [Opus W16 P1-6] CLI --allow-experimental / BANZ_ALLOW_EXPERIMENTAL=1 gate
+    bool     allow_experimental         = false;  // [Audit W16 P1-6] CLI --allow-experimental / BANZ_ALLOW_EXPERIMENTAL=1 gate
     bool     device_topk_sample         = true;   // [Wave 12..15 Promoted] 24-TPC on-device Top-64 D2H sampler (384 B/row vs 496 KiB!)
     bool     device_penalty_mask        = true;   // [Wave 18 Promoted] Silicon-proven 2.85x at B=16 (364 t/s, 99.1% recovery, 64/64 exact, 32/32 >8192 fallback, 0/8 ECC)
     bool     perslot_spec_ctrl          = false;  // [Wave 13 Item #24] Opt-in per-slot EMA dynamic speculative depth (K=2..7, never drops to 0 at B>12)
@@ -1553,7 +1553,7 @@ struct EngineLevers {
         mix_b(slim_swiglu); mix_b(slim_splitkv_short);
         mix_b(moe_ecb_template_patch); mix_b(index_share_for_mtp_iteration);
         h = fnv1a_pod(h, mtp_draft_k); h = fnv1a_pod(h, f2u(mtp_conf_threshold));
-        // [Opus #41b N-5] mme_attn_fast_f8 and flash_exp2_poly are omitted from plan_cache_sig
+        // [Audit N-5] mme_attn_fast_f8 and flash_exp2_poly are omitted from plan_cache_sig
         // and rejected at parse time until shared dispatch headers receive companion Wave-2 edits.
         return h;
     }
@@ -1651,7 +1651,7 @@ struct EngineLevers {
         std::string raw_json;
         if (!banz_qwen4_p3::load_model_spec_file(next.registry, path, err, &raw_json)) return false;
         if (!next.pull_from_registry(err)) return false;
-        // [P7 P0-2 / Opus #44c-2 P1-NEW-1 / W19-STEP2] Apply model spec `"runner_levers"` through `set_kv`
+        // [P7 P0-2 / Audit P1-NEW-1 / W19-STEP2] Apply model spec `"runner_levers"` through `set_kv`
         // AFTER canonical merge, normalizing keys, skipping `"opt_in_notes"`, and strictly
         // enforcing policy locks atomically before committing `*this`.
         // Model-spec JSON provides defaults ONLY — never mark `moe_scale_mode_explicit = true`!
@@ -1937,7 +1937,7 @@ struct EngineLevers {
         return true;
     }
 
-    // [Opus #41 P1-6] Defaults to `strict_production()` so runtime stdio/API requests CANNOT flip
+    // [Audit P1-6] Defaults to `strict_production()` so runtime stdio/API requests CANNOT flip
     // experimental levers (e.g. `fp6_weight_unpack` / `sub4_weight_unpack`). Pass `allow_experimental=true`
     // only in controlled offline selftests.
     bool apply_levers_json(std::string_view json_utf8,
@@ -2388,12 +2388,12 @@ struct EngineLevers {
             mtp_conf_threshold = x; return true;
         }
         else if (k == "mme_attn_fast_f8") {
-            // [Opus #41b N-5] Shared tools/banz_mme_attn_dispatch.hpp (used by GLM) awaits companion edit.
+            // [Audit N-5] Shared tools/banz_mme_attn_dispatch.hpp (used by GLM) awaits companion edit.
             if (err) *err = "mme_attn_fast_f8 is disabled pending companion dispatch edit in shared tools/banz_mme_attn_dispatch.hpp";
             return false;
         }
         else if (k == "flash_exp2_poly") {
-            // [Opus #41b N-5] Shared tools/banz_mme_prefill_flash_dispatch.hpp (used by GLM) awaits companion edit.
+            // [Audit N-5] Shared tools/banz_mme_prefill_flash_dispatch.hpp (used by GLM) awaits companion edit.
             if (err) *err = "flash_exp2_poly is disabled pending companion dispatch edit in shared tools/banz_mme_prefill_flash_dispatch.hpp";
             return false;
         }
@@ -2689,7 +2689,7 @@ struct EngineLevers {
           << ",\"index_share_for_mtp_iteration\":" << b(index_share_for_mtp_iteration)
           << ",\"mtp_draft_k\":" << mtp_draft_k
           << ",\"mtp_conf_threshold\":" << mtp_conf_threshold
-          // [Opus #41c NIT-d] Disabled KERN keys (mme_attn_fast_f8, flash_exp2_poly) omitted from to_json.
+          // [Audit NIT-d] Disabled KERN keys (mme_attn_fast_f8, flash_exp2_poly) omitted from to_json.
           << ",\"batched_dsa_indexer_mme\":" << b(batched_dsa_indexer_mme)
           << ",\"qo_side_fwht\":" << b(qo_side_fwht)
           << ",\"splitkv_int4_inline\":" << b(splitkv_int4_inline)
@@ -3119,7 +3119,7 @@ public:
     void* host_pool = nullptr;
     void* hbm_shared_pool = nullptr;
     void* stream = nullptr;
-    void* scheduler_handle = nullptr; // [Wave 17 Embedded Path A / Opus P1-2] Exact compute1 scheduler identity
+    void* scheduler_handle = nullptr; // [Wave 17 Embedded Path A / Audit P1-2] Exact compute1 scheduler identity
     void* cg = nullptr;
     void* ccb_buf = nullptr;
     uint8_t* ccb_host = nullptr;
@@ -3723,7 +3723,7 @@ struct PleHostTable {
 
         if (T >= 512u) {
             constexpr size_t kWorkers = 4u;
-            // [Opus #36 P2-8] RAII join guard prevents std::terminate if std::thread creation throws.
+            // [Audit P2-8] RAII join guard prevents std::terminate if std::thread creation throws.
             struct ThreadJoinGuard {
                 std::thread th[kWorkers - 1u]{};
                 ~ThreadJoinGuard() noexcept {
@@ -4088,7 +4088,7 @@ const char* exec_mode_name(ExecMode m) noexcept {
 // ---------------------------------------------------------------------------
 namespace banz_w19_arc_auth {
 
-// Opus-audited custom MME Engine ARC firmwares:
+// Audit-audited custom MME Engine ARC firmwares:
 //   - `fw_v1.1b` (ABI v3, 80 B ctrl block): legacy per-slot table DMA
 //   - `fw_v1.2a` (ABI v4, 96 B ctrl block): 16-slot Burst-EID + zero-DMA stride arithmetic (10.49M/10.49M bit-exact, zero DCCM race)
 //   - `fw_v1.2b` (ABI v5, 112 B payload / 128 B slot): V5_EARLY_NOOP=1 + active_slots + optional dynamic tier/AC patching
@@ -4291,7 +4291,7 @@ inline std::string sha256_hex(const uint8_t* data, size_t len) {
 }
 
 // Authenticates the FIRST `eng_mme_cmpt.bin` found along `HABANA_SCAL_BIN_PATH` (split on `;`,
-// matching SCAL's exact loader precedence) against Opus-audited `fw_v1.2a` (ABI v4) or `fw_v1.1b`
+// matching SCAL's exact loader precedence) against Audit-audited `fw_v1.2a` (ABI v4) or `fw_v1.1b`
 // (ABI v3). Fails closed on missing path, missing file, or SHA-256 mismatch (never submits op9 to
 // stock Intel firmware!). Computes 4 KiB cave SHA-256 so live HBM slice verification distinguishes
 // `fw_v1.2a`, `fw_v1.1b`, `fw_v0`, and stock FW cryptographically!
@@ -4914,7 +4914,7 @@ struct Qwen4WaveMmeMoeCtx {
     bool warned_fallback  = false;
     bool warned_embed_fb  = false;
     bool warned_op9_fb    = false;
-    bool card_poisoned    = false; // [Opus W16 P1-3] Set on Path A wait_compute_cg timeout (never free in-flight buffers!)
+    bool card_poisoned    = false; // [Audit W16 P1-3] Set on Path A wait_compute_cg timeout (never free in-flight buffers!)
     bool embed_enabled    = false; // [Wave 17] True when compute1 embed_sched_fence is ready & unpoisoned
     banz_wave_mme::WaveSchedFenceHandle sched_fence{};       // compute0 standalone Path A (slot_offset=4, fence_id=62)
     banz_wave_mme::WaveSchedFenceHandle embed_sched_fence{}; // compute1 embedded 40L Path A (slot_offset=12, fence_id=61)
@@ -4924,9 +4924,9 @@ struct Qwen4WaveMmeMoeCtx {
     ge::HbmAlloc op9_route_hbm{}; // [W20 Die Lever #4] Persistent 4 KiB HBM identity tables (never clobbered by SRAM reuse!)
     uint64_t op9_route_uploaded_va      = 0ULL;
     uint32_t op9_route_uploaded_T       = 0u;
-    uint64_t routing_tables_uploaded_va = 0ULL; // [Opus W17 P1-1] scratch.dev_va where static embedded routing tables were uploaded
+    uint64_t routing_tables_uploaded_va = 0ULL; // [Audit W17 P1-1] scratch.dev_va where static embedded routing tables were uploaded
     uint64_t uploaded_slot_tok_offset = 0, uploaded_tok_slot_offset = 0;
-    uint32_t routing_tables_uploaded_T  = 0u;   // [Opus W17 P1-1] max T covered by uploaded static embedded routing tables
+    uint32_t routing_tables_uploaded_T  = 0u;   // [Audit W17 P1-1] max T covered by uploaded static embedded routing tables
     std::array<banz_wave_mme::PinnedExpertAddrTable, kNumLayers> pinned_gu_tbls{};
     std::array<banz_wave_mme::PinnedExpertAddrTable, kNumLayers> pinned_dn_tbls{};
     std::array<uint64_t, kNumLayers> layer_gu_tbl_va{};
@@ -4947,7 +4947,7 @@ struct Qwen4WaveMmeMoeCtx {
     uint64_t separate_ccb_dispatches = 0ULL;
     uint64_t embed_ccbs_compiled     = 0ULL;
     uint64_t op9_ccbs_compiled       = 0ULL;
-    uint64_t scal_quarantined_bytes  = 0ULL; // [Opus W16 P1-3] Quarantined in-flight Path A/op9 SCAL bytes
+    uint64_t scal_quarantined_bytes  = 0ULL; // [Audit W16 P1-3] Quarantined in-flight Path A/op9 SCAL bytes
 
     [[nodiscard]] bool can_embed_path_a(const ge::DirectScalCard& card) const noexcept {
         return pool_ready && tables_ready && embed_enabled &&
@@ -5223,12 +5223,12 @@ struct Qwen4WaveMmeMoeCtx {
         extract_tmpl_act_delta_bs(out_arena.dn_tmpl, dn_db0, dn_db1);
         const uint32_t gu_acts = static_cast<uint32_t>(std::max(gu_db0.size(), gu_db1.size()));
         const uint32_t dn_acts = static_cast<uint32_t>(std::max(dn_db0.size(), dn_db1.size()));
-        // [Opus OPUS_W19_STEP2_QWEN4_AUDIT.md P2-1]: Fail closed if num_activations > 1 on any
+        // [Audit OPUS_W19_STEP2_QWEN4_AUDIT.md P2-1]: Fail closed if num_activations > 1 on any
         // MoE op9 wave so multi-activation can NEVER silently stamp act 0's epoch on act 1+.
         if (gu_acts != 1u || dn_acts != 1u) {
             return fail("alloc_op9_arena: multi-activation MoE op9 wave refused (gu_acts=" +
                         std::to_string(gu_acts) + ", dn_acts=" + std::to_string(dn_acts) +
-                        "; Opus P2-1 fail-closed)");
+                        "; Audit P2-1 fail-closed)");
         }
         const uint32_t acts_per_wave = 1u;
 
@@ -5582,7 +5582,7 @@ struct Qwen4WaveMmeMoeCtx {
         return true;
     }
 
-    // [Opus W16 P1-3] Mirror GLM's P1-G1 quarantine on Path A CG timeout:
+    // [Audit W16 P1-3] Mirror GLM's P1-G1 quarantine on Path A CG timeout:
     // NEVER free potentially in-flight patch or MME ECB images; null handles, track quarantined bytes,
     // erase the cached stage, poison context, and force kSeparateCcbDispatch!
     void quarantine_path_a_timeout(uint64_t skey, banz_moe_mme::StaticEcbImage& mme_img) noexcept {
@@ -5601,7 +5601,7 @@ struct Qwen4WaveMmeMoeCtx {
         dispatch_mode       = banz_wave_mme::WaveMmeDispatchMode::kSeparateCcbDispatch;
     }
 
-    // [Wave 17 / Opus P1-3] Quarantine ALL embedded Path A SCAL images on compute1 CG timeout:
+    // [Wave 17 / Audit P1-3] Quarantine ALL embedded Path A SCAL images on compute1 CG timeout:
     // NEVER free potentially in-flight ECBs, null every handle, accumulate quarantined bytes, poison ctx.
     void quarantine_embedded_on_timeout() noexcept {
         for (auto& kv : embed_buckets) {
@@ -5629,7 +5629,7 @@ struct Qwen4WaveMmeMoeCtx {
         dispatch_mode = banz_wave_mme::WaveMmeDispatchMode::kSeparateCcbDispatch;
     }
 
-    // [Opus W17 P1-1] Ensure static identity routing tables (`v_slot_tok`, `v_tok_slot`) are uploaded
+    // [Audit W17 P1-1] Ensure static identity routing tables (`v_slot_tok`, `v_tok_slot`) are uploaded
     // to `scratch_va` regardless of how `scratch` was allocated (e.g. hlthunk 128 MiB prefill fallback
     // or retry after prior H2D failure). Records `routing_tables_uploaded_va` ONLY after both uploads succeed!
     [[nodiscard]] bool ensure_embedded_routing_tables_uploaded(
@@ -5992,7 +5992,7 @@ struct Qwen4WaveMmeMoeCtx {
             sched_fence.valid()) {
             dispatch_mode = banz_wave_mme::WaveMmeDispatchMode::kSingleCcbSchedFence;
         }
-        // [Wave 17 Embedded Path A / Opus P2-1] Allocate strictly disjoint sm=1 SOB/MON Scheduler-ARC
+        // [Wave 17 Embedded Path A / Audit P2-1] Allocate strictly disjoint sm=1 SOB/MON Scheduler-ARC
         // fence targeting `compute1` (`slot_offset = 12`, `fence_id = 61 != 62/63`, exact scheduler check!).
         std::string eferr;
         if (card.tpc_sink_sob_lbw() != 0u && compute1_sched_handle != nullptr &&
@@ -6731,7 +6731,7 @@ struct Qwen4WaveMmeMoeCtx {
                     card.reset_recipe_base_trackers();
                     if (!sub_ok) return false;
                     if (!card.wait_compute_cg(target, 15000.0, &err)) {
-                        // [Opus W16 P1-3] Quarantine potentially in-flight patch + MME SCAL images,
+                        // [Audit W16 P1-3] Quarantine potentially in-flight patch + MME SCAL images,
                         // poison context, erase stage, and force kSeparateCcbDispatch!
                         quarantine_path_a_timeout(skey, img);
                         return false;
@@ -7111,13 +7111,13 @@ public:
     bool last_ver_used_lazy_cow = false;
     bool last_ver_used_o1_conv  = false;
     std::array<uint32_t, kMaxBatchHard> df2_ring_pos_slot{};
-    // [Opus #41 P1-1] Track active block-table stride & staged batch count so returning blk -> 8 restages!
+    // [Audit P1-1] Track active block-table stride & staged batch count so returning blk -> 8 restages!
     uint32_t v8_bt_stride = 8u;
     uint32_t v8_bt_batch  = 0u;
-    // [Opus #41 P2-3] Heap-backed per-blk (1..16) verify KV quant patches -> ZERO rebuild/CCB thrash!
+    // [Audit P2-3] Heap-backed per-blk (1..16) verify KV quant patches -> ZERO rebuild/CCB thrash!
     std::vector<KvQuantPatch> kv_qpatch_v8[kDf2MaxBlockSize]{};
     uint32_t kv_qpatch_v8_ready_count[kDf2MaxBlockSize]{};
-    // [Opus #41 P2-1] Exact base VA & per-slot last accepted row of 4-stream `s_h` for MTP step 0!
+    // [Audit P2-1] Exact base VA & per-slot last accepted row of 4-stream `s_h` for MTP step 0!
     uint64_t last_h_base_va = 0ULL;
     std::array<uint32_t, kMaxBatchHard> last_accepted_h_row{};
     bool any_kv_qpatch_v8_ready() const noexcept {
@@ -7144,9 +7144,9 @@ public:
     ge::HbmAlloc mtp_expert_arena{};
     ge::HbmAlloc mtp_kv_arena{};
     uint64_t mtp_k_int4 = 0ULL, mtp_k_scale = 0ULL, mtp_v_int4 = 0ULL, mtp_v_scale = 0ULL;
-    uint64_t s_mtp_slot_h = 0ULL; // [Opus #41b N-3] Persistent per-slot trunk 4-stream hidden snapshot
+    uint64_t s_mtp_slot_h = 0ULL; // [Audit N-3] Persistent per-slot trunk 4-stream hidden snapshot
     uint64_t s_mtp_h = 0ULL, s_mtp_emb = 0ULL, s_mtp_fc_e = 0ULL, s_mtp_fc_h = 0ULL;
-    uint64_t mtp_k_deq_scr = 0ULL, mtp_v_deq_scr = 0ULL; // [Opus #41b N-7] Optional short-ctx deq under --no-kv-deq-buf
+    uint64_t mtp_k_deq_scr = 0ULL, mtp_v_deq_scr = 0ULL; // [Audit N-7] Optional short-ctx deq under --no-kv-deq-buf
     uint32_t mtp_deq_cap_toks = 0u;
     uint32_t mtp_fc_e_cap_rows = 0u;
     uint32_t mtp_fc_h_cap_rows = 0u;
@@ -7157,7 +7157,7 @@ public:
 
     // [P6-11/P6-34] Optional dequant-free block-major H=2 mode (`--no-kv-deq-buf` saves 4.3 GB @ B=8 256K)
     bool alloc_kv_deq_buf = true;
-    // [Opus 3A P0-1] True when --no-kv-deq-buf omitted qsa_k_deq/qsa_v_deq (direct INT4 attention).
+    // [Audit P0-1] True when --no-kv-deq-buf omitted qsa_k_deq/qsa_v_deq (direct INT4 attention).
     // Note: Qwen4 TP1 h_kv==2 INT4 KV is ALWAYS token-major [256, max_seq] (read via kv_token_major_h2=true).
     bool kv_direct_int4_layout = false;
     // [P6-33] Generation counter bumped on kv_qpatch rebind + dirty flag after FlashAttn overwrites SRAM ovl
@@ -8840,9 +8840,9 @@ public:
             !sv.valid() || !oa.valid() || async_stream.staged_barriers.empty()) {
             return fail("op9 context/arena invalid, firmware unauthenticated, or staged barriers empty");
         }
-        // [Opus OPUS_W19_STEP2_QWEN4_AUDIT.md P2-1]: Never allow multi-activation MoE op9 waves.
+        // [Audit OPUS_W19_STEP2_QWEN4_AUDIT.md P2-1]: Never allow multi-activation MoE op9 waves.
         if (oa.gu_acts != 1u || oa.dn_acts != 1u) {
-            return fail("compile_op9_single_chain_ccb: multi-activation MoE op9 wave refused (Opus P2-1 fail-closed)");
+            return fail("compile_op9_single_chain_ccb: multi-activation MoE op9 wave refused (Audit P2-1 fail-closed)");
         }
         trim_pchain_cache_to_budget(protect_decode_batch);
 
@@ -9347,7 +9347,7 @@ public:
         uint64_t                         fast_mme_gen = 0ULL;
     };
     std::unordered_map<const ge::PreparedLaunch*, MmeRegMeta> prep_mme_meta;
-    mutable bool                                     warned_df2_topk_merge_inelig = false; // [Opus W8 P2-1]
+    mutable bool                                     warned_df2_topk_merge_inelig = false; // [Audit W8 P2-1]
     // [Fable Section 3] Per-row sequence length tensor for Card 5 MME long-context attention (`seq_lens_va`).
     uint64_t                                         s_qsa_sl = 0ULL;
     // [Wave 6] Per-row KV quant destination positions (`-1` on dummy pad rows so `kv_quant_idx` skips stores
@@ -9364,7 +9364,7 @@ public:
     };
     std::unordered_map<uint64_t, CachedC5Plan> c5_attn_cache{};
     banz_qwen4_p3::LruKeyTracker               c5_attn_lru{};
-    // [Opus Sweep #3 P2 #10] Plans whose execute_sync failed/timed out stay quarantined until
+    // [Audit Sweep #3 P2 #10] Plans whose execute_sync failed/timed out stay quarantined until
     // teardown (`clear_c5_attn_cache(true)` before `card.close()`) so device DMA cannot read freed ECBs.
     std::vector<banz_mme_attn::OwnedAttnPlan>  c5_attn_quarantined{};
     static constexpr size_t                    kMaxC5AttnCacheEntries = 40u;
@@ -10035,7 +10035,7 @@ public:
         prep_pool_full = false;
     }
 
-    // [Opus Sweep #3 P2 #9] When SharedM64 falls back to a plain length-dependent plan, keep the
+    // [Audit Sweep #3 P2 #9] When SharedM64 falls back to a plain length-dependent plan, keep the
     // caller's SharedM64 lookup `cur_group` so sibling layers qs=0..9 protect each other under OOM.
     static uint64_t resolve_c5_store_group_tag(uint64_t cur_group,
                                                bool remapped_plain,
@@ -10077,7 +10077,7 @@ public:
         return true;
     }
 
-    // [Opus W6 P2-4] Only pad unoccupied dummy slots in `--serve-stdio` when `kv_quant_idx` is active
+    // [Audit W6 P2-4] Only pad unoccupied dummy slots in `--serve-stdio` when `kv_quant_idx` is active
     // (`pos == -1` skips KV stores cleanly, keeping sibling warm prefix checkpoints intact).
     static constexpr bool can_pad_decode_with_kv_quant_idx(bool lever_on,
                                                            bool has_elf,
@@ -10087,7 +10087,7 @@ public:
                (static_cast<uint64_t>(max_b) * static_cast<uint64_t>(max_s) <= 0x7FFFFFFFULL);
     }
 
-    // [R4 / Wave 6 / Opus W6 P2-1] Headroom-aware PCHAIN cache trim to `active_pchain_budget_bytes()`.
+    // [R4 / Wave 6 / Audit W6 P2-1] Headroom-aware PCHAIN cache trim to `active_pchain_budget_bytes()`.
     // Prefers removing stale inactive batch sizes before `protect_decode_batch`, and never evicts `protect_key`.
     void trim_pchain_cache_to_budget(uint32_t protect_decode_batch = 0u,
                                      uint64_t protect_key = 0ULL) noexcept {
@@ -10124,7 +10124,7 @@ public:
         const bool has_pc = !cc.pchain.chains.empty();
         ccb_cache.emplace(key, std::move(cc));
         ccb_lru.touch(key);
-        // [Opus W6 P2-1] Trim AFTER insert so cache never sits one large verify/decode chain above cap!
+        // [Audit W6 P2-1] Trim AFTER insert so cache never sits one large verify/decode chain above cap!
         if (has_pc) {
             trim_pchain_cache_to_budget(protect_decode_batch, key);
         }
@@ -10503,7 +10503,7 @@ public:
         return evict_oldest_c5_attn_plan(/*skip_group=*/0ULL);
     }
 
-    // [Opus Sweep #3 P1 #2] Bounded decode-miss SCAL trim for B > 8 with empty staging.
+    // [Audit Sweep #3 P1 #2] Bounded decode-miss SCAL trim for B > 8 with empty staging.
     // 1) Evicts dead prefill caches (FlashAttn/MoE/WY), stale C5 groups, and oldest cold decode pchains
     //    via `reclaim_one_scal_pool_entry(..., preserve_c5_until_last=true, allow_evict_protected_c5=false)`,
     //    stopping as soon as 28 MiB headroom (<= 96 MiB) is restored so hot C5 SharedM64 plans & recent
@@ -10598,7 +10598,7 @@ public:
             }
             return rok;
         }
-        // [R4 / Wave 6 / Opus W6 P2-1] Headroom-aware trim before compile (and again post-insert in cache_ccb_insert).
+        // [R4 / Wave 6 / Audit W6 P2-1] Headroom-aware trim before compile (and again post-insert in cache_ccb_insert).
         trim_pchain_cache_to_budget(protect_decode_batch);
         banz_pchain::CompileConfig cfg{};
         cfg.cg_index             = async_stream.cg_index;
@@ -10944,14 +10944,14 @@ public:
     }
 
     void select_scratch_for_rows(uint32_t rows, bool force_hbm = false) noexcept {
-        // [Opus #36 P1-1] + [P6-19] Compare actual loaded MME-padded bucket against `sram_hot_max_t`
+        // [Audit P1-1] + [P6-19] Compare actual loaded MME-padded bucket against `sram_hot_max_t`
         // so non-bucket `rows` (or sparse `.bzf1` round-ups) NEVER overflow the SRAM overlay!
         const uint32_t m_bkt = effective_m_bucket(rows);
         const bool want_sram = sram_active && !force_hbm &&
                                (m_bkt > 0u) && (m_bkt <= sram_hot_max_t) &&
                                (sram_decode_vas.h != 0ULL);
         if (want_sram != active_scratch_is_sram) {
-            // [P6-33 / Opus Audit B P2] Scrub SRAM decode overlay once after FlashAttn prefill reused
+            // [P6-33 / Review Audit B P2] Scrub SRAM decode overlay once after FlashAttn prefill reused
             // [ovl_base..sram_end). Only clear dirty flag and switch to SRAM if scrub succeeds!
             bool eff_sram = want_sram;
             if (want_sram && sram_overlay_dirty_from_flash &&
@@ -11035,7 +11035,7 @@ public:
         banz_pchain::ChainRegistry::free_bundle(card, b);
     }
 
-    // [Wave 8.1 / Opus W8 P1-1] Unified TPC / MME / HBM-copy / attention VA bounds guards invoked across
+    // [Wave 8.1 / Audit W8 P1-1] Unified TPC / MME / HBM-copy / attention VA bounds guards invoked across
     // ALL prepare and raw-launch paths (`get_or_prep_{tpc,mme}`, `sync_{tpc,mme}`, `init_kv_{q,d}patch_slot`,
     // init MME probes, `save/restore_prefix_checkpoint`, `copy_qsa_kv_prefix_d2d`, FlashAttn, Card-5).
     bool validate_hbm_copy_va_or_log(uint64_t va, uint64_t bytes, const char* site,
@@ -11525,7 +11525,7 @@ public:
         const uint64_t sc_dst_off = uint64_t(dst_slot)   * uint64_t(max_seq) * 8ULL;
         const uint64_t pl_src_off = uint64_t(donor_slot) * uint64_t(max_seq) * 1024ULL;
         const uint64_t pl_dst_off = uint64_t(dst_slot)   * uint64_t(max_seq) * 1024ULL;
-        // [Wave 8.1 / Opus W8 P2-4] Shared pure row/tail decomposition for 8 B/token FP32 scales.
+        // [Wave 8.1 / Audit W8 P2-4] Shared pure row/tail decomposition for 8 B/token FP32 scales.
         const auto sc_plan = banz_qwen4_p3::compute_qsa_scale_copy_plan(seq_len);
         const uint32_t sc_full_rows = sc_plan.full_rows;
         const uint32_t sc_tail_bf16 = sc_plan.tail_bf16;
@@ -11727,7 +11727,7 @@ public:
     void apply_levers_runtime() noexcept {
         const uint64_t cur_sig = levers.plan_cache_sig();
         if (applied_lever_sig != 0ULL && cur_sig != applied_lever_sig) {
-            // [Opus #36 P1-2 / Fable Q5] Any plan/KV-format lever change invalidates live prefix lineage on ALL slots!
+            // [Audit P1-2 / Fable Q5] Any plan/KV-format lever change invalidates live prefix lineage on ALL slots!
             bump_all_kv_epochs();
             slot_deq_pl_valid_hi.fill(0u);
         }
@@ -11839,7 +11839,7 @@ public:
         seg_plan_cache.clear();
         seg_plan_lru.clear();
         reset_kv_qpatch_only();
-        // [Opus P23-FINAL P2-d] Only free quarantined resident flash template slots at teardown
+        // [Audit P23-FINAL P2-d] Only free quarantined resident flash template slots at teardown
         // (before card.close()); hot reloads & lever flushes evict idle slots only!
         if (is_teardown) {
             flash_attn_ctx.clear_plan_cache(card);
@@ -12312,7 +12312,7 @@ public:
         bool swizzled,
         bool fold_slots = false) {
         std::vector<ge::TpcLaunchParams> out;
-        // [Opus Audit TURBO5 P1-3] Fail closed with empty op list whenever destination dequant arena
+        // [Review Audit TURBO5 P1-3] Fail closed with empty op list whenever destination dequant arena
         // is absent (`dst_deq_va == 0`) or inputs/rows are empty; NEVER emit writes to `s_dummy`!
         if (dst_deq_va == 0ULL || base_i4_va == 0ULL || base_sc_va == 0ULL ||
             kv_rows_per_slot == 0u || max_s == 0u) {
@@ -12713,7 +12713,7 @@ public:
     static uint64_t hash_prep_tpc(const ge::TpcLaunchParams& p) noexcept {
         uint64_t h = 14695981039346656037ULL;
         h = fnv1a_pod(h, p.kernel_text_hbm_va);
-        h = fnv1a_pod(h, p.code_hash); // [Opus W8 NIT-2] Distinguish reloaded ELF content even at reused VA
+        h = fnv1a_pod(h, p.code_hash); // [Audit W8 NIT-2] Distinguish reloaded ELF content even at reused VA
         h = fnv1a_pod(h, p.small_vlm);
         h = fnv1a_mix(h, p.grid_size, sizeof(p.grid_size));
         h = fnv1a_mix(h, p.box_size, sizeof(p.box_size));
@@ -12898,7 +12898,7 @@ public:
         auto it = prep_tpc.find(h);
         if (it != prep_tpc.end()) return &it->second;
         if (prep_pool_full) return nullptr;
-        // [Wave 8.1 / Opus W8 P1-1] Shared miss-only TPC VA bounds guard.
+        // [Wave 8.1 / Audit W8 P1-1] Shared miss-only TPC VA bounds guard.
         if (!validate_tpc_launch_vas_or_log(p, "get_or_prep_tpc")) return nullptr;
         ge::PreparedLaunch pl{};
         std::string err;
@@ -14508,7 +14508,7 @@ public:
                         runtime_patch.plan().packed_probe_bf16.size() / kHidden);
         }
         // [W19-STEP2-ARC-OP9 / W20-QWEN4-V12A] Strict fail-closed firmware authentication BEFORE card.open / weight load!
-        // Verifies `HABANA_SCAL_BIN_PATH` (split on `;`) first `eng_mme_cmpt.bin` matches Opus-audited
+        // Verifies `HABANA_SCAL_BIN_PATH` (split on `;`) first `eng_mme_cmpt.bin` matches Audit-audited
         // `fw_v1.2a` (ABI v4, burst+stride) or `fw_v1.1b` (ABI v3). NEVER submits op9 to stock Intel firmware!
         wave_arc_op9_fw_authed   = false;
         wave_arc_op9_telem_debug = banz_qwen4_p3::read_bool_env_flag("BANZ_WAVE_OP9_TELEM", false);
@@ -14561,7 +14561,7 @@ public:
         max_m = pick_m_bucket(std::max(max_m_in, max_batch));
         if (max_m == 0u) max_m = banz_qwen4_p3::kQwen4MaxPrefillChunk;
 
-        // [Opus W16 P1-5] Hard Card 6 trading-protection guard (blocks module 6 unless BANZ_ALLOW_MODULE_6=1).
+        // [Audit W16 P1-5] Hard Card 6 trading-protection guard (blocks module 6 unless BANZ_ALLOW_MODULE_6=1).
         std::string err;
         if (!check_qwen4_card6_guard(module_id, nullptr, &err)) {
             std::fprintf(stderr, "[FATAL] Card-6 guard refused module %u: %s\n", module_id, err.c_str());
@@ -14776,7 +14776,7 @@ public:
         }
         qsa_k_deq = want_deq_arena ? (sb + okd) : 0ULL;
         qsa_v_deq = want_deq_arena ? (sb + ovd) : 0ULL;
-        // [Opus 3A P0-1] Indicates direct INT4 attention mode (--no-kv-deq-buf); TP1 h_kv==2 INT4 KV
+        // [Audit P0-1] Indicates direct INT4 attention mode (--no-kv-deq-buf); TP1 h_kv==2 INT4 KV
         // is ALWAYS token-major [256, max_seq] regardless of want_deq_arena!
         kv_direct_int4_layout = (!want_deq_arena);
 
@@ -14938,7 +14938,7 @@ public:
         const uint64_t flash_res = (has_mme_prefill_flash && levers.mme_prefill_flash_attn && max_m >= 128u)
                                        ? (levers.mme_prefill_flash_fp8 ? (28ULL << 20) : (34ULL << 20))
                                        : 0ULL;
-        // [P7 Wave 2 #3 / Opus 3A P0-1] Reserve Card-5 MME attn SRAM tail when direct INT4 long-ctx OR
+        // [P7 Wave 2 #3 / Audit P0-1] Reserve Card-5 MME attn SRAM tail when direct INT4 long-ctx OR
         // opt-in SharedM64 verify is active (both read token-major h_kv==2 via kv_token_major_h2=true,
         // and share one phase-switched SRAM window with prefill FlashAttn when flash_res > 0!).
         const bool reserve_for_mme_attn =
@@ -15281,7 +15281,7 @@ public:
             }
         }
         if (!sram_active) {
-            // [Opus #36 P2-2] Roll back any pinned weights if overlay init/zero failed so fallback SRAM never overlaps pins.
+            // [Audit P2-2] Roll back any pinned weights if overlay init/zero failed so fallback SRAM never overlaps pins.
             if (sram_pinned_bytes > 0ULL) {
                 sram_pinned_bytes = 0ULL;
                 sram_pinned_tensors = 0u;
@@ -15667,7 +15667,7 @@ public:
         return true;
     }
 
-    // [Opus Audit B P0-1 & P0-2] Pure decode per-row device table builder shared with `--selftest`:
+    // [Review Audit B P0-1 & P0-2] Pure decode per-row device table builder shared with `--selftest`:
     //   - ALWAYS fills `out_cidx[0..B-1]` from `cur_gdn_slots[sl]` (even when `slot_ids == nullptr`!)
     //     so prefill on another slot, lone-slot decode, or `commit_verify_rollback` never leaves `s_gdn_cidx` stale.
     //   - Stages `s_qsa_bt_batch` (`out_stage_bt_batch == true`) ONLY when `B > 1u`, so lone-slot `B == 1`
@@ -16053,7 +16053,7 @@ public:
             {1u, f2u(1.0f / x_scale_dn), kMoeInter}, {nt, nr, 1, 1, 1}, {b0, b1, 1, 1, 1});
     }
 
-    // Mandatory 4-SRF builder for W7's `qwen4_ple_conv1d_d3_bf16` (Opus P0-1 catch:
+    // Mandatory 4-SRF builder for W7's `qwen4_ple_conv1d_d3_bf16` (Audit P0-1 catch:
     // passing only 3 SRFs leaves hardware SRF 3 `commit_mode` holding stale garbage!).
     ge::TpcLaunchParams p_ple_conv_d3(uint32_t T, uint32_t B, uint32_t has_init, int32_t commit_mode,
                                       uint32_t slot0 = 0u) const {
@@ -16110,7 +16110,7 @@ public:
             {kP, T, 1, 1, 1}, {b0, b1, 1, 1, 1});
     }
 
-    // D1's bit-exact fused `hc_post + next_hc_norm (+1 GemmaRMSNorm)` (with Opus F2 assert!).
+    // D1's bit-exact fused `hc_post + next_hc_norm (+1 GemmaRMSNorm)` (with Audit F2 assert!).
     ge::TpcLaunchParams p_hc_post_norm_fused(uint64_t next_gamma, uint32_t T) const {
         std::string ferr;
         if (!validate_hc_post_norm_fused_host(s_h, s_h, s_h_norm, 1.0f, &ferr)) {
@@ -16183,7 +16183,7 @@ public:
     ge::TpcLaunchParams p_gdn_norm_sig_fused(const LayerWeights& lw, uint32_t T) const {
         const auto d = make_tpc_1d(s_dummy, ge::kTpcDtBf16, 16u);
         uint32_t b0 = 1u, b1 = 1u;
-        // [Opus W7 P2-1] Keep `tpc_two_boxes` collapse strictly on tiny decode batches (`T <= 2`),
+        // [Audit W7 P2-1] Keep `tpc_two_boxes` collapse strictly on tiny decode batches (`T <= 2`),
         // matching `p_ple_conv_d3`, so large prefill chunks (`T=2048/4096`) always balance across 24 TPCs!
         if (!(levers.tpc_two_boxes && T <= 2u)) choose_boxes_2d(32u, T, b0, b1, 24u);
         auto p = make_tpc_params(
@@ -16206,7 +16206,7 @@ public:
                                               uint32_t num_heads, uint32_t T) const {
         const auto d = make_tpc_1d(s_dummy, ge::kTpcDtBf16, 16u);
         uint32_t b0 = 1u, b1 = 1u;
-        // [Opus W7 P2-1] Restrict `tpc_two_boxes` 1x1 box collapse strictly to `T <= 2`.
+        // [Audit W7 P2-1] Restrict `tpc_two_boxes` 1x1 box collapse strictly to `T <= 2`.
         if (!(levers.tpc_two_boxes && T <= 2u)) choose_boxes_2d(num_heads, T, b0, b1, 24u);
         auto p = make_tpc_params(
             k_hc_pre_fused,
@@ -16241,7 +16241,7 @@ public:
     }
 
     // mode=4: hc_silu (0.25) + N-fastest w_up_T ([T,256]x[256,8192]) + hc_gmean (0.25) (+ optional DFlash2 tap!)
-    // Opus P1-4: explicit abort if w_up_T == 0 (never silently hand K-fastest w_up to N-fastest kernel!).
+    // Audit P1-4: explicit abort if w_up_T == 0 (never silently hand K-fastest w_up to N-fastest kernel!).
     ge::TpcLaunchParams p_hc_pre_mix_fused(const HcWeights& hc, uint32_t T,
                                            uint64_t opt_tap_va = 0ULL,
                                            uint32_t opt_tap_stride = kHidden) const {
@@ -16285,7 +16285,7 @@ public:
     }
 
     // [Wave 8 W8-QWEN4-1] Weight-stationary multi-token HC pre-mix builder (`banz_qwen4_hc_pre_mix_t8_bf16.o`):
-    // 5 tensors, 6 SRFs, small_vlm=false (52 KiB static VLM), box={1, min(8, T), 1} (Opus P2-7, 8x weight reuse!).
+    // 5 tensors, 6 SRFs, small_vlm=false (52 KiB static VLM), box={1, min(8, T), 1} (Audit P2-7, 8x weight reuse!).
     ge::TpcLaunchParams p_hc_pre_mix_t8(const HcWeights& hc, uint32_t T,
                                         uint64_t opt_tap_va = 0ULL,
                                         uint32_t opt_tap_stride = kHidden) const {
@@ -16316,7 +16316,7 @@ public:
         return p;
     }
 
-    // Worker Q4b clean-room `banz_swiglu_f8quant_bf16` builders (Opus audited, small_vlm=0, W%256==0).
+    // Worker Q4b clean-room `banz_swiglu_f8quant_bf16` builders (Audit audited, small_vlm=0, W%256==0).
     // Automatically dispatches `<24 KiB` `banz_decode_slim_swiglu_f8.o` when loaded & width <= 4096.
     const LoadedKernel& pick_swiglu_f8_kernel(uint32_t width) const noexcept {
         if (banz_qwen4_p3::should_use_slim_swiglu_f8(levers.slim_swiglu, has_swiglu_f8quant_slim, width)) {
@@ -17253,7 +17253,7 @@ public:
             binds[b].out_state_va       = sb + 640ULL;
             binds[b].next_token_va      = sb + 768ULL;
             binds[b].selected_hidden_va = sb + 1024ULL;
-            // [Opus #41c R-4] Per-sequence BF16 [kHidden, draft_k + 1] offset so b > 0 reads its own hidden rows!
+            // [Audit R-4] Per-sequence BF16 [kHidden, draft_k + 1] offset so b > 0 reads its own hidden rows!
             const uint64_t seq_hidden_bytes = uint64_t(draft_k + 1u) * uint64_t(kHidden) * 2ULL;
             binds[b].hidden_states_va   = (hidden_va != 0ULL) ? (hidden_va + uint64_t(b) * seq_hidden_bytes) : (sb + 5120ULL);
             if (!h2d(binds[b].target_argmax_va, tgt_ids + size_t(b) * (draft_k + 1u), (draft_k + 1u) * 4u) ||
@@ -17298,7 +17298,7 @@ public:
                moe_mme_ctx.scratch.bytes + wy_ctx.scratch.bytes;
     }
 
-    // [Opus W16 P1-5] Hard Card 6 (accel2 / live trading) protection guard.
+    // [Audit W16 P1-5] Hard Card 6 (accel2 / live trading) protection guard.
     static bool check_qwen4_card6_guard(uint32_t module_id,
                                         const char* allow_m6_override = nullptr,
                                         std::string* err = nullptr) noexcept {
@@ -17360,14 +17360,14 @@ public:
             bool any_pen   = false;
             pen_k = banz_penalty::choose_dynamic_k_pen(
                 views.data(), num_rows, banz_penalty::kDefaultDynamicMaxKPen, &any_trunc, &any_pen);
-            // [Opus W16 P0-1] Fail closed immediately if any active tracker already truncated!
+            // [Audit W16 P0-1] Fail closed immediately if any active tracker already truncated!
             if (any_trunc) return false;
             if (any_pen) {
                 if (!penalties_on_device_ready() || pen_k == 0u) return false;
                 if (!banz_penalty::pack_penalty_batch(views.data(), num_rows, pen_k, kVocabSize, pen_batch)) {
                     return false;
                 }
-                // [Opus W16 P0-1] NEVER silently drop penalties when unique tokens exceed pen_k!
+                // [Audit W16 P0-1] NEVER silently drop penalties when unique tokens exceed pen_k!
                 if (pen_batch.any_truncated) {
                     return false;
                 }
@@ -17393,7 +17393,7 @@ public:
         const uint64_t sz_pcnt = run_pen ? (uint64_t(num_rows) * pen_k * 4ULL) : 0ULL;
         const uint64_t o_pslot = align_up(o_pcnts + sz_pcnt, 256ULL);
         const uint64_t sz_pslt = run_pen ? (uint64_t(num_rows) * 4ULL * 4ULL) : 0ULL;
-        // [Opus W16 P0-2] Copy-on-Write scratch logits slice (256 B aligned) so `s_logits` is
+        // [Audit W16 P0-2] Copy-on-Write scratch logits slice (256 B aligned) so `s_logits` is
         // NEVER mutated in-place; every fallback sees 100% pristine unpenalized logits!
         const uint64_t o_cow   = align_up(o_pslot + sz_pslt, 256ULL);
         const uint64_t sz_cow  = run_pen ? (uint64_t(num_rows) * uint64_t(kVocabSize) * 2ULL) : 0ULL;
@@ -17522,7 +17522,7 @@ public:
     }
 
     uint64_t estimate_free_hbm_bytes() const noexcept {
-        // [Opus #41 P2-5] Queries live `hlthunk_get_dram_usage` when `card.fd() >= 0`.
+        // [Audit P2-5] Queries live `hlthunk_get_dram_usage` when `card.fd() >= 0`.
         return banz_qwen4_p3::estimate_card_free_hbm_bytes(card, used_hbm_bytes());
     }
 
@@ -17531,7 +17531,7 @@ public:
     bool try_exec_cached_c5_attn(const banz_qwen4_p3::Card5AttnHookArgs& args,
                                  bool uses_shared_sram_win,
                                  const char* phase_tag) noexcept {
-        // [Opus Sweep #3 P2 #11] Fail closed on both cache hit & miss if host_seq_lens is non-monotonic.
+        // [Audit Sweep #3 P2 #11] Fail closed on both cache hit & miss if host_seq_lens is non-monotonic.
         if (args.causal_ver_suf && args.host_seq_lens != nullptr) {
             std::string sl_err;
             if (!banz_mme_attn::validate_causal_verify_seq_lens(args.host_seq_lens, args.rows, &sl_err)) {
@@ -17577,12 +17577,12 @@ public:
                 return false;
             }
             ++c5_attn_builds;
-            // [Opus P23-FINAL P1-1 / 3A P1-2] NEVER store a plain length-bucketed fallback plan
+            // [Audit P23-FINAL P1-1 / 3A P1-2] NEVER store a plain length-bucketed fallback plan
             // under a position-free SharedM64 key! Remap to the plain length-dependent key.
             bool remapped_plain = false;
             exec_k = banz_qwen4_p3::resolve_card5_store_cache_key(
                 args, k, is_sm64_key, binfo.used_shared_m64, &remapped_plain);
-            // [Opus Sweep #3 P2 #9] Store and protect remapped plain fallbacks under `cur_group`
+            // [Audit Sweep #3 P2 #9] Store and protect remapped plain fallbacks under `cur_group`
             // so subsequent sibling layers (qs=1..9) do not evict earlier fallback layers as stale!
             const uint64_t built_group = compute_c5_group_tag(
                 args, binfo.used_shared_m64, binfo.used_shared_m64 ? binfo.prefix_len : 0u);
@@ -17640,13 +17640,13 @@ public:
             }
         }
         c5_attn_lru.touch(exec_k);
-        // [Opus P23-FINAL P2-a] Mark SRAM overlay dirty BEFORE attempting execution so even a
+        // [Audit P23-FINAL P2-a] Mark SRAM overlay dirty BEFORE attempting execution so even a
         // partial-write error/timeout triggers a clean scrub before switching back to SRAM scratch!
         if (uses_shared_sram_win) sram_overlay_dirty_from_flash = true;
         std::string aerr;
         const bool ok = it->second.plan.execute_sync(card, nullptr, &aerr, 30000.0);
         if (!ok) {
-            // [Opus Sweep #3 P2 #10] Quarantine failed/timed-out plan instead of freeing immediately;
+            // [Audit Sweep #3 P2 #10] Quarantine failed/timed-out plan instead of freeing immediately;
             // hardware QMAN/DMA may still be reading the ECB until process teardown before card.close().
             banz_mme_attn::OwnedAttnPlan failed_plan = std::move(it->second.plan);
             const uint64_t q_bytes = failed_plan.chain_hbm_bytes;
@@ -17661,7 +17661,7 @@ public:
         return ok;
     }
 
-    // [Opus #41b N-3] Zero dirty MTP KV rows & invalidate cached hidden snapshot for `slot` on new admit.
+    // [Audit N-3] Zero dirty MTP KV rows & invalidate cached hidden snapshot for `slot` on new admit.
     bool reset_mtp_slot_kv(uint32_t slot) noexcept {
         if (slot >= kMaxBatchHard) return true;
         mtp_slot_h_valid[slot] = 0u;
@@ -17680,7 +17680,7 @@ public:
         return ok;
     }
 
-    // [Opus #41b N-3] Snapshot slot's accepted 4-stream trunk hidden row into disjoint `s_mtp_slot_h`
+    // [Audit N-3] Snapshot slot's accepted 4-stream trunk hidden row into disjoint `s_mtp_slot_h`
     // immediately after a main forward completes (zero cost when MTP weights are not loaded).
     void snapshot_mtp_slot_hidden(uint32_t slot, uint64_t h_base_va, uint32_t row_idx) noexcept {
         if (!mtp_ready || s_mtp_slot_h == 0ULL || h_base_va == 0ULL || slot >= max_batch || slot >= kMaxBatchHard) {
@@ -17695,7 +17695,7 @@ public:
         }
     }
 
-    // [P6-05 / Opus #41 P1-3 / #41b N-1 / #41c R-3] Native Qwen4 3-tensor sparse indexer
+    // [P6-05 / Audit P1-3 / #41b N-1 / #41c R-3] Native Qwen4 3-tensor sparse indexer
     // (`index_qk_proj [640,2048]`, `q_layernorm [128]`, `k_layernorm [128]`, 4Q:1KV, D=128, kpool=4, budget=2048).
     // Updates per-slot K-pools on every chunk invoked via `forward_prefill` (T >= 1, incl. partial boundary
     // pool recomputation) and gates top-k selection on `rows == 1 && kv_len > budget && coverage_complete`.
@@ -17751,7 +17751,7 @@ public:
                 }
             }
         }
-        // [Opus #41 P1-3] Strided per-head q_layernorm (stride=640 elems across [rows, 640]) + offset +1.0f.
+        // [Audit P1-3] Strided per-head q_layernorm (stride=640 elems across [rows, 640]) + offset +1.0f.
         if (want_select) {
             for (uint32_t h = 0u; h < banz_qwen4_p3::kQwen4IndexerNumHeads; ++h) {
                 const uint64_t qh_va = idx_arena.s_qk_proj + uint64_t(h) * 128ULL * 2ULL;
@@ -17775,7 +17775,7 @@ public:
             slot_st->reset();
             return 0u;
         }
-        // [Opus #41b N-1] Full-chunk + unaligned boundary pool mean update into per-slot `kp_base_va`.
+        // [Audit N-1] Full-chunk + unaligned boundary pool mean update into per-slot `kp_base_va`.
         std::vector<uint16_t> qk_bf(size_t(rows) * banz_qwen4_p3::kQwen4IndexerQkDim);
         if (!d2h(qk_bf.data(), idx_arena.s_qk_proj, qk_bf.size() * 2u)) { slot_st->reset(); return 0u; }
         std::vector<float> k_f32(size_t(rows) * 128u);
@@ -17901,7 +17901,7 @@ public:
         const uint64_t scr_fce    = align_up(uint64_t(cap_fe) * kHidden * 2ULL, 256ULL);
         const uint64_t scr_fch    = align_up(uint64_t(cap_fh) * kHidden * 2ULL, 256ULL);
         const uint64_t scr_b = scr_slot_h + scr_work_h + scr_emb + scr_fce + scr_fch;
-        // [Opus #41b N-7] Under --no-kv-deq-buf, include a compact single-seq short-ctx BF16 deq scratch
+        // [Audit N-7] Under --no-kv-deq-buf, include a compact single-seq short-ctx BF16 deq scratch
         // (up to kQwen4MmeAttnDefaultMinKv = 4096 toks -> <= 8 MiB total) so short-ctx MTP stays live!
         uint32_t opt_deq_toks = 0u;
         uint64_t opt_deq_1_b = 0ULL;
@@ -17916,7 +17916,7 @@ public:
         }
         const uint64_t koff = align_up(2ULL * (k_i4_b + k_sc_b) + scr_b + 2ULL * opt_deq_1_b, 4096ULL);
 
-        // [Opus #41 P2-5] Driver-backed 2 GiB HBM safety-floor gate via `hlthunk_get_dram_usage`.
+        // [Audit P2-5] Driver-backed 2 GiB HBM safety-floor gate via `hlthunk_get_dram_usage`.
         if (!banz_qwen4_p3::check_card_hbm_safety_floor(card, used_hbm_bytes(), doff + eoff + koff)) {
             std::fprintf(stderr, "[WARN] [P6-07] load_native_mtp skipped: HBM safety floor (<2 GiB free)\n");
             ::munmap(const_cast<uint8_t*>(fbase), fsz);
@@ -18107,7 +18107,7 @@ public:
         return mtp_ready;
     }
 
-    // [P6-07 / Opus #41 P2-1 / #41b N-2, N-3, N-7] Native 1-layer MTP forward (`B in 1..max_batch`),
+    // [P6-07 / Audit P2-1 / #41b N-2, N-3, N-7] Native 1-layer MTP forward (`B in 1..max_batch`),
     // strictly matching `QWEN4_EXACT_MATH_CONTRACT.md:448-452`:
     //   e_n = rms_norm_1p(embed[tok[p+1]], pre_fc_norm_emb, 1e-6) @ W_fc_emb.T             [B, 2048]
     //   h_n = rms_norm_1p(h_last[p], pre_fc_norm_hid, 1e-6, group=2048).view(4B,2048) @ W_fc_hid.T  [B, 4, 2048]
@@ -18127,7 +18127,7 @@ public:
         }
         const uint32_t M_mme = effective_m_bucket(B);
         const uint32_t M_fc_h = effective_m_bucket(4u * B, kHidden, kHidden);
-        // [Opus #41b N-7] Enforce strict M_mme <= max_m and fc_hidden 4B bucket bounds!
+        // [Audit N-7] Enforce strict M_mme <= max_m and fc_hidden 4B bucket bounds!
         if (M_mme == 0u || M_mme > max_m || M_mme > mtp_fc_e_cap_rows) return false;
         if (M_fc_h == 0u || M_fc_h > 4u * max_m || M_fc_h > mtp_fc_h_cap_rows) return false;
         if (!has_mme_tmpl(M_mme, kHidden, kHidden, ge::MmeDType::BF16) ||
@@ -18171,7 +18171,7 @@ public:
             {f2u(kRmsEps), f2u(1.0f)}, {B, 1u, 1u, 1u, 1u},
             {std::max(1u, (B + 23u) / 24u), 1u, 1u, 1u, 1u}), "mtp_enorm", false, dm)) return false;
         if (!sync_mme(M_mme, kHidden, kHidden, s_mtp_emb, mtp_head.fc_embedding, s_mtp_fc_e, false, dm)) return false;
-        // [Opus #41b N-2] Locked input contract: grouped RMSNorm (+1.0f, group=2048) -> per-stream
+        // [Audit N-2] Locked input contract: grouped RMSNorm (+1.0f, group=2048) -> per-stream
         // fc_hidden (M = 4B rows) -> broadcast-add e_n across all 4 streams (output mixer is step 4 ONLY!).
         if (!sync_tpc(p_grouped_rmsnorm(hidden_4s_va, mtp_head.pre_fc_norm_hidden, s_h_norm, B), "mtp_hnorm", false, dm)) return false;
         if (!sync_mme(M_fc_h, kHidden, kHidden, s_h_norm, mtp_head.fc_hidden, s_mtp_fc_h, false, dm)) return false;
@@ -18241,7 +18241,7 @@ public:
         if (B == 1u) {
             const uint32_t sidx0 = slot_ids ? std::min(slot_ids[0], max_batch - 1u) : 0u;
             const uint32_t kv_len0 = pos_b[0] + 1u;
-            // [Opus #41b N-1/N-2] Require exact per-slot L39 kv_len == pos + 1 alignment (no off-by-one!).
+            // [Audit N-1/N-2] Require exact per-slot L39 kv_len == pos + 1 alignment (no off-by-one!).
             const bool can_share_l39 = levers.index_share_for_mtp_iteration &&
                                        idx_arena.shared_l39_valid_for(sidx0) &&
                                        (idx_arena.shared_l39_kv_len_for(sidx0) == kv_len0) &&
@@ -18285,7 +18285,7 @@ public:
                 c5_m.sram_base            = mtp_use_ovl ? sram_prefill_flash_va : sram_free_tail_va;
                 c5_m.sram_budget          = mtp_use_ovl ? sram_prefill_flash_bytes : sram_free_tail_bytes;
                 const bool mtp_va_ok = mtp_sl_ok && validate_c5_attn_vas_or_log(c5_m, "tp1_mtp_sync");
-                if (mtp_va_ok && mtp_use_ovl) sram_overlay_dirty_from_flash = true; // [Opus P23-FINAL P2-a]
+                if (mtp_va_ok && mtp_use_ovl) sram_overlay_dirty_from_flash = true; // [Audit P23-FINAL P2-a]
                 ran_mtp_attn = mtp_va_ok &&
                     banz_qwen4_p3::try_dispatch_card5_mme_attn(c5_m, card5_attn_warned, "tp1_mtp");
                 if (ran_mtp_attn) {
@@ -18295,7 +18295,7 @@ public:
             }
         }
         if (!ran_mtp_attn) {
-            // [Opus #41b N-7] Use dedicated short-ctx deq scratch when `--no-kv-deq-buf` omitted `qsa_k_deq`.
+            // [Audit N-7] Use dedicated short-ctx deq scratch when `--no-kv-deq-buf` omitted `qsa_k_deq`.
             const bool use_main_deq = (qsa_k_deq != 0ULL && qsa_v_deq != 0ULL);
             const uint64_t eff_k_deq = use_main_deq ? qsa_k_deq : mtp_k_deq_scr;
             const uint64_t eff_v_deq = use_main_deq ? qsa_v_deq : mtp_v_deq_scr;
@@ -18455,7 +18455,7 @@ public:
         return true;
     }
 
-    // [P6-07 / Opus #41 P2-1 / #41b N-2, N-3, N-7] Multi-step K=1..4 batched native MTP drafter:
+    // [P6-07 / Audit P2-1 / #41b N-2, N-3, N-7] Multi-step K=1..4 batched native MTP drafter:
     //   - Uses `pos = seq_pos - 1` (`p`, not anchor `p+1`; guards `seq_pos == 0`).
     //   - Gathers from per-slot persistent `s_mtp_slot_h` snapshot (immune to sibling prefill `s_h` overwrite!).
     //   - Compacts active users on every step `k > 0` so gate-stopped users NEVER overwrite their KV row!
@@ -18465,13 +18465,13 @@ public:
                             const uint32_t* slot_ids = nullptr) {
         if (!mtp_ready && !load_native_mtp(saved_bnzw_path)) return false;
         if (B == 0u || B > max_batch || s_mtp_slot_h == 0ULL) return false;
-        // [Opus #41b N-2] Contract requires `pos = p = seq_pos[b] - 1` (anchor is `tok[p+1]`).
+        // [Audit N-2] Contract requires `pos = p = seq_pos[b] - 1` (anchor is `tok[p+1]`).
         std::vector<uint32_t> cur_pos(B, 0u);
         for (uint32_t b = 0u; b < B; ++b) {
             if (seq_pos[b] == 0u) return false;
             cur_pos[b] = seq_pos[b] - 1u;
         }
-        // [Opus #41b N-3] Copy each slot's persistent accepted trunk hidden snapshot into working `s_mtp_h`.
+        // [Audit N-3] Copy each slot's persistent accepted trunk hidden snapshot into working `s_mtp_h`.
         std::vector<uint16_t> h_row(kHidden4);
         for (uint32_t b = 0u; b < B; ++b) {
             const uint32_t sidx = slot_ids ? std::min(slot_ids[b], max_batch - 1u) : b;
@@ -18765,7 +18765,7 @@ public:
             if (!h2d(s_positions, pos_v.data(), T * 4u) ||
                 !h2d(s_qsa_meta, meta_v.data(), meta_v.size() * 4u) ||
                 !h2d(s_gdn_qsl, qsl, 8u) || !h2d(s_gdn_init, &hi, 4u) ||
-                !h2d(s_gdn_cidx, &cidx0, 4u)) return false; // [Opus #41 P0-2] Always upload cidx0 incl. slot 0!
+                !h2d(s_gdn_cidx, &cidx0, 4u)) return false; // [Audit P0-2] Always upload cidx0 incl. slot 0!
             if (M_pad > T) {
                 zero_hbm(s_h + uint64_t(T) * kHidden4 * 2ULL, uint64_t(M_pad - T) * kHidden4 * 2ULL);
                 zero_hbm(s_h_norm + uint64_t(T) * kHidden4 * 2ULL, uint64_t(M_pad - T) * kHidden4 * 2ULL);
@@ -19155,7 +19155,7 @@ public:
                         {2u, sw}, {2u, T, 1, 1, 1}, {2u, pl_bx, 1, 1, 1}),
                         "kv_dv_pl", false, timers.kv_int4_ms)) return false;
                 }
-                // [P6-05 / Opus #41b N-1] Update per-slot K-pools on all chunks; select top-k only on T==1 & kv > 2048.
+                // [P6-05 / Audit N-1] Update per-slot K-pools on all chunks; select top-k only on T==1 & kv > 2048.
                 uint64_t sparse_idx_va = 0ULL;
                 const uint32_t sparse_k = run_qsa_indexer(qs, l, s_mixed, T, kv_len, pos0, sparse_idx_va, seq_slot);
                 // [P5-FLASH-ATTN] Tiled causal MME FlashAttention prefill (compute0 only, default exact BF16).
@@ -19192,7 +19192,7 @@ public:
                     }
                     fa.kv_is_bf16_linear = use_fa_bf16_shadow;
                     fa.kv_is_pure3bit    = (levers.kv_mode == banz::KvMode::Pure3Bit);
-                    // [Opus 3A P0-2] TP1 h_kv==2 INT4 KV is ALWAYS token-major [128, 2, T] (never 4D
+                    // [Audit P0-2] TP1 h_kv==2 INT4 KV is ALWAYS token-major [128, 2, T] (never 4D
                     // block-major [128, 128, 2, nb]), and slot_k_i4..slot_v_sc are already per-slot!
                     // Always use linear kInt4*Linear (or exact token-major [256, 2, T] kBf16Linear shadow).
                     fa.kv_is_paged       = false;
@@ -19232,7 +19232,7 @@ public:
                         (fa.k_scales_va == 0ULL || validate_hbm_copy_va_or_log(fa.k_scales_va, fa_sc_b, "prefill_flash.ks")) &&
                         (fa.v_scales_va == 0ULL || validate_hbm_copy_va_or_log(fa.v_scales_va, fa_sc_b, "prefill_flash.vs")) &&
                         validate_hbm_copy_va_or_log(fa.sram_base, fa.sram_budget, "prefill_flash.sram");
-                    // [Opus P23-FINAL P2-a] Set dirty BEFORE dispatch so partial chunked writes on OOM/error still scrub!
+                    // [Audit P23-FINAL P2-a] Set dirty BEFORE dispatch so partial chunked writes on OOM/error still scrub!
                     if (fa_va_ok && uses_ovl_win) sram_overlay_dirty_from_flash = true;
                     // [Wave 12 Item #7 / Wave 13 R2 Fix A #7] <= 2 MiB capped FlashAttn + prefill-only defrag +
                     // universal slice-and-stream down to 1 tile (100% protecting warm 64K decode C5/seg/CCB pools!).
@@ -19241,7 +19241,7 @@ public:
                         timers.qsa_tpc_ms += (now_ms() - t_fa0);
                     }
                 }
-                // [P3-ATTN-MME / Opus 3A P0-1 / Fable Section 3] Wired with per-row `seq_lens_va` + shared SRAM window!
+                // [P3-ATTN-MME / Audit P0-1 / Fable Section 3] Wired with per-row `seq_lens_va` + shared SRAM window!
                 if (!ran_prefill_attn && levers.mme_longctx_attn && has_mme_attn_tile &&
                     kv_direct_int4_layout && kv_len >= banz_qwen4_p3::kQwen4MmeAttnDefaultMinKv &&
                     T <= 32u && s_qsa_sl != 0ULL) {
@@ -19283,7 +19283,7 @@ public:
                 c5_pf.sram_base           = pf_use_ovl ? sram_prefill_flash_va : sram_free_tail_va;
                 c5_pf.sram_budget         = pf_use_ovl ? sram_prefill_flash_bytes : sram_free_tail_bytes;
                 const bool pf_va_ok = pf_sl_ok && validate_c5_attn_vas_or_log(c5_pf, "tp1_prefill_c5_sync");
-                if (pf_va_ok && pf_use_ovl) sram_overlay_dirty_from_flash = true; // [Opus P23-FINAL P2-a]
+                if (pf_va_ok && pf_use_ovl) sram_overlay_dirty_from_flash = true; // [Audit P23-FINAL P2-a]
                 ran_prefill_attn = pf_va_ok &&
                     banz_qwen4_p3::try_dispatch_card5_mme_attn(c5_pf, card5_attn_warned, "tp1_prefill");
                 }
@@ -21008,7 +21008,7 @@ public:
         // Step 1 (`wave_mme_fp8_moe`) or baseline TPC `prmoe_f8mac` when unavailable!
         const bool dec_wave_is_c2 = wave_mme_is_c2_splitk0();
         const bool dec_want_op9_dedup = can_use_op9_dedup_for(B);
-        // [Wave-26 Opus 5.5 Gap #3] Opt-in batch cutoff (`BANZ_OP9_MIN_BATCH=24`) so Qwen4 uses
+        // [Wave-26 Audit Gap #3] Opt-in batch cutoff (`BANZ_OP9_MIN_BATCH=24`) so Qwen4 uses
         // faster TPC PRMoE for B<=16 (17.99ms vs 20.05ms) and fw_v1.4/1.5 2-MME op9 for B>=24 (27.66ms)!
         static const uint32_t op9_min_batch = [] {
             const char* e = std::getenv("BANZ_OP9_MIN_BATCH");
@@ -21133,7 +21133,7 @@ public:
             for (const auto& op : fb_dv) {
                 if (!sync_tpc(op, "c5_fb_dv", false, timers.kv_int4_ms)) return false;
             }
-            // [Opus Audit TURBO5 P1-2] Un-rotate FWHT-128 K/V before `k_attn` when fwht_kv is enabled!
+            // [Review Audit TURBO5 P1-2] Un-rotate FWHT-128 K/V before `k_attn` when fwht_kv is enabled!
             if (use_fwht) {
                 if (can_use_per_slot_kv_deq(B, kv_len, max_seq)) {
                     for (uint32_t b = 0u; b < B; ++b) {
@@ -21983,7 +21983,7 @@ public:
                 const bool may_sync_c5 = (!is_async && has_mme_attn_tile && kv_direct_int4_layout &&
                                           levers.mme_longctx_attn && !levers.cascade_prefix_attn && B <= 32u &&
                                           kv_len >= banz_qwen4_p3::kQwen4MmeAttnDefaultMinKv && s_qsa_sl != 0ULL);
-                // [Opus Audit TURBO5 P1-3] Fail closed BEFORE emitting any dequant launch when
+                // [Review Audit TURBO5 P1-3] Fail closed BEFORE emitting any dequant launch when
                 // `--no-kv-deq-buf` is active without Split-KV 24-TPC, deferred/sync Card-5, or incremental dequant!
                 const bool skip_bf16_kv_deq = use_c5_dec || use_splitkv_int4_24tpc;
                 if (!skip_bf16_kv_deq && !use_incr_deq_dec && !have_deq_va && !may_sync_c5) {
@@ -22341,7 +22341,7 @@ public:
                                 }
                             }
                         }
-                        // [Opus Audit TURBO5 P1-1] Gate inverse FWHT strictly to shared-dequant non-Card5 path
+                        // [Review Audit TURBO5 P1-1] Gate inverse FWHT strictly to shared-dequant non-Card5 path
                         // (matches verify; prevents stale/null writes when Card-5 or incremental dequant runs!).
                         if (!skip_bf16_kv_deq && !use_incr_deq_dec && have_deq_va && use_fwht) {
                             if (per_slot_deq_dec) {
@@ -22444,7 +22444,7 @@ public:
                     c5_dec.sram_base            = s_use_ovl ? sram_prefill_flash_va : sram_free_tail_va;
                     c5_dec.sram_budget          = s_use_ovl ? sram_prefill_flash_bytes : sram_free_tail_bytes;
                     const bool dec_c5_va_ok = validate_c5_attn_vas_or_log(c5_dec, "tp1_decode_sync");
-                    if (dec_c5_va_ok && s_use_ovl) sram_overlay_dirty_from_flash = true; // [Opus P23-FINAL P2-a]
+                    if (dec_c5_va_ok && s_use_ovl) sram_overlay_dirty_from_flash = true; // [Audit P23-FINAL P2-a]
                     ran_sync_c5 = dec_c5_va_ok &&
                         banz_qwen4_p3::try_dispatch_card5_mme_attn(c5_dec, card5_attn_warned, "tp1_decode_sync");
                 }
@@ -23128,7 +23128,7 @@ public:
                     dec_op9_arena.scal_buf = nullptr;
                     dec_op9_arena.bytes    = 0u;
                 }
-                // [Opus W6 P2-1] Post-insert budget trim preserving active decode batch B and new key.
+                // [Audit W6 P2-1] Post-insert budget trim preserving active decode batch B and new key.
                 cache_ccb_insert(ccb_key, std::move(cc), /*protect_decode_batch=*/B);
             } else {
                 banz_pchain::ChainRegistry::free_bundle(card, pbund);
@@ -23314,7 +23314,7 @@ public:
 
     // -----------------------------------------------------------------------
     // DFlash2 Speculative Drafter (`Qwen4-35B-A3B-Dflash2`, block_size = 8)
-    // Enforces Opus D1 asserts C1..C4, S4 (full 248320 codebook), S5 (dtype),
+    // Enforces Audit D1 asserts C1..C4, S4 (full 248320 codebook), S5 (dtype),
     // and exact 7-SRF `dflash2_selector_bf16` ABI!
     // -----------------------------------------------------------------------
     bool init_dflash2(const std::string& df2_dir, const std::string& mme_df2_path) {
@@ -23721,11 +23721,11 @@ public:
         return kVocabSize;
     }
 
-    // DFlash2 TPC param builders with mandatory Opus D1 host asserts (C1..C3, S4, S5, 7-SRF ABI!).
+    // DFlash2 TPC param builders with mandatory Audit D1 host asserts (C1..C3, S4, S5, 7-SRF ABI!).
     ge::TpcLaunchParams p_df2_conv2(uint64_t x_in, uint64_t kproj, uint64_t base_k,
                                     uint64_t out_va, uint32_t side, uint32_t T,
                                     uint32_t blk = kDf2BlockSize) const {
-        // Opus C1: out MUST NOT alias x_in when block_size > 1!
+        // Audit C1: out MUST NOT alias x_in when block_size > 1!
         if (out_va == x_in) {
             std::fprintf(stderr, "[FATAL] dflash2_conv C1 violation: out aliases x_in (block_size=%u)\n", blk);
             std::abort();
@@ -23760,7 +23760,7 @@ public:
 
     ge::TpcLaunchParams p_df2_kv_scatter(uint64_t kv_in, uint64_t pos_va, uint64_t seq_va,
                                          uint64_t cache_va, uint32_t T, bool single_seq) const {
-        // Opus C2: N_new <= ring_blocks * block_tokens!
+        // Audit C2: N_new <= ring_blocks * block_tokens!
         if (T == 0u || T > kDf2RingCap) {
             std::fprintf(stderr, "[FATAL] dflash2_conv C2 violation: T=%u > ring_cap=%u\n", T, kDf2RingCap);
             std::abort();
@@ -23803,7 +23803,7 @@ public:
     }
 
     // [Wave 6] Clean-room fused DFlash2 draft kernel (`banz_df2_draft_fused_bf16.o`, 13T / 6S, small_vlm=0, 16 KiB VLM).
-    // Opus 5.5 R2 PASS (0 P0, 0 P1, 45/45 0-ULP): Mode 0 = qknorm_rope128_kvscatter, Mode 1 = conv2_res_rmsnorm.
+    // Audit R2 PASS (0 P0, 0 P1, 45/45 0-ULP): Mode 0 = qknorm_rope128_kvscatter, Mode 1 = conv2_res_rmsnorm.
     static constexpr uint32_t kDf2FusedModeQkRopeScatter = 0u;
     static constexpr uint32_t kDf2FusedModeConv2ResNorm  = 1u;
     static constexpr uint32_t kDf2FusedM0SingleSeq       = 1u << 0;
@@ -23811,7 +23811,7 @@ public:
     static constexpr uint32_t kDf2FusedM0ScatterV        = 1u << 2;
     static constexpr uint32_t kDf2FusedM0FlagsKnown      = kDf2FusedM0SingleSeq | kDf2FusedM0SkipQ | kDf2FusedM0ScatterV;
 
-    // [Opus W6 P2-2] Unconditional C2 ring-capacity predicate (matches legacy p_df2_kv_scatter).
+    // [Audit W6 P2-2] Unconditional C2 ring-capacity predicate (matches legacy p_df2_kv_scatter).
     static constexpr bool is_valid_df2_fused_ring_tokens(uint32_t T) noexcept {
         return (T > 0u) && (T <= kDf2RingCap);
     }
@@ -23951,7 +23951,7 @@ public:
             }
             const uint32_t T = (ntok_s > 0) ? uint32_t(ntok_s) : min_t;
             if (T == 0u || T > min_t) return fail("df2_draft_fused(m0): invalid T vs tensor dims");
-            // Overflow-safe Opus C2 ring-capacity check: T <= ring_blocks * block_tokens.
+            // Overflow-safe Audit C2 ring-capacity check: T <= ring_blocks * block_tokens.
             if (single_seq && ring_blocks > 0) {
                 if (((T - 1u) / block_toks) >= uint32_t(ring_blocks)) {
                     return fail("df2_draft_fused(m0): C2 violation T > ring_blocks * block_tokens");
@@ -23996,7 +23996,7 @@ public:
                                          r_out.dim_1_size, n_out.dim_1_size});
         const uint32_t T = (ntok_s > 0) ? uint32_t(ntok_s) : min_t;
         if (T == 0u || T > min_t) return fail("df2_draft_fused(m1): invalid T");
-        // Opus C1 critical aliasing check: residual_out (t10) and norm_out (t11) MUST NOT overlap x_in (t0)
+        // Audit C1 critical aliasing check: residual_out (t10) and norm_out (t11) MUST NOT overlap x_in (t0)
         // when block_size > 1 (residual_out MAY alias residual t3).
         if (block_size > 1) {
             const uint64_t span = uint64_t(D) * uint64_t(T) * 2ULL;
@@ -24032,7 +24032,7 @@ public:
                                                         bool single_seq,
                                                         bool skip_q,
                                                         bool scatter_v) const {
-        // [Opus W6 P2-2] Unconditional C2 ring-capacity assert (matches legacy p_df2_kv_scatter).
+        // [Audit W6 P2-2] Unconditional C2 ring-capacity assert (matches legacy p_df2_kv_scatter).
         if (!is_valid_df2_fused_ring_tokens(T)) {
             std::fprintf(stderr,
                          "[FATAL] p_df2_fused_qknorm_rope_scatter C2 violation: T=%u (ring_cap=%u)\n",
@@ -24136,7 +24136,7 @@ public:
         const auto t_pred = ge::make_tpc_tensor_2d(df2_w_pred, ge::kTpcDtBf16, kDf2SelRank, kVocabSize);
         const auto t_succ = ge::make_tpc_tensor_2d(df2_w_succ, ge::kTpcDtBf16, kDf2SelRank, kVocabSize);
         const auto t_sc   = ge::make_tpc_tensor_2d(sc_va, ge::kTpcDtBf16, k_in, tk_rows);
-        // Opus S4 & S5 host asserts: full codebook dim1 == 248320, BF16 topk_scores <-> scores_are_f32=0!
+        // Audit S4 & S5 host asserts: full codebook dim1 == 248320, BF16 topk_scores <-> scores_are_f32=0!
         if (t_pred.dim_1_size != kVocabSize || t_succ.dim_1_size != kVocabSize) {
             std::fprintf(stderr, "[FATAL] dflash2_selector S4 violation: codebook dim1 != %u\n", kVocabSize);
             std::abort();
@@ -24184,7 +24184,7 @@ public:
         if (shard_chunk_128 == 0u || (shard_chunk_128 & 127u) != 0u ||
             uint64_t(splits) * uint64_t(shard_chunk_128) < uint64_t(active_vocab)) {
             std::fprintf(stderr,
-                         "[FATAL] p_df2_topk_merge_sel_walk: shard_chunk_128=%u splits=%u fails vocab=%u (Opus P2-2)\n",
+                         "[FATAL] p_df2_topk_merge_sel_walk: shard_chunk_128=%u splits=%u fails vocab=%u (Audit P2-2)\n",
                          shard_chunk_128, splits, active_vocab);
             std::abort();
         }
@@ -24244,7 +24244,7 @@ public:
         if (!df2_ready || N_new == 0u) return false;
         if (!check_df2_fused_kernel_ready("df2_ingest_ctx")) return false;
         const bool use_df2_fused_ctx = levers.df2_draft_fused_kernel;
-        // Opus C2 & C3 host asserts: valid positions and N_new <= RING_CAP!
+        // Audit C2 & C3 host asserts: valid positions and N_new <= RING_CAP!
         for (uint32_t i = 0; i < N_new; ++i) {
             if (pos_ctx[i] < 0 || uint32_t(pos_ctx[i]) >= df2_max_pos) {
                 std::fprintf(stderr, "[FATAL] df2_ingest_ctx C3: pos[%u]=%d OOB [0,%u)\n",
@@ -25046,7 +25046,7 @@ public:
                 sck = fnv1a_pod(sck, blk);
                 sck = fnv1a_pod(sck, uint8_t(compact_tk));
                 sck = fnv1a_pod(sck, uint8_t(levers.prepared_chain));
-                // [Opus P23-FINAL P2-c] Include full chain-option levers matching draft key `ck`.
+                // [Audit P23-FINAL P2-c] Include full chain-option levers matching draft key `ck`.
                 sck = fnv1a_pod(sck, uint8_t(levers.pchain_autosig));
                 sck = fnv1a_pod(sck, uint8_t(levers.pchain_preload));
                 sck = fnv1a_pod(sck, uint8_t(levers.pchain_dep_waits));
@@ -25177,7 +25177,7 @@ public:
     // [P6-30] Truly shrinks `T = B * block_size` + `M_mme = effective_m_bucket(T)` when adaptive_spec_depth reduces depth!
     // [P6-16] Hooks MME grouped MoE (segment-flushed to compute0!) when T >= crossover & !swz_f8!
     // -----------------------------------------------------------------------
-    // [Opus #41 P2-3] Cache patchable verify KV quant launches per `blk` (1..8) so variable-depth
+    // [Audit P2-3] Cache patchable verify KV quant launches per `blk` (1..8) so variable-depth
     // prompt-lookup / MTP steps NEVER free/rebuild patches or bump `kv_qpatch_gen`!
     bool ensure_kv_qpatch_v8(uint32_t B, uint32_t blk = 8u) {
         if (B == 0u || B > kMaxSpecBatchHard || B > max_batch || blk == 0u || blk > kDf2MaxBlockSize) return false;
@@ -25240,7 +25240,7 @@ public:
         bool use_c5_sm64_v8 = false;
         const bool use_c5_ff8_v8 = levers.c5_fast_f8_interior && has_mme_attn_fast_f8;
         const ge::MmeDescriptorCache* c5_v8_cache = &mme_cache;
-        // [Opus 3A P0-1] SharedM64 reads token-major h_kv==2 INT4 KV via kv_token_major_h2=true,
+        // [Audit P0-1] SharedM64 reads token-major h_kv==2 INT4 KV via kv_token_major_h2=true,
         // so it fires seamlessly BOTH with AND without --no-kv-deq-buf when max_kv >= 4096
         // (keeping incr_kv_deq=on for short contexts < 4096 when the BF16 deq arena exists!).
         const bool can_try_sm64_v8 = levers.c5_shared_m64_verify && (B == 1u) &&
@@ -25322,7 +25322,7 @@ public:
             use_f8mac, v_gu_ks, T, T * kTopK, kMoeInter, kHidden);
         const bool use_f8mac_reg2_v_gu = !use_gu_sw8_v && can_use_prmoe_dedup_t8(
             levers.prmoe_f8mac_reg2_t8, has_prmoe_f8mac_reg2_t8 && use_f8mac, T, T * kTopK, v_gu_ks, 0u);
-        // [Opus W4 NIT-1] Verify down_proj call sites always pass split_24tpc=true.
+        // [Audit W4 NIT-1] Verify down_proj call sites always pass split_24tpc=true.
         const bool use_f8mac_reg2_v_dn = can_use_prmoe_dedup_t8(
             levers.prmoe_f8mac_reg2_t8, has_prmoe_f8mac_reg2_t8 && use_f8mac, T, T * kTopK, 1u, 0u);
         const uint8_t f8mac_reg2_v_mask = uint8_t((use_f8mac_reg2_v_gu ? 1u : 0u) | (use_f8mac_reg2_v_dn ? 2u : 0u));
@@ -25335,7 +25335,7 @@ public:
         const uint8_t f8mac_dedup_v_mask = uint8_t((use_f8mac_dedup_v_gu ? 1u : 0u) | (use_f8mac_dedup_v_dn ? 2u : 0u));
         // [P6-16] Lift legacy 256-row cap on fused SwiGLU->FP8 (kernel supports arbitrary R!)
         const bool use_fused_sw8 = use_f8mac && levers.fused_swiglu_f8;
-        // [P7 P0-3] Exclude B==1 from lossy (c2)/(c1) MME verify (Opus #43 NO-GO: 30.0 vs 24.4 ms TPC),
+        // [P7 P0-3] Exclude B==1 from lossy (c2)/(c1) MME verify (Audit NO-GO: 30.0 vs 24.4 ms TPC),
         // and require c2_rescaled before entering kPerNBlock128Fp8 (never run on un-rescaled block-128 scales!).
         const bool is_lossy_moe_v = (levers.moe_scale_mode == banz_moe_mme::BlockScaleMode::kPerNBlock128Fp8 ||
                                      levers.moe_scale_mode == banz_moe_mme::BlockScaleMode::kPerExpertFp8);
@@ -25516,7 +25516,7 @@ public:
             }
         }
         qsl_v[B] = int32_t(T);
-        // [Opus Sweep #3 P2 #11] Assert non-decreasing host seq_lens (`sl_v[r] <= sl_v[r+1]`) before
+        // [Audit Sweep #3 P2 #11] Assert non-decreasing host seq_lens (`sl_v[r] <= sl_v[r+1]`) before
         // staging H2D or executing MAT_FLAG_CAUSAL_VERIFY; fail closed cleanly if violated!
         bool use_c5_cver_v8 = use_c5_sm64_v8 && levers.c5_causal_ver_suf;
         if (use_c5_cver_v8) {
@@ -25566,7 +25566,7 @@ public:
                     o1_conv_row.data(), uint64_t(gdn_k_tbl) * 4ULL);
             }
             stg(s_ple_emb, ple_bf.data(), ple_bf.size() * 2u);
-            // [Opus #41 P1-1 / #41b NIT-1] Restage `s_qsa_bt_v8` whenever stride changes (incl. returning
+            // [Audit P1-1 / #41b NIT-1] Restage `s_qsa_bt_v8` whenever stride changes (incl. returning
             // to blk==8) or batch grows; commit `v8_bt_stride`/`v8_bt_batch` ONLY after PDMA wait succeeds!
             bool staged_v8_bt = false;
             if (v8_bt_stride != blk || v8_bt_batch < B) {
@@ -25897,7 +25897,7 @@ public:
             for (const auto& op : vfb_dv) {
                 if (!sync_tpc(op, "vc5_fb_dv", false, timers.kv_int4_ms)) return false;
             }
-            // [Opus Audit TURBO5 P1-2] Un-rotate FWHT-128 K/V before `k_attn` when fwht_kv is enabled!
+            // [Review Audit TURBO5 P1-2] Un-rotate FWHT-128 K/V before `k_attn` when fwht_kv is enabled!
             if (use_fwht) {
                 if (can_use_per_slot_kv_deq(B, max_kv, max_seq)) {
                     for (uint32_t b = 0u; b < B; ++b) {
@@ -27060,7 +27060,7 @@ public:
             rbk = fnv1a_pod(rbk, uint8_t(levers.qman_mme_tpc_overlap));
             rbk = fnv1a_pod(rbk, uint8_t(levers.effective_epoch_snapshot()));
             rbk = fnv1a_pod(rbk, uint8_t(use_o1_conv_rb));
-            rbk = fnv1a_pod(rbk, uint8_t(active_scratch_is_sram)); // [Opus P23-FINAL P2-b] s_ple_conv swaps SRAM/HBM!
+            rbk = fnv1a_pod(rbk, uint8_t(active_scratch_is_sram)); // [Audit P23-FINAL P2-b] s_ple_conv swaps SRAM/HBM!
             for (uint32_t b = 0u; b < B; ++b) {
                 const uint32_t a = std::max(1u, std::min(blk, accept_cnt[b]));
                 const uint32_t hi = (seq_pos[b] > 0u) ? 1u : 0u;
@@ -27811,7 +27811,7 @@ int main(int argc, char** argv) {
     bool swz_f8_flag       = false;
     bool no_rescale        = false;
     bool keep_cold_ic      = false;
-    bool allow_experimental_cli = false; // [Opus W16 P1-6] Unlocks experimental Wave 16 levers
+    bool allow_experimental_cli = false; // [Audit W16 P1-6] Unlocks experimental Wave 16 levers
     bool skip_crc_flag     = (std::getenv("BANZ_SKIP_CRC") && std::string(std::getenv("BANZ_SKIP_CRC")) == "1");
     int32_t prefix_cache_slots_cli   = -1; // [Wave 9] Optional override for HybridPrefixCheckpointCache max_slots (<=64)
     int32_t prefix_cache_max_mib_cli = -1; // [Wave 9] Optional override for HybridPrefixCheckpointCache max_bytes (MiB)
@@ -28131,7 +28131,7 @@ int main(int argc, char** argv) {
         }
         std::string p5a_err;
         bool ok4b = banz_qwen4_p3::run_p5_audit_cpu_selftests(true, &p5a_err, st_flash_ptr);
-        // [P6-19] Verify expanded M-buckets (96->96, legacy 96->128), Opus #36 P1-1 SRAM overlay guard
+        // [P6-19] Verify expanded M-buckets (96->96, legacy 96->128), Audit P1-1 SRAM overlay guard
         // (both expanded T=25->32 > hot_max_t=25 AND sparse legacy cache T=24->32 > hot_max_t=24 -> HBM!),
         // and [P6-37] choose_boxes_2d single-wave 24-TPC tiling.
         if (pick_m_bucket(96u) != 96u || banz_qwen4_p3::pick_qwen4_legacy_m_bucket(96u) != 128u) {
@@ -28158,12 +28158,12 @@ int main(int argc, char** argv) {
             }
             probe_eng.select_scratch_for_rows(24u);
             if (probe_eng.active_scratch_is_sram) {
-                std::fprintf(stderr, "[SELFTEST FAIL] [Opus #36 P1-1] T=24 (sparse bucket=32) routed to SRAM when hot_max_t=24!\n");
+                std::fprintf(stderr, "[SELFTEST FAIL] [Audit P1-1] T=24 (sparse bucket=32) routed to SRAM when hot_max_t=24!\n");
                 ok4b = false;
             }
             probe_eng.select_scratch_for_rows(16u);
             if (!probe_eng.active_scratch_is_sram) {
-                std::fprintf(stderr, "[SELFTEST FAIL] [Opus #36 P1-1] T=16 (bucket=16) should route to SRAM when hot_max_t=24!\n");
+                std::fprintf(stderr, "[SELFTEST FAIL] [Audit P1-1] T=16 (bucket=16) should route to SRAM when hot_max_t=24!\n");
                 ok4b = false;
             }
             // [P6-33] Verify reset_kv_qpatch_only bumps kv_qpatch_gen!
@@ -28173,20 +28173,20 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "[SELFTEST FAIL] [P6-33] reset_kv_qpatch_only did not bump kv_qpatch_gen!\n");
                 ok4b = false;
             }
-            // [Opus #36 P1-2] Verify lever change bumps live_kv_epoch & clears live_kv_tokens
+            // [Audit P1-2] Verify lever change bumps live_kv_epoch & clears live_kv_tokens
             probe_eng.live_kv_tokens = {1, 2, 3};
             const uint64_t ep0 = probe_eng.live_kv_epoch;
             EngineLevers same_lv = probe_eng.levers;
             (void)probe_eng.apply_levers_with_invalidation(same_lv);
             if (probe_eng.live_kv_epoch != ep0 || probe_eng.live_kv_tokens.size() != 3u) {
-                std::fprintf(stderr, "[SELFTEST FAIL] [Opus #36 P1-2] identical lever refresh erroneously bumped epoch!\n");
+                std::fprintf(stderr, "[SELFTEST FAIL] [Audit P1-2] identical lever refresh erroneously bumped epoch!\n");
                 ok4b = false;
             }
             EngineLevers diff_lv = same_lv;
             diff_lv.fwht_kv = !same_lv.fwht_kv;
             (void)probe_eng.apply_levers_with_invalidation(diff_lv);
             if (probe_eng.live_kv_epoch == ep0 || !probe_eng.live_kv_tokens.empty()) {
-                std::fprintf(stderr, "[SELFTEST FAIL] [Opus #36 P1-2] fwht_kv flip failed to bump live_kv_epoch!\n");
+                std::fprintf(stderr, "[SELFTEST FAIL] [Audit P1-2] fwht_kv flip failed to bump live_kv_epoch!\n");
                 ok4b = false;
             }
         }
@@ -28244,7 +28244,7 @@ int main(int argc, char** argv) {
                     EngineLevers lvs = base;
                     std::string les;
                     if (lvs.apply_levers_json(j, &les)) {
-                        std::fprintf(stderr, "[SELFTEST FAIL] [Opus #41 P1-6] strict_production() allowed experimental %s!\n",
+                        std::fprintf(stderr, "[SELFTEST FAIL] [Audit P1-6] strict_production() allowed experimental %s!\n",
                                      p5_keys[k]);
                         ok5 = false;
                     }
@@ -28267,15 +28267,15 @@ int main(int argc, char** argv) {
                 }
             }
             {
-                // [Opus #41 P1-6] Runtime `strict_production()` default MUST reject experimental fp6/sub4!
+                // [Audit P1-6] Runtime `strict_production()` default MUST reject experimental fp6/sub4!
                 EngineLevers lv_strict = base;
                 std::string le_strict;
                 if (lv_strict.apply_levers_json("{\"fp6_weight_unpack\":\"fp6_e3m2\"}", &le_strict)) {
-                    std::fprintf(stderr, "[SELFTEST FAIL] [Opus #41 P1-6] strict_production() allowed fp6_weight_unpack!\n");
+                    std::fprintf(stderr, "[SELFTEST FAIL] [Audit P1-6] strict_production() allowed fp6_weight_unpack!\n");
                     ok5 = false;
                 }
                 if (lv_strict.apply_levers_json("{\"sub4_weight_unpack\":\"fp4_e2m1\"}", &le_strict)) {
-                    std::fprintf(stderr, "[SELFTEST FAIL] [Opus #41 P1-6] strict_production() allowed sub4_weight_unpack!\n");
+                    std::fprintf(stderr, "[SELFTEST FAIL] [Audit P1-6] strict_production() allowed sub4_weight_unpack!\n");
                     ok5 = false;
                 }
                 EngineLevers lv = base;
@@ -28667,7 +28667,7 @@ int main(int argc, char** argv) {
                             ha.kv_direct_int4_layout = true;
                             ha.verify_seq_pos = 262000u; ha.kv_len = 262008u;
                             const uint64_t hk2 = banz_qwen4_p3::compute_card5_attn_cache_key(ha, &is_s2);
-                            // [Opus 3A P0-1] Token-major h_kv==2 disables fast_f8_interior so hk3 == hk1!
+                            // [Audit P0-1] Token-major h_kv==2 disables fast_f8_interior so hk3 == hk1!
                             ha.use_fast_f8_interior = true;
                             const uint64_t hk3 = banz_qwen4_p3::compute_card5_attn_cache_key(ha, nullptr);
                             if (!is_s1 || !is_s2 || hk1 != hk2 || hk1 != hk3) {
@@ -28675,7 +28675,7 @@ int main(int argc, char** argv) {
                                              int(is_s1), int(is_s2), int(hk1 == hk2), int(hk1 == hk3));
                                 ok5 = false;
                             }
-                            // [Opus P23-FINAL P1-1 / 3A P1-2] Simulated non-OOM SharedM64 fallback into cache map:
+                            // [Audit P23-FINAL P1-1 / 3A P1-2] Simulated non-OOM SharedM64 fallback into cache map:
                             // plain plan MUST NOT be stored under the position-free SharedM64 key!
                             std::unordered_map<uint64_t, uint32_t> sim_cache;
                             bool rem_a = false, rem_b = false;
@@ -28687,16 +28687,16 @@ int main(int argc, char** argv) {
                             sim_cache.emplace(fk_b, ha.kv_len);
                             if (!rem_a || !rem_b || sim_cache.count(hk1) != 0u || sim_cache.size() != 2u ||
                                 sim_cache[fk_a] != 260104u || sim_cache[fk_b] != 262008u) {
-                                std::fprintf(stderr, "[SELFTEST FAIL] [Opus 3A P1-2] SharedM64 fallback poisoned sm64 cache key\n");
+                                std::fprintf(stderr, "[SELFTEST FAIL] [Audit P1-2] SharedM64 fallback poisoned sm64 cache key\n");
                                 ok5 = false;
                             }
-                            // [Opus 3A P0-1 / P1-3] Non-vacuous TP1 hook stride check (packed 1,256,128,32768; scale 1,2,1,256)!
+                            // [Audit P0-1 / P1-3] Non-vacuous TP1 hook stride check (packed 1,256,128,32768; scale 1,2,1,256)!
                             ha.kv_direct_int4_layout = false;
                             ha.verify_seq_pos = 16384u; ha.kv_len = 16392u;
                             banz_mme_attn::BuiltSharedM64VerifyOps sops{};
                             std::string serr;
                             if (!banz_qwen4_p3::plan_card5_shared_m64_ops_cpu(ha, sops, &serr)) {
-                                std::fprintf(stderr, "[SELFTEST FAIL] [Opus 3A P0-1] plan_card5_shared_m64_ops_cpu failed on TP1 cache: %s\n",
+                                std::fprintf(stderr, "[SELFTEST FAIL] [Audit P0-1] plan_card5_shared_m64_ops_cpu failed on TP1 cache: %s\n",
                                              serr.c_str());
                                 ok5 = false;
                             } else {
@@ -28716,7 +28716,7 @@ int main(int argc, char** argv) {
                                                 pt.dim_2_stride != 128u || pt.dim_3_stride != 32768u ||
                                                 st.dim_0_stride != 1u || st.dim_1_stride != 2u ||
                                                 st.dim_2_stride != 1u || st.dim_3_stride != 256u) {
-                                                std::fprintf(stderr, "[SELFTEST FAIL] [Opus 3A P0-1] bad strides pt=(%u,%u,%u,%u) st=(%u,%u,%u,%u)\n",
+                                                std::fprintf(stderr, "[SELFTEST FAIL] [Audit P0-1] bad strides pt=(%u,%u,%u,%u) st=(%u,%u,%u,%u)\n",
                                                              pt.dim_0_stride, pt.dim_1_stride, pt.dim_2_stride, pt.dim_3_stride,
                                                              st.dim_0_stride, st.dim_1_stride, st.dim_2_stride, st.dim_3_stride);
                                                 ok5 = false;
@@ -28728,12 +28728,12 @@ int main(int argc, char** argv) {
                                 audit_seg(sops.stage1_prefix);
                                 audit_seg(sops.stage2_suffix);
                                 if (unp_ok < 2u) {
-                                    std::fprintf(stderr, "[SELFTEST FAIL] [Opus 3A P0-1] expected >=2 unpack ops audited, got %u\n", unp_ok);
+                                    std::fprintf(stderr, "[SELFTEST FAIL] [Audit P0-1] expected >=2 unpack ops audited, got %u\n", unp_ok);
                                     ok5 = false;
                                 }
                             }
                         }
-                        // Phase 2 #14 + [Opus 3A P0-2]: resident FlashAttn config forwarding + linear-only h_kv=2 guard
+                        // Phase 2 #14 + [Audit P0-2]: resident FlashAttn config forwarding + linear-only h_kv=2 guard
                         banz_qwen4_p3::Qwen4PrefillFlashArgs farg{};
                         farg.h_q = 16u; farg.h_kv = 2u; farg.t_q = 1024u; farg.t_kv = 65536u;
                         farg.kv_is_paged = true; farg.block_table_va = 0x60000ULL; farg.num_blocks = 512u;
@@ -28974,7 +28974,7 @@ int main(int argc, char** argv) {
                         }
                     }
                     {
-                        // [Wave 5 / Opus Sweep #3 Hardening] P1 #2, P2 #9, P2 #10, P2 #11 CPU unit tests.
+                        // [Wave 5 / Audit Sweep #3 Hardening] P1 #2, P2 #9, P2 #10, P2 #11 CPU unit tests.
                         constexpr uint64_t MiB = 1ULL << 20;
                         // [W5 / W17-TRIAGE-GIBBERISH P0] Gate: all B >= 1 && staged_empty, triggering on
                         // prep_bytes > 76 MiB OR prep_pool_full == true!
@@ -29553,7 +29553,7 @@ int main(int argc, char** argv) {
                         { auto b = pm0; b.srfs[2] = 0x08u; if (!Qwen4FastEngine::validate_df2_draft_fused_host(b, &ve)) ++rej; }
                         { auto b = pm0_ctx; b.srfs[5] = banz_qwen4_p3_phase3::kDf2RingBlocks * 128u + 1u;
                           b.tensors[1].dim_2_size = b.srfs[5]; b.tensors[2].dim_2_size = b.srfs[5]; b.tensors[5].dim_0_size = b.srfs[5];
-                          if (!Qwen4FastEngine::validate_df2_draft_fused_host(b, &ve)) ++rej; } // Opus C2!
+                          if (!Qwen4FastEngine::validate_df2_draft_fused_host(b, &ve)) ++rej; } // Audit C2!
                         { auto b = pm1; b.tensors[10] = b.tensors[0]; if (!Qwen4FastEngine::validate_df2_draft_fused_host(b, &ve)) ++rej; } // C1 res_out==x_in!
                         { auto b = pm1; b.tensors[11] = b.tensors[0]; if (!Qwen4FastEngine::validate_df2_draft_fused_host(b, &ve)) ++rej; } // C1 norm_out==x_in!
                         { auto b = pm1; b.tensors[10].base_addr_low = b.tensors[0].base_addr_low + 4096u;
@@ -29571,7 +29571,7 @@ int main(int argc, char** argv) {
                         }
                     }
                     {
-                        // [Wave 7] Dual system_prefix_checkpoint + Opus W6 P2-1/P2-2/P2-4 + prefill_fused_ops + df2_early_ov_fused.
+                        // [Wave 7] Dual system_prefix_checkpoint + Audit W6 P2-1/P2-2/P2-4 + prefill_fused_ops + df2_early_ov_fused.
                         bool w7_ok = true;
                         EngineLevers w7lv{};
                         if (w7lv.system_prefix_checkpoint || w7lv.prefill_fused_ops || w7lv.df2_early_ov_fused) {
@@ -29688,7 +29688,7 @@ int main(int argc, char** argv) {
                                 w7_ok = false;
                             }
                         }
-                        // 3) Opus W6 P2-1 post-insert PCHAIN trim + P2-2 unconditional C2 ring cap + P2-4 pad guard.
+                        // 3) Audit W6 P2-1 post-insert PCHAIN trim + P2-2 unconditional C2 ring cap + P2-4 pad guard.
                         {
                             constexpr uint64_t MiB = 1024ULL * 1024ULL;
                             Qwen4FastEngine pe{};
@@ -29708,13 +29708,13 @@ int main(int argc, char** argv) {
                                 pe.ccb_cache.count(2ULL) != 0u ||
                                 pe.ccb_cache.count(1ULL) != 1u ||
                                 pe.ccb_cache.count(3ULL) != 1u) {
-                                std::fprintf(stderr, "[SELFTEST FAIL] [W7-QWEN4] Opus P2-1 post-insert trim failed\n");
+                                std::fprintf(stderr, "[SELFTEST FAIL] [W7-QWEN4] Audit P2-1 post-insert trim failed\n");
                                 w7_ok = false;
                             }
                             // Single chain larger than cap must still stay retained (never self-evict just-inserted key).
                             pe.cache_ccb_insert(4ULL, mk_pc(0u, 70ULL * MiB), 0u);
                             if (pe.ccb_cache.size() != 1u || pe.ccb_cache.count(4ULL) != 1u) {
-                                std::fprintf(stderr, "[SELFTEST FAIL] [W7-QWEN4] Opus P2-1 self-evicted new chain\n");
+                                std::fprintf(stderr, "[SELFTEST FAIL] [W7-QWEN4] Audit P2-1 self-evicted new chain\n");
                                 w7_ok = false;
                             }
                             pe.clear_prepared();
@@ -29726,7 +29726,7 @@ int main(int argc, char** argv) {
                                 Qwen4FastEngine::can_pad_decode_with_kv_quant_idx(true, false, 16u, 131072u) ||
                                 Qwen4FastEngine::can_pad_decode_with_kv_quant_idx(true, true, 32768u, 131072u) ||
                                 !Qwen4FastEngine::can_pad_decode_with_kv_quant_idx(true, true, 16u, 131072u)) {
-                                std::fprintf(stderr, "[SELFTEST FAIL] [W7-QWEN4] Opus P2-2/P2-4 guard failed\n");
+                                std::fprintf(stderr, "[SELFTEST FAIL] [W7-QWEN4] Audit P2-2/P2-4 guard failed\n");
                                 w7_ok = false;
                             }
                             // 4) prefill_fused_ops T=2048 Mode 1/2 descriptors + WY cold-init eviction + df2_early_ov_fused!
@@ -29769,12 +29769,12 @@ int main(int argc, char** argv) {
                         if (!w7_ok) {
                             ok5 = false;
                         } else {
-                            std::printf("[SELFTEST] [W7-QWEN4] PASS (3 opt-in levers OFF + sys_prefix_ckpt 1/2-blk/nonl/fail-closed + multi-epoch no-collide + Opus W6 P2-1/P2-2/P2-4 + prefill_fused T=2048/WY-evict + df2_early_ov_fused fail-closed)\n");
+                            std::printf("[SELFTEST] [W7-QWEN4] PASS (3 opt-in levers OFF + sys_prefix_ckpt 1/2-blk/nonl/fail-closed + multi-epoch no-collide + Audit W6 P2-1/P2-2/P2-4 + prefill_fused T=2048/WY-evict + df2_early_ov_fused fail-closed)\n");
                         }
                     }
-                    // [Wave 8 W8-QWEN4] Unit tests for hc_pre_mix_t8, df2_topk_merge_oncard (incl. Opus P2-2/P2-3/P2-5/P2-7/P2-8),
+                    // [Wave 8 W8-QWEN4] Unit tests for hc_pre_mix_t8, df2_topk_merge_oncard (incl. Audit P2-2/P2-3/P2-5/P2-7/P2-8),
                     // cross-slot prefix checkpoint reuse + idle-slot epoch matching + VA-bounds guard, hit-only prep lookup,
-                    // and Opus W7 P2-1 (`tpc_two_boxes` @ T=2048/4096).
+                    // and Audit W7 P2-1 (`tpc_two_boxes` @ T=2048/4096).
                     {
                         bool w8_ok = true;
                         EngineLevers w8l{};
@@ -29798,7 +29798,7 @@ int main(int argc, char** argv) {
                             std::fprintf(stderr, "[SELFTEST FAIL] [W8-QWEN4] df2_topk_merge_oncard toggle/sig/json failed\n");
                             w8_ok = false;
                         }
-                        // 1. W8-QWEN4-1: hc_pre_mix_t8 builder + host validator + Opus P2-5/P2-7/NIT
+                        // 1. W8-QWEN4-1: hc_pre_mix_t8 builder + host validator + Audit P2-5/P2-7/NIT
                         {
                             Qwen4FastEngine we{};
                             we.s_dummy  = 0x1001700001000000ULL;
@@ -29829,10 +29829,10 @@ int main(int argc, char** argv) {
                                 w8_ok = false;
                             }
                             std::string herr;
-                            auto bad_box = p8; bad_box.box_size[1] = 1u; // Opus P2-7 must reject rcnt==1 at T=8!
+                            auto bad_box = p8; bad_box.box_size[1] = 1u; // Audit P2-7 must reject rcnt==1 at T=8!
                             auto bad_vlm = p8; bad_vlm.small_vlm = true;
-                            auto bad_row = p8; bad_row.srfs[2] = 0u;     // Opus NIT: explicit T > 0!
-                            auto bad_rk  = p8; bad_rk.srfs[1] = 128u;    // Opus P2-5: hc_rank=256 only!
+                            auto bad_row = p8; bad_row.srfs[2] = 0u;     // Audit NIT: explicit T > 0!
+                            auto bad_rk  = p8; bad_rk.srfs[1] = 128u;    // Audit P2-5: hc_rank=256 only!
                             auto bad_flg = p8; bad_flg.srfs[3] = 2u;
                             auto bad_sc  = p8; bad_sc.srfs[4] = 0x7F800000u; // +Inf
                             auto bad_va  = p8; bad_va.tensors[1].base_addr_low = 0u; bad_va.tensors[1].base_addr_high = 0u;
@@ -29848,7 +29848,7 @@ int main(int argc, char** argv) {
                                 std::fprintf(stderr, "[SELFTEST FAIL] [W8-QWEN4] hc_pre_mix_t8 validator accepted bad config\n");
                                 w8_ok = false;
                             }
-                            // 2. W8-QWEN4-2: df2_topk_merge_oncard builder + Opus P2-2/P2-3 + P2-8 FP8 edge vectors
+                            // 2. W8-QWEN4-2: df2_topk_merge_oncard builder + Audit P2-2/P2-3 + P2-8 FP8 edge vectors
                             we.levers.df2_topk_merge_oncard = true;
                             we.has_df2_topk_merge_sel = false;
                             if (we.check_df2_topk_merge_ready("w8_df2_miss", /*quiet=*/true)) w8_ok = false;
@@ -29875,9 +29875,9 @@ int main(int argc, char** argv) {
                                 std::fprintf(stderr, "[SELFTEST FAIL] [W8-QWEN4] df2_topk_merge_sel descriptor mismatch\n");
                                 w8_ok = false;
                             }
-                            auto bad_cov = dm; bad_cov.srfs[2] = 82688u; // 3*82688 = 248064 < 248320 (Opus P2-2!)
-                            auto bad_aln = dm; bad_aln.srfs[2] = 82800u; // not mult of 128 (Opus P2-2!)
-                            auto bad_hp  = dm; bad_hp.tensors[6].dim_1_size = 7u; // != B*blk (Opus P2-3!)
+                            auto bad_cov = dm; bad_cov.srfs[2] = 82688u; // 3*82688 = 248064 < 248320 (Audit P2-2!)
+                            auto bad_aln = dm; bad_aln.srfs[2] = 82800u; // not mult of 128 (Audit P2-2!)
+                            auto bad_hp  = dm; bad_hp.tensors[6].dim_1_size = 7u; // != B*blk (Audit P2-3!)
                             auto bad_cb  = dm; bad_cb.tensors[7].dim_1_size = 248000u; // truncated S4 codebook
                             auto bad_dv  = dm; bad_dv.small_vlm = true;
                             if (banz_qwen4_p3::validate_df2_topk_merge_sel_host(bad_cov, kVocabSize, &herr) ||
@@ -29888,7 +29888,7 @@ int main(int argc, char** argv) {
                                 std::fprintf(stderr, "[SELFTEST FAIL] [W8-QWEN4] df2_topk_merge_sel validator accepted bad config\n");
                                 w8_ok = false;
                             }
-                            // Opus W8 P2-8: FP8 2-step BF16 RNE edge vectors (denormal, overflow to +-Inf, -0 tie, NaN drop)
+                            // Audit W8 P2-8: FP8 2-step BF16 RNE edge vectors (denormal, overflow to +-Inf, -0 tie, NaN drop)
                             const uint16_t e_sub_zero = banz_qwen4_p3::df2_fp8_scale_bf16_2step_host(0x0080u, 0.25f, 0.25f); // min normal -> subnormal
                             const uint16_t e_ovf_pos  = banz_qwen4_p3::df2_fp8_scale_bf16_2step_host(0x7F7Fu, 4.0f, 1.0f);   // -> +Inf
                             const uint16_t e_ovf_neg  = banz_qwen4_p3::df2_fp8_scale_bf16_2step_host(0xFF7Fu, 4.0f, 1.0f);   // -> -Inf
@@ -29971,7 +29971,7 @@ int main(int argc, char** argv) {
                                 std::fprintf(stderr, "[SELFTEST FAIL] [W8-QWEN4] VA bounds guard mismatch\n");
                                 w8_ok = false;
                             }
-                            // 4. W8-QWEN4-4: Hit-only prep lookup (0 allocation on miss) + Opus W7 P2-1 (`tpc_two_boxes` @ T>2) + T=4096
+                            // 4. W8-QWEN4-4: Hit-only prep lookup (0 allocation on miss) + Audit W7 P2-1 (`tpc_two_boxes` @ T>2) + T=4096
                             if (we.find_prep_mme(2048u, 2048u, 8192u, 0x1000ULL, 0x2000ULL, 0x3000ULL) != nullptr ||
                                 we.find_prep_tpc(p8) != nullptr || !we.prep_mme.empty() || !we.prep_tpc.empty()) {
                                 w8_ok = false;
@@ -29985,7 +29985,7 @@ int main(int argc, char** argv) {
                             }
                             we.prep_mme.clear();
                             we.prep_tpc.clear();
-                            // Opus W7 P2-1 & NIT: `tpc_two_boxes=true` collapses only T<=2, balances T=2048 & T=4096!
+                            // Audit W7 P2-1 & NIT: `tpc_two_boxes=true` collapses only T<=2, balances T=2048 & T=4096!
                             we.levers.tpc_two_boxes = true;
                             we.k_hc_pre_fused = {"qwen4_hc_pre_fused_bf16", 0x1001700000300000ULL, 56256u, 0u, false, 83ULL};
                             we.s_gdn_out = 0x1001700040000000ULL;
@@ -30004,23 +30004,23 @@ int main(int argc, char** argv) {
                                 (uint64_t(g_t4k.box_size[0]) * g_t4k.box_size[1]) <= 1u ||
                                 q_t1.box_size[0] != 1u || q_t1.box_size[1] != 1u ||
                                 (uint64_t(q_t4k.box_size[0]) * q_t4k.box_size[1]) <= 1u) {
-                                std::fprintf(stderr, "[SELFTEST FAIL] [W8-QWEN4] Opus W7 P2-1 tpc_two_boxes guard failed\n");
+                                std::fprintf(stderr, "[SELFTEST FAIL] [W8-QWEN4] Audit W7 P2-1 tpc_two_boxes guard failed\n");
                                 w8_ok = false;
                             }
                         }
                         if (!w8_ok) {
                             ok5 = false;
                         } else {
-                            std::printf("[SELFTEST] [W8-QWEN4] PASS (hc_pre_mix_t8 box=min(8,T) + df2_topk_merge_oncard P2-2/P2-3/P2-8 + xslot donor/idle-slot/VA-guard + hit-only prep + Opus W7 P2-1 T=4096)\n");
+                            std::printf("[SELFTEST] [W8-QWEN4] PASS (hc_pre_mix_t8 box=min(8,T) + df2_topk_merge_oncard P2-2/P2-3/P2-8 + xslot donor/idle-slot/VA-guard + hit-only prep + Audit W7 P2-1 T=4096)\n");
                         }
                     }
                     {
                         // [Wave 8.1 QWEN4] Unit tests for:
-                        //   1. Opus W8 P1-1 shared TPC / MME / HBM-copy / Card-5 VA bounds guards
-                        //   2. Opus W8 P2-4 `compute_qsa_scale_copy_plan` tail math + `slot 0..15` non-overlap +
+                        //   1. Audit W8 P1-1 shared TPC / MME / HBM-copy / Card-5 VA bounds guards
+                        //   2. Audit W8 P2-4 `compute_qsa_scale_copy_plan` tail math + `slot 0..15` non-overlap +
                         //      `cur_gdn_slot` OOB fail-closed guard + `hc_pre_mix_t8` non-multiple-of-8 `T=13` +
                         //      `pick_best_idle_slot` DF2-ring priority over longer non-ring prefix
-                        //   3. Opus W8 NIT-2 `hash_prep_tpc` code_hash sensitivity
+                        //   3. Audit W8 NIT-2 `hash_prep_tpc` code_hash sensitivity
                         //   4. P1-2 multi-point `"sys_ckpt_ends": [n1, n2]` JSONL parsing, 0/1/2/overflow target
                         //      resolution, cache exact-match skipping, and multi-chunk clamping!
                         bool w81_ok = true;
@@ -30091,7 +30091,7 @@ int main(int argc, char** argv) {
                             std::fprintf(stderr, "[SELFTEST FAIL] [W8.1-QWEN4] validate_mme_launch_va_bounds mismatch\n");
                             w81_ok = false;
                         }
-                        // 2. Opus W8 P2-4: QSA scale D2D copy row/tail exactness + slot 0..15 non-overlap + OOB gdn slot
+                        // 2. Audit W8 P2-4: QSA scale D2D copy row/tail exactness + slot 0..15 non-overlap + OOB gdn slot
                         {
                             const uint32_t lens[] = {0u, 1u, 31u, 32u, 33u, 63u, 64u, 65u, 17560u, 17580u, 131072u};
                             for (const uint32_t sl : lens) {
@@ -30149,7 +30149,7 @@ int main(int argc, char** argv) {
                             if (ge_test.save_prefix_checkpoint(tiny_p, "oob_neg", false, nullptr, nullptr, false, 1u, 4u)) {
                                 w81_ok = false;
                             }
-                            // hc_pre_mix_t8 non-multiple-of-8 T=13 must use box[1]=8 (Opus W8 P2-4)
+                            // hc_pre_mix_t8 non-multiple-of-8 T=13 must use box[1]=8 (Audit W8 P2-4)
                             ge_test.k_hc_pre_mix_t8 = {"banz_qwen4_hc_pre_mix_t8_bf16", kDramOk, 19360u, 0u, false, 77ULL};
                             ge_test.s_dummy  = kDramOk + 0x01000000ULL;
                             ge_test.s_hc_dn  = kDramOk + 0x02000000ULL;
@@ -30303,7 +30303,7 @@ int main(int argc, char** argv) {
                         if (!w81_ok) {
                             ok5 = false;
                         } else {
-                            std::printf("[SELFTEST] [W8.1-QWEN4] PASS (Opus P1-1 shared TPC/MME/copy VA guards + P2-4 scale tail/slot0..15/T=13/DF2-priority + NIT-2 code_hash + P1-2 sys_ckpt_ends 0/1/2 multi-chunk)\n");
+                            std::printf("[SELFTEST] [W8.1-QWEN4] PASS (Audit P1-1 shared TPC/MME/copy VA guards + P2-4 scale tail/slot0..15/T=13/DF2-priority + NIT-2 code_hash + P1-2 sys_ckpt_ends 0/1/2 multi-chunk)\n");
                         }
                     }
                     {
@@ -30982,7 +30982,7 @@ int main(int argc, char** argv) {
                                 std::fprintf(stderr, "[SELFTEST FAIL] [W15-QWEN4] Wave 15 levers must default off\n");
                                 w15_ok = false;
                             }
-                            // [Opus W16 P1-6] Experimental levers MUST refuse without allow_experimental!
+                            // [Audit W16 P1-6] Experimental levers MUST refuse without allow_experimental!
                             if (l15.set_kv("wave_mme_fp8_moe=on", &e15) || l15.wave_mme_fp8_moe ||
                                 l15.set_kv("edma_sram_prefetch=on", &e15) || l15.edma_sram_prefetch ||
                                 l15.set_kv("edma5_sram_prefetch=on", &e15) || l15.edma_sram_prefetch ||
@@ -31372,7 +31372,7 @@ int main(int argc, char** argv) {
                                 std::fprintf(stderr, "[SELFTEST FAIL] [W16-PENALTY] eligibility fail-closed check failed\n");
                                 w16_pen_ok = false;
                             }
-                            // 1b) [Opus W16 P1-5] Card 6 hard guard refusal & explicit override check
+                            // 1b) [Audit W16 P1-5] Card 6 hard guard refusal & explicit override check
                             {
                                 std::string m6err;
                                 if (Qwen4FastEngine::check_qwen4_card6_guard(6u, "", &m6err) ||
@@ -31383,7 +31383,7 @@ int main(int argc, char** argv) {
                                     w16_pen_ok = false;
                                 }
                             }
-                            // 1c) [Opus W16 P0-1 + P1-9] Incremental SlotPenaltyTracker & >1024 / >8192 truncation fail-closed
+                            // 1c) [Audit W16 P0-1 + P1-9] Incremental SlotPenaltyTracker & >1024 / >8192 truncation fail-closed
                             if (w16_pen_ok) {
                                 banz_penalty::SlotPenaltyTracker tr{};
                                 tr.reset(kVocabSize, banz_penalty::kDefaultDynamicMaxKPen);
@@ -31410,7 +31410,7 @@ int main(int argc, char** argv) {
                                     w16_pen_ok = false;
                                 }
                             }
-                            // 1d) [Opus W16 P1-3] Path A timeout quarantine poisons ctx, nulls handles, tracks bytes
+                            // 1d) [Audit W16 P1-3] Path A timeout quarantine poisons ctx, nulls handles, tracks bytes
                             if (w16_pen_ok) {
                                 Qwen4WaveMmeMoeCtx qctx{};
                                 qctx.dispatch_mode = banz_wave_mme::WaveMmeDispatchMode::kSingleCcbSchedFence;
@@ -31703,7 +31703,7 @@ int main(int argc, char** argv) {
                                     std::fprintf(stderr, "[SELFTEST FAIL] [W17-EMBED-PATH-A] verifier failed to reject P1-7 unfenced MME\n");
                                     w17_ok = false;
                                 }
-                                // Opus W17 P1-1: pre-allocated large scratch (e.g. 128 MiB hlthunk fallback)
+                                // Audit W17 P1-1: pre-allocated large scratch (e.g. 128 MiB hlthunk fallback)
                                 // MUST still upload static identity routing tables, a simulated H2D failure
                                 // MUST leave routing_tables_uploaded_va == 0 so the next call retries, and
                                 // reallocation / quarantine MUST reset the uploaded VA!
@@ -31786,7 +31786,7 @@ int main(int argc, char** argv) {
                                         w17_ok = false;
                                     }
                                 }
-                                // Opus P1-3 embedded quarantine check
+                                // Audit P1-3 embedded quarantine check
                                 Qwen4WaveMmeMoeCtx qemb{};
                                 qemb.embed_enabled = true;
                                 const uint64_t ep0 = qemb.embed_bucket_epoch;
@@ -32395,9 +32395,9 @@ int main(int argc, char** argv) {
                                 Qwen4WaveMmeMoeCtx::extract_tmpl_act_delta_bs(dn_tmpl, dn_db0, dn_db1);
                                 const uint32_t gu_acts = static_cast<uint32_t>(std::max(gu_db0.size(), gu_db1.size()));
                                 const uint32_t dn_acts = static_cast<uint32_t>(std::max(dn_db0.size(), dn_db1.size()));
-                                // [Opus P2-1]: Verify m_slot=1 Qwen4 GU/DN templates have exactly 1 activation per engine!
+                                // [Audit P2-1]: Verify m_slot=1 Qwen4 GU/DN templates have exactly 1 activation per engine!
                                 if (op9_ok && (gu_acts != 1u || dn_acts != 1u)) {
-                                    std::fprintf(stderr, "[SELFTEST FAIL] [W19-STEP2-ARC-OP9] Opus P2-1: expected single-activation MoE templates (gu=%u dn=%u)\n",
+                                    std::fprintf(stderr, "[SELFTEST FAIL] [W19-STEP2-ARC-OP9] Audit P2-1: expected single-activation MoE templates (gu=%u dn=%u)\n",
                                                  gu_acts, dn_acts);
                                     op9_ok = false;
                                 }
@@ -32748,7 +32748,7 @@ int main(int argc, char** argv) {
                                 ok5 = false;
                             } else {
                                 std::printf("[SELFTEST] [W19-STEP2-ARC-OP9] PASS (dual SHA-256 auth fail-closed [fw_v1.1b=%d fw_v1.2a=%d old_v1.2_rej=%d], "
-                                            "Opus P2-1 single-act=1, BanzArcTelem=52B/dma_reads@+0x30, "
+                                            "Audit P2-1 single-act=1, BanzArcTelem=52B/dma_reads@+0x30, "
                                             "W20-L4 fused_tpc=%d(gu=%uB dn=%uB -80_ops/step) sram_op9=%d(T1=%lluKiB/T16=%lluKiB disjoint<=48MiB), "
                                             "40L unbroken PreparedChain ABI v4 (burst+stride 80/80) + v3 compat T=1/8/16: "
                                             "outer_bar=1 fences=0 pchains=1 ccb=256 B op9_waves=80 patch_tpc=0 pack_k128=0 0xB004=0, "
@@ -33143,7 +33143,7 @@ int main(int argc, char** argv) {
                         std::fprintf(stderr, "[SELFTEST FAIL] [FABLE-Q5] per-slot KV epoch isolation broken\n");
                         ok5 = false;
                     }
-                    // [Opus Audit B P0-1 & P0-2] Verify `build_decode_slot_tables` always stages `s_gdn_cidx`
+                    // [Review Audit B P0-1 & P0-2] Verify `build_decode_slot_tables` always stages `s_gdn_cidx`
                     // (even when `slot_ids == nullptr` for slot 0 or contiguous B>1, e.g. post-prefill or
                     // post-commit_verify_rollback), never overwrites `s_qsa_bt_batch` on lone-slot B==1 (slot!=0),
                     // always writes `s_qsa_bt_batch` on B>1, and rejects OOB slot_ids / slot0_override!
@@ -33927,12 +33927,12 @@ int main(int argc, char** argv) {
                     }
                     std::printf("[SELFTEST] [W24-M1] Card5 bug fixes + R3/R4/R5-7 lever checks: %s\n", ok5 ? "PASS" : "FAIL");
                 }
-                // [Opus #41b N-5] Rejected KERN levers must fail at parse time with zero plan_cache_sig change!
+                // [Audit N-5] Rejected KERN levers must fail at parse time with zero plan_cache_sig change!
                 const uint64_t sb4 = lv.plan_cache_sig();
                 if (lv.set_kv("mme_attn_fast_f8=on", &le) || lv.set_kv("mme_attn_fast_f8=off", &le) ||
                     lv.set_kv("flash_exp2_poly=deg4", &le) || lv.set_kv("flash_exp2_poly=deg5", &le) ||
                     lv.plan_cache_sig() != sb4) {
-                    std::fprintf(stderr, "[SELFTEST FAIL] [Opus #41b N-5] KERN no-op levers must reject at parse time\n");
+                    std::fprintf(stderr, "[SELFTEST FAIL] [Audit N-5] KERN no-op levers must reject at parse time\n");
                     ok5 = false;
                 }
             }
@@ -34133,7 +34133,7 @@ int main(int argc, char** argv) {
             double              pf_t0_ms = 0.0;
             bool                in_prefill = false; // True while slot is in Phase::kPrefill
             std::vector<int32_t> hist;
-            banz_penalty::SlotPenaltyTracker pen_tracker; // [Opus W16 P1-9] O(1) incremental per-slot penalty tracker
+            banz_penalty::SlotPenaltyTracker pen_tracker; // [Audit W16 P1-9] O(1) incremental per-slot penalty tracker
             banz_qwen4_p3::Df2AdaptiveBlockTracker df2_blk_tracker; // [W20-DFLASH2-WIDE-K] Per-slot EWMA K=8/12/16 ladder
             banz_qwen4_p3::PromptLookupRing pl_ring; // [Wave 24 R57-02] O(1) hash-ring PromptLookup fast-path
         };
@@ -34162,10 +34162,10 @@ int main(int argc, char** argv) {
         };
         // [Fable Q5] Single-slot DFlash2 ring ownership (allows ANY lone active slot, never corrupts sibling!).
         int32_t df2_ring_owner_slot = -1;
-        // [Opus 3B S3] Reusable host scratch buffers across continuous-batching decode steps
+        // [Audit S3] Reusable host scratch buffers across continuous-batching decode steps
         // (avoids per-step 496 KiB mmap/munmap + 124 minor page faults in glibc on sampled K=0!).
         std::vector<uint16_t> dec_logits_scratch;
-        // [Wave 4 / Opus W4 NIT-2] Reusable host verify logits buffer across DFlash2/prompt-lookup cycles
+        // [Wave 4 / Audit W4 NIT-2] Reusable host verify logits buffer across DFlash2/prompt-lookup cycles
         // (eliminates per-cycle 3.9 MiB mmap/munmap + ~1,000 minor page faults on sampled T=1.0 verify;
         // resize(vblk * kVocabSize) keeps reserved capacity to avoid munmap churn, and callers read only vblk rows).
         std::vector<uint16_t> ver_logits_scratch;
@@ -34237,7 +34237,7 @@ int main(int argc, char** argv) {
             if (!rq.levers_json.empty() && !out_lv.apply_levers_json(rq.levers_json, &lerr)) {
                 return false;
             }
-            // [Opus #36 P2-5] Non-bypassable preserve_thinking lock after strict_production() merge!
+            // [Audit P2-5] Non-bypassable preserve_thinking lock after strict_production() merge!
             out_lv.preserve_thinking = true;
             out_lv.mme_moe_lossy_oracle_verified = base_levers.mme_moe_lossy_oracle_verified;
             if (out_lv.fused_hc_pre_mix && !eng.all_hc_w_up_t_ready()) {
@@ -34249,7 +34249,7 @@ int main(int argc, char** argv) {
         };
 
         banz_qwen4_p3::ContinuousBatchCallbacks cb{};
-        // [Opus #41b N-4] Queue conflicting sibling lever requests until active slots drain!
+        // [Audit N-4] Queue conflicting sibling lever requests until active slots drain!
         cb.can_admit_concurrent = [&](const banz_qwen4_p3::StdioGenerateReq& rq) -> bool {
             if (active_slot_count == 0u) return true;
             EngineLevers req_lv{};
@@ -34319,7 +34319,7 @@ int main(int argc, char** argv) {
                 err_out = "df2_topk_merge_oncard=on requested, but banz_df2_topk_merge_sel_bf16.o was not loaded";
                 return false;
             }
-            // [Opus #41 P1-6 / #41b N-4] Guard invariant (conflicting siblings already deferred by can_admit_concurrent).
+            // [Audit P1-6 / #41b N-4] Guard invariant (conflicting siblings already deferred by can_admit_concurrent).
             if (active_slot_count > 0u && req_lv.plan_cache_sig() != eng.levers.plan_cache_sig()) {
                 err_out = "request levers change plan_cache_sig while sibling slot(s) are active";
                 return false;
@@ -34349,7 +34349,7 @@ int main(int argc, char** argv) {
                          s.req.prompt_ids.size() + 5u <= eng.max_seq &&
                          (eng.mtp_ready || (eng.has_mtp_weights && eng.load_native_mtp(eng.saved_bnzw_path)));
             ax.hist = s.req.prompt_ids;
-            // [Opus #41c NIT-c] RAII revert guard ensures failed admission never leaves mutated levers stuck!
+            // [Audit NIT-c] RAII revert guard ensures failed admission never leaves mutated levers stuck!
             const EngineLevers prev_lv = eng.levers;
             bool lv_changed = false;
             struct LeverRevertGuard {
@@ -34366,7 +34366,7 @@ int main(int argc, char** argv) {
                     }
                 }
             } lv_guard{eng, prev_lv, lv_json_mtx, live_lv_json, lv_changed};
-            // [Opus R2 P2] Always assign `eng.levers = req_lv` when idle (`active_slot_count == 0`),
+            // [Audit R2 P2] Always assign `eng.levers = req_lv` when idle (`active_slot_count == 0`),
             // even when `plan_cache_sig` matches, so non-cache-key fields (`pchain_timeout_ms`, etc.)
             // never go stale across consecutive lazy-restored requests (while skipping `clear_prepared()`!).
             if (active_slot_count == 0u) {
@@ -34381,7 +34381,7 @@ int main(int argc, char** argv) {
                 live_lv_json = eng.levers.to_json();
             }
 
-            // [A-P1-5 + P6-18 + Opus #41c R-1 + Fable Q5] Per-slot prefix checkpoint restore on ANY slot!
+            // [A-P1-5 + P6-18 + Audit R-1 + Fable Q5] Per-slot prefix checkpoint restore on ANY slot!
             uint32_t restored = 0u;
             if (req_lv.prefix_prefill_skip &&
                 eng.restore_prefix_checkpoint(s.req.prompt_ids, restored, /*require_df2_ring=*/ax.use_df2,
@@ -34503,7 +34503,7 @@ int main(int argc, char** argv) {
                 aux[rel_s.slot_idx].spec_mc_next_pos = 0u;
             }
             if (active_slot_count > 0u) --active_slot_count;
-            // [Opus #41b N-4] Restore `base_levers` when all active slots drain!
+            // [Audit N-4] Restore `base_levers` when all active slots drain!
             if (active_slot_count == 0u) {
                 df2_ring_owner_slot = -1;
                 // [Wave 12 Item #7] Retain up to 8 warmest MoE ECB templates instead of wholesale wipe
@@ -34516,7 +34516,7 @@ int main(int argc, char** argv) {
                         break;
                     }
                 }
-                // [Opus 3B S3] Lazy base_levers restoration: report base_levers via get_levers while idle,
+                // [Audit S3] Lazy base_levers restoration: report base_levers via get_levers while idle,
                 // but keep eng.levers & compiled CCB/PreparedChain caches warm across consecutive requests
                 // carrying the SAME per-request lever override (e.g. warmup + measured K=0 drafter_mode=off,
                 // avoiding a ~620 ms cold chain rebuild inside dec_ms_tot!). Next on_admit always builds
@@ -35107,7 +35107,7 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                // [Opus #33b N-P2-C] Refresh server progress deadline between prefill chunks!
+                // [Audit N-P2-C] Refresh server progress deadline between prefill chunks!
                 out.send_progress(s.req.id, uint64_t(s.prefill_pos), s.req.req_id);
                 return true;
             }
@@ -35146,7 +35146,7 @@ int main(int argc, char** argv) {
             if (ax.lv.prefix_prefill_skip &&
                 (!s.req.checkpoint_id.empty() ||
                  s.req.prompt_ids.size() >= ax.lv.effective_prefix_ckpt_min_tokens())) {
-                // [Opus #41c R-1 + Fable Q5] Always allocate fresh bit-63 runner ID; works on ANY slot!
+                // [Audit R-1 + Fable Q5] Always allocate fresh bit-63 runner ID; works on ANY slot!
                 const uint64_t cid_num = eng.prefix_cache.alloc_checkpoint_id(0ULL);
                 if (cid_num != 0ULL) {
                     const std::string cid_key = std::to_string(cid_num);
@@ -35442,7 +35442,7 @@ int main(int argc, char** argv) {
                         if (kg) (void)emit_slot_tok(s, out, next_a[0], 1.0, 0.0, false);
                         return true;
                     }
-                    // [Opus #41 P2-2] Low-confidence `rvb.total_rows < 2`: skip speculation for THIS step only,
+                    // [Audit P2-2] Low-confidence `rvb.total_rows < 2`: skip speculation for THIS step only,
                     // keeping `ax.use_mtp == true` and falling through to exact K=0 decode!
                 }
             }
@@ -35644,7 +35644,7 @@ int main(int argc, char** argv) {
             const bool has_exact_b1 = (B == 1u) &&
                 eng.has_cached_decode_pchain_bucket(1u, kv_bkt_est, act_slots_tmp[0]);
             const uint32_t solo_steps = (B == 1u) ? aux[act_slots_tmp[0]].solo_tail_steps : 0u;
-            // [Opus W6 P2-4] Only pad dummy rows when `kv_quant_idx` is active (`pos == -1` skips stores);
+            // [Audit W6 P2-4] Only pad dummy rows when `kv_quant_idx` is active (`pos == -1` skips stores);
             // legacy `kv_qpatch` writes dummy row 0 and would throw away a warm prefix checkpoint.
             const bool allow_pad = Qwen4FastEngine::can_pad_decode_with_kv_quant_idx(
                 eng.levers.kv_quant_idx, eng.has_kv_quant_idx, eng.max_batch, eng.max_seq);
@@ -35748,7 +35748,7 @@ int main(int argc, char** argv) {
                         }
                     }
                 }
-                // [Fable Section 5 / Opus 3B S3] Keep ONE shared CCB variant across greedy & sampled slots,
+                // [Fable Section 5 / Audit S3] Keep ONE shared CCB variant across greedy & sampled slots,
                 // reuse persistent `dec_logits_scratch` (zero per-step 496 KiB mmap/page-fault), and skip unused
                 // 248K host argmax when every row in the batch is host-sampled (`all_host_sample == true`)!
                 // [Wave 12 Item #9 / Wave 14 Round-3] On-device Top-64 D2H fast path (384 B/row vs 496 KiB/row,

@@ -661,7 +661,7 @@ static void test_emitted_ops_256k_stock_and_fast_f8(const ge::MmeDescriptorCache
         err.clear();
         CHECK(!mma::plan_shared_m64_verify_ops(cache, kv, bad_g128, 262144u, buf, sb, sz, vbad, 0u, 0u, &err) &&
                   err.find("group_size == 256") != std::string::npos,
-              "kv_token_major_h2 fails closed for BF16 g128 (Opus 3A P2-1)");
+              "kv_token_major_h2 fails closed for BF16 g128 (Audit P2-1)");
 
         mma::detail::BuiltLongCtxSegments bad_seg{};
         mma::LongCtxConfig bad_g64 = tmbf256;
@@ -670,7 +670,7 @@ static void test_emitted_ops_256k_stock_and_fast_f8(const ge::MmeDescriptorCache
         err.clear();
         CHECK(!mma::detail::build_longctx_segment_ops(cache, kv, bad_g64, buf, vtm.sram_pre, bad_seg, &err) &&
                   err.find("group_size == 256") != std::string::npos,
-              "kv_token_major_h2 fails closed for group_size == 64 (Opus 3A P2-1)");
+              "kv_token_major_h2 fails closed for group_size == 64 (Audit P2-1)");
 
         mma::LongCtxConfig bad_d512 = tmbf256;
         bad_d512.d_head = 512u;
@@ -678,7 +678,7 @@ static void test_emitted_ops_256k_stock_and_fast_f8(const ge::MmeDescriptorCache
         err.clear();
         CHECK(!mma::detail::build_longctx_segment_ops(cache, kv, bad_d512, buf, vtm.sram_pre, bad_seg, &err) &&
                   err.find("d_head == 256") != std::string::npos,
-              "kv_token_major_h2 fails closed for d_head == 512 (Opus 3A P2-1)");
+              "kv_token_major_h2 fails closed for d_head == 512 (Audit P2-1)");
 
         // Also verify null `owner_scal` with non-zero `owner_instance_id` fails closed!
         {

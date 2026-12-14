@@ -235,7 +235,7 @@ OP_TO_KERNEL: Dict[str, Tuple[str, str]] = {
     "qwen4_hc_pre_mix_t1_fp8": ("banz_qwen4_hc_pre_mix_t1_fp8.c", "24-TPC FP8-MAC fused Qwen4 HC pre-mix for T=1 decode (ELF #89)"),
     "qwen4_qsa_sparse_idx": ("banz_qwen4_qsa_sparse_idx_bf16.c", "On-device 4-mode Qwen4 QSA sparse indexer up to 1M context (ELF #90)"),
     "glm53_dsa_union_gather_f8": ("banz_glm53_dsa_union_gather_f8.c", "GLM-5.3 sparse DSA O(L*4096) union-gather + FP8/BF16 KV pack (ELF #91)"),
-    # --- Wave 25 / Track 2 Hidden-MoE & Astra specialized MoE/EP kernels (14 ELFs in `kernels/src/`) ---
+    # --- Wave 25 / Track 2 Hidden-MoE & specialized MoE/EP kernels (14 ELFs in `kernels/src/`) ---
     "ep_roce_pack_combine": ("banz_ep_roce_pack_combine.c", "Expert-Parallel RoCEv2 pack & combine kernel (Track 2)"),
     "expert_column_repair": ("banz_expert_column_repair.c", "MoE expert column repair helper"),
     "expert_column_select": ("banz_expert_column_select.c", "MoE expert column select helper"),
@@ -298,7 +298,7 @@ CANONICAL_LEVERS_76: FrozenSet[str] = frozenset({
 
 # Wave-16/18/20 experimental levers (default OFF until silicon-verified; gated by --allow-experimental).
 # Note: `device_penalty_mask` (Qwen4) and `dsa_ecb_ptr_swap` (GLM-5.3 / DSA) were silicon-promoted Safe in Wave 18.
-# `wave_mme_arc_op9` opts into Opus-cleared custom MME ARC fw_v1.2a ABI v4 single-CCB unbroken op9 + ELFs #84/#85.
+# `wave_mme_arc_op9` opts into audit-cleared custom MME ARC fw_v1.2a ABI v4 single-CCB unbroken op9 + ELFs #84/#85.
 WAVE16_EXPERIMENTAL_LEVERS: FrozenSet[str] = frozenset({
     "edma_sram_prefetch",
     "wave_mme_arc_op9",
@@ -315,7 +315,7 @@ CANONICAL_EXPERIMENTAL_LEVERS: FrozenSet[str] = frozenset({
     "sub4_weight_unpack", "two_lane_directwave",
 }) | WAVE16_EXPERIMENTAL_LEVERS
 
-# Keys present in Qwen4 `set_kv` that unconditionally `return false` ([Opus #41b N-5]).
+# Keys present in Qwen4 `set_kv` that unconditionally `return false` ([Audit N-5]).
 ALWAYS_REJECTED_QWEN4_LEVERS: FrozenSet[str] = frozenset({
     "flash_exp2_poly", "mme_attn_fast_f8",
 })
@@ -439,12 +439,12 @@ PROVEN_NOGO_LEVERS: Dict[str, Dict[str, Any]] = {
     },
     "prmoe_f8mac_grp": {
         "value": False, "scope": "runner_shared", "tier": "nogo",
-        "receipt": "W5_QWEN4_CARD4_SILICON_RECEIPT.md & Opus Audit #2A P1-1",
+        "receipt": "W5_QWEN4_CARD4_SILICON_RECEIPT.md & Review Audit #2A P1-1",
         "reason": "+0.05..+0.09 ms slower + failed self-consistency (fd=186) on Qwen4; unattached/slower on GLM.",
     },
     "prmoe_grp8_decode": {
         "value": False, "scope": "canonical", "tier": "nogo",
-        "receipt": "W5_QWEN4_CARD4_SILICON_RECEIPT.md & Opus Audit #2A P1-1",
+        "receipt": "W5_QWEN4_CARD4_SILICON_RECEIPT.md & Review Audit #2A P1-1",
         "reason": "Canonical mirror of prmoe_f8mac_grp; keep OFF until grouped flags=0x20 kernel passes gate.",
     },
     "prmoe_f8mac_reg2_t8": {
@@ -474,7 +474,7 @@ PROVEN_NOGO_LEVERS: Dict[str, Dict[str, Any]] = {
     },
     "mme_attn_fast_f8": {
         "value": False, "scope": "runner_q_shared", "tier": "nogo",
-        "receipt": "OPUS_VET_P7_QWEN4.md",
+        "receipt": "AUDIT_VET_P7_QWEN4.md",
         "reason": "Rejected fail-closed in runner set_kv.",
     },
     "mme_prefill_flash_sm1p": {
@@ -519,7 +519,7 @@ PROVEN_NOGO_LEVERS: Dict[str, Dict[str, Any]] = {
     },
     "swz_f8": {
         "value": False, "scope": "runner_q_shared", "tier": "nogo",
-        "receipt": "OPUS_VET_P7_PERF_INQUISITOR.md (P0-2)",
+        "receipt": "AUDIT_VET_P7_PERF_INQUISITOR.md (P0-2)",
         "reason": "Corrupts decode when prepared_chain=off (cos=0.721); loses 98.0 vs 109.1 t/s even when on.",
     },
     "mme_prefill_flash_fp8": {
@@ -529,12 +529,12 @@ PROVEN_NOGO_LEVERS: Dict[str, Dict[str, Any]] = {
     },
     "sub4_weight_unpack": {
         "value": "off", "scope": "canonical", "tier": "policy_lock",
-        "receipt": "OPUS_VET_P5_HUB_AND_REG.md (P1-1)",
+        "receipt": "AUDIT_VET_P5_HUB_AND_REG.md (P1-1)",
         "reason": "Permanent full-FP8 weight policy lock (experimental; requires explicit opt-in).",
     },
     "fp6_weight_unpack": {
         "value": "off", "scope": "canonical", "tier": "policy_lock",
-        "receipt": "OPUS_VET_P5_HUB_AND_REG.md (P1-1)",
+        "receipt": "AUDIT_VET_P5_HUB_AND_REG.md (P1-1)",
         "reason": "Permanent full-FP8 weight policy lock (experimental; requires explicit opt-in).",
     },
     "mhc_sink_norm_f8": {

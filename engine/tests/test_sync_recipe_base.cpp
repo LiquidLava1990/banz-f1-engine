@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Pass-7 P0-1 (Opus #43) CTest: verify standalone synchronous launch CCB construction
+// Pass-7 P0-1 (Audit) CTest: verify standalone synchronous launch CCB construction
 // (`launch_tpc_sync`, `launch_mme_sync`, `launch_prepared_sync` via `build_sync_launch_ccb`)
 // ALWAYS emits `UPDATE_RECIPE_BASE_V2` unconditionally, even when `last_recipe_base0_*_` matches
 // `exec_dev_va` after an external/async CCB stream moved hardware `recipe_base0`.
@@ -368,7 +368,7 @@ void test_chain_sync_error_paths_reset_recipe_base_trackers() {
     REQUIRE(card.last_recipe_base0_tpc() == pl_tpc.exec_dev_va);
     REQUIRE(card.last_recipe_base0_mme() == pl_mme.exec_dev_va);
 
-    // 2. Opus #44a P1-1: when `ccb.has_error()` is set during `launch_chain_sync` finalization,
+    // 2. Audit P1-1: when `ccb.has_error()` is set during `launch_chain_sync` finalization,
     //    `finalize_chain_sync_ccb` MUST return false AND reset BOTH `last_recipe_base0_*_` trackers
     //    to 0 so a subsequent `enqueue_prepared` / `enqueue_chain` re-emits `UPDATE_RECIPE_BASE_V2`!
     ge::CommandStreamBuilder bad_ccb;
@@ -415,7 +415,7 @@ void test_chain_sync_error_paths_reset_recipe_base_trackers() {
     REQUIRE(card.last_recipe_base0_mme() == 0ULL);
 
     ++g_tests_passed;
-    std::printf("[PASS] Opus #44a P1-1: finalize_chain_sync_ccb has_error resets both recipe_base0 trackers + next enqueue re-emits UPDATE_RECIPE_BASE_V2\n");
+    std::printf("[PASS] Audit P1-1: finalize_chain_sync_ccb has_error resets both recipe_base0 trackers + next enqueue re-emits UPDATE_RECIPE_BASE_V2\n");
 }
 
 } // namespace

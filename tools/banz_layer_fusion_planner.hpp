@@ -370,7 +370,7 @@ inline ModelTrace place_fp8_epilogues(const ModelTrace& in, EpilogueReport* rep 
             out.ops.push_back(op);
             continue;
         }
-        // Preferred: resolve the quantized edge by value ID (Astra F2: never by position).
+        // Preferred: resolve the quantized edge by value ID (Audit F2: never by position).
         if (op.in_value != 0u) {
             long q = long(out.ops.size()) - 1;
             while (q >= 0 && out.ops[size_t(q)].out_value != op.in_value) --q;

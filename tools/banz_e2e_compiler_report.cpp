@@ -381,11 +381,11 @@ int main(int argc, char** argv) {
         else return 2;
     }
     const std::vector<Config> cfgs = {
-        {"Qwen4-35B-A3B TP1", "qwen4", 1u, 8.03, "Opus forensic waterfall / parent 8.0 ms"},
-        {"Qwen4-35B-A3B TP1", "qwen4", 16u, 22.767, "R2 receipt (Astra audit S1/F2)"},
-        {"Qwen4-35B-A3B TP1", "qwen4", 32u, 38.659, "R2 receipt (Astra audit S1/F2)"},
-        {"GLM-5.3-Flash TP4", "glm53", 1u, 15.658, "O2 receipt (Astra audit)"},
-        {"GLM-5.3-Flash TP4", "glm53", 16u, 44.441, "O3 receipt (Astra audit)"},
+        {"Qwen4-35B-A3B TP1", "qwen4", 1u, 8.03, "Audit forensic waterfall / parent 8.0 ms"},
+        {"Qwen4-35B-A3B TP1", "qwen4", 16u, 22.767, "R2 receipt (Audit audit S1/F2)"},
+        {"Qwen4-35B-A3B TP1", "qwen4", 32u, 38.659, "R2 receipt (Audit audit S1/F2)"},
+        {"GLM-5.3-Flash TP4", "glm53", 1u, 15.658, "O2 receipt (Audit audit)"},
+        {"GLM-5.3-Flash TP4", "glm53", 16u, 44.441, "O3 receipt (Audit audit)"},
     };
     if (section == "census" || section == "all") {
         std::printf("## Chain census (CPU reconstruction of production-default decode chains)\n");

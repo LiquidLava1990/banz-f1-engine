@@ -441,7 +441,7 @@ void test_descriptor_builder_and_validator() {
         check(!banz_penalty::validate_apply_penalties_params(bad, &err),
               "reject undersized slot_params tensor");
     }
-    // [Opus W16 P2-20] Reject non-256B-aligned logits_va (cache-line disjointness prerequisite).
+    // [Audit W16 P2-20] Reject non-256B-aligned logits_va (cache-line disjointness prerequisite).
     {
         ge::TpcLaunchParams bad_va{};
         check(!banz_penalty::make_apply_penalties_params(
@@ -453,7 +453,7 @@ void test_descriptor_builder_and_validator() {
         check(!banz_penalty::validate_apply_penalties_params(bad_v, &err),
               "P2-20: validate_apply_penalties_params rejects non-256B logits_va");
     }
-    // [Opus W16 P2-17] Fail closed on scale overflow or invalid rep instead of silently zeroing!
+    // [Audit W16 P2-17] Fail closed on scale overflow or invalid rep instead of silently zeroing!
     {
         banz_penalty::PenaltyParams ov{1.0f, 1e30f, 0.0f};
         const auto sp_ov = ov.sanitize(/*logit_scale=*/1e-20f);
@@ -466,7 +466,7 @@ void test_descriptor_builder_and_validator() {
               "P2-17: pack_penalty_batch fails closed on scale overflow");
     }
 
-    // [Opus W16 P0-1 + P1-9] >1024 unique tokens dynamically expand up to 8192; >8192 triggers
+    // [Audit W16 P0-1 + P1-9] >1024 unique tokens dynamically expand up to 8192; >8192 triggers
     // `any_truncated == true` / `choose_dynamic_k_pen == 0` fail-closed fallback!
     {
         banz_penalty::SlotPenaltyTracker tr{};
@@ -507,7 +507,7 @@ void test_descriptor_builder_and_validator() {
               "P0-1: >8192 unique tokens immediately triggers O(1) host fallback");
     }
 
-    // [Opus W16 P0-2] Copy-on-Write scratch logits isolation proof:
+    // [Audit W16 P0-2] Copy-on-Write scratch logits isolation proof:
     // Penalizing `cow_logits` and injecting `topk64_scan` failure leaves `s_logits` 100% pristine!
     {
         constexpr uint32_t kV = 256u;

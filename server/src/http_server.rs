@@ -11416,9 +11416,9 @@ for raw in sys.stdin:
             "stats": {"output_tokens": 1, "draft_k": 7, "accepted_drafts": 5.25, "step_ms": 14.2},
         })
     elif tag == 13:
-        # Opus P2-2: bare `id` without `checkpoint_id` MUST be ignored (never clashes with req_id)!
+        # Audit P2-2: bare `id` without `checkpoint_id` MUST be ignored (never clashes with req_id)!
         emit({"event": "checkpoint_evicted", "id": 9223372036854775822})
-        # Opus P2-3: both `checkpoint_id` AND `checkpoint_ids` in the same frame (with duplicate + 0)
+        # Audit P2-3: both `checkpoint_id` AND `checkpoint_ids` in the same frame (with duplicate + 0)
         # MUST BOTH be processed without duplicating the shared ID!
         emit({
             "event": "checkpoint_evicted",
