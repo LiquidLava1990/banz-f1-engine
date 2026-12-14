@@ -7,21 +7,21 @@
 
 **Bare-metal LLM inference engine for Intel Gaudi 2. Zero PyTorch. Zero vLLM. Zero SynapseAI.**
 
-Banz F1 replaces the entire Python/PyTorch/SynapseAI serving stack with a vertically integrated C++20 single-CCB compiler, 85 LUT-free Gaudi 2 TPC-C kernels, volatile user-space custom MME Engine ARC ABI v4 (`fw_v1.2a`), direct 900 Gbps/card RoCEv2 collectives, DFlash2 speculative decoding, on-card CoW penalty masking, and a Rust OpenAI & Anthropic HTTP/SSE server. It delivers up to **`345.9 tok/s` (`K=8`) / `490.3 tok/s` (`K=12` lossless peak) solo** and **`633.1 tok/s` decode (`394.1 tok/s` wall) at `B=16`** on 1x Intel Gaudi 2 (`131K` served context), plus **`+46.6%` (`256.9` vs `175.2` agg tok/s) at `C=12`** on 4x Intel Gaudi 2 TP4 (`256K` served context), with **`20/20 (100.0%)`** honest FP8 fidelity verified end-to-end.
+Banz F1 replaces the entire Python/PyTorch/SynapseAI serving stack with a vertically integrated C++20 single-CCB `PreparedChain v2` compiler (`24-SOB SM1` barrier collapse), **112 LUT-free Gaudi 2 TPC-C kernels**, volatile user-space custom MME Engine ARC ABI v5 (`fw_v1.7` "ARC Turbo"), automatic eFuse slow-TPC binning, direct `900 Gbps/card` RoCEv2 collectives, DFlash2 speculative decoding, batched cached long-context sparse DSA decode, on-card CoW penalty masking, and a Rust OpenAI & Anthropic HTTP/SSE server. On **1x Intel Gaudi 2** (`131K` served context) it delivers **`142.9 tok/s`** bare `B=1`, up to **`376.7 tok/s` overall / `506.8 tok/s` answer** live HTTP (`xhigh` thinking + DFlash2), **`925.5 tok/s`** bare (`635.5 tok/s` live HTTP) at `B=16`, and **`1,342.8 tok/s`** bare at `B=32`; on **4x Intel Gaudi 2 TP4** (`256K` served context, GLM-5.3-Flash) it delivers **`81.8 tok/s`** bare / **`204-238 tok/s`** live DFlash2 solo, **`562.7 tok/s`** at `B=16`, **`796.1 tok/s`** at `B=32`, and **`3.70x` (4K) / `4.95x` (8K)** batched sparse decode speedups at `B=16`, with **`0/8` uncorrected volatile ECC** and **`100.0%`** bit-exact parity verified on live silicon.
 
-> Looking only for the standalone graph compiler, native MME descriptor codegen, 85 TPC-C kernels, and RoCEv2 collective runtime? See **[banz-gaudi-compiler](https://github.com/LiquidLava1990/banz-gaudi-compiler)**.
+> Looking only for the standalone graph compiler, native MME descriptor codegen, 112 TPC-C kernels, `fw_v1.7` ARC ABI v5 firmware, and RoCEv2 collective runtime? See **[banz-gaudi-compiler](https://github.com/LiquidLava1990/banz-gaudi-compiler)**.
 
 ### Why Banz F1 vs Traditional Gaudi 2 Stacks
 
 | Dimension | PyTorch + vLLM + SynapseAI | **Banz F1 Engine (Bare-Metal)** |
 | :--- | :--- | :--- |
 | **Runtime Dependencies** | PyTorch, Python GIL, `libSynapse.so` | **Zero PyTorch, zero vLLM, zero `synLaunch`** |
-| **Step Dispatch Overhead** | `5-15 ms/step` + graph-cache stalls | **Single-CCB `PreparedChain`** (`256 B` CCB, `outer_bar=1`, `fences=0`, `< 0.05 ms/step`) |
-| **Dynamic Sparse MoE** | Host sync or TPC fallback | **Wave MME (`2,248.7 GB/s` = `91.8%` HBM roof)** + opt-in volatile ARC `fw_v1.2a` (`+46.6%` at TP4 `C=12`) |
+| **Step Dispatch Overhead** | `5-15 ms/step` + graph-cache stalls | **Single-CCB `PreparedChain v2` + `24-SOB SM1`** (`256 B` CCB, outer bars `683 -> 21`, `< 0.06 ms/step` host) |
+| **Dynamic Sparse MoE** | Host sync or TPC fallback | **Wave MME (`2,248.7 GB/s` = `91.8%` HBM roof)** + volatile ARC ABI v5 `fw_v1.7` ("ARC Turbo" WaveLoop + Even/Odd 2-MME + 27.8 MiB SRAM promote) |
 | **Penalized Sampling** | Host full-vocab logit readback | **On-card 24-TPC CoW penalty masking** (`device_penalty_mask=on`, `2.30x` at `B=8`, `2.85x` at `B=16`) |
-| **Multi-Card Collectives** | HCCL / host-synchronized hops | **Direct RoCEv2 (`900 Gbps/card`)**, deterministic fixed-order FP32 reduce, `compute1` ARC doorbell |
-| **HTTP Control Plane** | Python asyncio / uvicorn | **Rust (Axum/Tokio)** OpenAI & Anthropic SSE (`475/475` tests, `0` clippy warnings) + radix prefix cache |
-| **Fidelity & Onboarding** | Ad-hoc prompt checks & manual forks | **`banz_fidelity_eval.py` (coding AST, math, JSON, tools, 4K-64K NIAH)** + `banz_forge.py` (85 ELFs) |
+| **Multi-Card Collectives** | HCCL / host-synchronized hops | **Direct RoCEv2 (`900 Gbps/card`, `>= 64 KiB`)**, deterministic fixed-order FP32 reduce, `compute1` ARC doorbell |
+| **HTTP Control Plane** | Python asyncio / uvicorn | **Rust (Axum/Tokio)** OpenAI & Anthropic SSE (`0` clippy warnings) + radix prefix cache + DP4 router |
+| **Fidelity & Onboarding** | Ad-hoc prompt checks & manual forks | **`banz_fidelity_eval.py` (coding AST, math, JSON, tools, 4K-64K NIAH)** + rename-invariant `banz_forge.py` (**112 ELFs**, auto `fw_v1.7` + eFuse binning) |
 
 ---
 
@@ -36,29 +36,31 @@ Measured directly on real Intel Gaudi 2 silicon (`96 GiB HBM2E/card`, `2.45 TB/s
 | **Qwen4-35B-A3B (FP8) Served Context** | 1x Intel Gaudi 2 (TP1) | **`131K` served context** (`12/12` exact NIAH 4K-64K + `8/8` Suite A = **`20/20` PASS**) |
 | **GLM-5.3-Flash (FP8) Served Context** | 4x Intel Gaudi 2 (TP4) | **`256K` served context** (`6/6` verbatim 32K/64K NIAH, `12/12` localization 4K-64K + `8/8` Suite A) |
 | **Zero-Firmware Wave MME (42L GLM Shapes)** | Gaudi 2 MME + HBM2E | **`2,248.7 GB/s` (`91.8%` Gaudi 2 HBM2E roof)** |
-| **Volatile Custom MME ARC ABI v4 (`fw_v1.2a`)** | `~11 KB` user-space ARC | **`10,485,760/10,485,760` (`10.49M/10.49M`) bit-exact** (`TELEM=0`), **`1,576 GB/s`** DFlash2 `T=8 U=64`, **`0/8` ECC** |
-| **Native 182-Dword MME Compiler & TPC ELFs** | CPU + Gaudi 2 Silicon | **`16/16` embedded golden shapes** (7 geometries, `0` `[SKIP]`), **`85/85` LUT-free ELFs** (`meta4=0x00`, `rodata=0`) |
+| **Volatile Custom MME ARC ABI v5 (`fw_v1.7` "ARC Turbo")** | `4,092 B` user-space ARC | **Cached CQ4 CI + O(1) pow2 stride + WaveLoop + Even/Odd 2-MME**, `51/51` SIM, `209/209` verifier, `100%` bit-exact, **`0/8` ECC** |
+| **Native 182-Dword MME Compiler & TPC ELFs** | CPU + Gaudi 2 Silicon | **`16/16` embedded golden shapes** (7 geometries, `0` `[SKIP]`), **`112/112` LUT-free ELFs** (`meta4=0x00`, `rodata=0`) |
 
-### 2. Concurrency Scaling (`B=1/C=1`, `C=4`, `B=8/C=8`, `C=12`, `B=16`)
+### 2. Concurrency Scaling (`B=1/C=1`, `B=8/C=8`, `C=12`, `B=16`, `B=32`, and 4K/8K Long Context)
 
-#### Qwen4-35B-A3B (1x Intel Gaudi 2 TP1, FP8, `131K` Context)
+#### Qwen4-35B-A3B (1x Intel Gaudi 2 TP1, FP8, `131K` Context, Wave-29 `v1.8` + `fw_v1.7`)
 
-| Concurrency | Mode | Unpenalized Throughput | Penalized (`device_penalty_mask=on`) | Notes |
-| :--- | :--- | :--- | :--- | :--- |
-| **`B=1` (Bare `K=0`)** | Fused TPC PR-MoE / `fw_v1.2a` | **`118.0 tok/s`** (`8.48 ms/tok`) / **`111.0 tok/s`** (`fw_v1.2a`) | - | Single-stream non-spec decode |
-| **`B=1` (DFlash2 `K=8`)** | Speculative default | **`345.9 tok/s`** (`2.89 ms/tok`, `AL=6.29`) | - | Default speculative decode |
-| **`B=1` (DFlash2 `K=12`)** | Speculative peak (structured) | **`490.3 tok/s`** (`+22.7%`, `AL=11.04`, `60/60` lossless) | - | Opt-in `auto 8<->12` delivers `+3.3%` mean |
-| **`B=8`** | Concurrent decode | **`474.9 dec / 310.7 wall tok/s`** | **`439.4 dec / 296.9 wall tok/s`** (**`2.30x`** vs host penalty) | On-card 24-TPC CoW penalty masking |
-| **`B=16`** | Concurrent decode | **`633.1 dec / 394.1 wall tok/s`** | **`555.1 dec / 362.5-364.4 wall tok/s`** (**`2.85x`** vs host penalty) | **`98.6-99.1%`** wall recovery vs unpenalized |
+| Concurrency | Mode | Verified Silicon Throughput | Latency / Notes |
+| :--- | :--- | :--- | :--- |
+| **`B=1` (Bare `K=0`)** | Fused TPC PR-MoE + Split-K=2 | **`142.9 tok/s`** (`6.998 ms/tok`) | Single-stream non-spec decode; fail-closed `v5-slim` guard |
+| **`B=1` (Live HTTP + DFlash2)** | `xhigh` thinking + DFlash2 (`auto`) | **`376.7 tok/s`** overall / **`506.8 tok/s`** JSON answer (`353.5 tok/s` Python answer, `236.8 tok/s` hard thinking-only) | `124-139 ms` TTFT on live HTTP serving |
+| **`B=8`** | Concurrent decode (bare / live HTTP) | **`655.3 tok/s`** bare (`12.21 ms`) / **`492.1-515.0 tok/s`** live HTTP/card | On-card 24-TPC CoW penalty masking (`2.30x` vs host penalty) |
+| **`B=16`** | Concurrent decode (bare / live HTTP) | **`925.5 tok/s`** bare (`17.29 ms`) / **`635.5-637.7 tok/s`** live HTTP/card | `fw_v1.7` ARC Turbo + WaveLoop + PreQuant (`~1,907 tok/s` on 3 cards) |
+| **`B=32`** | Peak single-card decode (bare) | **`1,342.8 tok/s`** (`23.83 ms/step`, **`+59.0%`** vs `fw_v1.3`) | `fw_v1.7` Even/Odd 2-MME + WaveLoop on 1x Gaudi 2 |
 
-#### GLM-5.3-Flash (4x Intel Gaudi 2 TP4, FP8, `256K` Context)
+#### GLM-5.3-Flash (4x Intel Gaudi 2 TP4, FP8, `256K` Context, Wave-29 `v1.8` + `fw_v1.7` + Direct RoCEv2)
 
-| Concurrency | Production Default | Opt-In `wave_mme_arc_op9=on` (`fw_v1.2a` + 2 Fused TPC ELFs + SRAM) | Penalized Non-Spec (`device_penalty_mask=on`) | Notes |
-| :--- | :--- | :--- | :--- | :--- |
-| **`B=1 / C=1`** | **`104.9 wall / 117.1 gen tok/s`** mean (DFlash2; **`184.6 tok/s`** math) | **`-36.9%` `B=1` TTFT** | **`53.1 tok/s`** (`+14.3% to +17.7%` band) | `100%` TP4 deterministic |
-| **`C=4`** | `114.9 agg tok/s` | **`146.5 agg tok/s` (`+27.5%`)** | - | `0` extra weight HBM |
-| **`C=8`** | `163.7 agg tok/s` | **`237.9 agg tok/s` (`+45.4%`)** | **`190.3 tok/s`** (`+14.3% to +17.7%` band) | `-84` ops/step via 2 fused MoE ELFs |
-| **`C=12`** | `175.2 agg tok/s` | **`256.9 agg tok/s` (`+46.6%`)** | **`206.0 tok/s`** (`+14.3% to +17.7%` band, `90%` recovery) | `8/8 (100.0%)` Suite A fidelity in `7.40s`; bit-exact `>8192` fallback |
+| Concurrency | Mode / Context | Verified Silicon Throughput | Latency / Notes |
+| :--- | :--- | :--- | :--- |
+| **`B=1` (Bare `K=0`)** | TP4 + Direct RoCEv2 + `fw_v1.7` | **`81.8 tok/s`** (`12.22 ms/step`, `comp=10.48 ms`, `ar=1.66 ms`) | `100%` TP4 deterministic, `0/8` ECC |
+| **`C=1` (Live HTTP + DFlash2)** | `high` thinking + DFlash2 | **`237.8 tok/s`** JSON / **`204.0 tok/s`** Code answer | `118-127 ms` TTFT on live `:18275` serving |
+| **`C=8 / C=12` (Live HTTP)** | Concurrent live HTTP (`high`) | **`443.4 tok/s`** (`C=8`, `+52.6%`) / **`525.8 tok/s`** (`C=12`, `+85.1%`) | Direct RoCEv2 (`>= 64 KiB`) + `fw_v1.7` |
+| **`B=16` (`P=64` Bare)** | `fw_v1.7` WaveLoop + 27.8 MiB SRAM | **`562.7 tok/s`** (`28.44 ms/step`, `comp=24.88 ms`) | Zero HBM compact_v5 spill (`BANZ_OP9_DEQ_SRAM_PROMOTE=1`) |
+| **`B=32` (`P=64` Bare)** | `fw_v1.7` + Wave-29 `v1.8` | **`796.1 tok/s`** (`40.20 ms/step`, `comp=36.28 ms`, `host=0.06 ms`) | All-time TP4 throughput record (`0/8` ECC, bit-exact) |
+| **`B=16` (`P=4096` / `P=8192` Sparse)** | Batched Cached Sparse DSA (`v1.8`) | **`121.7 tok/s`** at 4K (**`3.70x`**, `486.3 -> 131.5 ms`) / **`100.9 tok/s`** at 8K (**`4.95x`**, `784.3 -> 158.6 ms`) | `10.6x` host CPU cut (`301.9 -> 28.4 ms`), `-1,045` barriers, `100%` bit-exact |
 
 ### 3. Context Length & Cold Unseen Prefill (`4K`, `11.6K`, `16.4-16.7K`, `27.1K`, `32.2K`, `63.4K`/`64K`)
 
@@ -92,14 +94,14 @@ See [BENCHMARKS.md](./BENCHMARKS.md) for the complete methodology and reproducti
    - Direct RoCEv2 Scale-Up Collective Engine (`900 Gbps/card`, deterministic fixed-order FP32 reduce, `compute1` ARC LBW doorbell).
    - Environment-driven module isolation (`BANZ_ALLOWED_MODULES` / `BANZ_DENIED_MODULES`) in `engine/src/hw_direct_scal.cpp`.
 
-2. **85 LUT-Free Gaudi 2 TPC-C Kernels (`kernels/` + `tpc_kernels/`):**
-   - Strictly `meta4=0x00`, `.rodata=0`, `0` VRF spills, `0` SFU LUT instructions, `.text < 64 KiB` across all `85/85` ELFs.
-   - Includes `banz_apply_penalties_bf16` (on-card CoW penalty masking), `banz_moe_gu_scale_swiglu_f8_bf16` & `banz_moe_dn_scale_scatter_bf16` (fused MoE scale+SwiGLU / scale+scatter-add), `banz_topk64_bf16`, `banz_patch_mme_ecb`, `100%` 0-ULP MXFP4->SRAM unpack, Lightning Attention, FlashAttention MME prefill, KDA, GDN, MLA, DSA, mHC, Causal Conv1D, Engram, and INT4/FP8 KV kernels.
+2. **112 LUT-Free Gaudi 2 TPC-C Kernels (`kernels/` + `tpc_kernels/`):**
+   - Strictly `meta4=0x00`, `.rodata=0`, `0` VRF spills, `0` SFU LUT instructions, `.text < 64 KiB` across all `112/112` ELFs (`105` in `kernels/src/` + `7` in `tpc_kernels/`).
+   - Includes `banz_apply_penalties_bf16` (on-card CoW penalty masking), `banz_moe_gu_scale_swiglu_f8_bf16` & `banz_moe_dn_scale_scatter_bf16` (fused MoE scale+SwiGLU / scale+scatter-add with half-wave support), `banz_splitkv_int4_attn_bf16` (direct-register 2-token interleaved SplitKV-INT4), `banz_glm53_dsa_union_gather_f8` (24-TPC sharded DSA union compaction), `banz_topk64_bf16`, `banz_patch_mme_ecb`, `100%` 0-ULP MXFP4->SRAM unpack, Lightning Attention, FlashAttention MME prefill, KDA, GDN, MLA, DSA, mHC, Causal Conv1D, Engram, and INT4/FP8 KV kernels.
 
 3. **C++20 Model Runners (`tools/`):**
-   - **Spec-Driven Unified Runner (`tools/banz_unified_runner.cpp`):** Runs models directly from JSON specs (`models/*.json`) with `wave_mme_arc_op9` (`fw_v1.2a` ABI v4, fail-closed opt-in) and 85-ELF attachment.
-   - **Qwen4 TP1 / DP4 / TP2 Runners (`tools/banz_qwen4_runner.cpp`, `tools/banz_qwen4_tp_runner.cpp`):** GDN + Attention hybrid (`131K` served context) with DFlash2 speculative decode (`K=8` / `K=12` / `auto 8<->12`), on-card penalty masking, and single-CCB ARC `fw_v1.2a`.
-   - **GLM-5.3-Flash TP4 Runner (`tools/banz_glm53_runner.cpp`):** Full TP4 RoCEv2 (`256K` served context) + `dsa_ecb_ptr_swap=on` cold prefill + `device_penalty_mask=on` + opt-in `wave_mme_arc_op9=on`.
+   - **Spec-Driven Unified Runner (`tools/banz_unified_runner.cpp`):** Runs models directly from JSON specs (`models/*.json`) with `wave_mme_arc_op9` (`fw_v1.7` ABI v5, fail-closed opt-in) and 112-ELF attachment.
+   - **Qwen4 TP1 / DP4 / TP2 Runners (`tools/banz_qwen4_runner.cpp`, `tools/banz_qwen4_tp_runner.cpp`):** GDN + Attention hybrid (`131K` served context) with DFlash2 speculative decode (`K=8` / `K=12` / `auto`), on-card penalty masking, hybrid `BANZ_OP9_MIN_BATCH=16` + fail-closed `v5-slim` guard, automatic eFuse slow-TPC binning, and single-CCB ARC `fw_v1.7`.
+   - **GLM-5.3-Flash TP4 Runner (`tools/banz_glm53_runner.cpp`):** Full TP4 Direct RoCEv2 (`>= 64 KiB`, `256K` served context) + `BANZ_GLM_BATCH_DSA_DECODE=1` batched cached 4K/8K sparse DSA decode (`3.70x-4.95x`) + `dsa_ecb_ptr_swap=on` + `device_penalty_mask=on` + `fw_v1.7` ARC Turbo WaveLoop + 27.8 MiB SRAM promote.
 
 4. **Production Rust OpenAI & Anthropic HTTP/SSE Server (`server/`):**
    - Drop-in `/v1/chat/completions`, `/v1/completions`, `/v1/messages` (Anthropic), `/v1/models`, `/health`, and Prometheus `/metrics` (`475/475` workspace tests, `0` clippy warnings under `-D warnings`).
@@ -107,7 +109,7 @@ See [BENCHMARKS.md](./BENCHMARKS.md) for the complete methodology and reproducti
 
 5. **Fidelity Evaluation, Onboarding, Routing & Observability (`tools/`):**
    - **`tools/banz_fidelity_eval.py`:** Honest end-to-end FP8 fidelity suite testing AST-sandboxed coding tasks, exact math, JSON schema adherence, multi-turn tool calls, and 4K/16K/32K/64K Needle-in-a-Haystack (NIAH) retrieval.
-   - **`tools/banz_forge.py` & `tools/banz_pack.py`:** Zero-dependency checkpoint inspector, 85-ELF catalog planner, lever selector, and `.bnzw` shard packer.
+   - **`tools/banz_forge.py` & `tools/banz_pack.py`:** Zero-dependency rename-invariant checkpoint inspector, 112-ELF catalog planner, auto-lever selector (auto-mounts `fw_v1.7` + WaveLoop + Even/Odd 2-MME + RoCEv2 + batched sparse DSA + eFuse binning + proven no-go locks), and `.bnzw` shard packer.
    - **`tools/banz_synth_model_lab.py`, `tools/banz_dp4_router.py`, `tools/banz_vuart_watch.py`:** Synthetic frontier architecture validation, prefix-sticky DP4 HTTP/SSE routing, and read-only VUART hardware monitoring.
 
 ---
