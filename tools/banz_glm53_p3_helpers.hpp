@@ -1121,6 +1121,18 @@ inline uint32_t pick_glm53_skv_splits(uint32_t batch, uint32_t max_kv_len) noexc
     if (batch == 1u) return std::min(kGlm53MaxSkvSplits, std::max(1u, max_kv_len / 256u));
     if (batch == 2u) return std::min(3u, std::max(1u, max_kv_len / 256u));
     if (batch <= 4u) return (max_kv_len >= 1024u) ? 2u : 1u;
+    if (batch == 16u && max_kv_len >= 2048u) {
+        static const uint32_t b16_splits = [] {
+            const char* e = std::getenv("BANZ_GLM_SKV_SPLITS_B16");
+            if (!e || !*e) return 1u;
+            char* ep = nullptr;
+            const unsigned long x = std::strtoul(e, &ep, 10);
+            return (ep && *ep == '\0' && x >= 1ul && x <= kGlm53MaxSkvSplits)
+                       ? static_cast<uint32_t>(x)
+                       : 1u;
+        }();
+        return b16_splits;
+    }
     return 1u;
 }
 

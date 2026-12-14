@@ -96,10 +96,10 @@ MME_BATCH_ROWS_P7: Tuple[int, ...] = (
 SHORTLIST_VOCAB_SIZE: int = 32768
 CANONICAL_KV_BLOCK_TOKENS: int = 128
 # 101 mapped kernels and 4 diagnostic companions, plus 7 standalone kernels.
-ELF_CATALOG_TOTAL: int = 105
+ELF_CATALOG_TOTAL: int = 106
 ELF_CATALOG_TOTAL_W16: int = 85
 ELF_CATALOG_TOTAL_W20: int = 98
-ELF_CATALOG_TOTAL_W23: int = 112
+ELF_CATALOG_TOTAL_W23: int = 113
 DEFAULT_TPC_KERNELS_DIR = REPO_ROOT / "tpc_kernels"
 
 # Standalone Direct-SCAL TPC-C kernels in tpc_kernels/.
@@ -235,7 +235,8 @@ OP_TO_KERNEL: Dict[str, Tuple[str, str]] = {
     "qwen4_hc_pre_mix_t1_fp8": ("banz_qwen4_hc_pre_mix_t1_fp8.c", "24-TPC FP8-MAC fused Qwen4 HC pre-mix for T=1 decode (ELF #89)"),
     "qwen4_qsa_sparse_idx": ("banz_qwen4_qsa_sparse_idx_bf16.c", "On-device 4-mode Qwen4 QSA sparse indexer up to 1M context (ELF #90)"),
     "glm53_dsa_union_gather_f8": ("banz_glm53_dsa_union_gather_f8.c", "GLM-5.3 sparse DSA O(L*4096) union-gather + FP8/BF16 KV pack (ELF #91)"),
-    # --- Wave 25 / Track 2 Hidden-MoE & specialized MoE/EP kernels (14 ELFs in `kernels/src/`) ---
+    "dsa_decode_prep_bf16": ("dsa_decode_prep_bf16.c", "Wave-30 zero-host-sync sparse DSA decode FP32->BF16 RNE + tile limits + pool-to-token index prep (ELF #113)"),
+    # --- Wave 25 / Track 2 Hidden-MoE specialized MoE/EP kernels (14 ELFs in `kernels/src/`) ---
     "ep_roce_pack_combine": ("banz_ep_roce_pack_combine.c", "Expert-Parallel RoCEv2 pack & combine kernel (Track 2)"),
     "expert_column_repair": ("banz_expert_column_repair.c", "MoE expert column repair helper"),
     "expert_column_select": ("banz_expert_column_select.c", "MoE expert column select helper"),
@@ -4129,7 +4130,7 @@ def recommend_lever_profile(
                 else []
             ),
             "reason": (
-                "Silicon-proven custom MME ARC fw_v1.7 ABI v5 ARC Turbo + Wave-29 v1.8 runners (cached CQ4 CI + O(1) pow2 stride + register CQ4 prod + WaveLoop + Even/Odd 2-MME + DEQ_SRAM_PROMOTE + Qwen4 MIN_BATCH=16 hybrid + fail-closed v5-slim B1 guard + batched sparse DSA decode + Wave-28 direct-reg SplitKV/DSA ELFs; auto-mounted in wrapper)."
+                "Silicon-proven custom MME ARC fw_v1.7 ABI v5 ARC Turbo + Wave-30 v1.9 runners (cached CQ4 CI + O(1) pow2 stride + register CQ4 prod + WaveLoop + Even/Odd 2-MME + DEQ_SRAM_PROMOTE + Qwen4 MIN_BATCH=16 hybrid + fail-closed v5-slim B1 guard + zero-sync cached sparse DSA chain + 4-tok quartet SplitKV-INT4 + 3-split wave fit; auto-mounted in wrapper)."
                 if wave_mme_eligible
                 else "Not applicable (dense FFN or non-FP8/MXFP4 experts)."
             ),
@@ -4488,6 +4489,8 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
             ])
         if runner_name == "banz_glm53_runner":
             fw_v13_block.append('  export BANZ_GLM_BATCH_DSA_DECODE="${BANZ_GLM_BATCH_DSA_DECODE:-1}"')
+            fw_v13_block.append('  export BANZ_GLM_DSA_DEV_CHAIN="${BANZ_GLM_DSA_DEV_CHAIN:-1}"')
+            fw_v13_block.append('  export BANZ_GLM_SKV_SPLITS_B16="${BANZ_GLM_SKV_SPLITS_B16:-3}"')
             if not plan.get("requires_allow_experimental"):
                 fw_v13_block.append("  export BANZ_ALLOW_EXPERIMENTAL=1")
         fw_v13_block.extend([
@@ -4501,6 +4504,8 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
         ])
         if runner_name == "banz_glm53_runner":
             fw_v13_block.append('  export BANZ_GLM_BATCH_DSA_DECODE="${BANZ_GLM_BATCH_DSA_DECODE:-1}"')
+            fw_v13_block.append('  export BANZ_GLM_DSA_DEV_CHAIN="${BANZ_GLM_DSA_DEV_CHAIN:-1}"')
+            fw_v13_block.append('  export BANZ_GLM_SKV_SPLITS_B16="${BANZ_GLM_SKV_SPLITS_B16:-3}"')
             if not plan.get("requires_allow_experimental"):
                 fw_v13_block.append("  export BANZ_ALLOW_EXPERIMENTAL=1")
         fw_v13_block.extend([
@@ -4511,6 +4516,8 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
         ])
         if runner_name == "banz_glm53_runner":
             fw_v13_block.append('  export BANZ_GLM_BATCH_DSA_DECODE="${BANZ_GLM_BATCH_DSA_DECODE:-1}"')
+            fw_v13_block.append('  export BANZ_GLM_DSA_DEV_CHAIN="${BANZ_GLM_DSA_DEV_CHAIN:-1}"')
+            fw_v13_block.append('  export BANZ_GLM_SKV_SPLITS_B16="${BANZ_GLM_SKV_SPLITS_B16:-3}"')
             if not plan.get("requires_allow_experimental"):
                 fw_v13_block.append("  export BANZ_ALLOW_EXPERIMENTAL=1")
         fw_v13_block.extend([
@@ -4520,6 +4527,8 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
         ])
         if runner_name == "banz_glm53_runner":
             fw_v13_block.append('  export BANZ_GLM_BATCH_DSA_DECODE="${BANZ_GLM_BATCH_DSA_DECODE:-1}"')
+            fw_v13_block.append('  export BANZ_GLM_DSA_DEV_CHAIN="${BANZ_GLM_DSA_DEV_CHAIN:-1}"')
+            fw_v13_block.append('  export BANZ_GLM_SKV_SPLITS_B16="${BANZ_GLM_SKV_SPLITS_B16:-3}"')
             if not plan.get("requires_allow_experimental"):
                 fw_v13_block.append("  export BANZ_ALLOW_EXPERIMENTAL=1")
         fw_v13_block.extend([

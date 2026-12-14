@@ -674,4 +674,15 @@ if(BANZ_BUILD_TESTS)
     target_link_libraries(test_banz_v17_dsa_and_halfwave PRIVATE banz_f1)
     target_compile_options(test_banz_v17_dsa_and_halfwave PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
     add_test(NAME banz_v17_dsa_and_halfwave COMMAND test_banz_v17_dsa_and_halfwave)
+
+    add_executable(test_banz_v19_dsa_dev_chain
+        tests/test_banz_v19_dsa_dev_chain.cpp
+    )
+    target_include_directories(test_banz_v19_dsa_dev_chain PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/tools
+        ${CMAKE_CURRENT_SOURCE_DIR}
+    )
+    target_link_libraries(test_banz_v19_dsa_dev_chain PRIVATE banz_f1)
+    target_compile_options(test_banz_v19_dsa_dev_chain PRIVATE -Wall -Wextra -Werror -O2)
+    add_test(NAME banz_v19_dsa_dev_chain COMMAND test_banz_v19_dsa_dev_chain)
 endif()

@@ -228,10 +228,10 @@ def test_75_elf_inventory_and_empty_pending() -> None:
     assert bf.PENDING_KERNEL_PREREQS == {}, "Both gdn_recurrent.c and sigmoid_mul_bf16.c exist on disk"
     inv = bf.get_75_elf_inventory(KERNELS_DIR)
     has_lightning = (KERNELS_DIR / "banz_lightning_attn_bf16.c").is_file()
-    expected_total = 105 if has_lightning else 104
-    expected_mapped = 101 if has_lightning else 100
+    expected_total = 106 if has_lightning else 105
+    expected_mapped = 102 if has_lightning else 101
     expected_missing = ["mamba_ssd_recurrent.c"] if has_lightning else ["banz_lightning_attn_bf16.c", "mamba_ssd_recurrent.c"]
-    assert inv["expected_elf_total"] == 105
+    assert inv["expected_elf_total"] == 106
     assert inv["c_source_count"] == expected_total
     assert inv["h_header_count"] == 3
     assert inv["mapped_on_disk_count"] == expected_mapped
@@ -279,7 +279,7 @@ def test_decode_kernel_overrides() -> None:
     inventory = bf.get_85_elf_inventory(KERNELS_DIR)
     assert inventory["wave16_unaccounted"] == []
     assert inventory["wave16_missing"] == []
-    assert inventory["total_c_source_count"] == 112
+    assert inventory["total_c_source_count"] == 113
     for model, scope, ops in (
         ("glm53_flash", "tp4_runner_levers", {"kda_mega"}),
         ("qwen4_35b_a3b", "tp1_runner_levers",
@@ -1103,9 +1103,11 @@ def test_build_mme_plan_rename_invariance_and_dflash2_dir() -> None:
 
 
 def test_wave29_v18_batched_sparse_dsa_and_fw_v17_wrapper() -> None:
-    """Wave-29 v1.8: GLM-5.3 deploy wrapper exports BANZ_GLM_BATCH_DSA_DECODE=1 alongside fw_v1.7."""
+    """Wave-29/30 v1.8-v1.9: GLM-5.3 wrapper exports batched zero-sync sparse DSA + 3-split wave fit."""
     glm = json.loads((MODELS_DIR / "glm53_flash.json").read_text(encoding="utf-8"))
     plan = bf.recommend_lever_profile(glm, tp=4, kernels_dir=KERNELS_DIR)
     wrapper = plan["deploy_wrapper_sh"]
     assert 'BANZ_GLM_BATCH_DSA_DECODE="${BANZ_GLM_BATCH_DSA_DECODE:-1}"' in wrapper
-    assert "batched sparse DSA decode" in plan["wave16_lever_plan"]["wave_mme_arc_op9"]["reason"]
+    assert 'BANZ_GLM_DSA_DEV_CHAIN="${BANZ_GLM_DSA_DEV_CHAIN:-1}"' in wrapper
+    assert 'BANZ_GLM_SKV_SPLITS_B16="${BANZ_GLM_SKV_SPLITS_B16:-3}"' in wrapper
+    assert "zero-sync cached sparse DSA chain" in plan["wave16_lever_plan"]["wave_mme_arc_op9"]["reason"]

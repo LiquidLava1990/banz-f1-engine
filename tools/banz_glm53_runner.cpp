@@ -12799,7 +12799,7 @@ public:
     LoadedKernel k_embed, k_hc_ops, k_mhc_ms, k_mhc_sink, k_mhc_post, k_mhc_col;
     LoadedKernel k_rms, k_res_rms, k_conv1d, k_kda, k_sig_mul;
     LoadedKernel k_mla_attn, k_kv_quant, k_kv_deq, k_fwht;
-    LoadedKernel k_ln, k_dsa_sm, k_dsa_topk, k_idx_score;
+    LoadedKernel k_ln, k_dsa_sm, k_dsa_topk, k_idx_score, k_dsa_prep;
     LoadedKernel k_fp8_deq, k_swiglu, k_router, k_prmoe_f8, k_sw_f8q, k_prmoe_legacy;
     LoadedKernel k_dspine2, k_df2_conv, k_df2_sel;
     LoadedKernel k_g53_fused{}; // optional glm53_mhc_kda_fused_bf16.o (5-mode LUT-free Pass-2 kernel)
@@ -14363,6 +14363,7 @@ public:
             {&k_mtp_verify,   "mtp_verify_advance_bf16.o"},
             {&k_fp4_unpack,   "fp4_to_fp8_unpack_sram.o"},
             {&k_cascade_attn,      "cascade_prefix_attn_bf16.o"},
+            {&k_dsa_prep,          "dsa_decode_prep_bf16.o"},
             {&k_mme_attn_tile,     "banz_mme_attn_tile_bf16.o"},
             {&k_mme_prefill_flash, "banz_mme_prefill_flash_bf16.o"},
             {&k_mme_dsa_softmax,   "banz_mme_dsa_softmax_bf16.o"},
@@ -18964,6 +18965,250 @@ public:
             if (seqs[sid].kv_blocks.empty() || seqs[sid].kv_blocks.size() > kMaxSkvBlks) return false;
             const uint32_t need_p = (start_pos[b] + seq_lens[b]) / kIdxKpoolSize;
             if (need_p > dsa_pools_per_seq) return false;
+        }
+        // Wave-30 (v1.9): Zero-host-sync single-chain batched sparse DSA decode (`BANZ_GLM_DSA_DEV_CHAIN=1`, default ON).
+        // Moves w_ix*(1/64)->BF16 scaling, tile limits, B-TPC parallel Top-K, and pool-to-token index expansion
+        // onto the device and fuses Steps 1+2+3 into ONE cached PreparedChain per MLA layer (0 D2Hs when index
+        // sharing is inactive, 5 barriers instead of 48 at B=16 P=8192). Falls through cleanly to Wave-29 when off.
+        static const bool batch_dsa_decode_en_w30 =
+            banz_glm53_p3::read_bool_env_flag("BANZ_GLM_BATCH_DSA_DECODE", true);
+        static const bool dsa_dev_chain_en =
+            banz_glm53_p3::read_bool_env_flag("BANZ_GLM_DSA_DEV_CHAIN", true);
+        if (dsa_dev_chain_en && batch_dsa_decode_en_w30 && k_dsa_prep.valid() &&
+            B >= 2u && T == B && B <= kMaxBatchHard && B <= kMaxDsaAttnBatch &&
+            B <= dsa_work_rows && !cow_verify) {
+            bool dev_ok = true;
+            uint32_t max_nbl_b = 1u;
+            uint32_t max_sl_b  = 1u;
+            uint32_t max_nf_b  = 0u;
+            for (uint32_t b = 0u; b < B; ++b) {
+                if (seq_lens[b] != 1u) { dev_ok = false; break; }
+                const uint32_t sid = seq_ids[b];
+                const uint32_t nbl = static_cast<uint32_t>(seqs[sid].kv_blocks.size());
+                const uint32_t sl  = start_pos[b] + 1u;
+                const uint32_t nf  = sl / kIdxKpoolSize;
+                if (nbl > kMaxSkvBlks) { dev_ok = false; break; }
+                if (allow_index_share && (nf > kIdxTopKPools) &&
+                    (dsa_shared_topk.lookup(mi, sid, nullptr, nullptr) != nullptr)) {
+                    dev_ok = false;
+                    break;
+                }
+                if (nf > kIdxTopKPools && !is_slot_dsa_tracked(sid)) {
+                    std::fprintf(stderr,
+                                 "[R%u ERROR] run_live_dsa_sparse_mla_layer(dev_chain) refused: "
+                                 "untracked slot %u reached %u pools (> %u).\n",
+                                 rank, sid, nf, kIdxTopKPools);
+                    return false;
+                }
+                max_nbl_b = std::max(max_nbl_b, nbl);
+                max_sl_b  = std::max(max_sl_b, sl);
+                max_nf_b  = std::max(max_nf_b, nf);
+            }
+            const uint32_t n_tiles_max = std::max<uint32_t>(1u, (max_nf_b + 2047u) / 2048u);
+            const uint32_t score_len = std::min<uint32_t>(dsa_pools_per_seq, n_tiles_max * 2048u);
+            if (dev_ok && n_tiles_max <= dsa_max_tiles &&
+                uint64_t(n_tiles_max) * uint64_t(B) <= uint64_t(dsa_max_tiles) * uint64_t(kMaxDsaAttnBatch) &&
+                score_len >= std::max<uint32_t>(128u, (max_nf_b + 127u) & ~127u)) {
+                const double t_dc0 = now_ms();
+                // Flush any pre-existing ops queued on bx before uploading dynamic tables / replaying cached chain.
+                if (!bx.flush()) return false;
+                {
+                    const double th0 = now_ms();
+                    dsa_sbt_host_.assign(size_t(B) * max_nbl_b, 0);
+                    dsa_sln_host_.resize(B);
+                    for (uint32_t b = 0u; b < B; ++b) {
+                        const uint32_t sid = seq_ids[b];
+                        dsa_sln_host_[b] = static_cast<int32_t>(start_pos[b] + 1u);
+                        const auto& blks = seqs[sid].kv_blocks;
+                        std::memcpy(dsa_sbt_host_.data() + size_t(b) * max_nbl_b,
+                                    blks.data(), blks.size() * sizeof(int32_t));
+                    }
+                    if (!h2d_bytes(s_skv_bt, dsa_sbt_host_.data(), dsa_sbt_host_.size() * 4ULL) ||
+                        !h2d_bytes(s_skv_lens, dsa_sln_host_.data(), dsa_sln_host_.size() * 4ULL)) {
+                        return false;
+                    }
+                    timers.dsa_host_ms += (now_ms() - th0);
+                }
+                const uint64_t kp_layer_dc = dsa_kpool_arena.dev_va +
+                    uint64_t(mi) * dsa_alloc_seqs * dsa_pools_per_seq * kIdxHeadDim * 2ULL;
+                const uint32_t skv_flags = banz_glm53_p3::kGlm53SkvFlagSwizzled |
+                                           banz_glm53_p3::kGlm53SkvFlagL0Cache;
+                const uint32_t nsplits = banz_glm53_p3::pick_glm53_skv_splits(B, kIdxOutWidth);
+                const LoadedKernel& skv_k = pick_splitkv_kernel(max_sl_b, nsplits);
+                const bool do_fwht = levers.fwht_kv && levers.reg.qo_side_fwht;
+                const bool use_b16_uk = levers.batch16_qabs_oabs_mme && (lw.mla_w_uk != 0ULL);
+                const bool use_b16_uv = levers.batch16_qabs_oabs_mme && (lw.mla_w_uv != 0ULL);
+                const bool use_b_cache = levers.cached_ccb;
+                const bool need_score_any = (max_nf_b > kIdxTopKPools);
+                uint64_t bkey = 0ULL;
+                bool bhit = false;
+                if (use_b_cache) {
+                    const uint64_t lsig = lever_cache_sig();
+                    if (dsa_macro_sig != lsig) {
+                        clear_seg_map(dsa_macro_cache);
+                        dsa_macro_sig = lsig;
+                    }
+                    const uint64_t sids_hash = fnv1a_bytes(seq_ids.data(), seq_ids.size() * sizeof(uint32_t));
+                    const uint64_t kfields[22] = {
+                        uint64_t(mi), uint64_t(B), uint64_t(T_buck), uint64_t(max_nbl_b),
+                        uint64_t(need_score_any ? n_tiles_max : 0u), uint64_t(score_len),
+                        uint64_t(nsplits), uint64_t(skv_flags), skv_k.code_hash, k_dsa_prep.code_hash,
+                        (do_fwht ? 1ULL : 0ULL) | (use_b16_uk ? 2ULL : 0ULL) | (use_b16_uv ? 4ULL : 0ULL),
+                        s_mla_qr, va_x_norm, va_mla_q, va_mla_q_abs, va_mla_o_abs, va_mla_o,
+                        kp_base, ks_base, lw.mla_kv_b, kp_layer_dc, sids_hash
+                    };
+                    bkey = (0xB9ULL << 56) | (fnv1a_bytes(kfields, sizeof(kfields)) & ((1ULL << 56) - 1ULL));
+                    if (!replay_seg(dsa_macro_cache, bkey, bhit)) return false;
+                }
+                if (!bhit) {
+                    if (use_b_cache && dsa_macro_cache.size() >= 64u) clear_seg_map(dsa_macro_cache);
+                    uint32_t pb0 = 1u, pb1 = 1u;
+                    choose_boxes_2d(B, 1u, pb0, pb1, 24u);
+                    if (need_score_any) {
+                        // 1) Parallel q_ix + w_ix projections (1 barrier)
+                        const auto* p_iq = bx.prep_mme(
+                            {T_buck, kMlaQLoraRank, kIdxHeads * kIdxHeadDim, ge::MmeDType::BF16, 0u, 1u, ge::MmeDType::BF16, 1u},
+                            s_mla_qr, lw.idx_wq_b, s_idx_q);
+                        const auto* p_iw = bx.prep_mme(
+                            {T_buck, kHidden, kIdxHeads, ge::MmeDType::BF16, 0u, 1u, ge::MmeDType::FP32, 1u},
+                            va_x_norm, lw.idx_w_proj, s_idx_w);
+                        if (!p_iq || !p_iw) return false;
+                        stream.enqueue_barrier_ops({p_iq, p_iw});
+                        // 2) Device prep mode 0: bit-exact FP32*(1/64)->BF16 RNE + s_dsa_lim + s_dsa_tile_lims
+                        if (!bx.add_tpc(make_tpc(
+                                k_dsa_prep,
+                                {make_tpc_2d(s_idx_w, ge::kTpcDtFp32, kIdxHeads, B),
+                                 make_tpc_1d(s_skv_lens, ge::kTpcDtInt32, B),
+                                 make_tpc_2d(s_dsa_w_bf16, ge::kTpcDtBf16, kIdxHeads, B),
+                                 make_tpc_1d(s_dsa_lim, ge::kTpcDtInt32, B),
+                                 make_tpc_2d(s_dsa_tile_lims, ge::kTpcDtInt32, B, n_tiles_max)},
+                                {0u /*mode0: wscale+lims*/, n_tiles_max, 2048u},
+                                {B, 1u, 1u}, {pb0, pb1, 1u}))) return false;
+                        // 3) Per-tile parallel B indexer MMEs -> ONE batched 24-TPC k_idx_score
+                        uint32_t sb0 = 1u, sb1 = 1u;
+                        choose_boxes_2d(16u, B, sb0, sb1, 24u);
+                        std::vector<const ge::PreparedLaunch*> mops;
+                        mops.reserve(B);
+                        for (uint32_t ti = 0u; ti < n_tiles_max; ++ti) {
+                            const uint32_t p0 = ti * 2048u;
+                            mops.clear();
+                            for (uint32_t b = 0u; b < B; ++b) {
+                                const uint32_t sid = seq_ids[b];
+                                const uint64_t q_mb = s_idx_q + uint64_t(b) * kIdxHeads * kIdxHeadDim * 2ULL;
+                                const uint64_t kp_t = kp_layer_dc + (uint64_t(sid) * dsa_pools_per_seq + p0) * kIdxHeadDim * 2ULL;
+                                const uint64_t rw_b = s_dsa_raw + uint64_t(b) * 2048ULL * kIdxHeads * 2ULL;
+                                const auto* pm = bx.prep_mme(
+                                    {kIdxHeads, kIdxHeadDim, 2048u, ge::MmeDType::BF16, 0u, 1u, ge::MmeDType::BF16, 1u},
+                                    q_mb, kp_t, rw_b);
+                                if (!pm) return false;
+                                mops.push_back(pm);
+                            }
+                            stream.enqueue_barrier_ops(mops);
+                            if (!bx.add_tpc(make_tpc(
+                                    k_idx_score,
+                                    {make_tpc_3d(s_dsa_raw, ge::kTpcDtBf16, 2048u, kIdxHeads, B),
+                                     make_tpc_2d(s_dsa_w_bf16, ge::kTpcDtBf16, kIdxHeads, B),
+                                     make_tpc_1d(s_dsa_tile_lims + uint64_t(ti) * B * 4ULL, ge::kTpcDtInt32, B),
+                                     make_tpc_2d_strided(s_dsa_scores + uint64_t(p0) * 2ULL, ge::kTpcDtBf16,
+                                                         2048u, B, dsa_pools_per_seq)},
+                                    {}, {16u, B, 1u}, {sb0, sb1, 1u}))) return false;
+                        }
+                        // 4) ONE batched B-TPC radix Top-K launch across all B sequences
+                        if (!bx.add_tpc(make_tpc(
+                                k_dsa_topk,
+                                {make_tpc_2d_strided(s_dsa_scores, ge::kTpcDtBf16, score_len, B, dsa_pools_per_seq),
+                                 make_tpc_1d(s_dsa_lim, ge::kTpcDtInt32, B),
+                                 make_tpc_2d(s_dsa_tk_idx, ge::kTpcDtInt32, kIdxTopKPools, B),
+                                 make_tpc_2d(s_dsa_tk_sc, ge::kTpcDtBf16, kIdxTopKPools, B)},
+                                {1u /*radix topk*/, 0u, kIdxTopKPools},
+                                {B, 1u, 1u}, {pb0, pb1, 1u}))) return false;
+                    }
+                    // 5) Device prep mode 1: bit-exact pool-to-token index expansion -> s_mla_sparse [kIdxOutWidth, B]
+                    if (!bx.add_tpc(make_tpc(
+                            k_dsa_prep,
+                            {make_tpc_2d(s_dsa_tk_idx, ge::kTpcDtInt32, kIdxTopKPools, B),
+                             make_tpc_1d(s_skv_lens, ge::kTpcDtInt32, B),
+                             make_tpc_2d(s_mla_sparse, ge::kTpcDtInt32, kIdxOutWidth, B),
+                             make_tpc_1d(s_dsa_lim, ge::kTpcDtInt32, B),
+                             make_tpc_1d(s_dsa_tile_lims, ge::kTpcDtInt32, B)},
+                            {1u /*mode1: expand*/, kIdxOutWidth, kIdxTopKPools},
+                            {B, 1u, 1u}, {pb0, pb1, 1u}))) return false;
+                    // 6) Batched q_abs -> Q-FWHT -> SplitKV-INT4 (4-tok quartet fast path) -> O-FWHT -> o_abs
+                    std::vector<const ge::PreparedLaunch*> qops;
+                    qops.reserve(size_t(B) * geom.mla_heads);
+                    if (!append_absorbed_q_abs_ops(bx, B, va_mla_q, lw.mla_kv_b, va_mla_q_abs, qops,
+                                                   use_b16_uk, lw.mla_w_uk)) return false;
+                    stream.enqueue_barrier_ops(qops);
+                    if (do_fwht) {
+                        const uint32_t nrows = B * geom.mla_heads;
+                        uint32_t fb0 = 1u, fb1 = 1u;
+                        choose_boxes_2d(4u, nrows, fb0, fb1, 24u);
+                        if (!bx.add_tpc(make_tpc(
+                                k_fwht,
+                                {make_tpc_3d(va_mla_q_abs, ge::kTpcDtBf16, 128u, 4u, nrows),
+                                 make_tpc_3d(va_mla_q_abs, ge::kTpcDtBf16, 128u, 4u, nrows)},
+                                {nrows, 4u, 128u, 0u}, {4u, nrows, 1u}, {fb0, fb1, 1u}))) return false;
+                    }
+                    ge::TpcLaunchParams skv_p{};
+                    if (!banz_glm53_p3::make_splitkv_int4_mla_params(
+                            skv_k.dev_va, skv_k.code_hash,
+                            va_mla_q_abs, kp_base, ks_base, s_skv_bt, s_skv_lens, s_mla_sparse,
+                            va_mla_o_abs, s_skv_out_part, s_skv_m_part, s_skv_l_part,
+                            geom.mla_heads, B, kKvBlockToks, num_kv_blocks, max_nbl_b,
+                            nsplits, kIdxOutWidth, skv_flags,
+                            256u, kMlaScale, /*finalize_mode2=*/false, skv_p)) return false;
+                    if (!bx.add_tpc(skv_p)) return false;
+                    if (nsplits > 1u) {
+                        ge::TpcLaunchParams fin_p{};
+                        if (!banz_glm53_p3::make_splitkv_int4_mla_params(
+                                skv_k.dev_va, skv_k.code_hash,
+                                va_mla_q_abs, kp_base, ks_base, s_skv_bt, s_skv_lens, s_mla_sparse,
+                                va_mla_o_abs, s_skv_out_part, s_skv_m_part, s_skv_l_part,
+                                geom.mla_heads, B, kKvBlockToks, num_kv_blocks, max_nbl_b,
+                                nsplits, kIdxOutWidth, skv_flags,
+                                256u, kMlaScale, /*finalize_mode2=*/true, fin_p)) return false;
+                        if (!bx.add_tpc(fin_p)) return false;
+                    }
+                    if (do_fwht) {
+                        const uint32_t nrows = B * geom.mla_heads;
+                        uint32_t fb0 = 1u, fb1 = 1u;
+                        choose_boxes_2d(4u, nrows, fb0, fb1, 24u);
+                        if (!bx.add_tpc(make_tpc(
+                                k_fwht,
+                                {make_tpc_3d(va_mla_o_abs, ge::kTpcDtBf16, 128u, 4u, nrows),
+                                 make_tpc_3d(va_mla_o_abs, ge::kTpcDtBf16, 128u, 4u, nrows)},
+                                {nrows, 4u, 128u, 0u}, {4u, nrows, 1u}, {fb0, fb1, 1u}))) return false;
+                    }
+                    std::vector<const ge::PreparedLaunch*> oops;
+                    oops.reserve(size_t(B) * geom.mla_heads);
+                    if (!append_absorbed_o_abs_ops(bx, B, va_mla_o_abs, lw.mla_kv_b, va_mla_o, oops,
+                                                   use_b16_uv, lw.mla_w_uv)) return false;
+                    stream.enqueue_barrier_ops(oops);
+                    if (!bx.flush_into_cache(use_b_cache ? &dsa_macro_cache : nullptr, bkey)) return false;
+                }
+                const bool need_host_tk = need_score_any &&
+                    (allow_index_share || (levers.index_share_for_mtp && (mi + 1u == kNumMlaLayers)));
+                if (need_host_tk) {
+                    dsa_tk_seq_host_.resize(size_t(B) * kIdxTopKPools);
+                    if (!d2h_bytes(dsa_tk_seq_host_.data(), s_dsa_tk_idx,
+                                   dsa_tk_seq_host_.size() * sizeof(int32_t))) {
+                        return false;
+                    }
+                    for (uint32_t b = 0u; b < B; ++b) {
+                        if ((start_pos[b] + 1u) / kIdxKpoolSize > kIdxTopKPools) {
+                            dsa_shared_topk.store(
+                                mi, seq_ids[b], start_pos[b] + 1u,
+                                dsa_tk_seq_host_.data() + size_t(b) * kIdxTopKPools, kIdxTopKPools);
+                        }
+                    }
+                }
+                timers.dsa_attn_ms += (now_ms() - t_dc0);
+                timers.dsa_last_first_mb = B;
+                timers.dsa_last_used_nbl = max_nbl_b;
+                timers.dsa_last_sram_idx = false;
+                ++last_dsa_gen_layers;
+                return true;
+            }
         }
         // 1) Project q_ix = s_mla_qr @ idx_wq_b.T [4096, T] and w_ix = x @ idx_w_proj.T [32, T] (FP32!)
         const double t_dsa_idx0 = now_ms();

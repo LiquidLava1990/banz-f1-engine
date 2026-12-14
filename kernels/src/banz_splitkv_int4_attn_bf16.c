@@ -45,7 +45,7 @@
 //     emits `m_part = -inf (0xFF800000u)`, `l_part = 0.0f`, `out_part = 0.0f` (zero NaN in mode 2!).
 //   - 16.0 KiB total static VLM (4 KiB Q + 8 KiB O + 2 KiB K/V i8 + 2 KiB K/V scales) + 156 B SLM.
 //
-// Audit Direct-SCAL Safety Gates:
+// Direct-SCAL Safety Gates:
 //   - Compiled with:
 //       /opt/habanalabs/bin/tpc-clang -march=gaudi2 -O2 -Wall -Wextra -Werror \
 //           -Isrc -Icommon -c banz_splitkv_int4_attn_bf16.c -o banz_splitkv_int4_attn_bf16.o
@@ -120,6 +120,10 @@
 //   SRF 6 (group_size):      int   0=auto from k_scales.dim0, or explicit 128/256 (32/64 w/ bit3)
 
 #include "../common/tpc_math_safe.h"
+
+#if defined(BANZ_SPLITKV_NO_L0CS) && !defined(SKV_NO_L0CS)
+#define SKV_NO_L0CS
+#endif
 
 #define SKV_MAX_TILES   2  // 2 * 256 = 512 elements max
 #define SKV_MAX_BF128   4  // 4 * 128 = 512 BF16 elements
@@ -526,7 +530,7 @@ static inline float64 skv_exp_nonpos_f32(float64 x) {
 // 4-token intra-DG butterfly reduction to hide 4-cycle VPU RAW latency, packs all 9 softmax
 // exponents x 4 heads (36 exps) into ONE skv_exp_nonpos_f32 call, and runs 16 zero-NOP mac.f32
 // per token in PV with incrementing shuffle mask (zero mul.i32 inside inner loop).
-static inline float128 skv_fast_m0_d256_4h_swz_g256(tensor k_packed,
+static inline __attribute__((unused)) float128 skv_fast_m0_d256_4h_swz_g256(tensor k_packed,
                                                     tensor k_scales,
                                                     tensor v_packed,
                                                     tensor v_scales,
@@ -734,6 +738,147 @@ static inline float128 skv_fast_m0_d256_4h_swz_g256(tensor k_packed,
   g_o_acc[2 * SKV_MAX_F32 + 2] = o22; g_o_acc[2 * SKV_MAX_F32 + 3] = o23;
   g_o_acc[3 * SKV_MAX_F32 + 0] = o30; g_o_acc[3 * SKV_MAX_F32 + 1] = o31;
   g_o_acc[3 * SKV_MAX_F32 + 2] = o32; g_o_acc[3 * SKV_MAX_F32 + 3] = o33;
+  const float128 ml = {m_st, l_st};
+  return ml;
+}
+
+// Four-token sparse absorbed-MLA path. The eight packed D=512 tiles and their
+// scales stay in VRFs from QK through PV, so shared K==V is never staged in VLM.
+static inline float128 skv_fast_m1_sparse_d512_4h_q4(tensor k_packed,
+                                                       tensor k_scales,
+                                                       int sl,
+                                                       int kv_h,
+                                                       int pb,
+                                                       int scale_kind,
+                                                       int use_l0,
+                                                       float scale_f,
+                                                       uint64 g8,
+                                                       uint64 grp_bit,
+                                                       uchar256 sc_idx_lo,
+                                                       uchar256 sc_idx_hi,
+                                                       uchar256 m4,
+                                                       uchar256 m2,
+                                                       uchar256 m1,
+                                                       float64 m_st,
+                                                       float64 l_st) {
+  const char256 i00 = skv_sign_extend_i4(skv_ld_kv_u8(k_packed, 0, sl + 0, kv_h, pb, use_l0));
+  const char256 i01 = skv_sign_extend_i4(skv_ld_kv_u8(k_packed, 128, sl + 0, kv_h, pb, use_l0));
+  const char256 i10 = skv_sign_extend_i4(skv_ld_kv_u8(k_packed, 0, sl + 1, kv_h, pb, use_l0));
+  const char256 i11 = skv_sign_extend_i4(skv_ld_kv_u8(k_packed, 128, sl + 1, kv_h, pb, use_l0));
+  const char256 i20 = skv_sign_extend_i4(skv_ld_kv_u8(k_packed, 0, sl + 2, kv_h, pb, use_l0));
+  const char256 i21 = skv_sign_extend_i4(skv_ld_kv_u8(k_packed, 128, sl + 2, kv_h, pb, use_l0));
+  const char256 i30 = skv_sign_extend_i4(skv_ld_kv_u8(k_packed, 0, sl + 3, kv_h, pb, use_l0));
+  const char256 i31 = skv_sign_extend_i4(skv_ld_kv_u8(k_packed, 128, sl + 3, kv_h, pb, use_l0));
+  const float64 s00 = skv_load_scale_rep(k_scales, 0, sl + 0, kv_h, pb, scale_kind);
+  const float64 s01 = skv_load_scale_rep(k_scales, 1, sl + 0, kv_h, pb, scale_kind);
+  const float64 s10 = skv_load_scale_rep(k_scales, 0, sl + 1, kv_h, pb, scale_kind);
+  const float64 s11 = skv_load_scale_rep(k_scales, 1, sl + 1, kv_h, pb, scale_kind);
+  const float64 s20 = skv_load_scale_rep(k_scales, 0, sl + 2, kv_h, pb, scale_kind);
+  const float64 s21 = skv_load_scale_rep(k_scales, 1, sl + 2, kv_h, pb, scale_kind);
+  const float64 s30 = skv_load_scale_rep(k_scales, 0, sl + 3, kv_h, pb, scale_kind);
+  const float64 s31 = skv_load_scale_rep(k_scales, 1, sl + 3, kv_h, pb, scale_kind);
+
+  float64 d0 = (float64)0.0f, d1 = (float64)0.0f;
+  float64 d2 = (float64)0.0f, d3 = (float64)0.0f;
+  #pragma clang loop unroll(disable)
+  for (int tk = 0; tk < 4; ++tk) {
+    const char256 ia = (tk == 0) ? i00 : ((tk == 1) ? i10 : ((tk == 2) ? i20 : i30));
+    const char256 ib = (tk == 0) ? i01 : ((tk == 1) ? i11 : ((tk == 2) ? i21 : i31));
+    const float64 sa = (tk == 0) ? s00 : ((tk == 1) ? s10 : ((tk == 2) ? s20 : s30));
+    const float64 sb = (tk == 0) ? s01 : ((tk == 1) ? s11 : ((tk == 2) ? s21 : s31));
+    float64 dt = (float64)0.0f;
+    #pragma clang loop unroll(disable)
+    for (int tile = 0; tile < 2; ++tile) {
+      const char256 si = (tile == 0) ? ia : ib;
+      const float64 sr = (tile == 0) ? sa : sb;
+      const bfloat256 kb = skv_i8_to_bf16_tile(si, 1);
+      const float64 scl = v_f32_shuffle_b(sr, sc_idx_lo, 0, sr);
+      const float64 sch = v_f32_shuffle_b(sr, sc_idx_hi, 0, sr);
+      float64 h0 = (float64)0.0f, h1 = (float64)0.0f;
+      float64 h2 = (float64)0.0f, h3 = (float64)0.0f;
+      #pragma clang loop unroll(disable)
+      for (int hh = 0; hh < 4; ++hh) {
+        const float64 dh = skv_qk_head_tile(hh, tile, kb.v1, kb.v2, scl, sch);
+        if (hh == 0) h0 = dh;
+        else if (hh == 1) h1 = dh;
+        else if (hh == 2) h2 = dh;
+        else h3 = dh;
+      }
+      dt = dt + skv_reduce4_f32(h0, h1, h2, h3, m4, m2, m1);
+    }
+    dt = dt * scale_f;
+    if (tk == 0) d0 = dt;
+    else if (tk == 1) d1 = dt;
+    else if (tk == 2) d2 = dt;
+    else d3 = dt;
+  }
+
+  const float64 zf = (float64)0.0f;
+  const float64 mb = v_f32_max_b(v_f32_max_b(d0, d1), v_f32_max_b(d2, d3));
+  const float64 m_new = v_f32_sel_grt_f32_b(l_st, zf, v_f32_max_b(m_st, mb), mb);
+  const float64 m_safe = v_f32_sel_grt_f32_b(l_st, zf, m_st, m_new);
+  float64 earg = v_f32_sel_grt_f32_b(l_st, zf, m_safe - m_new, -100.0f);
+  earg = v_f32_sel_eq_u32_b(g8, 1u, d0 - m_new, earg);
+  earg = v_f32_sel_eq_u32_b(g8, 2u, d1 - m_new, earg);
+  earg = v_f32_sel_eq_u32_b(g8, 3u, d2 - m_new, earg);
+  earg = v_f32_sel_eq_u32_b(g8, 4u, d3 - m_new, earg);
+  const float64 eall = skv_exp_nonpos_f32(earg);
+  const uchar256 p0 = (uchar256)((0x80u | grp_bit) * 0x01010101u);
+  const uchar256 p1 = (uchar256)((0x80u | grp_bit | 1u) * 0x01010101u);
+  const uchar256 p2 = (uchar256)((0x80u | grp_bit | 2u) * 0x01010101u);
+  const uchar256 p3 = (uchar256)((0x80u | grp_bit | 3u) * 0x01010101u);
+  const uchar256 p4 = (uchar256)((0x80u | grp_bit | 4u) * 0x01010101u);
+  const float64 ap = v_f32_sel_grt_f32_b(l_st, zf, v_f32_shuffle_b(eall, p0, 0, eall), zf);
+  const float64 wt0 = v_f32_shuffle_b(eall, p1, 0, eall);
+  const float64 wt1 = v_f32_shuffle_b(eall, p2, 0, eall);
+  const float64 wt2 = v_f32_shuffle_b(eall, p3, 0, eall);
+  const float64 wt3 = v_f32_shuffle_b(eall, p4, 0, eall);
+  l_st = v_f32_mac_b(l_st, ap, (wt0 + wt1) + (wt2 + wt3), 0);
+  m_st = m_new;
+
+  float64 ar = ap;
+  #pragma clang loop unroll(disable)
+  for (int hh = 0; hh < 4; ++hh) {
+    const float64 ah = SKV_BCAST_DG(ar, 0);
+    const int ob = hh * SKV_MAX_F32;
+    #pragma clang loop unroll(disable)
+    for (int c = 0; c < SKV_MAX_F32; ++c) {
+      g_o_acc[ob + c] = g_o_acc[ob + c] * ah;
+    }
+    ar = SKV_ROT_DG(ar);
+  }
+
+  #pragma clang loop unroll(disable)
+  for (int tk = 0; tk < 4; ++tk) {
+    const char256 ia = (tk == 0) ? i00 : ((tk == 1) ? i10 : ((tk == 2) ? i20 : i30));
+    const char256 ib = (tk == 0) ? i01 : ((tk == 1) ? i11 : ((tk == 2) ? i21 : i31));
+    const float64 sa = (tk == 0) ? s00 : ((tk == 1) ? s10 : ((tk == 2) ? s20 : s30));
+    const float64 sb = (tk == 0) ? s01 : ((tk == 1) ? s11 : ((tk == 2) ? s21 : s31));
+    const float64 wt = (tk == 0) ? wt0 : ((tk == 1) ? wt1 : ((tk == 2) ? wt2 : wt3));
+    #pragma clang loop unroll(disable)
+    for (int tile = 0; tile < 2; ++tile) {
+      const char256 si = (tile == 0) ? ia : ib;
+      const float64 sr = (tile == 0) ? sa : sb;
+      const bfloat256 vb = skv_i8_to_bf16_tile(si, 1);
+      float128 vf0 = v_convert_bf16_to_f32_all_b(vb.v1);
+      float128 vf1 = v_convert_bf16_to_f32_all_b(vb.v2);
+      const float64 scl = v_f32_shuffle_b(sr, sc_idx_lo, 0, sr);
+      const float64 sch = v_f32_shuffle_b(sr, sc_idx_hi, 0, sr);
+      vf0.v1 = vf0.v1 * scl; vf0.v2 = vf0.v2 * scl;
+      vf1.v1 = vf1.v1 * sch; vf1.v2 = vf1.v2 * sch;
+      float64 wr = wt;
+      #pragma clang loop unroll(disable)
+      for (int hh = 0; hh < 4; ++hh) {
+        const int ob = hh * SKV_MAX_F32 + (tile << 2);
+        const float64 wh = SKV_BCAST_DG(wr, 0);
+        g_o_acc[ob + 0] = v_f32_mac_b(wh, vf0.v1, g_o_acc[ob + 0], 0);
+        g_o_acc[ob + 1] = v_f32_mac_b(wh, vf0.v2, g_o_acc[ob + 1], 0);
+        g_o_acc[ob + 2] = v_f32_mac_b(wh, vf1.v1, g_o_acc[ob + 2], 0);
+        g_o_acc[ob + 3] = v_f32_mac_b(wh, vf1.v2, g_o_acc[ob + 3], 0);
+        wr = SKV_ROT_DG(wr);
+      }
+    }
+  }
   const float128 ml = {m_st, l_st};
   return ml;
 }
@@ -972,23 +1117,6 @@ void main(tensor q,
         float64 l_st = zero_f;
 
         int cur_pos   = g_cfg[CFG_WORK_ST];
-        if (g_cfg[CFG_MODE] == 0 && g_cfg[CFG_NTILES] == 1 && g_cfg[CFG_SC_KIND] == 0 &&
-            (g_cfg[CFG_FLAGS] & SKV_FLAG_SWIZZLED) != 0 && g_cfg[CFG_N_GRP] == 4 &&
-            g_cfg[CFG_EFF_KS] == 0 && g_cfg[CFG_POW2_BLK] != 0 &&
-            (g_cfg[CFG_BLK_TOKS] & 7) == 0 && (cur_pos & 7) == 0) {
-          const int we_a8 = g_cfg[CFG_WORK_END] & ~7;
-          if (cur_pos < we_a8) {
-            const float128 ml_fast = skv_fast_m0_d256_4h_swz_g256(
-                k_packed, k_scales, v_packed, v_scales, block_table,
-                g_cfg[CFG_B_CUR], g_cfg[CFG_KV_H0], cur_pos, we_a8,
-                g_cfg[CFG_BLK_TOKS], g_cfg[CFG_NUM_BLKS], g_cfg[CFG_MAX_BLKS],
-                g_cfg[CFG_BLK_SH], g_cfg[CFG_FLAGS] & SKV_FLAG_L0_CACHE,
-                g_scale_s, lid, m4, m2, m1, m_st, l_st);
-            m_st = ml_fast.v1;
-            l_st = ml_fast.v2;
-            cur_pos = we_a8;
-          }
-        }
         int cached_lb = -1;
         int cached_pb = -1;
         int blk_rem   = 0;
@@ -996,6 +1124,48 @@ void main(tensor q,
 
         #pragma clang loop unroll(disable)
         while (cur_pos < g_cfg[CFG_WORK_END]) {
+          int ran_sparse_q4 = 0;
+          if (g_cfg[CFG_MODE] == 1 && g_cfg[CFG_NTILES] == 2 &&
+              g_cfg[CFG_SC_KIND] <= 1 &&
+              (g_cfg[CFG_FLAGS] & SKV_FLAG_SWIZZLED) != 0 &&
+              g_cfg[CFG_N_GRP] == 4 && g_cfg[CFG_EFF_KS] > 0 &&
+              cur_pos + 3 < g_cfg[CFG_WORK_END]) {
+            const int b_loc = g_cfg[CFG_B_CUR];
+            const int t0 = s_i32_ld_g(gen_addr((int5){cur_pos + 0, b_loc, 0, 0, 0}, idx_table));
+            const int t1 = s_i32_ld_g(gen_addr((int5){cur_pos + 1, b_loc, 0, 0, 0}, idx_table));
+            const int t2 = s_i32_ld_g(gen_addr((int5){cur_pos + 2, b_loc, 0, 0, 0}, idx_table));
+            const int t3 = s_i32_ld_g(gen_addr((int5){cur_pos + 3, b_loc, 0, 0, 0}, idx_table));
+            const int btoks = g_cfg[CFG_BLK_TOKS];
+            const int bmask = btoks - 1;
+            if (t0 >= 0 && t0 >= g_cfg[CFG_WIN_LO] && t0 + 3 < g_cfg[CFG_SEQ_LEN] &&
+                t1 == t0 + 1 && t2 == t0 + 2 && t3 == t0 + 3 &&
+                (t0 & bmask) + 3 < btoks) {
+              const int pow2 = g_cfg[CFG_POW2_BLK];
+              const int lb = pow2 ? (t0 >> g_cfg[CFG_BLK_SH]) : (t0 / btoks);
+              const int q4_sl = pow2 ? (t0 & bmask) : (t0 - lb * btoks);
+              if (q4_sl + 3 < btoks && lb >= 0 && lb < g_cfg[CFG_MAX_BLKS]) {
+                const int pb = s_i32_ld_g(gen_addr((int5){lb, b_loc, 0, 0, 0}, block_table));
+                cached_lb = lb;
+                cached_pb = pb;
+                cur_pos += 4;
+                if (pb < 0 || pb >= g_cfg[CFG_NUM_BLKS]) {
+                  continue;
+                }
+                const float128 ml_q4 = skv_fast_m1_sparse_d512_4h_q4(
+                    k_packed, k_scales, q4_sl, g_cfg[CFG_KV_H0], pb,
+                    g_cfg[CFG_SC_KIND], g_cfg[CFG_FLAGS] & SKV_FLAG_L0_CACHE,
+                    g_scale_s, g8, grp_bit, sc_idx_lo, sc_idx_hi, m4, m2, m1,
+                    m_st, l_st);
+                m_st = ml_q4.v1;
+                l_st = ml_q4.v2;
+                ran_sparse_q4 = 1;
+              }
+            }
+          }
+          if (ran_sparse_q4 != 0) {
+            continue;
+          }
+
           int q_cnt = 0;
           {
             const int b_loc = g_cfg[CFG_B_CUR];
