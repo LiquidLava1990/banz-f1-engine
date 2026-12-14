@@ -56,6 +56,7 @@ inline constexpr uint32_t kG2DbFifoExtraGuard   = 1u; // Gaudi 2 HW CI lag by 1 
 inline constexpr uint32_t kG2RdmaStripeAlignBytes = 128u; // HBM2E/NIC multi-link stripe alignment
 inline constexpr size_t   kG2DetShardAlignElems   = 128u; // 128 BF16 = 256B TPC vector line
 inline constexpr size_t   kG2DefaultScatterGatherMinBytes = 512u * 1024u; // RS+AG prefill threshold
+inline constexpr size_t   kG2MinScatterGatherBytes = 16u * 1024u; // Reject unsafe tiny overrides
 inline constexpr uint32_t kG2InvalidDetSlot       = 0xFFu;
 inline constexpr uint32_t kG2DefaultTpcCores      = 24u;  // Gaudi 2 active TPC count
 // Recommended post-validation `roce_min_bytes` thresholds (vs legacy 524288 B unordered HW-ADD gate):
@@ -962,6 +963,13 @@ size_t compute_deterministic_ar_shards(
     size_t numel,
     std::array<DeterministicArShard, ge::kMaxWorldSize>& out_shards,
     size_t align_elems = kG2DetShardAlignElems) noexcept;
+
+// Pure auto-selection predicate. An override of zero uses the legacy 512 KiB default.
+// Invalid, sub-16 KiB, or non-BF16-shard-aligned inputs fail closed to direct full mesh.
+bool select_auto_allreduce_rs_ag(
+    size_t payload_bytes,
+    uint32_t world_size,
+    size_t rs_ag_min_bytes_override = 0u) noexcept;
 
 // Resolves `Auto` into a concrete algorithm based on topology, message size, and slot cap.
 DeterministicArAlgorithm resolve_deterministic_ar_algo(

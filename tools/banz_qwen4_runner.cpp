@@ -4112,6 +4112,14 @@ inline constexpr const char* kExpectedFwV15Sha256 =
     "fc4b227fa104e6827bf87d38f088b4a7e468093dc212bafdae47eee49060dc90"; // fw_v1.5 (hoisted ctrl validate + single-op9 wave loop + even/odd 2-MME)
 inline constexpr const char* kExpectedFwV15CaveSha256 =
     "75caf492b133db66abd836ed5ae334f3beae3c2a06cf85cffdcf61a1d47aa54e"; // 4 KiB cave digest for fw_v1.5
+inline constexpr const char* kExpectedFwV16Sha256 =
+    "ffd2463beadde26a9365deabe043720d2fbcbe483e8862e6a729ae2c52ed7e65"; // fw_v1.6 (v5-only slim + F1 pre-SOB prologue + F4 mid-wave signal/wait)
+inline constexpr const char* kExpectedFwV16CaveSha256 =
+    "a6596b6ec9a3fc511574a8d0e9365783a003d57fc496a90433e3ab55a80593c8"; // 4 KiB cave digest for fw_v1.6
+inline constexpr const char* kExpectedFwV17Sha256 =
+    "0b9f5a950423829a71ffc0b08b09e73edf0c81e5a31ad34cd7fe836c26a5f927"; // fw_v1.7 ARC Turbo (F5+F1+F4 + T1 cached CI + T2 pow2 + T3 local prod)
+inline constexpr const char* kExpectedFwV17CaveSha256 =
+    "d02649c08cc0036d6ac2b227913bb10e40eeb9e0fef0c35373ee743a115d28d0"; // 4 KiB cave digest for fw_v1.7
 inline constexpr const char* kExpectedFwV12bCaveSha256 =
     "06674b5da79e7be956b14588b8d406855d90a6e3c8ff1ed0f036228e83526331"; // 4 KiB cave digest for fw_v1.2b
 inline constexpr uint32_t kBanzArcAbiVersionV5        = 5u;
@@ -4334,7 +4342,8 @@ inline bool authenticate_mme_arc_fw(const char* scal_bin_path_override = nullptr
         if (out_sha256)  *out_sha256  = actual_sha;
         // SCAL loads the FIRST eng_mme_cmpt.bin on HABANA_SCAL_BIN_PATH -- never scan past a mismatch!
         uint8_t detected_abi = 0u;
-        if (actual_sha == kExpectedFwV15Sha256 || actual_sha == kExpectedFwV14Sha256 ||
+        if (actual_sha == kExpectedFwV17Sha256 || actual_sha == kExpectedFwV16Sha256 ||
+            actual_sha == kExpectedFwV15Sha256 || actual_sha == kExpectedFwV14Sha256 ||
             actual_sha == kExpectedFwV13Sha256 || actual_sha == kExpectedFwV12bSha256) {
             detected_abi = 5u;
         } else if (actual_sha == kExpectedFwV12Sha256) {
@@ -4344,7 +4353,9 @@ inline bool authenticate_mme_arc_fw(const char* scal_bin_path_override = nullptr
         } else {
             if (err) {
                 *err = "eng_mme_cmpt.bin SHA-256 mismatch at " + cand +
-                       " (got " + actual_sha + ", expected fw_v1.5 " + kExpectedFwV15Sha256 +
+                       " (got " + actual_sha + ", expected fw_v1.7 " + kExpectedFwV17Sha256 +
+                       ", fw_v1.6 " + kExpectedFwV16Sha256 +
+                       ", fw_v1.5 " + kExpectedFwV15Sha256 +
                        ", fw_v1.4 " + kExpectedFwV14Sha256 +
                        ", fw_v1.3 " + kExpectedFwV13Sha256 +
                        ", fw_v1.2b " + kExpectedFwV12bSha256 +
@@ -5447,7 +5458,9 @@ struct Qwen4WaveMmeMoeCtx {
             if (want_wl && dyn_ready) {
                 std::string cur_sha;
                 fw_is_v15 = banz_w19_arc_auth::authenticate_mme_arc_fw(nullptr, nullptr, &cur_sha) &&
-                            (cur_sha == banz_w19_arc_auth::kExpectedFwV15Sha256);
+                            (cur_sha == banz_w19_arc_auth::kExpectedFwV15Sha256 ||
+                             cur_sha == banz_w19_arc_auth::kExpectedFwV16Sha256 ||
+                             cur_sha == banz_w19_arc_auth::kExpectedFwV17Sha256);
             }
             out_arena.wave_loop_single_op9 = want_wl && dyn_ready && fw_is_v15;
             const uint32_t n_eng_ctrl = dyn_ready ? 2u : 1u;
@@ -9577,8 +9590,14 @@ public:
 
     // Prefill writes state used by decode. A matching first prediction alone
     // cannot certify that state (tests/qwen4_moe_repro.txt).
+    // Wave-27: set BANZ_QWEN4_PREFILL_MOE_C2=0 to keep prefill on faster exact sram_bf16 (88.4 vs
+    // 105.0 ms/1K) while promoting fw_v1.4/1.5/1.6 decode; =1 forces c2 prefill when oracle-verified.
     [[nodiscard]] bool grouped_moe_prefill_use_c2() const noexcept {
         if (!c2_rescaled || !levers.mme_moe_lossy_oracle_verified) return false;
+        if (const char* pf_c2_env = std::getenv("BANZ_QWEN4_PREFILL_MOE_C2"); pf_c2_env && pf_c2_env[0]) {
+            if (pf_c2_env[0] == '0' || pf_c2_env[0] == 'n' || pf_c2_env[0] == 'f') return false;
+            if (pf_c2_env[0] == '1' || pf_c2_env[0] == 'y' || pf_c2_env[0] == 't') return true;
+        }
         if (levers.wave_mme_fp8_moe || want_any_arc_op9()) return true;
         return levers.moe_scale_mode == banz_moe_mme::BlockScaleMode::kPerNBlock128Fp8;
     }
@@ -21019,7 +21038,11 @@ public:
         }
         const Qwen4WaveMmeMoeCtx::EmbeddedWaveBucket* dec_embed_bkt = nullptr;
         bool use_embed_wave_dec = false;
-        if (!use_op9_wave_dec && use_wave_mme_dec && levers.prepared_chain && !use_c5_dec &&
+        const bool op9_min_b_bypass = (B < op9_min_batch);
+        if (op9_min_b_bypass) {
+            use_mme_moe_dec = use_grouped_moe_dec;
+        }
+        if (!use_op9_wave_dec && !op9_min_b_bypass && use_wave_mme_dec && levers.prepared_chain && !use_c5_dec &&
             !levers.edma_sram_prefetch && (dec_wave_is_c2 || k_hc_ops.va != 0ULL) &&
             wave_moe_ctx.can_embed_path_a(card)) {
             std::string ewerr;
@@ -21038,7 +21061,7 @@ public:
                 std::fprintf(stderr, "[W17-EMBED-PATH-A] decode fallback (B=%u): %s\n", B, ewerr.c_str());
             }
         }
-        bool use_dec_seg_plan = (!use_op9_wave_dec && !use_embed_wave_dec && use_mme_moe_dec) || use_c5_dec;
+        bool use_dec_seg_plan = (!use_op9_wave_dec && !use_embed_wave_dec && !op9_min_b_bypass && use_mme_moe_dec) || use_c5_dec;
         auto run_dec_deferred_c5 = [&](uint32_t qs_idx) -> bool {
             const uint64_t k_i4 = qsa_k_int4[qs_idx] + uint64_t(slot0) * max_seq * 256ULL;
             const uint64_t k_sc = qsa_k_scale[qs_idx] + uint64_t(slot0) * max_seq * 8ULL;
@@ -25368,6 +25391,17 @@ public:
         // ONE unbroken 40L `PreparedChain` CCB (`outer_bar=1, fences=0, pchains=1, ccb=256 B`).
         const bool ver_wave_is_c2 = wave_mme_is_c2_splitk0();
         const bool ver_want_op9_dedup = can_use_op9_dedup_for(T);
+        static const uint32_t ver_op9_min_batch = [] {
+            const char* e = std::getenv("BANZ_OP9_MIN_BATCH");
+            if (!e || !*e) return 1u;
+            char* ep = nullptr;
+            const unsigned long x = std::strtoul(e, &ep, 10);
+            return (ep && *ep == '\0' && x >= 1ul && x <= 64ul) ? static_cast<uint32_t>(x) : 1u;
+        }();
+        const bool ver_op9_min_b_bypass = (T < ver_op9_min_batch);
+        if (ver_op9_min_b_bypass) {
+            use_mme_moe_v = use_grouped_moe_v;
+        }
         Qwen4WaveMmeMoeCtx::Op9ScratchView ver_op9_sv{};
         bool use_op9_wave_v = false;
         if (want_any_arc_op9() && wave_arc_op9_fw_authed &&
@@ -25376,7 +25410,7 @@ public:
             levers.prepared_chain && !use_c5_v8 &&
             has_moe_mme_ops && !swz_f8 &&
             levers.sub4_weight_unpack == banz::Sub4WeightUnpack::Off &&
-            ver_wave_is_c2 && T >= 1u &&
+            ver_wave_is_c2 && !ver_op9_min_b_bypass && T >= 1u &&
             T <= (ver_want_op9_dedup ? Qwen4WaveMmeMoeCtx::kMaxWaveT : Qwen4WaveMmeMoeCtx::kMaxNonDedupWaveT) &&
             wave_moe_ctx.can_use_arc_op9(card)) {
             std::string op9_err;
@@ -25393,7 +25427,7 @@ public:
         }
         const Qwen4WaveMmeMoeCtx::EmbeddedWaveBucket* ver_embed_bkt = nullptr;
         bool use_embed_wave_v = false;
-        if (!use_op9_wave_v && use_wave_mme_v && levers.prepared_chain && !use_c5_v8 &&
+        if (!use_op9_wave_v && !ver_op9_min_b_bypass && use_wave_mme_v && levers.prepared_chain && !use_c5_v8 &&
             (ver_wave_is_c2 || k_hc_ops.va != 0ULL) &&
             wave_moe_ctx.can_embed_path_a(card)) {
             std::string ewerr;
@@ -25412,7 +25446,7 @@ public:
                 std::fprintf(stderr, "[W17-EMBED-PATH-A] verify fallback (T=%u): %s\n", T, ewerr.c_str());
             }
         }
-        bool use_ver_seg_plan = (!use_op9_wave_v && !use_embed_wave_v && use_mme_moe_v) || use_c5_v8;
+        bool use_ver_seg_plan = (!use_op9_wave_v && !use_embed_wave_v && !ver_op9_min_b_bypass && use_mme_moe_v) || use_c5_v8;
         const uint64_t v_slot_k_off = uint64_t(slot0) * max_seq * 256ULL;
         const uint64_t v_slot_s_off = uint64_t(slot0) * max_seq * 8ULL;
 

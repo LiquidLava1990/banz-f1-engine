@@ -43,9 +43,20 @@
 //       `k_start = 0, t_kv = u_toks_padded, flags = 0` (causality already baked bit-exact!).
 //       Grid: `dim0 = bq`, `dim1 = 1, dim2 = 1`, `box = {ceil(bq/24), 1, 1}`.
 //
+//   - Mode 4 (`UG_BUILD_UNION_SHARD_24TPC`, Phase A):
+//       TPC `c` scans only pool shard `c`, compacts sorted pool IDs to
+//       `block_table [UG_SHARD_POOL_CAP, 24]`, and writes its count to
+//       `v_sc_or_mask [24]` using INT32 accesses. Grid: `dim0 = 24`, box0 = 1.
+//
+//   - Mode 5 (`UG_MERGE_UNION_SHARDS_24TPC`, Phase B):
+//       TPC `c` computes the deterministic exclusive prefix of the 24 counts,
+//       copies its shard from `block_table` to `union_pools`, and expands token IDs.
+//       TPC 0 writes `union_meta`. Grid: `dim0 = 24`, box0 = 1.
+//
 // Tensor ABI (13 tensors, t0..t12):
 //   t0   q_topk_pools    INT32  [k_pools, q_total]              Mode 0 & Mode 2 input
-//   t1   block_table     INT32  [max_blocks]                    Mode 1 input (when PAGED)
+//   t1   block_table     INT32  [max_blocks]                    Mode 1 input (when PAGED) OR
+//                        INT32  [UG_SHARD_POOL_CAP, 24]          Mode 4/5 local pool scratch
 //   t2   k_packed        U8     [D/2, btoks, H_kv, nblks] (paged) OR [D/2, H_kv, t_kv] (linear)
 //   t3   k_scales        FP32   [D/256, btoks, H_kv, nblks] (paged) OR [D/256, H_kv, t_kv] (linear)
 //   t4   v_packed        U8     (same layout as k_packed; Mode 1 when DUAL_KV, else dummy)
@@ -57,10 +68,12 @@
 //   t10  k_sc_out        FP32   [max_union_toks]                Mode 1 output (when OUT_FP8)
 //   t11  v_union_out     U8/BF16 [D, max_union_toks]            Mode 1 output (when DUAL_KV)
 //   t12  v_sc_or_mask    FP32   [max_union_toks] (Mode 1 DUAL_KV+OUT_FP8) OR
-//                        U32    [local_mask_stride, bq] (Mode 2 `local_mask_u32` output!)
+//                        U32    [local_mask_stride, bq] (Mode 2 `local_mask_u32` output) OR
+//                        INT32  [24] (Mode 4 output / Mode 5 input shard counts)
 //
 // SRF ABI (11 scalars):
-//   SRF 0  mode              int  0=build_union, 1=gather_deq_pack, 2=remap_local_mask
+//   SRF 0  mode              int  0=build_union, 1=gather_deq_pack, 2=remap_local_mask,
+//                                 4=sharded_union_phase_a, 5=sharded_union_phase_b
 //   SRF 1  q_start           int  starting query row in `q_topk_pools` (>= 0)
 //   SRF 2  bq                int  number of queries in Q-block (1..2048)
 //   SRF 3  t_kv              int  total valid KV length (> 0, <= 262144 for kpool=4)
@@ -101,6 +114,8 @@
 #define UG_MAX_U_POOLS    1024  // 4,096 tokens @ kpool=4 (or 1,024 @ kpool=1)
 #define UG_MAX_U_TOKS     4096
 #define UG_MAX_MASK_WORDS 128   // 4,096 / 32 = 128 uint32 words
+#define UG_NUM_SHARDS      24
+#define UG_SHARD_POOL_CAP  2731 // ceil(65,536 / 24)
 #define UG_LD_I4_SW       (SW_UNPACK | SW_UNPCK_4_TO_8)
 
 // 12.0 KiB static SLM (< 16 KiB Gaudi 2 SLM cap), 0 B static VLM (`small_vlm = 0`).
@@ -334,7 +349,8 @@ void main(tensor q_topk_pools,
           int flags) {
   const int kp_sh = ug_kpool_shift(kpool_size);
   const int d_bad = (int)(dim_d != 256) * (int)(dim_d != 512);
-  if ((unsigned int)mode > 2u || (flags & ~UG_FLAGS_MASK) != 0 || kp_sh < 0 || d_bad != 0 ||
+  const int mode_bad = ((unsigned int)mode > 2u && mode != 4 && mode != 5) ? 1 : 0;
+  if (mode_bad != 0 || (flags & ~UG_FLAGS_MASK) != 0 || kp_sh < 0 || d_bad != 0 ||
       q_start < 0 || bq <= 0 || t_kv <= 0 || q_offset < 0 || k_pools <= 0 || kv_head < 0 ||
       max_union_toks <= 0 || max_union_toks > UG_MAX_U_TOKS || (max_union_toks & 127) != 0) {
     return;
@@ -357,6 +373,162 @@ void main(tensor q_topk_pools,
 
   const int5 beg = get_index_space_offset();
   const int5 end = beg + get_index_space_size();
+
+  // =========================================================================
+  // Mode 4: 24-TPC Sharded Union Scan and Local Compaction, Phase A
+  // =========================================================================
+  if (mode == 4) {
+    const int core_id = beg[0];
+    if (core_id < 0 || core_id >= UG_NUM_SHARDS ||
+        (int)get_dim_size(q_topk_pools, 0) < k_pools ||
+        (int)get_dim_size(q_topk_pools, 1) < (q_start + bq) ||
+        (int)get_dim_size(block_table, 0) < UG_SHARD_POOL_CAP ||
+        (int)get_dim_size(block_table, 1) < UG_NUM_SHARDS ||
+        (int)get_dim_size(v_sc_or_mask, 0) < UG_NUM_SHARDS) {
+      return;
+    }
+
+    cache_invalidate(SW_D | SW_RST_D_PREF);
+    const int shard_span = (n_tot_pools + UG_NUM_SHARDS - 1) / UG_NUM_SHARDS;
+    const int p_lo = s_i32_min(core_id * shard_span, n_tot_pools);
+    const int p_hi = s_i32_min(p_lo + shard_span, n_tot_pools);
+    const int shard_pools = p_hi - p_lo;
+    const int n_bit_words = (shard_pools + 31) >> 5;
+
+    #pragma clang loop unroll(disable)
+    for (int w = 0; w < n_bit_words; ++w) {
+      g_ug_bits[w] = 0u;
+    }
+
+    const int kp_mask = kpool_size - 1;
+    #pragma clang loop unroll(disable)
+    for (int r = 0; r < bq; ++r) {
+      const int qr = q_start + r;
+      const int sl = (is_causal != 0) ? s_i32_min(t_kv, q_offset + qr + 1) : t_kv;
+      if (sl <= 0) continue;
+      const int n_full = sl >> kp_sh;
+      const int has_tl = ((sl & kp_mask) != 0) ? 1 : 0;
+      const int p_lim = n_full + has_tl;
+
+      if (n_full <= k_pools) {
+        const int lo = s_i32_max(p_lo, 0);
+        const int hi = s_i32_min(p_hi, p_lim);
+        ug_set_range_slm(lo - p_lo, hi - p_lo, shard_pools);
+      } else {
+        #pragma clang loop unroll(disable)
+        for (int k = 0; k < k_pools; ++k) {
+          const int pid = s_i32_ld_g(gen_addr((int5){k, qr, 0, 0, 0}, q_topk_pools));
+          if (pid >= p_lo && pid < p_hi && pid < n_full) {
+            ug_set_bit_slm(pid - p_lo, shard_pools);
+          }
+        }
+        if (always_tail != 0 && has_tl != 0 && n_full >= p_lo && n_full < p_hi) {
+          ug_set_bit_slm(n_full - p_lo, shard_pools);
+        }
+      }
+    }
+
+    int local_count = 0;
+    #pragma clang loop unroll(disable)
+    for (int w = 0; w < n_bit_words; ++w) {
+      unsigned int bits = g_ug_bits[w];
+      const int p_base = p_lo + (w << 5);
+      #pragma clang loop unroll(disable)
+      while (bits != 0u) {
+        const unsigned int b = s_u32_find_first(bits, SW_FIND_ONE | SW_LSB);
+        bits ^= (1u << b);
+        const int p = p_base + (int)b;
+        if (p < p_hi) {
+          s_i32_st_g(gen_addr((int5){local_count, core_id, 0, 0, 0}, block_table), p);
+          local_count += 1;
+        }
+      }
+    }
+    s_i32_st_g(gen_addr((int5){core_id, 0, 0, 0, 0}, v_sc_or_mask), local_count);
+    cache_flush(0);
+    return;
+  }
+
+  // =========================================================================
+  // Mode 5: Deterministic 24-Shard Prefix Merge and Global Emit, Phase B
+  // =========================================================================
+  if (mode == 5) {
+    const int core_id = beg[0];
+    if (core_id < 0 || core_id >= UG_NUM_SHARDS ||
+        (int)get_dim_size(block_table, 0) < UG_SHARD_POOL_CAP ||
+        (int)get_dim_size(block_table, 1) < UG_NUM_SHARDS ||
+        (int)get_dim_size(v_sc_or_mask, 0) < UG_NUM_SHARDS ||
+        (int)get_dim_size(union_pools, 0) < max_u_pools ||
+        (int)get_dim_size(union_tok_ids, 0) < max_union_toks ||
+        (int)get_dim_size(union_meta, 0) < 4) {
+      return;
+    }
+
+    cache_invalidate(SW_D | SW_RST_D_PREF);
+    int prefix = 0;
+    #pragma clang loop unroll(disable)
+    for (int c = 0; c < core_id; ++c) {
+      const int count = s_i32_ld_g(gen_addr((int5){c, 0, 0, 0, 0}, v_sc_or_mask));
+      prefix += s_i32_min(s_i32_max(count, 0), UG_SHARD_POOL_CAP);
+    }
+    const int local_count = s_i32_min(
+        s_i32_max(s_i32_ld_g(gen_addr((int5){core_id, 0, 0, 0, 0}, v_sc_or_mask)), 0),
+        UG_SHARD_POOL_CAP);
+    const int base_off = s_i32_min(prefix, max_u_pools);
+    const int take = s_i32_min(local_count, s_i32_max(max_u_pools - base_off, 0));
+
+    #pragma clang loop unroll(disable)
+    for (int i = 0; i < take; ++i) {
+      const int p = s_i32_ld_g(gen_addr((int5){i, core_id, 0, 0, 0}, block_table));
+      const int dst_pool = base_off + i;
+      s_i32_st_g(gen_addr((int5){dst_pool, 0, 0, 0, 0}, union_pools), p);
+      const int t0 = p << kp_sh;
+      const int t1 = s_i32_min(t_kv, t0 + kpool_size);
+      const int tok_base = dst_pool << kp_sh;
+      #pragma clang loop unroll(disable)
+      for (int t = t0; t < t1; ++t) {
+        s_i32_st_g(gen_addr((int5){tok_base + t - t0, 0, 0, 0, 0}, union_tok_ids), t);
+      }
+    }
+
+    if (core_id == 0) {
+      int total_pools = 0;
+      int last_pool = -1;
+      int overflow = 0;
+      #pragma clang loop unroll(disable)
+      for (int c = 0; c < UG_NUM_SHARDS; ++c) {
+        const int count = s_i32_min(
+            s_i32_max(s_i32_ld_g(gen_addr((int5){c, 0, 0, 0, 0}, v_sc_or_mask)), 0),
+            UG_SHARD_POOL_CAP);
+        if (total_pools < max_u_pools && count > 0) {
+          const int keep = s_i32_min(count, max_u_pools - total_pools);
+          last_pool = s_i32_ld_g(gen_addr((int5){keep - 1, c, 0, 0, 0}, block_table));
+        }
+        total_pools += count;
+      }
+      if (total_pools > max_u_pools) overflow = 1;
+      const int u_pools = s_i32_min(total_pools, max_u_pools);
+      int u_toks = 0;
+      if (u_pools > 0) {
+        const int last_t0 = last_pool << kp_sh;
+        u_toks = ((u_pools - 1) << kp_sh) +
+                 s_i32_max(s_i32_min(t_kv, last_t0 + kpool_size) - last_t0, 0);
+      }
+      int u_padded = (u_toks > 0) ? ((u_toks + tile_align - 1) & ~(tile_align - 1))
+                                   : tile_align;
+      if (u_padded > max_union_toks) u_padded = max_union_toks;
+      #pragma clang loop unroll(disable)
+      for (int j = u_toks; j < u_padded; ++j) {
+        s_i32_st_g(gen_addr((int5){j, 0, 0, 0, 0}, union_tok_ids), -1);
+      }
+      s_i32_st_g(gen_addr((int5){0, 0, 0, 0, 0}, union_meta), u_toks);
+      s_i32_st_g(gen_addr((int5){1, 0, 0, 0, 0}, union_meta), u_padded);
+      s_i32_st_g(gen_addr((int5){2, 0, 0, 0, 0}, union_meta), u_pools);
+      s_i32_st_g(gen_addr((int5){3, 0, 0, 0, 0}, union_meta), overflow);
+    }
+    cache_flush(0);
+    return;
+  }
 
   // =========================================================================
   // Mode 0: 1-TPC SLM Bitset Deduplicated Union Build (`O(bq * k_pools)`)

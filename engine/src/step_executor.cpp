@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <sstream>
 #include <unordered_set>
@@ -307,6 +308,13 @@ struct OnlineCurveKBucket {
 struct PreparedChainCacheEntry {
     ::ge::PreparedChain chain{};
     uint64_t            signature = 0ull;
+    DirectScalCard*     owner = nullptr;
+
+    ~PreparedChainCacheEntry() {
+        if (owner != nullptr) {
+            owner->free_prepared_chain(chain);
+        }
+    }
 };
 
 struct StepExecAuxState {
@@ -315,7 +323,7 @@ struct StepExecAuxState {
     uint32_t    cached_prefix_tokens = 0u;
     double      curve_k_alpha        = 0.35;
     std::unordered_map<uint64_t, OnlineCurveKBucket> curve_k_stats;
-    std::unordered_map<uint64_t, PreparedChainCacheEntry> chain_cache;
+    std::unordered_map<uint64_t, std::shared_ptr<PreparedChainCacheEntry>> chain_cache;
     uint64_t    chain_kernel_epoch   = 0ull;
     uint64_t    last_chain_launches  = 0ull;
     uint32_t    last_prefix_skipped  = 0u;
@@ -464,12 +472,42 @@ inline bool is_chainable_op_kind(StepOpKind kind) noexcept {
     return kind == StepOpKind::TPC || kind == StepOpKind::MTP_VERIFY || kind == StepOpKind::MME;
 }
 
-void free_aux_chains_locked(StepExecAuxState& st, DirectScalCard* card) noexcept {
-    if (card != nullptr) {
-        for (auto& kv : st.chain_cache) {
-            card->free_prepared_chain(kv.second.chain);
+::ge::TpcRowBalance resolve_binned_row_balance(const DirectScalCard& card,
+                                               const ::ge::TpcLaunchParams& p) noexcept {
+    ::ge::TpcRowBalance balance{};
+    const ::ge::TpcBinningInfo binning = card.tpc_binning();
+    if (!::ge::binning_aware_tpc_env_enabled() || card.chain_num_tpc() != 24u ||
+        !binning.has_dcore_asymmetry()) {
+        return balance;
+    }
+
+    if (p.box_size[0] != 0u && p.box_size[1] != 0u &&
+        p.grid_size[2] == 1u && p.grid_size[3] == 1u && p.grid_size[4] == 1u) {
+        const uint32_t columns = div_ceil_u32(p.grid_size[0], p.box_size[0]);
+        if (columns > 0u && columns < 24u && (24u % columns) == 0u) {
+            const uint32_t rows_per_column = 24u / columns;
+            if (rows_per_column >= 2u &&
+                div_ceil_u32(p.grid_size[1], p.box_size[1]) == rows_per_column &&
+                p.grid_size[1] >= 2u * rows_per_column) {
+                return ::ge::TpcRowBalance::dcore_balanced(
+                    static_cast<uint8_t>(binning.binned_primary_tpc));
+            }
         }
     }
+
+    if (p.box_size[0] != 0u && p.grid_size[1] == 1u && p.grid_size[2] == 1u &&
+        p.grid_size[3] == 1u && p.grid_size[4] == 1u) {
+        const uint32_t boxes = div_ceil_u32(p.grid_size[0], p.box_size[0]);
+        if (boxes == 24u && p.grid_size[0] >= 2u * boxes) {
+            return ::ge::TpcRowBalance::dcore_balanced_dim0(
+                static_cast<uint8_t>(binning.binned_primary_tpc));
+        }
+    }
+    return balance;
+}
+
+void free_aux_chains_locked(StepExecAuxState& st, DirectScalCard* card) noexcept {
+    (void)card;
     st.chain_cache.clear();
     st.chain_kernel_epoch = 0ull;
 }
@@ -2057,8 +2095,12 @@ StepExecTrace StepExecutor::execute_live_step(const StepRequest& req,
                             cop.tpc.tensors.push_back(
                                 ::ge::make_tpc_tensor_2d(bufs.act_out_va, ::ge::kTpcDtBf16, dim0, dim1, false));
                         }
+                        cop.row_balance = resolve_binned_row_balance(*card_, cop.tpc);
                         const uint64_t osig = hash_tpc_launch_sig(cop.tpc);
                         fnv1a_mix_pod(seg_sig, osig);
+                        fnv1a_mix_pod(seg_sig, cop.row_balance.lane);
+                        fnv1a_mix_pod(seg_sig, cop.row_balance.peer_rows);
+                        fnv1a_mix_pod(seg_sig, cop.row_balance.mode);
                         prev_grp = ::ge::kScalGroupTpc;
                     }
                     fnv1a_mix_pod(seg_sig, cop.wait_before);
@@ -2071,24 +2113,30 @@ StepExecTrace StepExecutor::execute_live_step(const StepRequest& req,
                 build_opts.in_chain_sob_reset  = true;
                 build_opts.initial_cold_icache = !eff_levers.warm_tpc_icache;
 
-                std::lock_guard<std::mutex> lock(aux_state_mutex());
-                auto& aux = aux_state_map()[this];
-                if (aux.chain_kernel_epoch != 0ull && aux.chain_kernel_epoch != cur_epoch) {
-                    free_aux_chains_locked(aux, card_);
-                }
-                aux.chain_kernel_epoch = cur_epoch;
-                auto& centry = aux.chain_cache[seg_key];
-                if (!centry.chain.valid() || centry.signature != seg_sig) {
-                    card_->free_prepared_chain(centry.chain);
-                    if (!card_->prepare_chain(chain_ops, centry.chain, build_opts, &err)) {
-                        aux.chain_cache.erase(seg_key);
-                        trace.ok = false;
-                        trace.errors.push_back("prepare_chain failed at op " + op.op_name + ": " + err);
-                        return trace;
+                std::shared_ptr<PreparedChainCacheEntry> launch_entry;
+                {
+                    std::lock_guard<std::mutex> lock(aux_state_mutex());
+                    auto& aux = aux_state_map()[this];
+                    if (aux.chain_kernel_epoch != 0ull && aux.chain_kernel_epoch != cur_epoch) {
+                        free_aux_chains_locked(aux, card_);
                     }
-                    centry.signature = seg_sig;
+                    aux.chain_kernel_epoch = cur_epoch;
+                    auto it = aux.chain_cache.find(seg_key);
+                    if (it == aux.chain_cache.end() || it->second->signature != seg_sig ||
+                        !it->second->chain.valid()) {
+                        auto replacement = std::make_shared<PreparedChainCacheEntry>();
+                        replacement->owner = card_;
+                        if (!card_->prepare_chain(chain_ops, replacement->chain, build_opts, &err)) {
+                            trace.ok = false;
+                            trace.errors.push_back("prepare_chain failed at op " + op.op_name + ": " + err);
+                            return trace;
+                        }
+                        replacement->signature = seg_sig;
+                        it = aux.chain_cache.insert_or_assign(seg_key, std::move(replacement)).first;
+                    }
+                    launch_entry = it->second;
                 }
-                if (!card_->launch_chain_sync(centry.chain, nullptr, &err)) {
+                if (!card_->launch_chain_sync(launch_entry->chain, nullptr, &err)) {
                     trace.ok = false;
                     trace.errors.push_back("launch_chain_sync failed at op " + op.op_name + ": " + err);
                     return trace;

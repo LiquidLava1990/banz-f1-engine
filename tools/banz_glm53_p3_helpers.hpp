@@ -7396,8 +7396,17 @@ inline bool validate_moe_ctrl_block_v5(const BanzMoeCtrlBlockV5& c,
         c.sob_id > ge::kBanzArcMaxSobIdV3 || c.sob_target > ge::kBanzArcMaxSobTarget) {
         return fail("BanzMoeCtrlBlockV5: invalid SOB fields");
     }
-    if ((c.flags & ~kBanzMoeCtrlFlagsV5Mask) != 0u || c.reserved0 != 0u || c.v5_reserved != 0u) {
-        return fail("BanzMoeCtrlBlockV5: invalid flags or non-zero reserved field");
+    if ((c.flags & ~kBanzMoeCtrlFlagsV5Mask) != 0u || c.reserved0 != 0u) {
+        return fail("BanzMoeCtrlBlockV5: invalid flags or non-zero reserved0");
+    }
+    if (c.v5_reserved != 0u) {
+        const bool has_wl  = (c.flags & kBanzMoeCtrlFlagV5WaveLoop) != 0u;
+        const bool bad_bits = (c.v5_reserved & ge::kBanzV5MidCfgRsvdMask) != 0u;
+        const bool has_act = (c.v5_reserved & (ge::kBanzV5MidCfgSignalBit | ge::kBanzV5MidCfgWaitBit)) != 0u;
+        const uint32_t split = (c.v5_reserved >> ge::kBanzV5MidCfgSplitShift) & ge::kBanzV5MidCfgSplitMask;
+        if (!has_wl || bad_bits || !has_act || split == 0u) {
+            return fail("BanzMoeCtrlBlockV5: invalid fw_v1.6+ mid_wave_cfg in v5_reserved");
+        }
     }
     if (c.b_min_va == 0ULL || c.b_max_va == 0ULL || c.b_min_va > c.b_max_va) {
         return fail("BanzMoeCtrlBlockV5: requires non-zero b_min_va <= b_max_va");
@@ -7454,7 +7463,7 @@ inline bool validate_dsa_union_gather_params(const ge::TpcLaunchParams& p,
     const uint32_t max_u = p.srfs[7];
     const uint32_t dim_d = p.srfs[8];
     const uint32_t flags = p.srfs[10];
-    if (mode > 2u) return fail("dsa_union_gather: mode must be 0, 1, or 2");
+    if (mode > 5u) return fail("dsa_union_gather: mode must be in 0..5");
     if (bq == 0u || bq > 2048u || t_kv == 0u || t_kv > 262144u) {
         return fail("dsa_union_gather: bq or t_kv out of range");
     }
@@ -7810,6 +7819,176 @@ inline bool build_inchain_roce_spliced_ccb(
         out_metrics->sob_reset_writes       = n_reset_writes;
         out_metrics->ccb_bytes              = static_cast<uint32_t>(out_ccb_bytes.size());
         out_metrics->has_compute_prefix     = false;
+        out_metrics->has_receive_fence_wait = true;
+        out_metrics->has_reduce_dispatch    = has_red;
+    }
+    return !out_ccb_bytes.empty() && ((out_ccb_bytes.size() % 256u) == 0u);
+}
+
+// Wave 27 (Opus #1 BIG lever): True whole-layer in-chain CCB splicing a compute `PreparedChain`
+// prefix + Scheduler-ARC compute-completion fence (MON_ARM + FENCE_WAIT) strictly ahead of the
+// first RoCEv2 doorbell pair, followed by receive fence + deterministic TPC reduction + SOB reset.
+// Sets `out_metrics->has_compute_prefix = true` when a valid compute chain prefix is spliced.
+inline bool build_inchain_layer_ccb(
+    const ge::PreparedChain* compute_chain,
+    uint64_t compute_mon_arm_cfg_addr,
+    uint32_t compute_mon_arm_val,
+    uint8_t compute_fence_id,
+    uint8_t compute_fence_target,
+    const banz::inchain_roce::InChainAllReduceStepPlan& plan,
+    uint32_t call_idx,
+    uint32_t cg_index,
+    uint32_t cmd_align,
+    uint16_t barrier_target,
+    bool use_two_groups,
+    const ge::PreparedLaunch* reduce_launch,
+    std::vector<uint8_t>& out_ccb_bytes,
+    InChainRoceSpliceMetrics* out_metrics = nullptr,
+    std::string* err = nullptr) {
+    out_ccb_bytes.clear();
+    if (out_metrics) *out_metrics = InChainRoceSpliceMetrics{};
+    auto fail = [&](const char* msg) -> bool {
+        if (err) *err = msg;
+        return false;
+    };
+    if (!compute_chain) {
+        return build_inchain_roce_spliced_ccb(
+            plan, call_idx, cg_index, cmd_align, barrier_target, use_two_groups,
+            reduce_launch, out_ccb_bytes, out_metrics, err);
+    }
+    if (!compute_chain->valid() || !compute_chain->in_chain_sob_reset) {
+        return fail("build_inchain_layer_ccb: invalid compute PreparedChain or missing in_chain_sob_reset");
+    }
+    if (compute_fence_target == 0u ||
+        compute_mon_arm_cfg_addr < banz::inchain_roce::kG2CfgBase ||
+        (compute_mon_arm_cfg_addr - banz::inchain_roce::kG2CfgBase) >= banz::inchain_roce::kG2LbuWindowSize) {
+        return fail("build_inchain_layer_ccb: invalid compute MON_ARM CFG address or fence target");
+    }
+    if (!plan.valid || call_idx >= plan.calls_per_step ||
+        call_idx >= plan.per_call_doorbell_qman.size() ||
+        call_idx >= plan.per_call_wait_qman.size() ||
+        call_idx >= plan.reduction_bindings.size() || barrier_target == 0u) {
+        return fail("build_inchain_layer_ccb: invalid plan, call_idx, or barrier_target");
+    }
+    const auto& db_stream = plan.per_call_doorbell_qman[call_idx];
+    if (db_stream.empty() || (db_stream.size() % 32u) != 0u) {
+        return fail("build_inchain_layer_ccb: invalid doorbell QMAN pair stream");
+    }
+    const auto& wait_stream = plan.per_call_wait_qman[call_idx];
+    const size_t kMinWaitBytes = sizeof(ge::QmanPacketMsgLong) + sizeof(ge::QmanPacketFence);
+    if (wait_stream.size() != kMinWaitBytes) {
+        return fail("build_inchain_layer_ccb: invalid per-call receive wait stream size");
+    }
+    ge::QmanPacketMsgLong arm_pkt{};
+    ge::QmanPacketFence fence_pkt{};
+    std::memcpy(&arm_pkt, wait_stream.data(), sizeof(arm_pkt));
+    std::memcpy(&fence_pkt, wait_stream.data() + sizeof(arm_pkt), sizeof(fence_pkt));
+    if (arm_pkt.opcode != ge::kQmanMsgLong ||
+        arm_pkt.addr < banz::inchain_roce::kG2CfgBase ||
+        (arm_pkt.addr - banz::inchain_roce::kG2CfgBase) >= banz::inchain_roce::kG2LbuWindowSize ||
+        fence_pkt.opcode != ge::kQmanFence || fence_pkt.id != plan.fence_id ||
+        fence_pkt.target_val == 0u) {
+        return fail("build_inchain_layer_ccb: invalid receive wait MON_ARM/FENCE packet");
+    }
+
+    ge::CommandStreamBuilder ccb;
+    ccb.set_command_alignment(cmd_align);
+    static constexpr uint8_t kTwo[2] = {ge::kScalGroupMme, ge::kScalGroupTpc};
+    static constexpr uint8_t kAll[4] = {
+        ge::kScalGroupMme, ge::kScalGroupTpc, ge::kScalGroupEdma, ge::kScalGroupRtr
+    };
+    const uint8_t* grps = use_two_groups ? kTwo : kAll;
+    const uint8_t ngrps = use_two_groups ? 2u : 4u;
+
+    // Phase A: Compute PreparedChain prefix + barrier (signaling compute completion SOB).
+    ccb.emit_alloc_barrier_v2(static_cast<uint8_t>(cg_index),
+                              barrier_target, grps, ngrps, true, true, 1u, false);
+    if (compute_chain->has_tpc()) {
+        const uint8_t grp = ge::kScalGroupTpc;
+        ccb.emit_update_recipe_base0(compute_chain->tpc_exec_dev_va, &grp, 1u);
+        ccb.emit_dispatch_ecb_v3(grp, compute_chain->tpc_dyn_core_addr,
+                                 compute_chain->tpc_stat_chunks,
+                                 compute_chain->tpc_single_static, true,
+                                 compute_chain->tpc_eng_off_chunks);
+    }
+    if (compute_chain->has_mme()) {
+        const uint8_t grp = ge::kScalGroupMme;
+        ccb.emit_update_recipe_base0(compute_chain->mme_exec_dev_va, &grp, 1u);
+        ccb.emit_dispatch_ecb_v3(grp, compute_chain->mme_dyn_core_addr,
+                                 compute_chain->mme_stat_chunks,
+                                 compute_chain->mme_single_static, true,
+                                 compute_chain->mme_eng_off_chunks);
+    }
+    ccb.emit_dispatch_barrier(grps, ngrps);
+
+    // Phase B: Scheduler-ARC compute-completion fence strictly BEFORE first RoCE doorbell!
+    const uint32_t cmp_arm_lbu = static_cast<uint32_t>(
+        banz::inchain_roce::kG2LbuWindowBase + (compute_mon_arm_cfg_addr - banz::inchain_roce::kG2CfgBase));
+    ccb.emit_lbw_write(cmp_arm_lbu, compute_mon_arm_val, false, 0u, 0u);
+    ccb.emit_fence_wait(compute_fence_id, compute_fence_target);
+
+    // Phase C: AR allocation barrier + strictly ordered 2x32b doorbells + receive wait + reduce + reset.
+    ccb.emit_alloc_barrier_v2(static_cast<uint8_t>(cg_index),
+                              barrier_target, grps, ngrps, true, true, 1u, false);
+    uint32_t n_db_writes = 0u;
+    for (size_t off = 0u; off + 32u <= db_stream.size(); off += 32u) {
+        ge::QmanPacketMsgLong p0{}, p1{};
+        std::memcpy(&p0, db_stream.data() + off, sizeof(p0));
+        std::memcpy(&p1, db_stream.data() + off + 16u, sizeof(p1));
+        if (!banz::inchain_roce::validate_db_fifo_lbw_range(p0.addr) ||
+            p1.addr != p0.addr + 4ULL) {
+            return fail("build_inchain_layer_ccb: doorbell pair LBW address invariant failed");
+        }
+        const uint32_t lbu0 = static_cast<uint32_t>(
+            banz::inchain_roce::kG2LbuWindowBase + (p0.addr - banz::inchain_roce::kG2CfgBase));
+        ccb.emit_lbw_write(lbu0, p0.value, false, 0u, 0u);
+        ccb.emit_lbw_write(lbu0 + 4u, p1.value, false, 0u, 0u);
+        n_db_writes += 2u;
+    }
+    const uint32_t arm_lbu = static_cast<uint32_t>(
+        banz::inchain_roce::kG2LbuWindowBase + (arm_pkt.addr - banz::inchain_roce::kG2CfgBase));
+    ccb.emit_lbw_write(arm_lbu, arm_pkt.value, false, 0u, 0u);
+    ccb.emit_fence_wait(plan.fence_id, static_cast<uint8_t>(fence_pkt.target_val));
+
+    bool has_red = false;
+    if (reduce_launch && reduce_launch->valid()) {
+        static constexpr uint8_t kTpcOnly[1] = {ge::kScalGroupTpc};
+        ccb.emit_update_recipe_base0(reduce_launch->exec_dev_va, kTpcOnly, 1u);
+        ccb.emit_dispatch_ecb_v3(
+            ge::kScalGroupTpc,
+            reduce_launch->dyn_core_addr,
+            reduce_launch->static_chunks,
+            reduce_launch->single_static,
+            reduce_launch->single_dynamic,
+            reduce_launch->eng_offset_chunks);
+        has_red = true;
+    }
+    ccb.emit_dispatch_barrier(grps, ngrps);
+
+    uint32_t n_reset_writes = 0u;
+    if (call_idx < plan.per_call_reset_qman.size()) {
+        const auto& rst_stream = plan.per_call_reset_qman[call_idx];
+        for (size_t off = 0u; off + 16u <= rst_stream.size(); off += 16u) {
+            ge::QmanPacketMsgLong pr{};
+            std::memcpy(&pr, rst_stream.data() + off, sizeof(pr));
+            if (pr.addr >= banz::inchain_roce::kG2CfgBase &&
+                (pr.addr - banz::inchain_roce::kG2CfgBase) < banz::inchain_roce::kG2LbuWindowSize) {
+                const uint32_t lbu = static_cast<uint32_t>(
+                    banz::inchain_roce::kG2LbuWindowBase + (pr.addr - banz::inchain_roce::kG2CfgBase));
+                ccb.emit_lbw_write(lbu, pr.value, false, 0u, 0u);
+                ++n_reset_writes;
+            }
+        }
+    }
+    ccb.pad_to_256();
+    if (ccb.has_error()) return fail("build_inchain_layer_ccb: CommandStreamBuilder overflow");
+    out_ccb_bytes = ccb.bytes();
+    if (out_metrics) {
+        out_metrics->db_lbw_writes          = n_db_writes;
+        out_metrics->wait_lbw_writes        = 2u; // compute completion + RoCE receive
+        out_metrics->sob_reset_writes       = n_reset_writes;
+        out_metrics->ccb_bytes              = static_cast<uint32_t>(out_ccb_bytes.size());
+        out_metrics->has_compute_prefix     = true;
         out_metrics->has_receive_fence_wait = true;
         out_metrics->has_reduce_dispatch    = has_red;
     }

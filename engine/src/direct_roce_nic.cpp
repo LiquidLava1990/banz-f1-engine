@@ -3551,6 +3551,48 @@ size_t compute_deterministic_ar_shards(
     return max_cnt;
 }
 
+bool select_auto_allreduce_rs_ag(size_t payload_bytes,
+                                 uint32_t world_size,
+                                 size_t rs_ag_min_bytes_override) noexcept {
+    if (world_size < 3u || world_size > ge::kMaxWorldSize || payload_bytes == 0u) {
+        return false;
+    }
+    const size_t shard_align = static_cast<size_t>(world_size) * sizeof(uint16_t);
+    if ((payload_bytes % shard_align) != 0u) {
+        return false;
+    }
+
+    const size_t threshold = (rs_ag_min_bytes_override == 0u)
+                                 ? kG2DefaultScatterGatherMinBytes
+                                 : rs_ag_min_bytes_override;
+    if (threshold < kG2MinScatterGatherBytes) {
+        return false;
+    }
+    return payload_bytes >= threshold;
+}
+
+namespace {
+
+bool resolve_auto_rs_ag_threshold(size_t configured, size_t& out) noexcept {
+    out = configured;
+    if (configured == kG2DefaultScatterGatherMinBytes) {
+        const char* raw = std::getenv("BANZ_ROCE_RS_AG_MIN_BYTES");
+        if (raw != nullptr && raw[0] != '\0') {
+            errno = 0;
+            char* end = nullptr;
+            const unsigned long long parsed = std::strtoull(raw, &end, 10);
+            if (errno != 0 || end == raw || end == nullptr || *end != '\0' ||
+                parsed > static_cast<unsigned long long>(std::numeric_limits<size_t>::max())) {
+                return false;
+            }
+            out = static_cast<size_t>(parsed);
+        }
+    }
+    return out >= kG2MinScatterGatherBytes;
+}
+
+} // namespace
+
 DeterministicArAlgorithm resolve_deterministic_ar_algo(
     DeterministicArAlgorithm requested,
     uint32_t world_size,
@@ -3562,10 +3604,15 @@ DeterministicArAlgorithm resolve_deterministic_ar_algo(
         // For TP2, RS+AG moves identical wire bytes (S) as DirectFullMesh with 2x hops.
         return DeterministicArAlgorithm::DirectFullMesh;
     }
-    if (bytes >= scatter_gather_min_bytes) {
+    size_t effective_threshold = 0u;
+    if (!resolve_auto_rs_ag_threshold(scatter_gather_min_bytes, effective_threshold)) {
+        return DeterministicArAlgorithm::DirectFullMesh;
+    }
+    if (select_auto_allreduce_rs_ag(bytes, world_size, effective_threshold)) {
         return DeterministicArAlgorithm::FullMeshScatterGather;
     }
-    if (rx_slot_bytes_cap > 0u && bytes > rx_slot_bytes_cap) {
+    if (rx_slot_bytes_cap > 0u && bytes > rx_slot_bytes_cap &&
+        select_auto_allreduce_rs_ag(bytes, world_size, kG2MinScatterGatherBytes)) {
         // Avoid multi-chunking when a single unchunked RS+AG pass fits inside W * rx_slot_bytes.
         return DeterministicArAlgorithm::FullMeshScatterGather;
     }
@@ -6360,4 +6407,3 @@ bool RoceOrShmCollective::alltoall_roce_rank(uint32_t rank,
 }
 
 } // namespace banz
-

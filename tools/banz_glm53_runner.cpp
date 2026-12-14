@@ -273,6 +273,11 @@ struct TpGeom {
     uint32_t moe_k_nb       = 32u;
     uint32_t moe_g_n_tiles  = 2u;  // 512 / 256
     uint32_t moe_d_n_tiles  = 16u; // 4096 / 256
+    // Wave-28 DP{W}-Attention + EP{W}-MoE geometry metadata (`banz_ep4_pack::kBnzwFlagEpMoE`).
+    bool     attn_dp        = false;
+    uint32_t ep_size        = 1u;
+    uint32_t local_experts  = kNumExperts;
+    uint32_t expert_base    = 0u;
 
     static TpGeom make(uint32_t tp, uint32_t r) {
         if (tp != 1u && tp != 2u && tp != 4u && tp != 8u) {
@@ -301,7 +306,58 @@ struct TpGeom {
         g.moe_k_nb      = kHidden / 128u;
         g.moe_g_n_tiles = g.moe_inter / 256u;
         g.moe_d_n_tiles = kHidden / 256u;
+        g.attn_dp       = false;
+        g.ep_size       = 1u;
+        g.local_experts = kNumExperts;
+        g.expert_base   = 0u;
         return g;
+    }
+
+    // Wave-28: DP{W}-Attention (replicated non-MoE, zero attention/HC AllReduces) +
+    // EP{W}-MoE (full I=2048 experts partitioned as E/W=72 local experts per rank).
+    static TpGeom make_dp_ep(uint32_t world_size, uint32_t r) {
+        if (world_size != 2u && world_size != 4u && world_size != 8u) {
+            std::fprintf(stderr, "[FATAL] Unsupported EP world_size %u (must be 2, 4, or 8)\n", world_size);
+            std::abort();
+        }
+        if (r >= world_size || (kNumExperts % world_size) != 0u) {
+            std::fprintf(stderr, "[FATAL] Invalid EP rank %u for world_size=%u\n", r, world_size);
+            std::abort();
+        }
+        TpGeom g{};
+        g.tp_size       = 1u; // Replicated non-MoE weights on every EP rank
+        g.rank          = r;
+        g.vocab_local   = kVocabGlobal;
+        g.vocab_base    = 0u;
+        g.kda_heads     = kKdaHeadsGlobal;
+        g.kda_dim       = g.kda_heads * kKdaHeadDim;
+        g.mla_heads     = kMlaHeadsGlobal;
+        g.mla_q_dim     = g.mla_heads * kMlaQkNopeDim;
+        g.mla_kvb_dim   = g.mla_heads * (kMlaQkNopeDim + kMlaVDim);
+        g.dense_inter   = kDenseInterGlobal;
+        g.dense_gate_up = 2u * g.dense_inter;
+        g.moe_inter     = kMoeInterGlobal; // Full I=2048 width!
+        g.moe_gate_up   = 2u * g.moe_inter;
+        g.moe_inter_nb  = g.moe_inter / 128u;
+        g.moe_k_nb      = kHidden / 128u;
+        g.moe_g_n_tiles = g.moe_inter / 256u;
+        g.moe_d_n_tiles = kHidden / 256u;
+        g.attn_dp       = true;
+        g.ep_size       = world_size;
+        g.local_experts = kNumExperts / world_size;
+        g.expert_base   = r * g.local_experts;
+        return g;
+    }
+
+    [[nodiscard]] bool owns_global_expert(uint32_t global_eid, uint32_t& out_local_eid) const noexcept {
+        if (global_eid >= kNumExperts) return false;
+        if (!attn_dp) {
+            out_local_eid = global_eid;
+            return true;
+        }
+        if (global_eid < expert_base || global_eid >= expert_base + local_experts) return false;
+        out_local_eid = global_eid - expert_base;
+        return true;
     }
 };
 
@@ -3506,6 +3562,14 @@ inline constexpr const char* kExpectedFwV15Sha256 =
     "fc4b227fa104e6827bf87d38f088b4a7e468093dc212bafdae47eee49060dc90"; // fw_v1.5 (hoisted ctrl validate + single-op9 wave loop + even/odd 2-MME)
 inline constexpr const char* kExpectedFwV15CaveSha256 =
     "75caf492b133db66abd836ed5ae334f3beae3c2a06cf85cffdcf61a1d47aa54e"; // 4 KiB cave digest for fw_v1.5
+inline constexpr const char* kExpectedFwV16Sha256 =
+    "ffd2463beadde26a9365deabe043720d2fbcbe483e8862e6a729ae2c52ed7e65"; // fw_v1.6 (v5-only slim + F1 pre-SOB prologue + F4 mid-wave signal/wait)
+inline constexpr const char* kExpectedFwV16CaveSha256 =
+    "a6596b6ec9a3fc511574a8d0e9365783a003d57fc496a90433e3ab55a80593c8"; // 4 KiB cave digest for fw_v1.6
+inline constexpr const char* kExpectedFwV17Sha256 =
+    "0b9f5a950423829a71ffc0b08b09e73edf0c81e5a31ad34cd7fe836c26a5f927"; // fw_v1.7 ARC Turbo (F5+F1+F4 + T1 cached CI + T2 pow2 + T3 local prod)
+inline constexpr const char* kExpectedFwV17CaveSha256 =
+    "d02649c08cc0036d6ac2b227913bb10e40eeb9e0fef0c35373ee743a115d28d0"; // 4 KiB cave digest for fw_v1.7
 inline constexpr uint32_t kExpectedFwSpecsVer       = 0x1au;
 inline constexpr uint32_t kExpectedFwHbmOff         = 0x802cu;
 inline constexpr uint32_t kExpectedFwCaveOff        = 0x6000u;
@@ -3660,7 +3724,8 @@ inline bool authenticate_mme_arc_fw(const char* scal_bin_path_override = nullptr
         if (out_sha256)  *out_sha256  = actual_sha;
         // SCAL loads the FIRST eng_mme_cmpt.bin on HABANA_SCAL_BIN_PATH -- never scan past a mismatch!
         uint8_t detected_abi = 0u;
-        if (actual_sha == kExpectedFwV15Sha256 || actual_sha == kExpectedFwV14Sha256 ||
+        if (actual_sha == kExpectedFwV17Sha256 || actual_sha == kExpectedFwV16Sha256 ||
+            actual_sha == kExpectedFwV15Sha256 || actual_sha == kExpectedFwV14Sha256 ||
             actual_sha == kExpectedFwV13Sha256 || actual_sha == kExpectedFwV12bSha256) {
             detected_abi = 5u;
         } else if (actual_sha == kExpectedFwV12Sha256) {
@@ -3670,7 +3735,9 @@ inline bool authenticate_mme_arc_fw(const char* scal_bin_path_override = nullptr
         } else {
             if (err) {
                 *err = "eng_mme_cmpt.bin SHA-256 mismatch at " + cand +
-                       " (got " + actual_sha + ", expected fw_v1.5 " + kExpectedFwV15Sha256 +
+                       " (got " + actual_sha + ", expected fw_v1.7 " + kExpectedFwV17Sha256 +
+                       ", fw_v1.6 " + kExpectedFwV16Sha256 +
+                       ", fw_v1.5 " + kExpectedFwV15Sha256 +
                        ", fw_v1.4 " + kExpectedFwV14Sha256 +
                        ", fw_v1.3 " + kExpectedFwV13Sha256 +
                        ", fw_v1.2b " + kExpectedFwV12bSha256 +
@@ -7020,7 +7087,9 @@ struct Glm53WaveMmeMoeCtx {
                 if (want_wl && dyn_ready) {
                     std::string cur_sha;
                     fw_is_v15 = banz_w19_arc_auth::authenticate_mme_arc_fw(nullptr, nullptr, &cur_sha) &&
-                                (cur_sha == banz_w19_arc_auth::kExpectedFwV15Sha256);
+                                (cur_sha == banz_w19_arc_auth::kExpectedFwV15Sha256 ||
+                                 cur_sha == banz_w19_arc_auth::kExpectedFwV16Sha256 ||
+                                 cur_sha == banz_w19_arc_auth::kExpectedFwV17Sha256);
                 }
                 holder->wave_loop_single_op9 = want_wl && dyn_ready && fw_is_v15;
                 for (uint32_t wv = 0u; wv < waves_per_l; ++wv) {
@@ -19395,21 +19464,31 @@ public:
                                              make_tpc_3d(s_dsa_sp_oabs, ge::kTpcDtBf16, 128u, 4u, nrows)},
                                             {nrows, 4u, 128u, 0u}, {4u, nrows, 1u}, {fb0, fb1, 1u}))) return false;
                                 }
-                                for (uint32_t s = 0u; s < qlen; s += kMaxDsaAttnBatch) {
+                                // Wave-27 (Opus #2 #6): Batch DSA long-prompt o_abs MMEs via head-major BGEMM
+                                // when contiguous (`qlen == kMaxDsaAttnBatch` or `qlen` shape cached) -> 16x fewer MMEs!
+                                if (levers.batch16_qabs_oabs_mme && lw.mla_w_uv != 0ULL &&
+                                    banz_glm53_p3::pick_mla_abs_bgemm_batch(
+                                        mme_cache, qlen, geom.mla_heads, /*is_o_abs=*/true) > 0u) {
                                     std::vector<const ge::PreparedLaunch*> oops;
-                                    oops.reserve(geom.mla_heads);
-                                    for (uint32_t h = 0u; h < geom.mla_heads; ++h) {
-                                        const uint64_t oah = s_dsa_sp_oabs + (uint64_t(h) * qlen + s) * kMlaKvLoraRank * 2ULL;
-                                        const uint64_t wuv = lw.mla_kv_b + (uint64_t(h) * 512ULL + 256ULL) * kMlaKvLoraRank * 2ULL;
-                                        const uint64_t oh  = s_dsa_sp_oht + (uint64_t(h) * qlen + s) * kMlaVDim * 2ULL;
-                                        const auto* pl = dbx.prep_mme(
-                                            {kMaxDsaAttnBatch, kMlaKvLoraRank, kMlaVDim,
-                                             ge::MmeDType::BF16, 0u, 1u, ge::MmeDType::BF16, 1u},
-                                            oah, wuv, oh);
-                                        if (!pl) return false;
-                                        oops.push_back(pl);
-                                    }
+                                    if (!append_headmajor_o_abs_mme(dbx, qlen, s_dsa_sp_oabs, lw, s_dsa_sp_oht, oops)) return false;
                                     stream.enqueue_barrier_ops(oops);
+                                } else {
+                                    for (uint32_t s = 0u; s < qlen; s += kMaxDsaAttnBatch) {
+                                        std::vector<const ge::PreparedLaunch*> oops;
+                                        oops.reserve(geom.mla_heads);
+                                        for (uint32_t h = 0u; h < geom.mla_heads; ++h) {
+                                            const uint64_t oah = s_dsa_sp_oabs + (uint64_t(h) * qlen + s) * kMlaKvLoraRank * 2ULL;
+                                            const uint64_t wuv = lw.mla_kv_b + (uint64_t(h) * 512ULL + 256ULL) * kMlaKvLoraRank * 2ULL;
+                                            const uint64_t oh  = s_dsa_sp_oht + (uint64_t(h) * qlen + s) * kMlaVDim * 2ULL;
+                                            const auto* pl = dbx.prep_mme(
+                                                {kMaxDsaAttnBatch, kMlaKvLoraRank, kMlaVDim,
+                                                 ge::MmeDType::BF16, 0u, 1u, ge::MmeDType::BF16, 1u},
+                                                oah, wuv, oh);
+                                            if (!pl) return false;
+                                            oops.push_back(pl);
+                                        }
+                                        stream.enqueue_barrier_ops(oops);
+                                    }
                                 }
                                 uint32_t rb0_m = 1u, rb1_m = 1u;
                                 choose_boxes_2d(qlen, geom.mla_heads, rb0_m, rb1_m, 24u);
@@ -23952,9 +24031,26 @@ public:
                 return ArcDoorbellResult::kFallbackClean;
             }
             {
+                // Wave-27 (Opus #1): Optional async submission (`BANZ_ROCE_INCHAIN_ASYNC_SUBMIT=1`)
+                // queues the spliced AR CCB directly into the Scheduler-ARC ring so the next
+                // compute segment dispatches back-to-back on-card with zero post-AR host turnaround!
+                const char* async_ar_env = std::getenv("BANZ_ROCE_INCHAIN_ASYNC_SUBMIT");
+                const bool want_async_ar = (async_ar_env && (async_ar_env[0] == '1' || async_ar_env[0] == 'y' || async_ar_env[0] == 't'));
+                const bool is_last_call  = (cidx + 1u >= inchain_roce_plan_.calls_per_step);
+                bool sub_ok = false;
                 bool maybe_inflight = false;
-                const bool sub_ok = stream.submit_and_wait(
-                    inchain_roce_ccb_cache_[cidx].spliced_ccb, 1u, 2000.0, &maybe_inflight);
+                if (want_async_ar && !is_last_call) {
+                    uint64_t ar_tgt = 0ULL;
+                    sub_ok = stream.submit_async(inchain_roce_ccb_cache_[cidx].spliced_ccb, 1u, ar_tgt);
+                    if (sub_ok) {
+                        inflight_deq_tgt = ar_tgt;
+                    } else {
+                        maybe_inflight = true;
+                    }
+                } else {
+                    sub_ok = stream.submit_and_wait(
+                        inchain_roce_ccb_cache_[cidx].spliced_ccb, 1u, 2000.0, &maybe_inflight);
+                }
                 if (!sub_ok) {
                     if (maybe_inflight) card_poisoned = true;
                     arc_roce_poisoned_ = true;

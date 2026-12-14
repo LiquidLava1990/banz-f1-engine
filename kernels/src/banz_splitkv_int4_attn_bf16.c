@@ -482,8 +482,8 @@ static inline uchar256 skv_ld_kv_u8(tensor t, int col, int sl, int kv_h, int pb,
 #endif
 }
 
-// 4x-MLP prefetch + 4-way interleaved INT4 sign-extend (hides 4-cycle shl/ash RAW latency!).
-static inline void skv_prefetch8_i4(tensor t, int sb, int kv_h, int pb, int use_l0) {
+// 4x-MLP prefetch + 4-way interleaved INT4 sign-extend (kept for fallback reference).
+static inline __attribute__((unused)) void skv_prefetch8_i4(tensor t, int sb, int kv_h, int pb, int use_l0) {
   #pragma clang loop unroll(disable)
   for (int h = 0; h < 8; h += 4) {
     const int s = sb + h;
@@ -577,35 +577,66 @@ static inline float128 skv_fast_m0_d256_4h_swz_g256(tensor k_packed,
       const int sb = sl;
       sl += 8;
 
-      skv_prefetch8_i4(k_packed, sb, kv_h0, pb, use_l0);
-
-      // Stage 1a: 8-token x 4-head mac.bf16 + cross-DG pack
+      // Stage 1a (Wave-27 direct-register + 2-token interleaved cross-DG): ZERO g_kv_i8 VLM round-trip!
       #pragma clang loop unroll(disable)
-      for (int tk = 0; tk < 8; ++tk) {
-        const bfloat256 kbf = v_convert_i8_to_bf16_all_b(g_kv_i8[tk], 0);
-        float128 p0 = v_bf16_mac_acc32_b(g_q_bf[0 * SKV_MAX_BF128 + 0], kbf.v1, z128);
-        float128 p1 = v_bf16_mac_acc32_b(g_q_bf[1 * SKV_MAX_BF128 + 0], kbf.v1, z128);
-        float128 p2 = v_bf16_mac_acc32_b(g_q_bf[2 * SKV_MAX_BF128 + 0], kbf.v1, z128);
-        float128 p3 = v_bf16_mac_acc32_b(g_q_bf[3 * SKV_MAX_BF128 + 0], kbf.v1, z128);
-        p0 = v_bf16_mac_acc32_b(g_q_bf[0 * SKV_MAX_BF128 + 1], kbf.v2, p0);
-        p1 = v_bf16_mac_acc32_b(g_q_bf[1 * SKV_MAX_BF128 + 1], kbf.v2, p1);
-        p2 = v_bf16_mac_acc32_b(g_q_bf[2 * SKV_MAX_BF128 + 1], kbf.v2, p2);
-        p3 = v_bf16_mac_acc32_b(g_q_bf[3 * SKV_MAX_BF128 + 1], kbf.v2, p3);
+      for (int tk = 0; tk < 8; tk += 2) {
+        uchar256 ku0 = skv_ld_kv_u8(k_packed, 0, sb + tk + 0, kv_h0, pb, use_l0);
+        uchar256 ku1 = skv_ld_kv_u8(k_packed, 0, sb + tk + 1, kv_h0, pb, use_l0);
+        ku0 = ku0 << (unsigned char)4;
+        ku1 = ku1 << (unsigned char)4;
+        const char256 ki0 = ((char256)ku0) >> (char)4;
+        const char256 ki1 = ((char256)ku1) >> (char)4;
+        const bfloat256 kbf0 = v_convert_i8_to_bf16_all_b(ki0, 0);
+        const bfloat256 kbf1 = v_convert_i8_to_bf16_all_b(ki1, 0);
+        float128 p0 = v_bf16_mac_acc32_b(g_q_bf[0 * SKV_MAX_BF128 + 0], kbf0.v1, z128);
+        float128 p1 = v_bf16_mac_acc32_b(g_q_bf[1 * SKV_MAX_BF128 + 0], kbf0.v1, z128);
+        float128 p2 = v_bf16_mac_acc32_b(g_q_bf[2 * SKV_MAX_BF128 + 0], kbf0.v1, z128);
+        float128 p3 = v_bf16_mac_acc32_b(g_q_bf[3 * SKV_MAX_BF128 + 0], kbf0.v1, z128);
+        p0 = v_bf16_mac_acc32_b(g_q_bf[0 * SKV_MAX_BF128 + 1], kbf0.v2, p0);
+        p1 = v_bf16_mac_acc32_b(g_q_bf[1 * SKV_MAX_BF128 + 1], kbf0.v2, p1);
+        p2 = v_bf16_mac_acc32_b(g_q_bf[2 * SKV_MAX_BF128 + 1], kbf0.v2, p2);
+        p3 = v_bf16_mac_acc32_b(g_q_bf[3 * SKV_MAX_BF128 + 1], kbf0.v2, p3);
         const float64 d0 = p0.v1 + p0.v2;
         const float64 d1 = p1.v1 + p1.v2;
         const float64 d2 = p2.v1 + p2.v2;
         const float64 d3 = p3.v1 + p3.v2;
+
+        float128 q0 = v_bf16_mac_acc32_b(g_q_bf[0 * SKV_MAX_BF128 + 0], kbf1.v1, z128);
+        float128 q1 = v_bf16_mac_acc32_b(g_q_bf[1 * SKV_MAX_BF128 + 0], kbf1.v1, z128);
+        float128 q2 = v_bf16_mac_acc32_b(g_q_bf[2 * SKV_MAX_BF128 + 0], kbf1.v1, z128);
+        float128 q3 = v_bf16_mac_acc32_b(g_q_bf[3 * SKV_MAX_BF128 + 0], kbf1.v1, z128);
+        q0 = v_bf16_mac_acc32_b(g_q_bf[0 * SKV_MAX_BF128 + 1], kbf1.v2, q0);
+        q1 = v_bf16_mac_acc32_b(g_q_bf[1 * SKV_MAX_BF128 + 1], kbf1.v2, q1);
+        q2 = v_bf16_mac_acc32_b(g_q_bf[2 * SKV_MAX_BF128 + 1], kbf1.v2, q2);
+        q3 = v_bf16_mac_acc32_b(g_q_bf[3 * SKV_MAX_BF128 + 1], kbf1.v2, q3);
+        const float64 e0 = q0.v1 + q0.v2;
+        const float64 e1 = q1.v1 + q1.v2;
+        const float64 e2 = q2.v1 + q2.v2;
+        const float64 e3 = q3.v1 + q3.v2;
+
+        // Interleaved 2-token cross-DG reduction (hides 4-cycle VPU RAW latency!)
         const float64 a01 = v_f32_mov_dual_group_all_b(d1, 0xFFFFFFFFu, 0, 0, 0, 1, MkWrA(0, 0, 3, 3), d0);
         const float64 b01 = v_f32_mov_dual_group_all_b(d0, 0xFFFFFFFFu, 2, 3, 0, 0, MkWrA(3, 3, 0, 0), d1);
         const float64 a23 = v_f32_mov_dual_group_all_b(d3, 0xFFFFFFFFu, 0, 0, 0, 1, MkWrA(0, 0, 3, 3), d2);
         const float64 b23 = v_f32_mov_dual_group_all_b(d2, 0xFFFFFFFFu, 2, 3, 0, 0, MkWrA(3, 3, 0, 0), d3);
+        const float64 c01 = v_f32_mov_dual_group_all_b(e1, 0xFFFFFFFFu, 0, 0, 0, 1, MkWrA(0, 0, 3, 3), e0);
+        const float64 f01 = v_f32_mov_dual_group_all_b(e0, 0xFFFFFFFFu, 2, 3, 0, 0, MkWrA(3, 3, 0, 0), e1);
+        const float64 c23 = v_f32_mov_dual_group_all_b(e3, 0xFFFFFFFFu, 0, 0, 0, 1, MkWrA(0, 0, 3, 3), e2);
+        const float64 f23 = v_f32_mov_dual_group_all_b(e2, 0xFFFFFFFFu, 2, 3, 0, 0, MkWrA(3, 3, 0, 0), e3);
         const float64 p01 = a01 + b01;
         const float64 p23 = a23 + b23;
-        float64 u = v_f32_mov_dual_group_all_b(p01, 0xFFFFFFFFu, 0, 2, 0, 0, MkWrA(3, 3, 0, 0), 0);
-        float64 w = v_f32_mov_dual_group_all_b(p01, 0xFFFFFFFFu, 1, 3, 0, 0, MkWrA(3, 3, 0, 0), 0);
-        u = v_f32_mov_dual_group_all_b(p23, 0xFFFFFFFFu, 0, 0, 0, 2, MkWrA(0, 0, 3, 3), u);
-        w = v_f32_mov_dual_group_all_b(p23, 0xFFFFFFFFu, 0, 0, 1, 3, MkWrA(0, 0, 3, 3), w);
-        g_kv_sc[tk] = u + w;
+        const float64 q01 = c01 + f01;
+        const float64 q23 = c23 + f23;
+        float64 u0 = v_f32_mov_dual_group_all_b(p01, 0xFFFFFFFFu, 0, 2, 0, 0, MkWrA(3, 3, 0, 0), 0);
+        float64 w0 = v_f32_mov_dual_group_all_b(p01, 0xFFFFFFFFu, 1, 3, 0, 0, MkWrA(3, 3, 0, 0), 0);
+        float64 u1 = v_f32_mov_dual_group_all_b(q01, 0xFFFFFFFFu, 0, 2, 0, 0, MkWrA(3, 3, 0, 0), 0);
+        float64 w1 = v_f32_mov_dual_group_all_b(q01, 0xFFFFFFFFu, 1, 3, 0, 0, MkWrA(3, 3, 0, 0), 0);
+        u0 = v_f32_mov_dual_group_all_b(p23, 0xFFFFFFFFu, 0, 0, 0, 2, MkWrA(0, 0, 3, 3), u0);
+        w0 = v_f32_mov_dual_group_all_b(p23, 0xFFFFFFFFu, 0, 0, 1, 3, MkWrA(0, 0, 3, 3), w0);
+        u1 = v_f32_mov_dual_group_all_b(q23, 0xFFFFFFFFu, 0, 0, 0, 2, MkWrA(0, 0, 3, 3), u1);
+        w1 = v_f32_mov_dual_group_all_b(q23, 0xFFFFFFFFu, 0, 0, 1, 3, MkWrA(0, 0, 3, 3), w1);
+        g_kv_sc[tk + 0] = u0 + w0;
+        g_kv_sc[tk + 1] = u1 + w1;
       }
 
       // Stage 1b: 4-token INTERLEAVED intra-DG butterfly (eliminates 4-cycle VPU RAW stalls!)
@@ -638,8 +669,6 @@ static inline float128 skv_fast_m0_d256_4h_swz_g256(tensor k_packed,
         m_blk = (h == 0) ? mh : v_f32_max_b(m_blk, mh);
       }
 
-      skv_prefetch8_i4(v_packed, sb, kv_h0, pb, use_l0);
-
       // Stage 2: Single-call 16-lane-packed online softmax (ap + 8 tokens x 4 heads = 36 exps!)
       const float64 m_new  = v_f32_sel_grt_f32_b(l_st, zf, v_f32_max_b(m_st, m_blk), m_blk);
       const float64 m_safe = v_f32_sel_grt_f32_b(l_st, zf, m_st, m_new);
@@ -671,11 +700,14 @@ static inline float128 skv_fast_m0_d256_4h_swz_g256(tensor k_packed,
       const float64 ew = v_f32_mov_group_b(eall, 0xFFFFFFFFu, SKV_SW_G0_TO_G1, eall);
       uint64 shm_u = shm_base_u;
 
-      // Stage 3: Zero-NOP 8-token x 4-head exact FP32 PV accumulation (pre-sign-extended, 0 mul.i32!)
+      // Stage 3 (Wave-27 direct-register V streaming): ZERO g_kv_i8 VLM round-trip, exact FP32 PV!
       #pragma clang loop unroll(disable)
       for (int tk = 0; tk < 8; ++tk) {
         const float vs = s_f32_ld_g(gen_addr((int5){0, sb + tk, kv_h0, pb, 0}, v_scales));
-        const bfloat256 vbf = v_convert_i8_to_bf16_all_b(g_kv_i8[tk], 0);
+        uchar256 vu = skv_ld_kv_u8(v_packed, 0, sb + tk, kv_h0, pb, use_l0);
+        vu = vu << (unsigned char)4;
+        const char256 vi = ((char256)vu) >> (char)4;
+        const bfloat256 vbf = v_convert_i8_to_bf16_all_b(vi, 0);
         const float64 sw = v_f32_shuffle_b(ew, (uchar256)shm_u, 0, ew) * vs;
         shm_u = shm_u + 0x01010101u;
         const float128 vf0 = v_convert_bf16_to_f32_all_b(vbf.v1);

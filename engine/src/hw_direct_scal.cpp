@@ -3128,6 +3128,36 @@ bool verify_chain_mme_op9_ecb_image_per_eng(const std::vector<uint8_t>& mme_img,
     return true;
 }
 
+namespace {
+
+// fw_v1.6 mid_wave_cfg gate (mirrors banz_validate_ctrl in arc_fw/fw_v16/banz_moe_handler_v16.c and the
+// unchanged copy in arc_fw/fw_v17/banz_moe_handler_v17.c; fw_v1.7 keeps the fw_v1.6 wire ABI byte-for-byte,
+// so one encoder serves both images). 0 is always valid (disabled); nonzero needs ABI v5 + wave_loop_single_op9, SIGNAL and/or WAIT,
+// mid_split_slot >= 1 and reserved bits [31:23] clear. mid_sob_id <= 8191 holds by field width.
+bool validate_v5_mid_wave_cfg(const WaveMmeOp9ChainSpec& spec, uint8_t eff_abi, std::string* why) {
+    const uint32_t cfg = spec.v5_mid_wave_cfg;
+    auto fail = [&](const char* m) {
+        if (why) *why = std::string("v5_mid_wave_cfg: ") + m;
+        return false;
+    };
+    if (cfg == 0u) return true;
+    if (eff_abi != 5u || !spec.wave_loop_single_op9) {
+        return fail("requires ABI v5 (use_abi_v5) and wave_loop_single_op9=true (fw_v1.6 / fw_v1.7)");
+    }
+    if ((cfg & kBanzV5MidCfgRsvdMask) != 0u) {
+        return fail("reserved bits [31:23] set (pack_v5_mid_wave_cfg rejected its input?)");
+    }
+    if ((cfg & (kBanzV5MidCfgSignalBit | kBanzV5MidCfgWaitBit)) == 0u) {
+        return fail("nonzero config without MID_SIGNAL or MID_WAIT bit");
+    }
+    if (((cfg >> kBanzV5MidCfgSplitShift) & kBanzV5MidCfgSplitMask) == 0u) {
+        return fail("mid_split_slot must be 1..255 when MID_SIGNAL or MID_WAIT is set");
+    }
+    return true;
+}
+
+} // namespace
+
 bool encode_wave_op9_ctrl_block(const WaveOp9CtrlBlockV4Raw& base_v4,
                                 const WaveMmeOp9ChainSpec& spec,
                                 std::vector<uint8_t>& out_bytes,
@@ -3150,6 +3180,9 @@ bool encode_wave_op9_ctrl_block(const WaveOp9CtrlBlockV4Raw& base_v4,
     std::string loop_why;
     if (spec.wave_loop_single_op9 &&
         !validate_wave_loop_single_op9(spec, static_cast<uint32_t>(base_v4.flags) | spec.v5_flags, &loop_why)) {
+        return fail("encode_wave_op9_ctrl_block: " + loop_why);
+    }
+    if (!validate_v5_mid_wave_cfg(spec, eff_abi, &loop_why)) {
         return fail("encode_wave_op9_ctrl_block: " + loop_why);
     }
 
@@ -3230,7 +3263,7 @@ bool encode_wave_op9_ctrl_block(const WaveOp9CtrlBlockV4Raw& base_v4,
     raw5.active_slots_core_addr = active_ca;
     raw5.slot_meta_core_addr    = slot_meta_core_addr;
     raw5.dyn_cfg_core_addr      = dyn_cfg_core_addr;
-    raw5.v5_reserved            = 0u;
+    raw5.v5_reserved            = spec.v5_mid_wave_cfg; // validated above; 0 keeps fw_v1.5 bit-exact
     raw5.pad128[0] = raw5.pad128[1] = raw5.pad128[2] = raw5.pad128[3] = 0u;
 
     out_bytes.resize(sizeof(raw5));

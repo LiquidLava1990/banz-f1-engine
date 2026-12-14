@@ -153,6 +153,48 @@ inline constexpr const char* kFwV15Sha256             =
     "fc4b227fa104e6827bf87d38f088b4a7e468093dc212bafdae47eee49060dc90";
 inline constexpr const char* kFwV15CaveSha256         =
     "75caf492b133db66abd836ed5ae334f3beae3c2a06cf85cffdcf61a1d47aa54e";
+// Stamped from arc_fw/fw_v16/patch_fw_v16.py (4032 B cave, 64 B slack, 96 B max stack, F5+F1+F4).
+inline constexpr const char* kFwV16Sha256             =
+    "ffd2463beadde26a9365deabe043720d2fbcbe483e8862e6a729ae2c52ed7e65";
+inline constexpr const char* kFwV16CaveSha256         =
+    "a6596b6ec9a3fc511574a8d0e9365783a003d57fc496a90433e3ab55a80593c8";
+// Stamped from arc_fw/fw_v17/patch_fw_v17.py (4092 B cave, 4 B slack, 96 B max stack, 51/51 SIM,
+// 209/209 verify: F5+F1+F4 + T1 cached CQ4 CI + T2 pow2 stride + T3 local prod + zero-call hot path).
+inline constexpr const char* kFwV17Sha256             =
+    "0b9f5a950423829a71ffc0b08b09e73edf0c81e5a31ad34cd7fe836c26a5f927";
+inline constexpr const char* kFwV17CaveSha256         =
+    "d02649c08cc0036d6ac2b227913bb10e40eeb9e0fef0c35373ee743a115d28d0";
+// fw_v1.7 T1 firmware-private DCCM halfword (cached lagging CQ4 CI in [3:0], valid in bit 8); the host never
+// writes it. Mirrors BANZ_ARC_DCCM_CACHED_CI_VA in arc_fw/fw_v17/banz_arc_abi_v5.h.
+inline constexpr uint32_t kBanzArcDccmCachedCiVaV17   = 0x80002324u;
+// fw_v1.6 (arc_fw/fw_v16/banz_arc_abi_v5.h): ABI v5 +0x6c `v5_reserved` becomes `mid_wave_cfg`
+// (0 = disabled, bit-exact fw_v1.5). [12:0] mid_sob_id, [13] MID_SIGNAL (MME SyncObject signal on the
+// last slot below mid_split_slot, or the last active slot), [14] MID_WAIT (poll (sob_dcore, mid_sob_id)
+// to sob_target once before slot >= mid_split_slot), [22:15] mid_split_slot (1..255), [31:23] MUST be 0.
+// Only valid with ABI v5 + `wave_loop_single_op9`; fw_v1.5 and older reject any nonzero value.
+inline constexpr uint32_t kBanzV5MidCfgSobMask        = 0x00001FFFu;
+inline constexpr uint32_t kBanzV5MidCfgSignalBit      = 1u << 13;
+inline constexpr uint32_t kBanzV5MidCfgWaitBit        = 1u << 14;
+inline constexpr uint32_t kBanzV5MidCfgSplitShift     = 15u;
+inline constexpr uint32_t kBanzV5MidCfgSplitMask      = 0xFFu;
+inline constexpr uint32_t kBanzV5MidCfgRsvdMask       = 0xFF800000u;
+// Returned by `pack_v5_mid_wave_cfg` for unencodable input; reserved bits set so the encoder rejects it.
+inline constexpr uint32_t kBanzV5MidCfgInvalid        = 0xFFFFFFFFu;
+static_assert(kBanzV5MidCfgSobMask == kBanzArcMaxSobIdV3, "13-bit mid_sob_id must cover exactly 0..8191");
+static_assert((kBanzV5MidCfgSobMask | kBanzV5MidCfgSignalBit | kBanzV5MidCfgWaitBit |
+               (kBanzV5MidCfgSplitMask << kBanzV5MidCfgSplitShift)) == ~kBanzV5MidCfgRsvdMask,
+              "mid_wave_cfg fields must tile bits [22:0] exactly");
+
+// Packs fw_v1.6 `mid_wave_cfg`. Returns 0 (disabled) when neither `signal` nor `wait` is set, and
+// kBanzV5MidCfgInvalid when `mid_sob_id > 8191` or `mid_split_slot == 0` with signal/wait requested.
+inline constexpr uint32_t pack_v5_mid_wave_cfg(uint16_t mid_sob_id, uint8_t mid_split_slot,
+                                               bool signal, bool wait) noexcept {
+    if (!signal && !wait) return 0u;
+    if (mid_sob_id > kBanzArcMaxSobIdV3 || mid_split_slot == 0u) return kBanzV5MidCfgInvalid;
+    return static_cast<uint32_t>(mid_sob_id) |
+           (static_cast<uint32_t>(mid_split_slot) << kBanzV5MidCfgSplitShift) |
+           (signal ? kBanzV5MidCfgSignalBit : 0u) | (wait ? kBanzV5MidCfgWaitBit : 0u);
+}
 inline constexpr uint32_t kBanzMmeRmwBf16AddUserData  = 0x03F0340Du;
 
 // Wave 23 Exotic Lever 6A: PDMA workload_type selection (`0` = throughput/fragmentation >= 1 MiB,
@@ -215,7 +257,7 @@ struct WaveOp9CtrlBlockV5Raw {
     uint32_t active_slots_core_addr = 0u; // +0x60
     uint32_t slot_meta_core_addr    = 0u; // +0x64
     uint32_t dyn_cfg_core_addr      = 0u; // +0x68
-    uint32_t v5_reserved            = 0u; // +0x6c (MUST be 0)
+    uint32_t v5_reserved            = 0u; // +0x6c (fw_v1.6 mid_wave_cfg; MUST be 0 for fw_v1.5 and older)
     uint32_t pad128[4]              = {0u, 0u, 0u, 0u}; // +0x70..+0x7f (128 B slot alignment pad)
 };
 static_assert(sizeof(WaveOp9CtrlBlockV5Raw) == kBanzArcCtrlBlockStrideV5,
@@ -274,6 +316,10 @@ struct WaveMmeOp9ChainSpec {
     // kBanzMoeCtrlFlagV5EvenOdd bit set iff even_odd_2mme, and inter_eb_all_slots == false (the loop
     // emits INTER_EB / SWTC only on the final slot). false keeps fw_v1.4 output bit-identical.
     bool     wave_loop_single_op9             = false;
+    // fw_v1.6 opt-in mid-wave MME SyncObject signal / wait (see pack_v5_mid_wave_cfg). 0 keeps the
+    // encoded ctrl block bit-identical to fw_v1.5; nonzero requires use_abi_v5 + wave_loop_single_op9
+    // and is written into WaveOp9CtrlBlockV5Raw::v5_reserved (+0x6c).
+    uint32_t v5_mid_wave_cfg                  = 0u;
 };
 
 // Encodes either an exact 96 B ABI v4 control block (`!spec.use_abi_v5 && spec.abi_version != 5`)

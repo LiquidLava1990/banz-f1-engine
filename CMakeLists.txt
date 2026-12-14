@@ -637,4 +637,41 @@ if(BANZ_BUILD_TESTS)
     target_link_libraries(test_banz_ep4_repack_and_ksob PRIVATE banz_f1)
     target_compile_options(test_banz_ep4_repack_and_ksob PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
     add_test(NAME banz_ep4_repack_and_ksob COMMAND test_banz_ep4_repack_and_ksob)
+
+    add_executable(test_banz_fw_v16_slim
+        tests/test_banz_fw_v16_slim.cpp
+    )
+    target_link_libraries(test_banz_fw_v16_slim PRIVATE banz_f1)
+    target_compile_options(test_banz_fw_v16_slim PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME banz_fw_v16_slim COMMAND test_banz_fw_v16_slim)
+
+    add_executable(test_banz_v16_engine_and_roce
+        tests/test_banz_v16_engine_and_roce.cpp
+    )
+    target_link_libraries(test_banz_v16_engine_and_roce PRIVATE banz_f1)
+    target_compile_options(test_banz_v16_engine_and_roce PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME banz_v16_engine_and_roce COMMAND test_banz_v16_engine_and_roce)
+
+    add_executable(test_banz_v16_layer_ccb
+        tests/test_banz_v16_layer_ccb.cpp
+    )
+    target_include_directories(test_banz_v16_layer_ccb PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_banz_v16_layer_ccb PRIVATE banz_f1)
+    target_compile_options(test_banz_v16_layer_ccb PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME banz_v16_layer_ccb COMMAND test_banz_v16_layer_ccb)
+
+    add_executable(test_banz_fw_v17_turbo
+        tests/test_banz_fw_v17_turbo.cpp
+    )
+    target_link_libraries(test_banz_fw_v17_turbo PRIVATE banz_f1)
+    target_compile_options(test_banz_fw_v17_turbo PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME banz_fw_v17_turbo COMMAND test_banz_fw_v17_turbo)
+
+    add_executable(test_banz_v17_dsa_and_halfwave
+        tests/test_banz_v17_dsa_and_halfwave.cpp
+    )
+    target_include_directories(test_banz_v17_dsa_and_halfwave PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_banz_v17_dsa_and_halfwave PRIVATE banz_f1)
+    target_compile_options(test_banz_v17_dsa_and_halfwave PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME banz_v17_dsa_and_halfwave COMMAND test_banz_v17_dsa_and_halfwave)
 endif()

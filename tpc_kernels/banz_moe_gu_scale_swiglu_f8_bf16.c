@@ -38,7 +38,10 @@
 //            bit 1 (2) = out_bf16 (write BF16 to t4 instead of FP8_143; no VLM pass, no mid_sc write)
 //            bit 2 (4) = mul_rw   (when out_bf16 is set, multiply output by t5[m] router weight)
 //            bit 3 (8) = bf16_round_mid (diagnostic parity: round scaled gate/up to BF16 before SwiGLU)
+//            bit 4 (16) = half_wave_rows (process only `[row_start, row_end)`)
 //   limit  : SwiGLU clamp limit (0.0f = unclamped Qwen4; >0.0f = gate <= limit, up in [-limit, limit] GLM-5.3)
+//   row_start : SRF 4, inclusive row bound when flags & 16
+//   row_end   : SRF 5, exclusive row bound when flags & 16
 //
 // Grid:
 //   dim0 = U (m_tot), dim1 = 1, dim2 = 1; box0 = ceil(U / 24).
@@ -92,7 +95,9 @@ void main(tensor gu_in,
           int e_ff,
           int m_tot,
           int flags,
-          float limit) {
+          float limit,
+          int row_start,
+          int row_end) {
   const int out_bf16 = (flags & 2) != 0;
   if (e_ff <= 0 || (e_ff & 255) != 0 || m_tot <= 0 || (!out_bf16 && e_ff > 2048)) {
     return;
@@ -101,6 +106,7 @@ void main(tensor gu_in,
   const int skip_xsc = (flags & 1) != 0;
   const int mul_rw = out_bf16 && ((flags & 4) != 0);
   const int bf16_round_mid = (flags & 8) != 0;
+  const int half_wave_rows = (flags & 16) != 0;
   const int gu_dim = e_ff << 1;
   const int n_blks_half = e_ff >> 7;
   const int n_blks_full = gu_dim >> 7;
@@ -120,9 +126,15 @@ void main(tensor gu_in,
   const int5 beg = get_index_space_offset();
   const int5 end = beg + get_index_space_size();
 
-  const int mb = s_i32_max(beg[0], 0);
+  const int range_start = half_wave_rows ? s_i32_max(row_start, 0) : 0;
+  const int range_end = half_wave_rows ? s_i32_min(s_i32_max(row_end, 0), m_tot) : m_tot;
+  const int mb = s_i32_max(beg[0], range_start);
   int me = s_i32_min(end[0], s_i32_min(m_tot, s_i32_min((int)get_dim_size(gu_in, 1),
-                                                        (int)get_dim_size(mid_out, 1))));
+                                                         (int)get_dim_size(mid_out, 1))));
+  me = s_i32_min(me, range_end);
+  if (mb >= me) {
+    return;
+  }
   if (!skip_xsc) {
     me = s_i32_min(me, (int)get_dim_size(slot_xsc, 0));
   }
