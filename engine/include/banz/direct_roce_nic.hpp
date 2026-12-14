@@ -1154,6 +1154,7 @@ struct RoceCollectiveConfig {
     DeterministicArAlgorithm deterministic_algo        = DeterministicArAlgorithm::Auto;
     size_t                   scatter_gather_min_bytes  = kG2DefaultScatterGatherMinBytes;
     bool                     stage_local_self_slot     = false; // True only for contiguous-slot kernels
+    bool                     provision_ksob_qps        = false; // Dedicated 2nd QP pair exclusively for kSob in-chain doorbells
 };
 
 class RoceOrShmCollective {
@@ -1241,6 +1242,11 @@ public:
                                           std::string* err_msg = nullptr);
     uint32_t peer_hw_nic(uint32_t src_rank, uint32_t dst_rank, uint32_t link_idx) const noexcept;
     uint32_t peer_local_qpn(uint32_t src_rank, uint32_t dst_rank, uint32_t link_idx) const noexcept;
+    // Dedicated second QP pair exclusively owned by zero-host kSob in-chain doorbells (never collides with kCqUsr QPs).
+    bool                     has_dedicated_ksob_qps() const noexcept { return ksob_qps_ready_; }
+    int                      peer_ksob_qp_idx(uint32_t src_rank, uint32_t dst_rank, uint32_t link_idx) const noexcept;
+    uint32_t                 peer_ksob_local_qpn(uint32_t src_rank, uint32_t dst_rank, uint32_t link_idx) const noexcept;
+    const DirectRoceQpState* peer_ksob_qp_state(uint32_t src_rank, uint32_t dst_rank, uint32_t link_idx) const noexcept;
 
     DeterministicArAlgorithm select_deterministic_algo(size_t bytes) const noexcept;
 
@@ -1444,6 +1450,9 @@ private:
     size_t                           rx_slot_bytes_ = 0u;
     // `peer_qps_[src][dst][link]` = qp_idx inside `roce_cards_[src]` (-1 if unused).
     int                              peer_qps_[ge::kMaxWorldSize][ge::kMaxWorldSize][kG2LinksPerPeer]{};
+    // Dedicated second QP pair exclusively for in-chain kSob doorbells (-1 if not provisioned).
+    int                              ksob_peer_qps_[ge::kMaxWorldSize][ge::kMaxWorldSize][kG2LinksPerPeer]{};
+    bool                             ksob_qps_ready_ = false;
     uint32_t                         peer_nics_[ge::kMaxWorldSize][ge::kMaxWorldSize][kG2LinksPerPeer]{};
     FastArShmArena                   shm_{};
     AtomicSpinBarrier                roce_bar_{};

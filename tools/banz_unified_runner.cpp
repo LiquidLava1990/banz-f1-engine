@@ -1350,13 +1350,13 @@ struct Wave16LeverPlan {
     bool        device_penalty_mask         = true;   // [Wave 18 Promoted] Safe default ON for all models (banz_apply_penalties_bf16.o; fails closed to host if ELF absent)
     bool        device_penalty_mask_explicit = false; // [Opus W16 P2-21] True if user explicitly passed `device_penalty_mask=...`
     bool        wave_mme_fp8_moe            = false;  // Opt-in experimental default OFF (Path A single_ccb_sched_fence for FP8/FP4 MoE)
-    bool        wave_mme_arc_op9            = false;  // [Wave 20] Opt-in experimental default OFF (fw_v1.2a ABI v4 unbroken op9 + ELFs #84/#85)
+    bool        wave_mme_arc_op9            = false;  // [Wave 25] Opt-in experimental default OFF (fw_v1.3 ABI v5 Compact v5 + op9_dedup + v5_dyn_patch)
     bool        dsa_ecb_ptr_swap            = false;  // [Wave 18 Promoted] Enabled by default when dsa_swap_eligible (MLA/DSA sparse models)
     bool        edma_sram_prefetch          = false;  // Opt-in experimental default OFF until silicon proof passes
     bool        wave_mme_eligible           = false;
     std::string wave_mme_dispatch_mode      = "none"; // "single_ccb_sched_fence" | "none"
-    std::string wave_mme_arc_fw             = "none"; // "fw_v1.2a" | "none"
-    uint32_t    wave_mme_arc_abi_version    = 0u;     // 4 when wave_mme_eligible, else 0
+    std::string wave_mme_arc_fw             = "none"; // "fw_v1.4" | "none"
+    uint32_t    wave_mme_arc_abi_version    = 0u;     // 5 when wave_mme_eligible, else 0
     bool        dsa_swap_eligible           = false;
     uint32_t    dsa_swap_budget_mib         = 0u;
     bool        edma_prefetch_eligible      = false;
@@ -2655,8 +2655,8 @@ static void plan_wave16_model_eligibility(ExecutionPlan& plan) {
          qlow.find("fp8") != std::string::npos || qlow.find("fp4") != std::string::npos);
     w.wave_mme_eligible        = fp8_or_fp4_moe;
     w.wave_mme_dispatch_mode   = fp8_or_fp4_moe ? "single_ccb_sched_fence" : "none";
-    w.wave_mme_arc_fw          = fp8_or_fp4_moe ? "fw_v1.2a" : "none";
-    w.wave_mme_arc_abi_version = fp8_or_fp4_moe ? 4u : 0u;
+    w.wave_mme_arc_fw          = fp8_or_fp4_moe ? "fw_v1.4" : "none";
+    w.wave_mme_arc_abi_version = fp8_or_fp4_moe ? 5u : 0u;
 
     // 3) DSA/MLA working-set-admitted ECB pointer-swap eligibility
     const std::string alow = to_lower_ascii(s.attention.kind);
@@ -3252,7 +3252,7 @@ static int cmd_list_levers(bool as_json) {
           << "{\"name\":\"device_topk_sample\",\"safety\":\"safe\",\"default\":\"true\",\"kernel\":\"banz_topk64_bf16.o\"},"
           << "{\"name\":\"device_penalty_mask\",\"safety\":\"safe\",\"default\":\"true\",\"kernel\":\"banz_apply_penalties_bf16.o\"},"
           << "{\"name\":\"wave_mme_fp8_moe\",\"safety\":\"experimental\",\"default\":\"false\",\"dispatch_mode\":\"single_ccb_sched_fence\",\"kernel\":\"banz_patch_mme_ecb.o\"},"
-          << "{\"name\":\"wave_mme_arc_op9\",\"safety\":\"experimental\",\"default\":\"false\",\"arc_fw\":\"fw_v1.2a\",\"arc_abi_version\":4,\"kernels\":[\"banz_patch_mme_ecb.o\",\"banz_moe_gu_scale_swiglu_f8_bf16.o\",\"banz_moe_dn_scale_scatter_bf16.o\"]},"
+          << "{\"name\":\"wave_mme_arc_op9\",\"safety\":\"experimental\",\"default\":\"false\",\"arc_fw\":\"fw_v1.4\",\"arc_abi_version\":5,\"even_odd_2mme\":true,\"kernels\":[\"banz_patch_mme_ecb.o\",\"banz_moe_dedup_pack_f8_bf16.o\",\"banz_moe_gu_scale_swiglu_f8_bf16.o\",\"banz_moe_dn_scale_scatter_bf16.o\"]},"
           << "{\"name\":\"dsa_ecb_ptr_swap\",\"safety\":\"safe\",\"default\":\"true\",\"working_set_budget_mib\":52},"
           << "{\"name\":\"edma_sram_prefetch\",\"safety\":\"experimental\",\"default\":\"false\",\"min_tail_mib\":4}"
           << "]}\n";
@@ -3616,8 +3616,8 @@ static int cmd_selftest(const std::string& tpc_dir, bool as_json) {
                             !p_def.wave16.edma_sram_prefetch &&
                             p_def.wave16.wave_mme_eligible &&
                             p_def.wave16.wave_mme_dispatch_mode == "single_ccb_sched_fence" &&
-                            p_def.wave16.wave_mme_arc_fw == "fw_v1.2a" &&
-                            p_def.wave16.wave_mme_arc_abi_version == 4u &&
+                            p_def.wave16.wave_mme_arc_fw == "fw_v1.4" &&
+                            p_def.wave16.wave_mme_arc_abi_version == 5u &&
                             p_def.wave16.dsa_swap_eligible &&
                             p_def.wave16.dsa_swap_budget_mib == 52u &&
                             p_def.wave16.penalty_vocab_shard == 38720u &&

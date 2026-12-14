@@ -457,14 +457,16 @@ void main(tensor x_in,
   // Step 4: Leader writes -1 (or 0x3FF in fw_v1.3 packed mode) for all unused tier slots & their packed rows.
   if (is_leader != 0) {
     const int null_op9 = (v5_packed != 0) ? 0x3FF : -1;
-    #pragma clang loop unroll(disable)
-    for (int i = u8; i < n_m8; ++i) {
-      s_i32_st_g(gen_addr((int5){s_base8 + i, 0, 0, 0, 0}, op9_exp_ids), null_op9);
-      const int rb = r_base8 + (i << 3);
+    if (!compact_v5) {
       #pragma clang loop unroll(disable)
-      for (int j = 0; j < 8; ++j) {
-        s_i32_st_g(gen_addr((int5){rb + j, 0, 0, 0, 0}, slot_eid), -1);
-        s_i32_st_g(gen_addr((int5){rb + j, 0, 0, 0, 0}, slot_tok), -1);
+      for (int i = u8; i < n_m8; ++i) {
+        s_i32_st_g(gen_addr((int5){s_base8 + i, 0, 0, 0, 0}, op9_exp_ids), null_op9);
+        const int rb = r_base8 + (i << 3);
+        #pragma clang loop unroll(disable)
+        for (int j = 0; j < 8; ++j) {
+          s_i32_st_g(gen_addr((int5){rb + j, 0, 0, 0, 0}, slot_eid), -1);
+          s_i32_st_g(gen_addr((int5){rb + j, 0, 0, 0, 0}, slot_tok), -1);
+        }
       }
     }
     #pragma clang loop unroll(disable)
@@ -515,11 +517,17 @@ void main(tensor x_in,
   const uchar256 m2    = (uchar256)((0x80u | grp_bit | (g8 ^ 2u)) * 0x01010101u);
   const uchar256 m1    = (uchar256)((0x80u | grp_bit | (g8 ^ 1u)) * 0x01010101u);
 
+  const int active_r_end = compact_v5 ? (u8 << 3) : m_tot;
   #pragma clang loop unroll(disable)
   for (int r = r_beg; r < r_end; ++r) {
+    if (r >= active_r_end) {
+      // compact_v5 inactive slot: only mark slot_eid=-1 in parallel across 24 TPCs; skip dead x_bkt zero-writes!
+      s_i32_st_g(gen_addr((int5){r, 0, 0, 0, 0}, slot_eid), -1);
+      continue;
+    }
     const int tok = dp_get_row_tok(r);
     if (tok < 0 || tok >= num_tok) {
-      // Zero-pad unused/partial-bucket row cleanly.
+      // Zero-pad partial-bucket row inside active slots cleanly.
       #pragma clang loop unroll(disable)
       for (int c = 0; c < chunks256; ++c) {
         v_u8_st_tnsr((int5){c << 8, r, 0, 0, 0}, x_bkt, zu, 0);

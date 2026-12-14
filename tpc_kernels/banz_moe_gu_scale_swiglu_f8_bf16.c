@@ -134,8 +134,7 @@ void main(tensor gu_in,
   const int do_clamp = (limit > 0.0f) ? 1 : 0;
   const float neg_lim = -limit;
   const int chunks256 = e_ff >> 8;
-  const uchar256 zu = (uchar256)(unsigned char)0u;
-  const bfloat128 zb = (bfloat128)0.0bf;
+  (void)0;
 
   #pragma clang loop unroll(disable)
   for (int m = mb; m < me; ++m) {
@@ -143,20 +142,7 @@ void main(tensor gu_in,
     const int e_valid = (eid >= 0 && eid < num_e);
 
     if (!e_valid) {
-      if (out_bf16) {
-        #pragma clang loop unroll(disable)
-        for (int c = 0; c < chunks256; ++c) {
-          const int col0 = c << 8;
-          v_bf16_st_tnsr((int5){col0, m, 0, 0, 0}, mid_out, zb, 0);
-          v_bf16_st_tnsr((int5){col0 + 128, m, 0, 0, 0}, mid_out, zb, 0);
-        }
-      } else {
-        #pragma clang loop unroll(disable)
-        for (int c = 0; c < chunks256; ++c) {
-          v_u8_st_tnsr((int5){c << 8, m, 0, 0, 0}, mid_out, zu, 0);
-        }
-        v_f32_st_tnsr_partial((int5){m, 0, 0, 0, 0}, mid_sc_or_rw, (float64)1e-12f, 0, 0, 0);
-      }
+      // Wave-25 #4: skip dead zero-writes on inactive/padding rows (never read by scatter_add).
       continue;
     }
 

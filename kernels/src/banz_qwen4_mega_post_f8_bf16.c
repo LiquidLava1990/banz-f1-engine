@@ -233,7 +233,9 @@ void main(tensor h,
   const int emit_f8    = (flags & Q4MP_FLAG_EMIT_F8) != 0 ? 1 : 0;
   const int blk128     = (flags & Q4MP_FLAG_BLK128) != 0 ? 1 : 0;
   const int skip_stats = (flags & Q4MP_FLAG_SKIP_STATS) != 0 ? 1 : 0;
-  if (sh_mode > 2) return;
+  // sh_mode: 0=none, 1=gated sh_add, 2=ungated sh_add, 3=fused moe_sum(t1=[H,K,T], t8=topk_w[K,T]) + gated sh_add
+  const int use_moe_sum = (sh_mode == 3) ? 1 : 0;
+  const int use_sh_gate = (sh_mode == 1 || sh_mode == 3) ? 1 : 0;
 
   const int H4 = H << 2;
   const int n_tiles = H >> 7;
@@ -257,12 +259,20 @@ void main(tensor h,
       return;
     }
     int T = s_i32_min(s_i32_min((int)get_dim_size(h, 1), (int)get_dim_size(h_out, 1)),
-                      s_i32_min((int)get_dim_size(routed_out, 1), (int)get_dim_size(raw_inj, 1)));
+                      (int)get_dim_size(raw_inj, 1));
+    int K_moe = 0;
+    if (use_moe_sum != 0) {
+      K_moe = (int)get_dim_size(routed_out, 1);
+      if (K_moe <= 0 || K_moe > 16 || (int)get_dim_size(h_norm_out, 0) < K_moe) return;
+      T = s_i32_min(T, s_i32_min((int)get_dim_size(routed_out, 2), (int)get_dim_size(h_norm_out, 1)));
+    } else {
+      T = s_i32_min(T, (int)get_dim_size(routed_out, 1));
+    }
     if (sh_mode != 0) {
       if ((int)get_dim_size(sh_out, 0) < H) return;
       T = s_i32_min(T, (int)get_dim_size(sh_out, 1));
     }
-    if (sh_mode == 1) {
+    if (use_sh_gate != 0) {
       if ((int)get_dim_size(mixed, 0) < H || (int)get_dim_size(sh_gate_w, 0) < H ||
           (int)get_dim_size(sh_gate_w, 1) < 1) {
         return;
@@ -287,7 +297,7 @@ void main(tensor h,
       // Optional inlined Qwen4 shared gate: g = sigmoid(dot(mixed[:, t], sh_gate_w[:, 0])).
       // 16 fused BF16 MACs on L0-cached 4 KiB tensors -> zero extra launch / barrier!
       float64 sh_g_v = (float64)1.0f;
-      if (sh_mode == 1) {
+      if (use_sh_gate != 0) {
         float128 dacc = {zf, zf};
         #pragma clang loop unroll(disable)
         for (int d = 0; d < H; d += 128) {
@@ -296,6 +306,15 @@ void main(tensor h,
           dacc = v_bf16_mac_acc32_b(xb, wb, dacc);
         }
         sh_g_v = tpc_sigmoid_f32_safe(q4mp_red_add(dacc.v1 + dacc.v2));
+      }
+
+      // Hoist per-token top-k routing weights once per token when `sh_mode == 3` (`moe_sum`).
+      float moe_w[16];
+      if (use_moe_sum != 0) {
+        #pragma clang loop unroll(disable)
+        for (int k = 0; k < K_moe; ++k) {
+          moe_w[k] = s_f32_ld_g(gen_addr((int5){k, t, 0, 0, 0}, h_norm_out));
+        }
       }
 
       #pragma clang loop unroll(disable)
@@ -319,14 +338,27 @@ void main(tensor h,
           const int d   = kt << 7;
           const int col = base_s + d;
 
-          // 1) Load routed_out[d, t] and optionally inline sh_add (BF16-rounded to match standalone).
-          float128 yf = convert_bfloat128_to_float128(
-              v_bf16_ld_tnsr_b((int5){d, t, 0, 0, 0}, routed_out, 0), SW_LINEAR);
+          // 1) Load routed_out[d, t] (or fused weighted sum over K routed experts for sh_mode == 3)
+          //    and optionally inline sh_add (BF16-rounded to match standalone).
+          float128 yf = {zf, zf};
+          if (use_moe_sum != 0) {
+            #pragma clang loop unroll(disable)
+            for (int k = 0; k < K_moe; ++k) {
+              const float128 ef = convert_bfloat128_to_float128(
+                  v_bf16_ld_tnsr_b((int5){d, k, t, 0, 0}, routed_out, 0), SW_LINEAR);
+              const float64 wk = (float64)moe_w[k];
+              yf.v1 = v_f32_mac_b(ef.v1, wk, yf.v1, 0);
+              yf.v2 = v_f32_mac_b(ef.v2, wk, yf.v2, 0);
+            }
+          } else {
+            yf = convert_bfloat128_to_float128(
+                v_bf16_ld_tnsr_b((int5){d, t, 0, 0, 0}, routed_out, 0), SW_LINEAR);
+          }
           if (sh_mode != 0) {
             const float128 sf = convert_bfloat128_to_float128(
                 v_bf16_ld_tnsr_b((int5){d, t, 0, 0, 0}, sh_out, 0), SW_LINEAR);
-            const float64 y0 = (sh_mode == 1) ? v_f32_mac_b(sh_g_v, sf.v1, yf.v1, 0) : (yf.v1 + sf.v1);
-            const float64 y1 = (sh_mode == 1) ? v_f32_mac_b(sh_g_v, sf.v2, yf.v2, 0) : (yf.v2 + sf.v2);
+            const float64 y0 = (use_sh_gate != 0) ? v_f32_mac_b(sh_g_v, sf.v1, yf.v1, 0) : (yf.v1 + sf.v1);
+            const float64 y1 = (use_sh_gate != 0) ? v_f32_mac_b(sh_g_v, sf.v2, yf.v2, 0) : (yf.v2 + sf.v2);
             const bfloat128 y_bf = convert_float128_to_bfloat128((float128){y0, y1}, SW_LINEAR | SW_RHNE);
             yf = convert_bfloat128_to_float128(y_bf, SW_LINEAR);
           }

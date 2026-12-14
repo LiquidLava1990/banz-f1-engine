@@ -3900,7 +3900,8 @@ struct HcWeights {
     uint64_t hc_norm = 0; // BF16 [8192]
     uint64_t w_down  = 0; // BF16 [256, 8192]
     uint64_t w_up    = 0; // BF16 [8192, 256] (K-fastest for MME)
-    uint64_t w_up_T  = 0; // BF16 [256, 8192] (N-fastest transposed for fused mode=4 TPC!)
+    uint64_t w_up_T    = 0; // BF16 [256, 8192] (N-fastest transposed for fused mode=4 TPC!)
+    uint64_t w_down_s2 = 0; // BF16 [2, 256, 4096] (Split-K=2 BGEMM waking all 4 MME cores!)
     uint64_t w_inj   = 0; // BF16 [4, 8192]
     // [Wave 23 Stage 3B] Optional FP8_143 (c2) weights for 24/24-TPC `banz_qwen4_hc_pre_mix_t1_fp8.o`
     uint64_t w_down_f8     = 0; // U8/FP8_143 [256, 8192] (N-fastest)
@@ -4101,6 +4102,12 @@ inline constexpr const char* kExpectedFwV12bSha256 =
     "17029ff02a398b0d21bbd08290bef62001d6b84a8e34e51a90f0cdac58e43de1"; // fw_v1.2b (ABI v5, 331/331 verifier + 87/87 sim)
 inline constexpr const char* kExpectedFwV13Sha256 =
     "c715d22ad5f3357c907acfa0c596a71ce3ce7f149fcc0a8390fa6c3e8366caf0"; // fw_v1.3 (1-DMA 8-slot packed + 1-pkt 48B CQ4 + 4x64B ring)
+inline constexpr const char* kExpectedFwV13CaveSha256 =
+    "1b501aa701a4ac6357929bf4543e3eccc2dbc04445a25328c0b50ea9c48cabad"; // 4 KiB cave digest for fw_v1.3
+inline constexpr const char* kExpectedFwV14Sha256 =
+    "436c395c80aed8a3cf9b1b61518021da89aeab918ea2ed260f4f0421822c1506"; // fw_v1.4 (CQ4=8 ring + cached DCCM tier_tbl + pow2 stride + trailing jump + even/odd 2-MME)
+inline constexpr const char* kExpectedFwV14CaveSha256 =
+    "b5bab181f6aa9b76ca82a57e2beeb99160c163fe4d80ba424e8baabf1a70b9ef"; // 4 KiB cave digest for fw_v1.4
 inline constexpr const char* kExpectedFwV12bCaveSha256 =
     "06674b5da79e7be956b14588b8d406855d90a6e3c8ff1ed0f036228e83526331"; // 4 KiB cave digest for fw_v1.2b
 inline constexpr uint32_t kBanzArcAbiVersionV5        = 5u;
@@ -4319,9 +4326,10 @@ inline bool authenticate_mme_arc_fw(const char* scal_bin_path_override = nullptr
         const std::string actual_sha = sha256_hex(buf.data(), buf.size());
         if (out_fw_path) *out_fw_path = cand;
         if (out_sha256)  *out_sha256  = actual_sha;
-        // SCAL loads the FIRST eng_mme_cmpt.bin on HABANA_SCAL_BIN_PATH — never scan past a mismatch!
+        // SCAL loads the FIRST eng_mme_cmpt.bin on HABANA_SCAL_BIN_PATH -- never scan past a mismatch!
         uint8_t detected_abi = 0u;
-        if (actual_sha == kExpectedFwV13Sha256 || actual_sha == kExpectedFwV12bSha256) {
+        if (actual_sha == kExpectedFwV14Sha256 || actual_sha == kExpectedFwV13Sha256 ||
+            actual_sha == kExpectedFwV12bSha256) {
             detected_abi = 5u;
         } else if (actual_sha == kExpectedFwV12Sha256) {
             detected_abi = 4u;
@@ -4330,7 +4338,9 @@ inline bool authenticate_mme_arc_fw(const char* scal_bin_path_override = nullptr
         } else {
             if (err) {
                 *err = "eng_mme_cmpt.bin SHA-256 mismatch at " + cand +
-                       " (got " + actual_sha + ", expected fw_v1.2b " + kExpectedFwV12bSha256 +
+                       " (got " + actual_sha + ", expected fw_v1.4 " + kExpectedFwV14Sha256 +
+                       ", fw_v1.3 " + kExpectedFwV13Sha256 +
+                       ", fw_v1.2b " + kExpectedFwV12bSha256 +
                        ", fw_v1.2a " + kExpectedFwV12Sha256 +
                        ", or fw_v1.1b " + kExpectedFwV11bSha256 + ")";
             }
@@ -4714,6 +4724,7 @@ struct Qwen4WaveMmeMoeCtx {
         bool     v5_active    = false; // [Wave 23 Stage 3B] fw_v1.2b ABI v5 128B ctrl block + active_slots
         bool     v5_dyn_patch = false; // [Wave 24 R57-04] Phase 2C V5_DYN_PATCH (slot_meta + BanzV5DynBase + tier_tbl)
         bool     v5_tier_tbl_ready = false; // True when per-engine tier_tbl[4] + 704B QMAN blobs are baked in tail
+        bool     even_odd_2mme = false; // [Monster M1] BANZ_OP9_EVEN_ODD_2MME=1 independent 2-MME even/odd dispatch
         uint32_t v5_active_slots_off = 0u; // Relative byte offset inside `scal_buf` (40 * 64 B)
         uint32_t v5_ctrl_region_off  = 0u; // Relative byte offset inside `scal_buf` (80 or 160 * 128 B)
         uint32_t v5_slot_meta_off    = 0u; // Relative byte offset inside `scal_buf` (40 * 1024 B when v5_dyn_patch)
@@ -5140,8 +5151,11 @@ struct Qwen4WaveMmeMoeCtx {
             return fail("alloc_op9_arena: context unavailable or T out of [1..64] (non-dedup <= 32)");
         }
         std::string aerr;
-        if (!resolve_fp8_mme_tmpl(primary_cache, extra_cache, /*m_slot=*/1u, kHidden, kMoeGateUp, out_arena.gu_tmpl, &aerr) ||
-            !resolve_fp8_mme_tmpl(primary_cache, extra_cache, /*m_slot=*/1u, kMoeInter, kHidden, out_arena.dn_tmpl, &aerr)) {
+        const char* eo_env = std::getenv("BANZ_OP9_EVEN_ODD_2MME");
+        const bool want_even_odd = (eo_env && (eo_env[0] == '1' || eo_env[0] == 'y' || eo_env[0] == 't'));
+        out_arena.even_odd_2mme = want_even_odd;
+        if (!resolve_fp8_mme_tmpl(primary_cache, extra_cache, /*m_slot=*/1u, kHidden, kMoeGateUp, out_arena.gu_tmpl, &aerr, ge::MmeDType::BF16, want_even_odd) ||
+            !resolve_fp8_mme_tmpl(primary_cache, extra_cache, /*m_slot=*/1u, kMoeInter, kHidden, out_arena.dn_tmpl, &aerr, ge::MmeDType::BF16, want_even_odd)) {
             return fail("alloc_op9_arena: splitk=0 FP8 m_slot=1 MME template unavailable: " + aerr);
         }
         std::vector<int64_t> gu_db0, gu_db1, dn_db0, dn_db1;
@@ -5179,8 +5193,8 @@ struct Qwen4WaveMmeMoeCtx {
                     const size_t tidx = WaveOp9OwnedArena::tier_idx_for_m(m_s);
                     ge::MmeDescriptorTemplate gt{}, dt{};
                     std::string terr;
-                    if (!resolve_fp8_mme_tmpl(primary_cache, extra_cache, m_s, kHidden, kMoeGateUp, gt, &terr) ||
-                        !resolve_fp8_mme_tmpl(primary_cache, extra_cache, m_s, kMoeInter, kHidden, dt, &terr)) {
+                    if (!resolve_fp8_mme_tmpl(primary_cache, extra_cache, m_s, kHidden, kMoeGateUp, gt, &terr, ge::MmeDType::BF16, want_even_odd) ||
+                        !resolve_fp8_mme_tmpl(primary_cache, extra_cache, m_s, kMoeInter, kHidden, dt, &terr, ge::MmeDType::BF16, want_even_odd)) {
                         all_tiers_ok = false;
                         break;
                     }
@@ -5823,24 +5837,29 @@ struct Qwen4WaveMmeMoeCtx {
         uint32_t K_eff,
         uint32_t N_dim,
         ge::MmeDescriptorTemplate& out_tmpl,
-        std::string* err = nullptr, ge::MmeDType output = ge::MmeDType::BF16) {
+        std::string* err = nullptr, ge::MmeDType output = ge::MmeDType::BF16,
+        bool single_engine_independent = false) {
         const ge::MmeShapeKey key{m_slot, K_eff, N_dim, ge::MmeDType::FP8_143, 0u, 0u, output, 1u};
-        if (auto opt = primary_cache.lookup(key); opt.has_value()) {
-            out_tmpl = *opt;
-            return true;
-        }
-        if (extra_cache) {
-            if (auto opt = extra_cache->lookup(key); opt.has_value()) {
+        if (!single_engine_independent) {
+            if (auto opt = primary_cache.lookup(key); opt.has_value()) {
                 out_tmpl = *opt;
                 return true;
             }
+            if (extra_cache) {
+                if (auto opt = extra_cache->lookup(key); opt.has_value()) {
+                    out_tmpl = *opt;
+                    return true;
+                }
+            }
         }
-        auto comp = ge::compile_gaudi2_mme_descriptor(key);
+        ge::NativeMmeOptions nopts{};
+        nopts.single_engine_independent = single_engine_independent;
+        auto comp = ge::compile_gaudi2_mme_descriptor(key, nopts);
         if (!comp.ok) {
             if (err) *err = comp.error;
             return false;
         }
-        if (!ge::validate_gaudi2_mme_desc(comp.tmpl, err)) {
+        if (!ge::validate_gaudi2_mme_desc(comp.tmpl, err, single_engine_independent)) {
             return false;
         }
         out_tmpl = std::move(comp.tmpl);
@@ -6903,6 +6922,8 @@ public:
     uint64_t     gdn_qkvz_ab_bf16[30]{};   // [T1-02] [12352, 2048] BF16 per GDN layer
     uint64_t     qsa_qkv_bf16[10]{};       // [T1-02] [9216, 2048] BF16 per QSA layer
     ge::HbmAlloc w_up_t_arena{};
+    ge::HbmAlloc w_down_s2_arena{};
+    bool         hc_wdown_s2_ready = false;
     ge::HbmAlloc lm_head_f8_arena{};
     ge::HbmAlloc expert_arena{};
     ge::HbmAlloc prep_arena{};
@@ -8593,13 +8614,21 @@ public:
             has_moe_dn_scale_scatter && k_moe_dn_scale_scatter.valid() &&
             ((kHidden & 127u) == 0u) && (kTopK >= 1u) && (kTopK <= 32u);
         if (use_fused_dn_sc) {
+            const uint32_t n_blks_h = kHidden / 128u;
+            const bool use_flat_1d = (T_rows >= 2u) && (n_blks_h == 16u || n_blks_h == 32u);
             uint32_t sb0 = 1u, sb1 = 1u;
-            banz_moe_mme::choose_scatter_add_boxes(kHidden, T_rows, sb0, sb1);
-            const uint32_t dn_flags = is_dedup ? 0u : 8u; // 0=read tok_slot+slot_eid; 8=identity_slots
+            uint32_t g0 = n_blks_h, g1 = T_rows;
+            if (use_flat_1d) {
+                g0 = n_blks_h * T_rows; g1 = 1u;
+                sb0 = std::max(1u, (g0 + 23u) / 24u); sb1 = 1u;
+            } else {
+                banz_moe_mme::choose_scatter_add_boxes(kHidden, T_rows, sb0, sb1);
+            }
+            const uint32_t dn_flags = (is_dedup ? 0u : 8u) | (use_flat_1d ? 32u : 0u);
             if (!stage_tpc(make_tpc_params(
                     k_moe_dn_scale_scatter,
                     {ge::make_tpc_tensor_2d(sv.v_dn_bkt, ge::kTpcDtBf16, kHidden, m_tot),
-                     banz_moe_mme::make_tpc_tensor(sc_dn_va, ge::kTpcDtFp32, kHidden / 128u, 1u, kNumExperts),
+                     banz_moe_mme::make_tpc_tensor(sc_dn_va, ge::kTpcDtFp32, n_blks_h, 1u, kNumExperts),
                      banz_moe_mme::make_tpc_tensor(row_eid_va, ge::kTpcDtInt32, m_tot),
                      ge::make_tpc_tensor_2d(sv.v_tok_slot, ge::kTpcDtInt32, kTopK, T_rows),
                      ge::make_tpc_tensor_2d(s_topk_w, ge::kTpcDtFp32, kTopK, T_rows),
@@ -8608,7 +8637,7 @@ public:
                      dum, /* add_residual=0: Qwen4 applies 4-stream HC hc_post right after! */
                      ge::make_tpc_tensor_2d(s_sub_out, ge::kTpcDtBf16, kHidden, T_rows)},
                     {kHidden, T_rows, kTopK, dn_flags, f2u(1.0f)},
-                    {kHidden / 128u, T_rows, 1u, 1u, 1u}, {sb0, sb1, 1u, 1u, 1u}))) {
+                    {g0, g1, 1u, 1u, 1u}, {sb0, sb1, 1u, 1u, 1u}))) {
                 return false;
             }
         } else {
@@ -8834,6 +8863,7 @@ public:
             gu_specs[l].wave_epoch         = oa.arena.wave_epoch(l, 0u, 0u);
             gu_specs[l].abi_version        = op9_abi_u8;
             gu_specs[l].inter_eb_all_slots = false;
+            gu_specs[l].even_odd_2mme      = oa.even_odd_2mme;
             gu_specs[l].patch_ctrl_sob     = oa.v5_active ? oa.make_v5_sob_patch_callback(l, 0u) : oa.arena.make_sob_patch_callback(l, 0u);
             gu_specs[l].use_abi_v5         = oa.v5_active;
             gu_specs[l].v5_flags           = eff_v5_flags;
@@ -8852,6 +8882,7 @@ public:
             dn_specs[l].wave_epoch         = oa.arena.wave_epoch(l, 1u, 0u);
             dn_specs[l].abi_version        = op9_abi_u8;
             dn_specs[l].inter_eb_all_slots = false;
+            dn_specs[l].even_odd_2mme      = oa.even_odd_2mme;
             dn_specs[l].patch_ctrl_sob     = oa.v5_active ? oa.make_v5_sob_patch_callback(l, 1u) : oa.arena.make_sob_patch_callback(l, 1u);
             dn_specs[l].use_abi_v5         = oa.v5_active;
             dn_specs[l].v5_flags           = eff_v5_flags;
@@ -11669,6 +11700,7 @@ public:
         card.free_hbm(expert_arena);
         card.free_hbm(lm_head_f8_arena);
         card.free_hbm(w_up_t_arena);
+        card.free_hbm(w_down_s2_arena);
         card.free_hbm(horiz_fusion_arena);
         card.free_hbm(dense_arena);
         async_stream.close();
@@ -12090,6 +12122,49 @@ public:
         pchain_reg.register_mme(res, tmpl, a, b, c);
         op_footprints[res] = banz_pchain::detail::extract_mme_footprint(*tmpl, a, b, c);
         return res;
+    }
+
+    const ge::PreparedLaunch* get_or_prep_bgemm_s2(uint32_t m, uint32_t k_half, uint32_t n,
+                                                   uint64_t a, uint64_t b, uint64_t c,
+                                                   ge::MmeDType dt = ge::MmeDType::BF16) {
+        uint64_t h = hash_prep_mme(m, k_half, n, a, b, c, dt) ^ 0x53504C4954325F32ULL;
+        auto it = prep_mme.find(h);
+        if (it != prep_mme.end()) return &it->second;
+        if (prep_pool_full) return nullptr;
+        const uint64_t fk = mme_key(m, k_half, n, dt) ^ 0x53504C4954325F32ULL;
+        const ge::MmeDescriptorTemplate* tmpl = nullptr;
+        auto fit = fast_mme.find(fk);
+        if (fit != fast_mme.end()) {
+            tmpl = &fit->second;
+        } else {
+            ge::MmeShapeKey sk{m, k_half, n, dt, 0u, 1u, ge::MmeDType::BF16, 2u};
+            auto syn = ge::synthesize_gaudi2_mme_template(sk);
+            if (!syn.has_value()) return nullptr;
+            tmpl = &fast_mme.emplace(fk, std::move(*syn)).first->second;
+        }
+        ge::PreparedLaunch pl{};
+        std::string err;
+        if (!card.prepare_mme_launch(*tmpl, a, b, c, pl, &err)) {
+            prep_pool_full = true;
+            return nullptr;
+        }
+        prep_mme_bytes += uint64_t(pl.image_bytes);
+        auto* res = &prep_mme.emplace(h, std::move(pl)).first->second;
+        prep_mme_meta[res] = MmeRegMeta{m, k_half, n, dt, a, b, c, tmpl, fast_mme_gen};
+        pchain_reg.register_mme(res, tmpl, a, b, c);
+        op_footprints[res] = banz_pchain::detail::extract_mme_footprint(*tmpl, a, b, c);
+        return res;
+    }
+
+    ge::TpcLaunchParams p_hc_silu_split(uint64_t src_va, uint32_t T, uint32_t split_k) const {
+        uint32_t b0 = 1u, b1 = 1u;
+        choose_boxes_2d(2u, T, b0, b1, 24u);
+        const auto d = make_tpc_1d(s_dummy, ge::kTpcDtBf16, 16u);
+        return make_tpc_params(
+            has_hc_act && k_hc_act.valid() && kHcLowRank % 128u == 0 ? k_hc_act : k_hc_ops,
+            {ge::make_tpc_tensor_2d(src_va, ge::kTpcDtBf16, kHcLowRank, T * split_k), d, d,
+             ge::make_tpc_tensor_2d(s_hc_dn, ge::kTpcDtBf16, kHcLowRank, T)},
+            {0u, split_k, f2u(0.25f)}, {2u, T, 1, 1, 1}, {b0, b1, 1, 1, 1});
     }
 
     // [Fable Silicon Turbo #1] Live Card 4 proof: `fused_hc_pre_mix` wins -0.28 ms on B=1 K=0 decode
@@ -13982,6 +14057,55 @@ public:
             }
         }
 
+        // Opt-in Split-K=2 BGEMM repack of 81x hc.w_down [256, 8192] -> [2, 256, 4096] BF16
+        // (Wide4x1 wide4x1_batch2x wakes ALL 4 MME cores; reduction fused into hc_silu with 0 extra barrier!)
+        hc_wdown_s2_ready = false;
+        {
+            const char* env_s2 = std::getenv("BANZ_QWEN4_HC_WDOWN_SPLIT2");
+            const bool want_s2 = (env_s2 != nullptr && env_s2[0] == '1');
+            if (ok && want_s2 && !pack_is_dense_fp8) {
+                const double ts0 = now_ms();
+                constexpr uint64_t kWdnBytes = uint64_t(kHidden4) * kHcLowRank * 2ULL;
+                w_down_s2_arena = card.alloc_hbm(81ULL * kWdnBytes, &err);
+                if (w_down_s2_arena.valid()) {
+                    auto repack_wdn_s2 = [&](const std::string& tname, uint32_t idx, uint64_t& dst_va) -> bool {
+                        const auto* e = loader.find_entry(tname);
+                        if (!e || e->nbytes != kWdnBytes) return false;
+                        if (!wait_slot(cur_slot)) return false;
+                        const auto* src = reinterpret_cast<const uint16_t*>(payload + e->offset);
+                        auto* dst = reinterpret_cast<uint16_t*>(sb_h[cur_slot]);
+                        constexpr uint32_t kHalfK = kHidden4 / 2u;
+                        for (uint32_t s = 0u; s < 2u; ++s) {
+                            for (uint32_t r = 0u; r < kHcLowRank; ++r) {
+                                std::memcpy(dst + (uint64_t(s) * kHcLowRank + r) * kHalfK,
+                                            src + uint64_t(r) * kHidden4 + uint64_t(s) * kHalfK,
+                                            uint64_t(kHalfK) * 2ULL);
+                            }
+                        }
+                        dst_va = w_down_s2_arena.dev_va + uint64_t(idx) * kWdnBytes;
+                        if (!fire_slot(cur_slot, dst_va, kWdnBytes)) return false;
+                        if (have_dbl) cur_slot ^= 1;
+                        return true;
+                    };
+                    uint32_t wi = 0u;
+                    bool s2_ok = true;
+                    for (uint32_t l = 0; l < kNumLayers && s2_ok; ++l) {
+                        const std::string lp = "model.language_model.layers." + std::to_string(l) + ".";
+                        s2_ok = repack_wdn_s2(lp + "attn_hyper_connection.input_mix_weight_down.weight", wi++, layers[l].attn_hc.w_down_s2)
+                             && repack_wdn_s2(lp + "mlp_hyper_connection.input_mix_weight_down.weight",  wi++, layers[l].mlp_hc.w_down_s2);
+                    }
+                    if (s2_ok) {
+                        s2_ok = repack_wdn_s2("model.language_model.hyper_connection_mixer.input_mix_weight_down.weight",
+                                              wi++, final_hc.w_down_s2);
+                    }
+                    if (s2_ok && (!wait_slot(0) || !wait_slot(1))) s2_ok = false;
+                    hc_wdown_s2_ready = s2_ok;
+                    std::printf("[LOAD] Built 81 Split-K=2 w_down_s2 [2,256,4096] (324 MiB) in %.1f ms (ok=%d)\n",
+                                now_ms() - ts0, int(hc_wdown_s2_ready));
+                }
+            }
+        }
+
         // [Wave 23 Stage 3B] Opt-in on-load FP8_143 (c2) + INTERLEAVED4 repack for 24/24-TPC
         // `banz_qwen4_hc_pre_mix_t1_fp8.o` (0 B HBM & 0.0 ms when `hc_pre_mix_t1_fp8=off`!).
         hc_t1_fp8_ready = false;
@@ -15842,17 +15966,21 @@ public:
         const uint32_t flags = (sh_mode & 3u) | (emit_bf16 ? 4u : 0u) | (emit_f8 ? 8u : 0u);
         uint32_t b0 = 1u, b1 = 1u;
         choose_boxes_2d(kP, T, b0, b1, 24u);
+        const bool fuse_moe_sum = (mode == 0u && sh_mode == 3u);
+        const bool need_sh_gate = (sh_mode == 1u || sh_mode == 3u);
         return make_tpc_params(
             k_mega_post_f8,
             {ge::make_tpc_tensor_2d(s_h, ge::kTpcDtBf16, kHidden4, T),
-             ge::make_tpc_tensor_2d(s_sub_out, ge::kTpcDtBf16, kHidden, T),
+             fuse_moe_sum ? make_tpc_3d(s_exp_outs, ge::kTpcDtBf16, kHidden, kTopK, T)
+                          : ge::make_tpc_tensor_2d(s_sub_out, ge::kTpcDtBf16, kHidden, T),
              (sh_mode != 0u) ? ge::make_tpc_tensor_2d(s_sh_out, ge::kTpcDtBf16, kHidden, T) : d_bf,
-             (sh_mode == 1u) ? ge::make_tpc_tensor_2d(s_mixed, ge::kTpcDtBf16, kHidden, T) : d_bf,
-             (sh_mode == 1u && sh_gate_w_va != 0ULL) ? ge::make_tpc_tensor_2d(sh_gate_w_va, ge::kTpcDtBf16, kHidden, 1u) : d_bf,
+             need_sh_gate ? ge::make_tpc_tensor_2d(s_mixed, ge::kTpcDtBf16, kHidden, T) : d_bf,
+             (need_sh_gate && sh_gate_w_va != 0ULL) ? ge::make_tpc_tensor_2d(sh_gate_w_va, ge::kTpcDtBf16, kHidden, 1u) : d_bf,
              ge::make_tpc_tensor_2d(s_hc_inj, ge::kTpcDtBf16, kHcCount, T),
              make_tpc_1d(next_gamma, ge::kTpcDtBf16, kHidden4),
              ge::make_tpc_tensor_2d(s_h, ge::kTpcDtBf16, kHidden4, T),
-             emit_bf16 ? ge::make_tpc_tensor_2d(s_h_norm, ge::kTpcDtBf16, kHidden4, T) : d_bf,
+             fuse_moe_sum ? ge::make_tpc_tensor_2d(s_topk_w, ge::kTpcDtFp32, kTopK, T)
+                          : (emit_bf16 ? ge::make_tpc_tensor_2d(s_h_norm, ge::kTpcDtBf16, kHidden4, T) : d_bf),
              emit_f8 ? ge::make_tpc_tensor_2d(s_dense_act_f8, ge::kTpcDtUint8, kHidden4, T) : d_u8,
              emit_f8 ? make_tpc_1d(s_dense_act_f8_sc, ge::kTpcDtFp32, T) : d_f3,
              ge::make_tpc_tensor_2d(s_mega_post_ss, ge::kTpcDtFp32, kP, T),
@@ -16328,7 +16456,7 @@ public:
                 // Halve the N grid and double route parallelism on measured shapes.
                 const bool paired = decode && !use_w_t8 && flags == 0u && has_paired_down &&
                     k_paired_down.valid() && kHidden == 2048u && kMoeInter == 512u &&
-                    (T == 8u || T == 16u || T == 32u);
+                    (T >= 2u && T <= 32u);
                 const LoadedKernel& fk = paired ? k_paired_down :
                     (use_reg2_t8 ? k_prmoe_f8mac_reg2_t8 :
                      (use_dedup_t8 ? k_prmoe_f8mac_dedup_t8 : k_prmoe_f8mac));
@@ -17038,7 +17166,7 @@ public:
     }
 
     uint64_t used_hbm_bytes() const noexcept {
-        return dense_arena.bytes + w_up_t_arena.bytes + lm_head_f8_arena.bytes +
+        return dense_arena.bytes + w_up_t_arena.bytes + w_down_s2_arena.bytes + lm_head_f8_arena.bytes +
                expert_arena.bytes + prep_arena.bytes + code_arena.bytes +
                state_arena.bytes + scratch_arena.bytes + deq_pl_arena.bytes + df2_weight_arena.bytes +
                df2_state_arena.bytes + df2_scratch_arena.bytes +
@@ -21431,8 +21559,16 @@ public:
                 if (!emit_t(p_dense_fp8_post_scale(s_hc_up, su_it->second, s_hc_silu_f8_sc, kHidden4, B),
                             "df8_sc", timers.hc_ms)) return false;
             } else {
-                if (!emit_m_preq(kHidden4, kHcLowRank, s_h_norm, hc.w_down, s_hc_dn, timers.hc_ms, wd_f8, wd_sc)) return false;
-                if (!emit_t(p_hc_silu(B), "hc_silu", timers.hc_ms)) return false;
+                if (is_async && B == 1u && M_mme == 1u && hc_wdown_s2_ready && hc.w_down_s2 != 0ULL && !df8_wdn) {
+                    const auto* pl_s2 = get_or_prep_bgemm_s2(1u, kHidden4 / 2u, kHcLowRank,
+                                                             s_h_norm, hc.w_down_s2, s_hc_up);
+                    if (!pl_s2 || !async_stream.enqueue_barrier_group(pl_s2)) return false;
+                    ++rec_mme_ops; ++timers.mme_launches; ++timers.prep_mme_hits;
+                    if (!emit_t(p_hc_silu_split(s_hc_up, 1u, 2u), "hc_silu_s2", timers.hc_ms)) return false;
+                } else {
+                    if (!emit_m_preq(kHidden4, kHcLowRank, s_h_norm, hc.w_down, s_hc_dn, timers.hc_ms, wd_f8, wd_sc)) return false;
+                    if (!emit_t(p_hc_silu(B), "hc_silu", timers.hc_ms)) return false;
+                }
                 if (!emit_m(kHcLowRank, kHidden4, s_hc_dn, hc.w_up, s_hc_up, timers.hc_ms)) return false;
             }
             if (cinj) {
@@ -22252,11 +22388,14 @@ public:
                  ge::make_tpc_tensor_2d(s_topk_ids, ge::kTpcDtInt32, kTopK, B),
                  ge::make_tpc_tensor_2d(s_topk_w, ge::kTpcDtFp32, kTopK, B),
                  make_tpc_1d(s_exp_hist, ge::kTpcDtInt32, kNumExperts)},
-                {kTopK, 0u, 1u, 0u, f2u(1.0f), 0u, 0u, 0u}, {B, 1, 1, 1, 1}, {1, 1, 1, 1, 1});
+                {kTopK, 0u, 1u, 0u, f2u(1.0f), 0u, 0u, 0u},
+                {B, 1, 1, 1, 1}, {std::max(1u, (B + 23u) / 24u), 1, 1, 1, 1});
+            uint32_t ss0_d = 1u, ss1_d = 1u;
+            choose_boxes_2d(4u, B, ss0_d, ss1_d, 24u);
             auto p_sw_s = make_tpc_params(k_swiglu,
                 {ge::make_tpc_tensor_2d(s_sh_gu, ge::kTpcDtBf16, kMoeGateUp, B),
                  ge::make_tpc_tensor_2d(s_sh_act, ge::kTpcDtBf16, kMoeInter, B)},
-                {f2u(1.0f), f2u(0.0f), f2u(0.0f), 0u}, {4u, B, 1, 1, 1}, {1u, 1u, 1, 1, 1});
+                {f2u(1.0f), f2u(0.0f), f2u(0.0f), 0u}, {4u, B, 1, 1, 1}, {ss0_d, ss1_d, 1, 1, 1});
             const uint32_t nr_r = B * kTopK;
             const bool sw_fused_now = (use_f8mac && gu_ks == 1u && use_fused_sw8);
             const bool need_post_sw_q = (use_f8mac && !sw_fused_now);
@@ -22581,7 +22720,11 @@ public:
                             "moe_epilogue", timers.hc_ms)) return false;
                 norm_already_done = can_fuse_next_norm;
             } else {
-                if (down_split && !ran_mme_moe_dec) {
+                const bool use_mega_post_here = use_post_norm && can_fuse_next_norm &&
+                    can_emit_mega_post(l + 1u < kNumLayers ? layers[l + 1u].attn_hc.w_down : final_hc.w_down);
+                const bool fuse_moe_sum_into_mega = down_split && !ran_mme_moe_dec && use_mega_post_here &&
+                    banz_qwen4_p3::read_bool_env_flag("BANZ_MEGA_POST_FUSE_MOE_SUM", false);
+                if (down_split && !ran_mme_moe_dec && !fuse_moe_sum_into_mega) {
                     uint32_t b0 = 1u, b1 = 1u;
                     choose_boxes_2d(kHidden / 128u, B, b0, b1, 24u);
                     if (!emit_t(make_tpc_params(k_hc_ops,
@@ -22591,10 +22734,10 @@ public:
                         {6u, kTopK, f2u(1.0f)}, {kHidden / 128u, B, 1, 1, 1}, {b0, b1, 1, 1, 1}),
                         "moe_sum", timers.moe_sum_ms)) return false;
                 }
-                if (use_post_norm && can_fuse_next_norm &&
-                    can_emit_mega_post(l + 1u < kNumLayers ? layers[l + 1u].attn_hc.w_down : final_hc.w_down)) {
+                if (use_mega_post_here) {
                     constexpr bool want_f8 = true;
-                    if (!emit_t(p_mega_post_f8(0u, 1u, lw.sh_expert_gate, next_gamma, true, want_f8, B),
+                    const uint32_t m0_sh_mode = fuse_moe_sum_into_mega ? 3u : 1u;
+                    if (!emit_t(p_mega_post_f8(0u, m0_sh_mode, lw.sh_expert_gate, next_gamma, true, want_f8, B),
                                 "mega_post_m0", timers.hc_ms)) return false;
                     if (!emit_t(p_mega_post_f8(1u, 1u, lw.sh_expert_gate, next_gamma, true, want_f8, B),
                                 "mega_post_m1", timers.hc_ms)) return false;

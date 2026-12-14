@@ -2875,6 +2875,21 @@ bool verify_chain_mme_op9_ecb_image(const std::vector<uint8_t>& mme_img,
                                     uint8_t min_abi_version,
                                     std::string* err_msg,
                                     bool allow_v5_dyn_standalone_op9) {
+    return verify_chain_mme_op9_ecb_image_per_eng(
+        mme_img, mme_stat_chunks, mme_eng_off_chunks, num_mme,
+        {expected_op9_cmds_per_eng, expected_op9_cmds_per_eng},
+        min_abi_version, err_msg, allow_v5_dyn_standalone_op9, /*even_odd_2mme=*/false);
+}
+
+bool verify_chain_mme_op9_ecb_image_per_eng(const std::vector<uint8_t>& mme_img,
+                                            uint16_t mme_stat_chunks,
+                                            uint16_t mme_eng_off_chunks,
+                                            uint32_t num_mme,
+                                            const std::array<uint32_t, 2>& expected_op9_cmds_per_eng,
+                                            uint8_t min_abi_version,
+                                            std::string* err_msg,
+                                            bool allow_v5_dyn_standalone_op9,
+                                            bool even_odd_2mme) {
     auto fail = [&](const std::string& msg) -> bool {
         if (err_msg) *err_msg = msg;
         return false;
@@ -3030,6 +3045,13 @@ bool verify_chain_mme_op9_ecb_image(const std::vector<uint8_t>& mme_img,
                 if (cpu_idx != e) {
                     return fail("verify_chain_mme_op9_ecb_image: op9 cpu_index mismatch");
                 }
+                if (even_odd_2mme) {
+                    const uint32_t slot_idx = (w0 >> 16) & 0xFFu;
+                    if ((slot_idx & 1u) != e) {
+                        return fail("verify_chain_mme_op9_ecb_image: even_odd_2mme parity mismatch on engine " +
+                                    std::to_string(e) + " slot " + std::to_string(slot_idx));
+                    }
+                }
                 if (min_abi_version == 2u && ((w0 >> 24) != 0u)) {
                     return fail("verify_chain_mme_op9_ecb_image: ABI v2 op9 must have word0[31:24] == 0");
                 }
@@ -3047,9 +3069,9 @@ bool verify_chain_mme_op9_ecb_image(const std::vector<uint8_t>& mme_img,
             return fail("verify_chain_mme_op9_ecb_image: unexpected Static ECB opcode " + std::to_string(op));
         }
 
-        if (op9_seen != expected_op9_cmds_per_eng) {
+        if (op9_seen != expected_op9_cmds_per_eng[e]) {
             return fail("verify_chain_mme_op9_ecb_image: op9 count mismatch on engine " + std::to_string(e) +
-                        " (expected " + std::to_string(expected_op9_cmds_per_eng) +
+                        " (expected " + std::to_string(expected_op9_cmds_per_eng[e]) +
                         ", got " + std::to_string(op9_seen) + ")");
         }
         if (!saw_qman_swtc) {
@@ -3208,6 +3230,8 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
     uint32_t wave_op9_cnt = 0u;
     uint8_t  op9_abi_ver  = 0u;
     bool     any_op9_skip_static_desc = false;
+    bool     any_op9_even_odd         = false;
+    bool     all_op9_even_odd         = true;
     for (size_t oi = 0u; oi < ops.size(); ++oi) {
         if (ops[oi].kind == ChainOpKind::kWaveMmeOp9) {
             if (ops[oi].engine_group != kScalGroupMme || !ops[oi].wave_op9) {
@@ -4380,6 +4404,19 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
                 if (err_msg) *err_msg = "kWaveMmeOp9 slot 0 must have rmw_bf16_add=false at op " + std::to_string(oi);
                 return false;
             }
+            if (spec.even_odd_2mme) {
+                any_op9_even_odd = true;
+                if (n_mme != 2u) {
+                    if (err_msg) *err_msg = "kWaveMmeOp9 even_odd_2mme requires 2 MME engines at op " + std::to_string(oi);
+                    return false;
+                }
+                if (num_slots >= 2u && spec.slot_bufs[1].rmw_bf16_add) {
+                    if (err_msg) *err_msg = "kWaveMmeOp9 even_odd_2mme slot 1 must have rmw_bf16_add=false at op " + std::to_string(oi);
+                    return false;
+                }
+            } else {
+                all_op9_even_odd = false;
+            }
             const uint8_t eff_abi_ver = spec.use_abi_v5 ? 5u : spec.abi_version;
             if (eff_abi_ver != 2u && eff_abi_ver != 3u && eff_abi_ver != 4u && eff_abi_ver != 5u) {
                 if (err_msg) *err_msg = "kWaveMmeOp9 unsupported abi_version (must be 2, 3, 4, or 5) at op " + std::to_string(oi);
@@ -4613,6 +4650,10 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
                 if (err_msg) *err_msg = "kWaveMmeOp9 has 0 active MME engines";
                 return false;
             }
+            if (spec.even_odd_2mme && active_mmes != 2u) {
+                if (err_msg) *err_msg = "kWaveMmeOp9 even_odd_2mme requires active descriptors on both engines 0 and 1";
+                return false;
+            }
 
             // P1-1: Determine whether the MME Engine ARC needs firmware `WAIT_SOB` using `arc_waited`
             // (strictly separate from QMAN CQ-level `mme_waited`). Even if a normal MME op already
@@ -4765,8 +4806,12 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
                         mme_pending_b2b_op[e] = nullptr;
                         mme_inflight[e].clear();
                     }
+                    const uint32_t eff_wait_mask =
+                        (spec.even_odd_2mme && e >= num_slots && need_op9_wait_sob)
+                            ? (wait_mask | (1u << op9_tpc_slot))
+                            : wait_mask;
                     if (emit_wait_mask(pre.qman_bytes, pre.qman_bounds, sync_cfg.mon_mme[e],
-                                       mme_waited[e], mme_wait_sob, wait_mask)) {
+                                       mme_waited[e], mme_wait_sob, eff_wait_mask)) {
                         op_had_wait = true;
                     }
                     if (spec.skip_static_desc_for_v5_dyn && opts.enable_mme_hw_autosignal) {
@@ -4779,16 +4824,19 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
                         mme_steps[e].pop_back();
                     }
                 }
-                if (need_op9_wait_sob && mme_wait_sob[op9_tpc_slot] > arc_waited[e][op9_tpc_slot]) {
+                if (need_op9_wait_sob && !(spec.even_odd_2mme && e >= num_slots) &&
+                    mme_wait_sob[op9_tpc_slot] > arc_waited[e][op9_tpc_slot]) {
                     arc_waited[e][op9_tpc_slot] = mme_wait_sob[op9_tpc_slot];
                 }
 
-                for (size_t s = 0u; s < num_slots; ++s) {
+                const size_t s_start = spec.even_odd_2mme ? static_cast<size_t>(e) : 0u;
+                const size_t s_step  = spec.even_odd_2mme ? 2u : 1u;
+                for (size_t s = s_start; s < num_slots; s += s_step) {
                     const auto& sb = spec.slot_bufs[s];
                     const MmeDescriptorTemplate& st = *slot_eff_tmpls[s];
                     const auto& slot_list = is_heterogeneous ? slot_descs[s].per_eng[e] : per_eng[e];
                     const bool rmw_boundary = sb.rmw_bf16_add ||
-                                              (s + 1u < num_slots && spec.slot_bufs[s + 1u].rmw_bf16_add);
+                                              (s + s_step < num_slots && spec.slot_bufs[s + s_step].rmw_bf16_add);
                     for (size_t ai = 0u; ai < slot_list.size(); ++ai) {
                         if (!spec.skip_static_desc_for_v5_dyn) {
                             MmeDescriptorTemplate tmp = st;
@@ -4850,9 +4898,9 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
                         }
 
                         // Immediately paired 8-byte ECB_CMD_BANZ_MOE_EXEC (op9) command.
-                        const bool is_last_slot_act = (s + 1u == num_slots) && (ai + 1u == slot_list.size());
+                        const bool is_last_slot_act = (s + s_step >= num_slots) && (ai + 1u == slot_list.size());
                         const bool use_inter_eb = !is_last_slot_act && (spec.inter_eb_all_slots || rmw_boundary);
-                        const bool use_wait_sob = (s == 0u && ai == 0u && need_op9_wait_sob);
+                        const bool use_wait_sob = (s == s_start && ai == 0u && need_op9_wait_sob);
                         uint32_t w0 = kEcbCmdBanzMoeExec;
                         if (use_inter_eb) w0 |= kBanzMoeW0InterEbBit;
                         if (use_wait_sob) w0 |= kBanzMoeW0WaitSobBit;
@@ -5366,13 +5414,13 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
             return false;
         }
         if (wave_op9_cnt > 0u) {
-            if (n_mme == 2u && op9_cmds_per_eng[0] != op9_cmds_per_eng[1]) {
+            if (!any_op9_even_odd && n_mme == 2u && op9_cmds_per_eng[0] != op9_cmds_per_eng[1]) {
                 if (err_msg) *err_msg = "Asymmetric op9 command count across MME engines 0 and 1";
                 return false;
             }
-            if (!verify_chain_mme_op9_ecb_image(out.mme_img, out.mme_stat_chunks, out.mme_eng_off_chunks,
-                                                n_mme, op9_cmds_per_eng[0], op9_abi_ver, err_msg,
-                                                any_op9_skip_static_desc)) {
+            if (!verify_chain_mme_op9_ecb_image_per_eng(out.mme_img, out.mme_stat_chunks, out.mme_eng_off_chunks,
+                                                        n_mme, op9_cmds_per_eng, op9_abi_ver, err_msg,
+                                                        any_op9_skip_static_desc, all_op9_even_odd)) {
                 return false;
             }
         }

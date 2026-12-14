@@ -228,10 +228,10 @@ def test_75_elf_inventory_and_empty_pending() -> None:
     assert bf.PENDING_KERNEL_PREREQS == {}, "Both gdn_recurrent.c and sigmoid_mul_bf16.c exist on disk"
     inv = bf.get_75_elf_inventory(KERNELS_DIR)
     has_lightning = (KERNELS_DIR / "banz_lightning_attn_bf16.c").is_file()
-    expected_total = 91 if has_lightning else 90
-    expected_mapped = 87 if has_lightning else 86
+    expected_total = 105 if has_lightning else 104
+    expected_mapped = 101 if has_lightning else 100
     expected_missing = ["mamba_ssd_recurrent.c"] if has_lightning else ["banz_lightning_attn_bf16.c", "mamba_ssd_recurrent.c"]
-    assert inv["expected_elf_total"] == 91
+    assert inv["expected_elf_total"] == 105
     assert inv["c_source_count"] == expected_total
     assert inv["h_header_count"] == 3
     assert inv["mapped_on_disk_count"] == expected_mapped
@@ -279,7 +279,7 @@ def test_decode_kernel_overrides() -> None:
     inventory = bf.get_85_elf_inventory(KERNELS_DIR)
     assert inventory["wave16_unaccounted"] == []
     assert inventory["wave16_missing"] == []
-    assert inventory["total_c_source_count"] == 98
+    assert inventory["total_c_source_count"] == 112
     for model, scope, ops in (
         ("glm53_flash", "tp4_runner_levers", {"kda_mega"}),
         ("qwen4_35b_a3b", "tp1_runner_levers",
@@ -457,7 +457,9 @@ def test_hybrid_kda_mla_dsa_tp4_champion_parity() -> None:
         "fused_mhc_post_ms": True,
         "direct_scaleup_nic": True,
         "det_roce_ar": True,
-        "roce_min_bytes": 262144,
+        "roce_min_bytes": 65536,
+        "pchain_v2_dag": True,
+        "overlap_ar_dequant": True,
         "split_half_ar": True,
         "prefill_interleave_slice": 1024,
         "sampled_spec_verify": True,
@@ -622,9 +624,12 @@ def test_all_proven_nogo_levers_explicitly_locked_off() -> None:
         "roce_skip_redundant_votes",
         "moe_verify_pin_tpc",
         "qwen4_swz_f8",
+        "topk64_fast",
+        "sram_resident_gdn_state",
+        "horiz_gemm_fusion",
     }
     assert required_nogos == set(bf.PROVEN_NOGO_LEVERS.keys())
-    assert len(bf.PROVEN_NOGO_LEVERS) == 33
+    assert len(bf.PROVEN_NOGO_LEVERS) == 36
     assert "system_prefix_checkpoint" not in bf.RUNNER_SCOPED_NOGO_LEVERS
     assert "pchain_dep_waits" in bf.RUNNER_SCOPED_NOGO_LEVERS
     for k, meta in bf.PROVEN_NOGO_LEVERS.items():
@@ -636,15 +641,24 @@ def test_all_proven_nogo_levers_explicitly_locked_off() -> None:
             plan = bf.recommend_lever_profile(spec, tp=tp, kernels_dir=KERNELS_DIR)
             rname = Path(plan["runner_binary_hint"]).name
             assert plan["env_locks"]["BANZ_GLM53_DEVICE_SAMPLER"] == "0"
+            assert plan["env_locks"]["BANZ_HORIZ_MME_FUSION"] == "1"
+            assert plan["env_locks"]["BANZ_GROUP_EQUAL_WAITS"] == "1"
+            assert plan["env_locks"]["BANZ_INLINE_FIRST_BOX"] == "1"
             if rname == "banz_qwen4_runner":
                 assert plan["runner_levers"]["system_prefix_checkpoint"] is True
                 assert "--lever system_prefix_checkpoint=on" in plan["deploy_wrapper_sh"]
                 assert plan["runner_levers"]["prefill_pool_trim"] is False
                 assert plan["runner_levers"]["pchain_dep_waits"] is True
+                assert plan["runner_levers"]["pchain_v2_dag"] is True
+                assert plan["runner_levers"]["topk64_fast"] is False
             elif rname == "banz_glm53_runner":
                 assert plan["runner_levers"]["system_prefix_checkpoint"] is True
                 assert "--lever system_prefix_checkpoint=on" in plan["deploy_wrapper_sh"]
                 assert plan["runner_levers"]["pchain_dep_waits"] is False
+                assert plan["runner_levers"]["pchain_v2_dag"] is True
+                if tp >= 2:
+                    assert plan["runner_levers"]["roce_min_bytes"] == 65536
+                    assert plan["runner_levers"]["overlap_ar_dequant"] is True
             for bag_name in ("levers", "tp1_runner_levers", "tp4_runner_levers", "runner_levers"):
                 bag = plan[bag_name]
                 for nk, meta in bf.PROVEN_NOGO_LEVERS.items():
@@ -823,7 +837,7 @@ def test_speed_levers_md_complete_coverage_and_hygiene() -> None:
         | _kvs("banz_qwen4_tp_runner.cpp")
         | {"kda_wy_shared_tmpl", "kda_wy_f32_io", "kda_wy_f32_aux", "kda_wy_delta_hilo"}
     )
-    assert len(grand) == 230
+    assert len(grand) == 308
     missing = sorted(
         k for k in grand
         if not re.search(rf"(?<![a-zA-Z0-9_]){re.escape(k)}(?![a-zA-Z0-9_])", md_text)

@@ -92,6 +92,11 @@ target_include_directories(banz_repack_allfp8_dense PRIVATE ${CMAKE_CURRENT_SOUR
 target_link_libraries(banz_repack_allfp8_dense PRIVATE banz_f1)
 target_compile_options(banz_repack_allfp8_dense PRIVATE -Wall -Wextra -Wpedantic -Werror -O3)
 
+add_executable(banz_repack_ep4_bnzw tools/banz_repack_ep4_bnzw.cpp)
+target_include_directories(banz_repack_ep4_bnzw PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+target_link_libraries(banz_repack_ep4_bnzw PRIVATE banz_f1)
+target_compile_options(banz_repack_ep4_bnzw PRIVATE -Wall -Wextra -Wpedantic -Werror -O3)
+
 target_include_directories(banz_hbm_stream_scheduler PUBLIC engine/include tools)
 target_compile_options(banz_hbm_stream_scheduler PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
 add_executable(banz_e2e_compiler_report tools/banz_e2e_compiler_report.cpp)
@@ -610,4 +615,19 @@ if(BANZ_BUILD_TESTS)
     target_link_libraries(test_banz_repack_allfp8_dense PRIVATE banz_f1)
     target_compile_options(test_banz_repack_allfp8_dense PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
     add_test(NAME banz_repack_allfp8_dense COMMAND test_banz_repack_allfp8_dense "${CMAKE_CURRENT_BINARY_DIR}/dense_fp8_repack_test_tmp")
+
+    add_executable(test_banz_fw_v14_even_odd
+        tests/test_banz_fw_v14_even_odd.cpp
+    )
+    target_link_libraries(test_banz_fw_v14_even_odd PRIVATE banz_f1)
+    target_compile_options(test_banz_fw_v14_even_odd PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME banz_fw_v14_even_odd COMMAND test_banz_fw_v14_even_odd)
+
+    add_executable(test_banz_ep4_repack_and_ksob
+        tests/test_banz_ep4_repack_and_ksob.cpp
+    )
+    target_include_directories(test_banz_ep4_repack_and_ksob PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_banz_ep4_repack_and_ksob PRIVATE banz_f1)
+    target_compile_options(test_banz_ep4_repack_and_ksob PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME banz_ep4_repack_and_ksob COMMAND test_banz_ep4_repack_and_ksob)
 endif()

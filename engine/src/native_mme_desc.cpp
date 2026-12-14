@@ -216,11 +216,12 @@ struct GeoProfile {
     uint32_t m_step = 256u;
     uint32_t n_step = 512u;
     uint32_t b_step = 1u;
-    bool     tiny_double_accum = false; // Small2x1 with N<=64, M<=64, B==1
-    bool     wide4x1_batch2x   = false; // Wide4x1 with B>1 and N<=512
+    bool     tiny_double_accum   = false; // Small2x1 with N<=64, M<=64, B==1
+    bool     wide4x1_batch2x     = false; // Wide4x1 with B>1 and N<=512
+    bool     wide4x1_single_pair = false; // Wide4x1 independent single engine (n_step=512, eng_col=0, B==1)
 };
 
-GeoProfile build_geo_profile(MmeGeometry geo, const MmeShapeKey& key) noexcept {
+GeoProfile build_geo_profile(MmeGeometry geo, const MmeShapeKey& key, bool single_engine_independent = false) noexcept {
     GeoProfile p{};
     p.geo = geo;
     const uint32_t B = (key.batch == 0u) ? 1u : key.batch;
@@ -237,7 +238,11 @@ GeoProfile build_geo_profile(MmeGeometry geo, const MmeShapeKey& key) noexcept {
             break;
         case MmeGeometry::Wide4x1:
             p.m_step = 128u;
-            if (B > 1u && key.n <= 512u) {
+            if (single_engine_independent && B == 1u) {
+                p.n_step = 512u;
+                p.b_step = 1u;
+                p.wide4x1_single_pair = true;
+            } else if (B > 1u && key.n <= 512u) {
                 p.n_step = 512u;
                 p.b_step = 2u;
                 p.wide4x1_batch2x = true;
@@ -410,10 +415,22 @@ static NativeMmeCompileResult compile_mme_impl(
     const uint64_t b_tot = b_mat * B;
     const uint64_t c_tot = c_mat * B;
 
-    const MmeGeometry chosen_geo = (opts.geometry == MmeGeometry::Auto)
-                                       ? select_gaudi2_mme_geometry(key)
-                                       : opts.geometry;
-    const GeoProfile prof = build_geo_profile(chosen_geo, key);
+    MmeGeometry chosen_geo = (opts.geometry == MmeGeometry::Auto)
+                                 ? select_gaudi2_mme_geometry(key)
+                                 : opts.geometry;
+    if (opts.single_engine_independent) {
+        if (B != 1u) {
+            res.error = "single_engine_independent requires batch == 1";
+            return res;
+        }
+        if (opts.geometry == MmeGeometry::Auto) {
+            chosen_geo = MmeGeometry::Wide4x1;
+        } else if (chosen_geo != MmeGeometry::Wide4x1) {
+            res.error = "single_engine_independent requires Wide4x1 (or Auto) geometry";
+            return res;
+        }
+    }
+    const GeoProfile prof = build_geo_profile(chosen_geo, key, opts.single_engine_independent);
     res.selected_geometry = chosen_geo;
 
     const bool trans_a_hw = (key.trans_a == 0u);
@@ -487,7 +504,9 @@ static NativeMmeCompileResult compile_mme_impl(
             uint32_t n_acts = 1u;
             // Reuse A through the entire output width, keeping K and each dot
             // product intact. Restrict to full tiles validated on the device.
-            if (coalesce_wide && chosen_geo == MmeGeometry::Wide4x1 &&
+            if (prof.wide4x1_single_pair && n_steps_total <= 256u) {
+                n_acts = 1u;
+            } else if (coalesce_wide && chosen_geo == MmeGeometry::Wide4x1 &&
                 M <= 32u && B == 1u && K == 2048u && (N == 8192u || N == 12288u) &&
                 key.dtype == MmeDType::BF16 && key.out_dtype == MmeDType::BF16 &&
                 !key.trans_a && key.trans_b) {
@@ -894,7 +913,7 @@ static NativeMmeCompileResult compile_mme_impl(
                     const int32_t ba = b_base_a + (prof.wide4x1_batch2x ? static_cast<int32_t>(eng * a_mat) : 0);
                     const int32_t bb = b_base_b + (prof.wide4x1_batch2x ? static_cast<int32_t>(eng * b_mat) : 0);
                     const int32_t bc = b_base_c + (prof.wide4x1_batch2x ? static_cast<int32_t>(eng * c_mat) : 0);
-                    const uint32_t eng_col = prof.wide4x1_batch2x ? 0u : (eng * 512u);
+                    const uint32_t eng_col = (prof.wide4x1_batch2x || prof.wide4x1_single_pair) ? 0u : (eng * 512u);
                     const uint32_t m_pad2  = align_up_u32(M, 2u);
 
                     // A: 1 port (in0) shared across Master/Slave (interleaved by 2 rows).
@@ -1465,7 +1484,8 @@ DecodedMmeDesc decode_gaudi2_mme_desc(
 
 bool validate_gaudi2_mme_desc(
     const MmeDescriptorTemplate& tmpl,
-    std::string* err_out) noexcept {
+    std::string* err_out,
+    bool single_engine_independent) noexcept {
     auto fail = [&](const char* msg) -> bool {
         if (err_out) *err_out = msg;
         return false;
@@ -1478,7 +1498,7 @@ bool validate_gaudi2_mme_desc(
         tmpl.cout1_addr_lo_idx != kDwBaseCout1Lo) {
         return fail("Unexpected base address / SOB dword indices");
     }
-    if (tmpl.descs.empty() || (tmpl.descs.size() % 2u) != 0u) {
+    if (tmpl.descs.empty() || (!single_engine_independent && (tmpl.descs.size() % 2u) != 0u)) {
         return fail("Template must contain paired descriptors for engine_id 0 and 1");
     }
 
@@ -1488,6 +1508,7 @@ bool validate_gaudi2_mme_desc(
     const bool exp_tb_hw     = (tmpl.key.trans_b != 0u);
 
     size_t store_count_e0 = 0u;
+    size_t store_count_e1 = 0u;
     for (size_t i = 0u; i < tmpl.descs.size(); ++i) {
         const auto& ed = tmpl.descs[i];
         if (ed.engine_id >= 2u) {
@@ -1533,8 +1554,12 @@ bool validate_gaudi2_mme_desc(
         if (ed.engine_id == 0u && d.store_en0) {
             ++store_count_e0;
         }
+        if (ed.engine_id == 1u && d.store_en0) {
+            ++store_count_e1;
+        }
     }
-    if (store_count_e0 == 0u) {
+    const size_t total_stores = single_engine_independent ? (store_count_e0 + store_count_e1) : store_count_e0;
+    if (total_stores == 0u) {
         return fail("No activation stores output C (storeEn0 never set)");
     }
     return true;

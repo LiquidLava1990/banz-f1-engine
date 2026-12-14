@@ -1010,6 +1010,8 @@ struct DirectRoceCard::SyntheticPortStorage {
     std::mutex               cq_mu;
     std::vector<G2NicSqWqe>  swq;
     std::vector<G2NicRqWqe>  rwq;
+    std::vector<std::unique_ptr<std::vector<G2NicSqWqe>>> extra_swqs;
+    std::vector<std::unique_ptr<std::vector<G2NicRqWqe>>> extra_rwqs;
     std::vector<G2NicCqeRaw> cq_mem;
     uint32_t                 cq_pi = 0u;
     uint64_t                 cq_ci_reg = 0ULL;
@@ -2487,6 +2489,28 @@ bool DirectRoceCard::init_synthetic_port_qp_for_test(uint32_t module_id,
     ps.cq_num           = hw_nic;
     ps.cq_ci            = 0u;
     ps.fifo_ci_cpu      = &sp->fifo_ci;
+    if (synth_ports_[hw_nic] && ports_[hw_nic].ready) {
+        // Port already initialized: attach an additional isolated QP ring (e.g., dedicated kSob QP pair).
+        SyntheticPortStorage& existing = *synth_ports_[hw_nic];
+        auto eswq = std::make_unique<std::vector<G2NicSqWqe>>(wq_depth);
+        auto erwq = std::make_unique<std::vector<G2NicRqWqe>>(wq_depth);
+        DirectRoceQpState qs{};
+        qs.swq_cpu    = eswq->data();
+        qs.rwq_cpu    = erwq->data();
+        qs.hw_nic     = hw_nic;
+        qs.ib_port    = ports_[hw_nic].ib_port;
+        qs.qp_num     = qp_num;
+        qs.remote_qpn = remote_qpn;
+        qs.wq_depth   = wq_depth;
+        qs.connected  = true;
+        existing.extra_swqs.push_back(std::move(eswq));
+        existing.extra_rwqs.push_back(std::move(erwq));
+        const int qidx = static_cast<int>(qps_.size());
+        qps_.push_back(qs);
+        if (out_qp_idx) *out_qp_idx = qidx;
+        return true;
+    }
+
     ps.fifo_regs_cpu    = sp->fifo_regs;
     ps.fifo_regs_offset = 0u;
     ps.fifo_num         = hw_nic;
@@ -4312,6 +4336,76 @@ bool RoceOrShmCollective::try_init_direct_roce(const RoceCollectiveConfig& cfg,
     // `network_edma_0` (`dynamic_edma_wd_ctxt`) is permanently excluded (zero EDMA packets, N1).
     edma_runners_.clear();
 
+    // Initialize dedicated kSob QP table to -1, then fail-soft provision a second isolated QP pair
+    // exclusively for zero-host kSob in-chain QMAN MSG_LONG doorbells when requested via config or env.
+    // Because these QPs are never touched by host kCqUsr calls (prefill/EP4/fallback), live kCqUsr
+    // rings can never desync!
+    for (uint32_t i = 0u; i < ge::kMaxWorldSize; ++i) {
+        for (uint32_t j = 0u; j < ge::kMaxWorldSize; ++j) {
+            for (uint32_t l = 0u; l < kG2LinksPerPeer; ++l) {
+                ksob_peer_qps_[i][j][l] = -1;
+            }
+        }
+    }
+    ksob_qps_ready_ = false;
+    bool want_ksob_qps = cfg.provision_ksob_qps;
+    if (!want_ksob_qps) {
+        const char* env_ksob = std::getenv("BANZ_ROCE_INCHAIN_KSOB");
+        if (env_ksob && (env_ksob[0] == '1' || env_ksob[0] == 't' || env_ksob[0] == 'T' ||
+                         env_ksob[0] == 'y' || env_ksob[0] == 'Y')) {
+            want_ksob_qps = true;
+        }
+    }
+    if (want_ksob_qps) {
+        DirectRoceQpInfo ksob_infos[ge::kMaxWorldSize][ge::kMaxWorldSize][kG2LinksPerPeer]{};
+        bool ksob_ok = true;
+        for (uint32_t i = 0u; i < W && ksob_ok; ++i) {
+            for (uint32_t j = 0u; j < W && ksob_ok; ++j) {
+                if (i == j) continue;
+                for (uint32_t l = 0u; l < L && ksob_ok; ++l) {
+                    const uint32_t nic = peer_nics_[i][j][l];
+                    std::string kerr;
+                    const int kqidx = roce_cards_[i]->create_write_qp(nic, &ksob_infos[i][j][l], false, &kerr);
+                    if (kqidx < 0) {
+                        ksob_ok = false;
+                        break;
+                    }
+                    ksob_peer_qps_[i][j][l] = kqidx;
+                }
+            }
+        }
+        for (uint32_t i = 0u; i < W && ksob_ok; ++i) {
+            for (uint32_t j = 0u; j < W && ksob_ok; ++j) {
+                if (i == j) continue;
+                for (uint32_t l = 0u; l < L && ksob_ok; ++l) {
+                    std::string kerr;
+                    int kc_err = 0;
+                    if (!roce_cards_[i]->connect_qp(ksob_peer_qps_[i][j][l],
+                                                    ksob_infos[j][i][l].qp_num,
+                                                    ksob_infos[j][i][l].gid0,
+                                                    cfg.path_mtu,
+                                                    false,
+                                                    &kc_err,
+                                                    &kerr)) {
+                        ksob_ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        if (ksob_ok) {
+            ksob_qps_ready_ = true;
+        } else {
+            for (uint32_t i = 0u; i < ge::kMaxWorldSize; ++i) {
+                for (uint32_t j = 0u; j < ge::kMaxWorldSize; ++j) {
+                    for (uint32_t l = 0u; l < kG2LinksPerPeer; ++l) {
+                        ksob_peer_qps_[i][j][l] = -1;
+                    }
+                }
+            }
+        }
+    }
+
     active_links_per_peer_ = L;
     return true;
 }
@@ -4451,6 +4545,15 @@ void RoceOrShmCollective::shutdown() noexcept {
     module_ids_.clear();
     world_size_ = 0u;
     active_links_per_peer_ = 0u;
+    ksob_qps_ready_ = false;
+    for (uint32_t i = 0u; i < ge::kMaxWorldSize; ++i) {
+        for (uint32_t j = 0u; j < ge::kMaxWorldSize; ++j) {
+            for (uint32_t l = 0u; l < kG2LinksPerPeer; ++l) {
+                peer_qps_[i][j][l] = -1;
+                ksob_peer_qps_[i][j][l] = -1;
+            }
+        }
+    }
     backend_ = RoceBackendKind::BypassSingleRank;
     rx_slot_bytes_ = 0u;
     deterministic_fixed_order_ = false;
@@ -4691,9 +4794,23 @@ bool RoceOrShmCollective::init_synthetic_mesh_for_cpu_test(
                     return false;
                 }
                 peer_qps_[i][j][l] = qidx;
+                if (cfg.provision_ksob_qps) {
+                    const uint32_t ksob_src_qpn = 2000u + i * kG2MaxNics + src_nic;
+                    const uint32_t ksob_dst_qpn = 2000u + j * kG2MaxNics + dst_nic;
+                    int kqidx = -1;
+                    if (!roce_cards_[i]->init_synthetic_port_qp_for_test(
+                            module_ids_[i], src_nic, kG2DefaultWqDepth, kG2DefaultCqDepth,
+                            ksob_src_qpn, ksob_dst_qpn, DirectRoceCard::SyntheticDoorbellFn{},
+                            &kqidx, err_msg)) {
+                        shutdown();
+                        return false;
+                    }
+                    ksob_peer_qps_[i][j][l] = kqidx;
+                }
             }
         }
     }
+    ksob_qps_ready_ = cfg.provision_ksob_qps;
 
     backend_ = RoceBackendKind::DirectHblRoce;
     fallback_reason_.clear();
@@ -4718,6 +4835,33 @@ uint32_t RoceOrShmCollective::peer_local_qpn(uint32_t src_rank,
     }
     const DirectRoceQpState* qs = roce_cards_[src_rank]->qp_state(peer_qps_[src_rank][dst_rank][link_idx]);
     return qs ? qs->qp_num : 0u;
+}
+
+int RoceOrShmCollective::peer_ksob_qp_idx(uint32_t src_rank,
+                                          uint32_t dst_rank,
+                                          uint32_t link_idx) const noexcept {
+    if (!ksob_qps_ready_ || src_rank >= world_size_ || dst_rank >= world_size_ ||
+        link_idx >= kG2LinksPerPeer) {
+        return -1;
+    }
+    return ksob_peer_qps_[src_rank][dst_rank][link_idx];
+}
+
+uint32_t RoceOrShmCollective::peer_ksob_local_qpn(uint32_t src_rank,
+                                                  uint32_t dst_rank,
+                                                  uint32_t link_idx) const noexcept {
+    const DirectRoceQpState* qs = peer_ksob_qp_state(src_rank, dst_rank, link_idx);
+    return qs ? qs->qp_num : 0u;
+}
+
+const DirectRoceQpState* RoceOrShmCollective::peer_ksob_qp_state(uint32_t src_rank,
+                                                                 uint32_t dst_rank,
+                                                                 uint32_t link_idx) const noexcept {
+    const int kqidx = peer_ksob_qp_idx(src_rank, dst_rank, link_idx);
+    if (kqidx < 0 || src_rank >= roce_cards_.size() || !roce_cards_[src_rank]) {
+        return nullptr;
+    }
+    return roce_cards_[src_rank]->qp_state(kqidx);
 }
 
 DeterministicArAlgorithm RoceOrShmCollective::select_deterministic_algo(

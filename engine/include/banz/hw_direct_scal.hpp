@@ -133,6 +133,14 @@ inline constexpr const char* kFwV12bSha256            =
     "17029ff02a398b0d21bbd08290bef62001d6b84a8e34e51a90f0cdac58e43de1";
 inline constexpr const char* kFwV12bCaveSha256        =
     "06674b5da79e7be956b14588b8d406855d90a6e3c8ff1ed0f036228e83526331";
+inline constexpr const char* kFwV13Sha256             =
+    "c715d22ad5f3357c907acfa0c596a71ce3ce7f149fcc0a8390fa6c3e8366caf0";
+inline constexpr const char* kFwV13CaveSha256         =
+    "1b501aa701a4ac6357929bf4543e3eccc2dbc04445a25328c0b50ea9c48cabad";
+inline constexpr const char* kFwV14Sha256             =
+    "436c395c80aed8a3cf9b1b61518021da89aeab918ea2ed260f4f0421822c1506";
+inline constexpr const char* kFwV14CaveSha256         =
+    "b5bab181f6aa9b76ca82a57e2beeb99160c163fe4d80ba424e8baabf1a70b9ef";
 inline constexpr uint32_t kBanzMmeRmwBf16AddUserData  = 0x03F0340Du;
 
 // Wave 23 Exotic Lever 6A: PDMA workload_type selection (`0` = throughput/fragmentation >= 1 MiB,
@@ -247,6 +255,7 @@ struct WaveMmeOp9ChainSpec {
     // fw_v1.2b V5_DYN_PATCH tier-template dispatch (avoids U x 90-DW redundant STATIC_DESC_V2 QMAN writes).
     std::array<uint32_t, 2> eng_ctrl_core_addrs = {0u, 0u};
     bool     skip_static_desc_for_v5_dyn        = false;
+    bool     even_odd_2mme                    = false; // fw_v1.4: eng 0 emits even slots (0,2,..), eng 1 emits odd slots (1,3,..)
 };
 
 // Encodes either an exact 96 B ABI v4 control block (`!spec.use_abi_v5 && spec.abi_version != 5`)
@@ -658,6 +667,15 @@ bool verify_chain_mme_op9_ecb_image(const std::vector<uint8_t>& mme_img,
                                     uint8_t min_abi_version,
                                     std::string* err_msg,
                                     bool allow_v5_dyn_standalone_op9);
+bool verify_chain_mme_op9_ecb_image_per_eng(const std::vector<uint8_t>& mme_img,
+                                            uint16_t mme_stat_chunks,
+                                            uint16_t mme_eng_off_chunks,
+                                            uint32_t num_mme,
+                                            const std::array<uint32_t, 2>& expected_op9_cmds_per_eng,
+                                            uint8_t min_abi_version,
+                                            std::string* err_msg = nullptr,
+                                            bool allow_v5_dyn_standalone_op9 = false,
+                                            bool even_odd_2mme = false);
 
 // Pure-CPU `PreparedChain` compiler supporting interleaved normal TPC ops, normal MME ops,
 // and `ChainOpKind::kWaveMmeOp9` dynamic MoE waves inside ONE unbroken single-barrier chain.

@@ -374,26 +374,53 @@ void main(tensor logits,
     float64 row_max = (float64)0.0f;
     float64 inv_sum = (float64)1.0f;
 
+    // Fast single-load single-exp softmax path when `scoring_mode == 0 && use_groups == 0 && num_chunks <= 5`
+    // (covers Qwen4 E=256 [4 chunks] and E<=320): eliminates 2x redundant HBM logit loads & 2x exp() calls!
+    const int cache_softmax = (scoring_mode == 0 && use_groups == 0 && num_chunks <= 5) ? 1 : 0;
+    float64 cached_exp[5];
     if (scoring_mode == 0) {
       float64 max_vec = (float64)neg_inf;
-      #pragma clang loop unroll(disable)
-      for (int c = 0; c < num_chunks; ++c) {
-        const int col   = c << 6;
-        const int valid = s_i32_min(64, num_experts - col);
-        const float64 x = mrf_ld_logit_chunk(logits, col, row, valid);
-        max_vec = v_f32_max_b(max_vec, v_f32_sel_less_i32_b(lane, valid, x, neg_inf));
-      }
-      row_max = mrf_red_max_f32(max_vec);
+      if (cache_softmax != 0) {
+        #pragma clang loop unroll(disable)
+        for (int c = 0; c < num_chunks; ++c) {
+          const int col   = c << 6;
+          const int valid = s_i32_min(64, num_experts - col);
+          const float64 x = mrf_ld_logit_chunk(logits, col, row, valid);
+          cached_exp[c] = x;
+          max_vec = v_f32_max_b(max_vec, v_f32_sel_less_i32_b(lane, valid, x, neg_inf));
+        }
+        row_max = mrf_red_max_f32(max_vec);
 
-      float64 sum_vec = (float64)0.0f;
-      #pragma clang loop unroll(disable)
-      for (int c = 0; c < num_chunks; ++c) {
-        const int col   = c << 6;
-        const int valid = s_i32_min(64, num_experts - col);
-        const float64 x = mrf_ld_logit_chunk(logits, col, row, valid);
-        sum_vec = sum_vec + v_f32_sel_less_i32_b(lane, valid, tpc_exp_f32_safe(x - row_max), 0.0f);
+        float64 sum_vec = (float64)0.0f;
+        #pragma clang loop unroll(disable)
+        for (int c = 0; c < num_chunks; ++c) {
+          const int col   = c << 6;
+          const int valid = s_i32_min(64, num_experts - col);
+          const float64 ev = v_f32_sel_less_i32_b(lane, valid, tpc_exp_f32_safe(cached_exp[c] - row_max), 0.0f);
+          cached_exp[c] = ev;
+          sum_vec = sum_vec + ev;
+        }
+        inv_sum = tpc_rcp_nonneg_f32(mrf_red_add_f32(sum_vec) + 1e-20f);
+      } else {
+        #pragma clang loop unroll(disable)
+        for (int c = 0; c < num_chunks; ++c) {
+          const int col   = c << 6;
+          const int valid = s_i32_min(64, num_experts - col);
+          const float64 x = mrf_ld_logit_chunk(logits, col, row, valid);
+          max_vec = v_f32_max_b(max_vec, v_f32_sel_less_i32_b(lane, valid, x, neg_inf));
+        }
+        row_max = mrf_red_max_f32(max_vec);
+
+        float64 sum_vec = (float64)0.0f;
+        #pragma clang loop unroll(disable)
+        for (int c = 0; c < num_chunks; ++c) {
+          const int col   = c << 6;
+          const int valid = s_i32_min(64, num_experts - col);
+          const float64 x = mrf_ld_logit_chunk(logits, col, row, valid);
+          sum_vec = sum_vec + v_f32_sel_less_i32_b(lane, valid, tpc_exp_f32_safe(x - row_max), 0.0f);
+        }
+        inv_sum = tpc_rcp_nonneg_f32(mrf_red_add_f32(sum_vec) + 1e-20f);
       }
-      inv_sum = tpc_rcp_nonneg_f32(mrf_red_add_f32(sum_vec) + 1e-20f);
     }
 
     // Optional DeepSeek-V3/V4 group-limited routing -> `keep_mask` (lane g == 1 iff kept).
@@ -461,9 +488,13 @@ void main(tensor logits,
     for (int c = 0; c < num_chunks; ++c) {
       const int col   = c << 6;
       const int valid = s_i32_min(64, num_experts - col);
-      const float64 x = mrf_ld_logit_chunk(logits, col, row, valid);
-
-      float64 cw = v_f32_sel_less_i32_b(lane, valid, mrf_eval_score(x, scoring_mode, row_max, inv_sum), 0.0f);
+      float64 cw;
+      if (cache_softmax != 0) {
+        cw = cached_exp[c] * inv_sum;
+      } else {
+        const float64 x = mrf_ld_logit_chunk(logits, col, row, valid);
+        cw = v_f32_sel_less_i32_b(lane, valid, mrf_eval_score(x, scoring_mode, row_max, inv_sum), 0.0f);
+      }
       const float64 choice = (has_bias != 0) ? (cw + mrf_ld_bias_chunk(correction_bias, col, valid)) : cw;
 
       uint64 ck = v_u32_sel_less_i32_b(lane, valid, mrf_f32_to_key(choice), 0u);

@@ -98,6 +98,7 @@ void main(tensor a,
     for (int r = begin[1]; r < r_end; ++r) {
       int tile = begin[0];
 #ifndef BANZ_HC_MODE
+      if (param0 <= 1) {
       #pragma clang loop unroll(disable)
       for (; tile + 1 < fast_t_end; tile += 2) {
         const int c0 = tile << 7;
@@ -117,6 +118,7 @@ void main(tensor a,
         v_bf16_st_tnsr((int5){c1, r, 0, 0, 0}, out,
                        convert_float128_to_bfloat128((float128){z10 * s10, z11 * s11}, SW_RHNE));
       }
+      }
 #endif
       #pragma clang loop unroll(disable)
       for (; tile < t_end; ++tile) {
@@ -128,7 +130,15 @@ void main(tensor a,
 #endif
         if (valid <= 0) continue;
         const int5 pos = {col, r, 0, 0, 0};
-        const float128 xf = q4_ld_bf16_f32(a, pos, valid);
+        float128 xf = q4_ld_bf16_f32(a, pos, valid);
+        if (param0 > 1) {
+          #pragma clang loop unroll(disable)
+          for (int sp = 1; sp < param0; ++sp) {
+            const float128 xp = q4_ld_bf16_f32(a, (int5){col, sp * rows + r, 0, 0, 0}, valid);
+            xf.v1 = xf.v1 + xp.v1;
+            xf.v2 = xf.v2 + xp.v2;
+          }
+        }
         float64 o0 = 0.0f, o1 = 0.0f;
 #ifdef BANZ_HC_MODE
         #pragma clang loop unroll(full)

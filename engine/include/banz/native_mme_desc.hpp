@@ -45,6 +45,7 @@ struct NativeMmeOptions {
     uint8_t        fp8_bias_a         = 0; // 0 => auto (7 for FP8_143, 15 for FP8_152)
     uint8_t        fp8_bias_b         = 0; // 0 => auto
     uint8_t        fp8_bias_out       = 0; // 0 => auto (0 for BF16/FP32, 7/15 for FP8)
+    bool           single_engine_independent = false; // Wide4x1 n_step=512, eng_col=0, a_reused=1 for independent 2-MME even/odd experts
 };
 
 // Decoded view of a 22-dword Gaudi 2 MME tensor descriptor (A, B, or Cout).
@@ -217,6 +218,7 @@ DecodedMmeDesc decode_gaudi2_mme_desc(
 // consistency, zeroed base addresses, and reserved tail dwords).
 bool validate_gaudi2_mme_desc(
     const MmeDescriptorTemplate& tmpl,
-    std::string* err_out = nullptr) noexcept;
+    std::string* err_out = nullptr,
+    bool single_engine_independent = false) noexcept;
 
 } // namespace ge

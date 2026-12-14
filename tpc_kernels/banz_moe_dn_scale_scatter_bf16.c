@@ -72,6 +72,7 @@ void main(tensor dn_bkt,
   const int add_residual = (flags & 4) != 0;
   const int identity_slots = (flags & 8) != 0;
   const int bf16_round_mid = (flags & 16) != 0;
+  const int flat_1d_grid = (flags & 32) != 0;
 
   if ((int)get_dim_size(dn_bkt, 0) < h_dim ||
       (int)get_dim_size(x_out, 0) < h_dim ||
@@ -98,19 +99,16 @@ void main(tensor dn_bkt,
   const int5 beg = get_index_space_offset();
   const int5 end = beg + get_index_space_size();
 
-  const int nb_beg = s_i32_max(beg[0], 0);
-  const int nb_end = s_i32_min(end[0], n_blks);
-  const int tb = s_i32_max(beg[1], 0);
-  int te = s_i32_min(end[1], s_i32_min(num_tok, s_i32_min((int)get_dim_size(x_out, 1),
-                                                          (int)get_dim_size(tok_w, 1))));
+  int t_lim = s_i32_min(num_tok, s_i32_min((int)get_dim_size(x_out, 1),
+                                           (int)get_dim_size(tok_w, 1)));
   if (!identity_slots) {
-    te = s_i32_min(te, (int)get_dim_size(tok_slot, 1));
+    t_lim = s_i32_min(t_lim, (int)get_dim_size(tok_slot, 1));
   }
   if (add_shared) {
-    te = s_i32_min(te, (int)get_dim_size(shared_out, 1));
+    t_lim = s_i32_min(t_lim, (int)get_dim_size(shared_out, 1));
   }
   if (add_residual) {
-    te = s_i32_min(te, (int)get_dim_size(residual_in, 1));
+    t_lim = s_i32_min(t_lim, (int)get_dim_size(residual_in, 1));
   }
 
   const int m_max = (int)get_dim_size(dn_bkt, 1);
@@ -123,6 +121,82 @@ void main(tensor dn_bkt,
   float tw_cache[32];
   float ms_cache[32];
   float w_ms_cache[32];
+
+  if (flat_1d_grid && (n_blks == 16 || n_blks == 32)) {
+    const int n_shift = (n_blks == 32) ? 5 : 4;
+    const int n_mask  = n_blks - 1;
+    const int wi_beg  = s_i32_max(beg[0], 0);
+    const int wi_end  = s_i32_min(end[0], t_lim << n_shift);
+    int prev_t = -1;
+    int n_act = 0;
+    #pragma clang loop unroll(disable)
+    for (int wi = wi_beg; wi < wi_end; ++wi) {
+      const int t  = wi >> n_shift;
+      const int nb = wi & n_mask;
+      if (t != prev_t) {
+        prev_t = t;
+        n_act = 0;
+        const int base_sl = t * top_k;
+        #pragma clang loop unroll(disable)
+        for (int k = 0; k < top_k; ++k) {
+          const int sl = identity_slots
+                             ? (base_sl + k)
+                             : s_i32_ld_g(gen_addr((int5){k, t, 0, 0, 0}, tok_slot));
+          if (sl >= 0 && sl < m_max) {
+            const int eid = (sl < sexp_max) ? s_i32_ld_g(gen_addr((int5){sl, 0, 0, 0, 0}, slot_exp)) : 0;
+            if (eid >= 0 && eid < num_e) {
+              const float tw = s_f32_ld_g(gen_addr((int5){k, t, 0, 0, 0}, tok_w)) * rout_scale;
+              const float ms = (skip_msc || sl >= msc_max) ? 1.0f
+                                                           : s_f32_ld_g(gen_addr((int5){sl, 0, 0, 0, 0}, mid_sc));
+              sl_cache[n_act] = sl;
+              eid_cache[n_act] = eid;
+              tw_cache[n_act] = tw;
+              ms_cache[n_act] = ms;
+              w_ms_cache[n_act] = tw * ms;
+              ++n_act;
+            }
+          }
+        }
+      }
+      const int5 op = (int5){nb << 7, t, 0, 0, 0};
+      int5 dp = (int5){nb << 7, 0, 0, 0, 0};
+      float64 a0 = zf;
+      float64 a1 = zf;
+      if (add_residual) {
+        const float128 res = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(op, residual_in, 0));
+        a0 = res.v1; a1 = res.v2;
+      }
+      if (add_shared) {
+        const float128 sh = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(op, shared_out, 0));
+        a0 = a0 + sh.v1; a1 = a1 + sh.v2;
+      }
+      #pragma clang loop unroll(disable)
+      for (int k = 0; k < n_act; ++k) {
+        dp[1] = sl_cache[k];
+        const float ws = s_f32_ld_g(gen_addr((int5){nb, 0, eid_cache[k], 0, 0}, w_scales));
+        const float128 v = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(dp, dn_bkt, SW_L0CS));
+        if (bf16_round_mid) {
+          const float s_mid = ws * ms_cache[k];
+          const bfloat128 mid_bf = convert_float128_to_bfloat128((float128){v.v1 * s_mid, v.v2 * s_mid}, SW_RHNE);
+          const float128 mid_f = v_convert_bf16_to_f32_all_b(mid_bf);
+          const float tw = tw_cache[k];
+          a0 = v_f32_mac_b(mid_f.v1, tw, a0);
+          a1 = v_f32_mac_b(mid_f.v2, tw, a1);
+        } else {
+          const float comb = ws * w_ms_cache[k];
+          a0 = v_f32_mac_b(v.v1, comb, a0);
+          a1 = v_f32_mac_b(v.v2, comb, a1);
+        }
+      }
+      v_bf16_st_tnsr(op, x_out, convert_float128_to_bfloat128((float128){a0, a1}, SW_RHNE));
+    }
+    return;
+  }
+
+  const int nb_beg = s_i32_max(beg[0], 0);
+  const int nb_end = s_i32_min(end[0], n_blks);
+  const int tb = s_i32_max(beg[1], 0);
+  const int te = s_i32_min(end[1], t_lim);
 
   #pragma clang loop unroll(disable)
   for (int t = tb; t < te; ++t) {

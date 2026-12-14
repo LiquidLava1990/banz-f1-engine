@@ -95,11 +95,11 @@ MME_BATCH_ROWS_P7: Tuple[int, ...] = (
 )
 SHORTLIST_VOCAB_SIZE: int = 32768
 CANONICAL_KV_BLOCK_TOKENS: int = 128
-# 87 mapped kernels and 4 diagnostic companions, plus 7 standalone kernels.
-ELF_CATALOG_TOTAL: int = 91
+# 101 mapped kernels and 4 diagnostic companions, plus 7 standalone kernels.
+ELF_CATALOG_TOTAL: int = 105
 ELF_CATALOG_TOTAL_W16: int = 85
 ELF_CATALOG_TOTAL_W20: int = 98
-ELF_CATALOG_TOTAL_W23: int = 98
+ELF_CATALOG_TOTAL_W23: int = 112
 DEFAULT_TPC_KERNELS_DIR = REPO_ROOT / "tpc_kernels"
 
 # Standalone Direct-SCAL TPC-C kernels in tpc_kernels/.
@@ -235,6 +235,21 @@ OP_TO_KERNEL: Dict[str, Tuple[str, str]] = {
     "qwen4_hc_pre_mix_t1_fp8": ("banz_qwen4_hc_pre_mix_t1_fp8.c", "24-TPC FP8-MAC fused Qwen4 HC pre-mix for T=1 decode (ELF #89)"),
     "qwen4_qsa_sparse_idx": ("banz_qwen4_qsa_sparse_idx_bf16.c", "On-device 4-mode Qwen4 QSA sparse indexer up to 1M context (ELF #90)"),
     "glm53_dsa_union_gather_f8": ("banz_glm53_dsa_union_gather_f8.c", "GLM-5.3 sparse DSA O(L*4096) union-gather + FP8/BF16 KV pack (ELF #91)"),
+    # --- Wave 25 / Track 2 Hidden-MoE & Astra specialized MoE/EP kernels (14 ELFs in `kernels/src/`) ---
+    "ep_roce_pack_combine": ("banz_ep_roce_pack_combine.c", "Expert-Parallel RoCEv2 pack & combine kernel (Track 2)"),
+    "expert_column_repair": ("banz_expert_column_repair.c", "MoE expert column repair helper"),
+    "expert_column_select": ("banz_expert_column_select.c", "MoE expert column select helper"),
+    "expert_gate_epilogue": ("banz_expert_gate_epilogue.c", "MoE expert gate epilogue kernel"),
+    "expert_gate_gather": ("banz_expert_gate_gather.c", "MoE expert gate gather kernel"),
+    "expert_gate_gather_one": ("banz_expert_gate_gather_one.c", "MoE single-token expert gate gather kernel"),
+    "expert_gate_mask_repair": ("banz_expert_gate_mask_repair.c", "MoE expert gate mask repair kernel"),
+    "expert_gate_repair": ("banz_expert_gate_repair.c", "MoE expert gate repair kernel"),
+    "expert_gate_select": ("banz_expert_gate_select.c", "MoE expert gate select kernel"),
+    "expert_mix_merge": ("banz_expert_mix_merge.c", "MoE expert mix merge kernel"),
+    "expert_mix_select": ("banz_expert_mix_select.c", "MoE expert mix select kernel"),
+    "expert_pack": ("banz_expert_pack.c", "MoE expert activation pack kernel"),
+    "expert_pair_one": ("banz_expert_pair_one.c", "MoE single-token expert pair kernel"),
+    "native_scatter": ("banz_native_scatter.c", "24-TPC native scatter kernel"),
     # --- Experimental sub-FP8 weight unpack kernels (policy-locked OFF by default) ---
     "int4_weight_unpack": ("banz_int4_weight_unpack_sram.c", "Experimental INT4 SRAM weight unpack (policy-off default)"),
     "fp6_weight_unpack": ("banz_fp6_unpack_bf16.c", "Experimental FP6 E3M2 / INT6 weight unpack (policy-off default)"),
@@ -317,6 +332,7 @@ ACCEPTED_LEVERS_QWEN4_TP1: FrozenSet[str] = CANONICAL_LEVERS_76 | frozenset({
     "qsa_sparse_idx", "router_topk_fast", "spec_megachain_k1", "splitkv_int4_24tpc",
     "stdio_batched_events", "topk64_fast", "tpc_shadow_preload_fix", "wave_mme_arc_op9_dedup",
     "wave_mme_arc_v5", "wave_mme_arc_v5_dyn_patch",
+    "horiz_gemm_fusion", "kv_idx_box1", "sram_resident_gdn_state", "tpc_icache_prefetch",
     "async_host_pipeline", "async_step_ring", "async_step_ring_depth",
     "batch_prefill_serve", "c5_causal_ver_suf", "c5_fast_f8_interior", "c5_shared_m64_verify",
     "c5_tok_major_vec_sc", "cached_ccb", "depth2_enqueue", "device_penalty_mask", "device_topk_sample",
@@ -354,6 +370,8 @@ ACCEPTED_LEVERS_QWEN4_TP: FrozenSet[str] = CANONICAL_LEVERS_76 | frozenset({
     "slim_splitkv_short", "slim_swiglu", "split_half_ar", "split_half_ar_min_bytes",
     "splitkv_force_splits", "splitkv_int4", "splitkv_l0_cache", "sram_hot_pin",
     "sram_scratch", "swz_f8", "unify_dflash2_skv_splits", "warm_icache",
+    "mme_b2b_no_eb", "mme_hw_autosignal", "qman_compaction", "qman_delta_compaction",
+    "tpc_icache_prefetch", "tpc_shadow_preload_fix",
     "wy_chunk_size", "wy_min_t", "wy_prefill",
 })
 
@@ -366,6 +384,7 @@ ACCEPTED_LEVERS_GLM53: FrozenSet[str] = CANONICAL_LEVERS_76 | frozenset({
     "qman_compaction", "qman_delta_compaction", "roce_inchain_doorbell", "router_topk_fast",
     "spec_megachain_k1", "topk64_fast", "tp4_pin_threads", "tpc_shadow_preload_fix",
     "wave_mme_arc_op9_dedup", "wave_mme_arc_v5", "wave_mme_arc_v5_dyn_patch", "wy_full_hilo",
+    "mme_b2b_no_eb", "shm_mapped_ar", "tpc_icache_prefetch",
     "ar_deq_overlap", "async_host_pipeline", "batch16_qabs_oabs_mme", "batch_mla_absorb",
     "batch_prefill_serve", "cache_drafter_batch", "cache_roce_det_launch",
     "cached_ccb", "clear_thinking", "cross_layer_mme_tpc_overlap", "det_roce_ar",
@@ -563,6 +582,21 @@ PROVEN_NOGO_LEVERS: Dict[str, Dict[str, Any]] = {
         "receipt": "W9_GLM53_NODEB_SILICON_RECEIPT.md (W9-09)",
         "reason": "Hard KEEP OFF: catastrophic C=16 T=128 cliff (step 174.73->272.90ms, moe_42l 125.13->199.75ms, ar_90 6.24->29.77ms, spb16 390.11->213.44 agg t/s = -45.3%).",
     },
+    "topk64_fast": {
+        "value": False, "scope": "runner_q1", "tier": "nogo",
+        "receipt": "E2E_LEVER_LEDGER.md (R179) / GW_MYTH_QWEN4_FAST_TOPK",
+        "reason": "Breaks B=32 bit-exact parity (last0=8 vs 4205) with 0.00 ms speedup (32.70 ms); keep OFF.",
+    },
+    "sram_resident_gdn_state": {
+        "value": False, "scope": "runner_q1", "tier": "nogo",
+        "receipt": "E2E_LEVER_LEDGER.md (R182) / Card-5 live silicon 2026-12-13",
+        "reason": "30L FP32 GDN state (60 MiB) exceeds 48 MiB SRAM; fits only 4/30 layers (8 MiB), evicting hot weights/activations and slowing B=1 (6.986 -> 6.993 ms hot, 7.039 -> 7.102 ms wall) and B=16 (19.805 -> 19.826 ms).",
+    },
+    "horiz_gemm_fusion": {
+        "value": False, "scope": "runner_q1", "tier": "nogo",
+        "receipt": "E2E_LEVER_LEDGER.md (R182) / Card-5 live silicon 2026-12-13",
+        "reason": "Saves 50 B=1 MME ops (15345 -> 13795) but breaks MME_B2B_NO_EB + Wide4x1 overlap, regressing B=1 by +0.215 ms (6.986 -> 7.202 ms, 142.08 -> 137.91 tok/s).",
+    },
 }
 
 # Runner-scoped NO-GO locks: levers promoted ON for one runner architecture and hard-locked OFF on another.
@@ -608,11 +642,12 @@ def parse_remote_spec(path_str: str, ssh_host: Optional[str] = None) -> Tuple[Op
 def read_text_file(base_dir: str, rel_name: str, ssh_host: Optional[str] = None) -> Optional[str]:
     """Read a UTF-8 text file locally or over SSH (read-only). Returns None if missing."""
     if ssh_host:
+        if not re.fullmatch(r"[A-Za-z0-9._@:-]+", ssh_host):
+            raise ValueError(f"Invalid ssh_host token: {ssh_host!r}")
         remote_path = base_dir.rstrip("/") + "/" + rel_name
-        # Quote safely for POSIX sh
         quoted = "'" + remote_path.replace("'", "'\\''") + "'"
-        cmd = ["ssh", "-o", "BatchMode=yes", ssh_host, f"test -f {quoted} && cat {quoted}"]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
+        cmd = ["ssh", "-o", "BatchMode=yes", "--", ssh_host, f"test -f {quoted} && cat {quoted}"]
+        proc = subprocess.run(cmd, shell=False, capture_output=True, text=True, timeout=60)
         if proc.returncode != 0 or not proc.stdout:
             return None
         return proc.stdout
@@ -1920,7 +1955,7 @@ def get_85_elf_inventory(
     w16_mapped = {kf for kf, _ in WAVE16_TPC_KERNELS.values()}
     total_on_disk = int(base["c_source_count"]) + len(tk_c_files)
     complete_85 = (
-        total_on_disk == ELF_CATALOG_TOTAL_W20
+        total_on_disk == ELF_CATALOG_TOTAL_W23
         and len(base["unaccounted_c_files"]) == 0
         and (int(base["mapped_on_disk_count"]) + int(base["nogo_companion_on_disk_count"]) == ELF_CATALOG_TOTAL)
         and len(w16_mapped - tk_set) == 0
@@ -3643,6 +3678,20 @@ def recommend_lever_profile(
         "slim_swiglu": True,
         "slim_splitkv_short": True,
         "pchain_dep_waits": not (is_mla or is_kda),
+        "pchain_v2_dag": True,
+        "qman_delta_compaction": True,
+        "auto_sram_activations": True,
+        "mme_b2b_no_eb": True,
+        "inchain_topk64": True,
+        "b16_wall_opt": True,
+        "mixed_prefill_decode": True,
+        "async_step_ring_v2": True,
+        "o1_conv1d_cow": True,
+        "lazy_cow_spec": True,
+        "tpc_shadow_preload_fix": True,
+        "topk64_fast": False,
+        "sram_resident_gdn_state": False,
+        "horiz_gemm_fusion": False,
         "prefix_prefill_skip": True,
         "system_prefix_checkpoint": True,
         "prefill_fused_ops": False,
@@ -3667,6 +3716,8 @@ def recommend_lever_profile(
         tp1_runner.update({
             "batch_mla_absorb": True,
             "batch16_qabs_oabs_mme": True,
+            "mla_batch16_t1": True,
+            "cache_shared_bf16": True,
             "fused_mla_tr": True,
             "fused_kvq_scatter": True,
             "mla_attn_box1": True,
@@ -3684,6 +3735,8 @@ def recommend_lever_profile(
             "incr_kv_deq": True,
             "kv_quant_idx": True,
             "kv_deq_idx": True,
+            "kv_idx_box1": True,
+            "splitkv_int4_24tpc": True,
             "c5_shared_m64_verify": True,
             "c5_causal_ver_suf": True,
             "c5_tok_major_vec_sc": bool(num_kv_heads == 2),
@@ -3700,6 +3753,9 @@ def recommend_lever_profile(
                 "dsa_cache_macro": True,
                 "dsa_mme_prefill": True,
                 "dsa_mme_skip_empty": False,
+                "dsa_selective_kv_deq": True,
+                "dsa_union_gather_f8": True,
+                "dsa_prefill_single_plan": True,
                 "gen_dsa_sparse": True,
                 "index_share_for_mtp": True,
             })
@@ -3707,6 +3763,7 @@ def recommend_lever_profile(
             tp1_runner.update({
                 "index_share_for_mtp_iteration": True,
                 "dsa_mme_skip_empty": False,
+                "qsa_sparse_idx": True,
             })
     if is_gdn:
         tp1_runner.update({
@@ -3716,6 +3773,7 @@ def recommend_lever_profile(
             "fused_gdn_norm_sig": True,
             "gdn_slim_split_v2": True,
             "qwen4_gdn_mega": True,
+            "gdn_mega_24tpc": True,
             "qwen4_gdn_mega_v8": False,
             "qwen4_gdn_mega_v8_v2": False,
         })
@@ -3723,6 +3781,7 @@ def recommend_lever_profile(
         tp1_runner.update({
             "kda_prefill_causal": False,
             "kda_vlm_fast": True,
+            "kda_mega": True,
             "fused_kda_onorm": True,
             "fast_conv_commit": True,
             "wy_chunk_size": 16,
@@ -3788,6 +3847,7 @@ def recommend_lever_profile(
                 "df2_early_ov_fused": bool(not is_mla),
                 "df2_topk_merge_oncard": False,
                 "dflash2_early_tap_overlap": bool(not is_mla),
+                "dflash2_block_size": "auto",
             })
         if native_mtp > 0:
             tp1_runner["mtp_draft_k"] = 2
@@ -3814,7 +3874,17 @@ def recommend_lever_profile(
         "direct_scaleup_nic": True,
         "split_half_ar": True,
         "roce_zero_copy_post": True,
-        "roce_min_bytes": 262144 if is_mla else 524288,
+        "roce_min_bytes": 65536,
+        "shm_mapped_ar": True,
+        "pchain_v2_dag": True,
+        "overlap_ar_dequant": True,
+        "auto_sram_activations": True,
+        "qman_delta_compaction": True,
+        "tpc_shadow_preload_fix": True,
+        "mme_hw_autosignal": True,
+        "qman_compaction": True,
+        "mme_b2b_no_eb": True,
+        "tpc_icache_prefetch": False,
         "prefill_interleave_slice": 1024,
         "prefill_chunk": 2048,
         "lm_head_fp8": use_lm_head_fp8,
@@ -3833,6 +3903,8 @@ def recommend_lever_profile(
             "split_half_min_bytes": 262144,
             "batch_mla_absorb": True,
             "batch16_qabs_oabs_mme": True,
+            "mla_batch16_t1": True,
+            "cache_shared_bf16": True,
             "fused_mla_tr": True,
             "fused_kvq_scatter": True,
             "mla_attn_box1": True,
@@ -3871,6 +3943,9 @@ def recommend_lever_profile(
                 "dsa_cache_macro": True,
                 "dsa_mme_prefill": True,
                 "dsa_mme_skip_empty": False,
+                "dsa_selective_kv_deq": True,
+                "dsa_union_gather_f8": True,
+                "dsa_prefill_single_plan": True,
                 "gen_dsa_sparse": True,
                 "index_share_for_mtp": True,
             })
@@ -3883,6 +3958,7 @@ def recommend_lever_profile(
         tp4_runner.update({
             "kda_prefill_causal": False,
             "kda_vlm_fast": True,
+            "kda_mega": True,
             "fused_kda_onorm": True,
             "fast_conv_commit": True,
             "wy_chunk_size": 16,
@@ -3952,6 +4028,8 @@ def recommend_lever_profile(
         if sinkhorn_iters > 0:
             tp4_runner["fused_mhc_post_ms"] = True
             tp4_runner["mhc_ms_multi_tpc"] = True
+            tp4_runner["mhc_sink_norm_parallel"] = True
+            tp4_runner["hc_fn_splitk_bgemm"] = True
             tp4_runner["mhc_sink_norm_f8"] = False
     if has_engram:
         tp4_runner["ple_overlap"] = True
@@ -3969,6 +4047,7 @@ def recommend_lever_profile(
             tp4_runner["unify_dflash2_skv_splits"] = True
         if has_dflash2:
             tp4_runner["df2_draft_fused_kernel"] = True
+            tp4_runner["df2_oncard_topk64"] = True
         if native_mtp > 0:
             tp4_runner["mtp_draft_k"] = 2
             tp4_runner["mtp_conf_threshold"] = 0.0
@@ -4028,15 +4107,18 @@ def recommend_lever_profile(
         },
         "wave_mme_arc_op9": {
             "eligible": wave_mme_eligible,
-            "recommended": False,
+            "recommended": wave_mme_eligible,
             "default": False,
+            "auto_when_fw_v14_or_v13_mounted": wave_mme_eligible,
             "safety": "experimental",
-            "arc_fw": "fw_v1.2a" if wave_mme_eligible else "none",
-            "arc_abi_version": 4 if wave_mme_eligible else 0,
-            "fw_sha256_prefix": "2f00029d" if wave_mme_eligible else "",
+            "arc_fw": "fw_v1.4" if wave_mme_eligible else "none",
+            "arc_abi_version": 5 if wave_mme_eligible else 0,
+            "fw_sha256_prefix": "436c395c" if wave_mme_eligible else "",
+            "even_odd_2mme": wave_mme_eligible,
             "kernels": (
                 [
                     "tpc_kernels/banz_patch_mme_ecb.c",
+                    "tpc_kernels/banz_moe_dedup_pack_f8_bf16.c",
                     "tpc_kernels/banz_moe_gu_scale_swiglu_f8_bf16.c",
                     "tpc_kernels/banz_moe_dn_scale_scatter_bf16.c",
                 ]
@@ -4044,7 +4126,7 @@ def recommend_lever_profile(
                 else []
             ),
             "reason": (
-                "Opus-cleared custom MME ARC fw_v1.2a ABI v4 unbroken op9 + LUT-free ELFs #84/#85 (opt-in default OFF; authenticates eng_mme_cmpt.bin)."
+                "Silicon-proven custom MME ARC fw_v1.4 ABI v5 (CQ4=8 ring + Even/Odd 2-MME BANZ_OP9_EVEN_ODD_2MME=1 + Compact v5 + Wave-25 SRAM/24-TPC scatter/dead-zero skip; auto-mounted in wrapper when fw_v14/fw_v13 exists)."
                 if wave_mme_eligible
                 else "Not applicable (dense FFN or non-FP8/MXFP4 experts)."
             ),
@@ -4118,6 +4200,24 @@ def recommend_lever_profile(
         "BANZ_GLM53_DEVICE_SAMPLER": "0",
         "SCAL_DISABLE_HOST_WAIT_LOG": "1",
         "BANZ_PREFIX_CACHE_MIB": "4096",
+        "BANZ_HORIZ_MME_FUSION": "1",
+        "BANZ_GROUP_EQUAL_WAITS": "1",
+        "BANZ_INLINE_FIRST_BOX": "1",
+    }
+    if is_mhc and eff_tp == 1:
+        env_locks["BANZ_QWEN4_HC_WDOWN_SPLIT2"] = "1"
+    wave25_auto_opt_plan: Dict[str, Any] = {
+        "bad_core_efuse_tpc_binning": "automatic_in_engine",
+        "horiz_mme_fusion": True,
+        "group_equal_waits": True,
+        "inline_first_box": True,
+        "pchain_v2_dag": True,
+        "overlap_ar_dequant": bool(eff_tp >= 2),
+        "roce_min_bytes": 65536,
+        "dflash2_block_size": "auto" if (has_dflash2 and eff_tp == 1) else "fixed",
+        "hc_wdown_split2": bool(is_mhc and eff_tp == 1),
+        "fw_v14_even_odd_2mme_auto_mount": bool(wave_mme_eligible),
+        "wave25_moe_sram_24tpc_deadzero": bool(wave_mme_eligible),
     }
 
     # Kernel map derived strictly from spec primitives (`78`-source catalog: 75 Wave-6 ELFs + 3 Wave-7/8 staged)
@@ -4270,6 +4370,7 @@ def recommend_lever_profile(
         "elf_catalog_total_w20": ELF_CATALOG_TOTAL_W20,
         "wave16_kernel_catalog": {op: fn for op, (fn, _) in WAVE16_TPC_KERNELS.items()},
         "wave16_lever_plan": wave16_lever_plan,
+        "wave25_auto_opt_plan": wave25_auto_opt_plan,
         "policy_locks": policy_locks,
         "env_locks": env_locks,
         "levers": levers,
@@ -4344,10 +4445,49 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
         'export LD_LIBRARY_PATH="/mnt/fastmodels/banz-f1/build/cmake:/usr/lib/habanalabs:${LD_LIBRARY_PATH:-}"',
         "export SCAL_DISABLE_HOST_WAIT_LOG=1",
         'export BANZ_PREFIX_CACHE_MIB="${BANZ_PREFIX_CACHE_MIB:-4096}"',
+        'export BANZ_HORIZ_MME_FUSION="${BANZ_HORIZ_MME_FUSION:-1}"',
+        'export BANZ_GROUP_EQUAL_WAITS="${BANZ_GROUP_EQUAL_WAITS:-1}"',
+        'export BANZ_INLINE_FIRST_BOX="${BANZ_INLINE_FIRST_BOX:-1}"',
         "# NO-GO env lock: keep host 4-way striped sampler (BANZ_GLM53_DEVICE_SAMPLER=1 proven slower).",
         "unset BANZ_GLM53_DEVICE_SAMPLER || true",
         "",
     ]
+    if (plan.get("env_locks") or {}).get("BANZ_QWEN4_HC_WDOWN_SPLIT2") == "1":
+        lines.append('export BANZ_QWEN4_HC_WDOWN_SPLIT2="${BANZ_QWEN4_HC_WDOWN_SPLIT2:-1}"')
+    fw_v13_eligible = (
+        bool(((plan.get("wave16_lever_plan") or {}).get("wave_mme_arc_op9") or {}).get("eligible"))
+        and "wave_mme_fp8_moe" in accepted
+        and "wave_mme_arc_op9" in accepted
+    )
+    if fw_v13_eligible:
+        v5_flags: List[str] = ["--lever", "wave_mme_fp8_moe=on", "--lever", "wave_mme_arc_op9=on"]
+        for opt_k in ("wave_mme_arc_op9_dedup", "wave_mme_arc_v5", "wave_mme_arc_v5_dyn_patch"):
+            if opt_k in accepted:
+                v5_flags.extend(["--lever", f"{opt_k}=on"])
+        fw_v13_block: List[str] = [
+            "# Wave-25 auto-opt: mount fw_v1.4 (Even/Odd 2-MME + CQ4=8) or fw_v1.3 automatically when present on host.",
+            'FW_V14_DIR="${BANZ_FW_V14_DIR:-/mnt/fastmodels/banz-f1/build/arc_fw/fw_v14}"',
+            'FW_V13_DIR="${BANZ_FW_V13_DIR:-/mnt/fastmodels/banz-f1/build/arc_fw/fw_v13}"',
+            "FW_V13_ARGS=()",
+            'if [ "${BANZ_WAVE25_FW_V14:-1}" = "1" ] && [ -d "${FW_V14_DIR}" ]; then',
+            '  export HABANA_SCAL_BIN_PATH="${FW_V14_DIR}"',
+            '  export BANZ_OP9_EVEN_ODD_2MME="${BANZ_OP9_EVEN_ODD_2MME:-1}"',
+        ]
+        if runner_name == "banz_glm53_runner" and not plan.get("requires_allow_experimental"):
+            fw_v13_block.append("  export BANZ_ALLOW_EXPERIMENTAL=1")
+        fw_v13_block.extend([
+            f"  FW_V13_ARGS=({' '.join(v5_flags)})",
+            'elif [ "${BANZ_WAVE25_FW_V13:-1}" = "1" ] && [ -d "${FW_V13_DIR}" ]; then',
+            '  export HABANA_SCAL_BIN_PATH="${FW_V13_DIR}"',
+        ])
+        if runner_name == "banz_glm53_runner" and not plan.get("requires_allow_experimental"):
+            fw_v13_block.append("  export BANZ_ALLOW_EXPERIMENTAL=1")
+        fw_v13_block.extend([
+            f"  FW_V13_ARGS=({' '.join(v5_flags)})",
+            "fi",
+            "",
+        ])
+        lines.extend(fw_v13_block)
 
     if runner_name == "banz_qwen4_runner":
         lines.extend([
@@ -4524,6 +4664,8 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
 
     if emit_dflash2_dir:
         cmd_args.append('  ${DFLASH2_ARGS[@]+"${DFLASH2_ARGS[@]}"}')
+    if fw_v13_eligible:
+        cmd_args.append('  ${FW_V13_ARGS[@]+"${FW_V13_ARGS[@]}"}')
 
     for item in cmd_args:
         lines.append(f"{item} \\")
@@ -5689,8 +5831,8 @@ def run_self_test(kernels_dir: Path = DEFAULT_KERNELS_DIR, schema_path: Path = D
         and w16_q4.get("wave_mme_fp8_moe", {}).get("dispatch_mode") == "single_ccb_sched_fence"
         and w16_q4.get("wave_mme_fp8_moe", {}).get("default") is False
         and w16_q4.get("wave_mme_arc_op9", {}).get("eligible") is True
-        and w16_q4.get("wave_mme_arc_op9", {}).get("arc_fw") == "fw_v1.2a"
-        and w16_q4.get("wave_mme_arc_op9", {}).get("arc_abi_version") == 4
+        and w16_q4.get("wave_mme_arc_op9", {}).get("arc_fw") == "fw_v1.4"
+        and w16_q4.get("wave_mme_arc_op9", {}).get("arc_abi_version") == 5
         and w16_q4.get("wave_mme_arc_op9", {}).get("default") is False
         and w16_q4.get("edma_sram_prefetch", {}).get("eligible") is True
         and w16_q4.get("edma_sram_prefetch", {}).get("default") is False
@@ -5699,7 +5841,7 @@ def run_self_test(kernels_dir: Path = DEFAULT_KERNELS_DIR, schema_path: Path = D
         and w16_glm.get("device_penalty_mask", {}).get("default") is True
         and w16_glm.get("wave_mme_fp8_moe", {}).get("eligible") is True
         and w16_glm.get("wave_mme_arc_op9", {}).get("eligible") is True
-        and w16_glm.get("wave_mme_arc_op9", {}).get("arc_fw") == "fw_v1.2a"
+        and w16_glm.get("wave_mme_arc_op9", {}).get("arc_fw") == "fw_v1.4"
         and w16_glm.get("wave_mme_arc_op9", {}).get("default") is False
         and w16_glm.get("dsa_ecb_ptr_swap", {}).get("eligible") is True
         and w16_glm.get("dsa_ecb_ptr_swap", {}).get("default") is True
@@ -5729,7 +5871,7 @@ def run_self_test(kernels_dir: Path = DEFAULT_KERNELS_DIR, schema_path: Path = D
     )
     print(
         f"  [{'PASS' if w16_ok else 'FAIL'}] wave20_85_elf_and_lever_plan  "
-        f"elfs={inv85['total_c_source_count']}/{ELF_CATALOG_TOTAL_W20} "
+        f"elfs={inv85['total_c_source_count']}/{ELF_CATALOG_TOTAL_W23} "
         f"q4_wave_mme={w16_q4.get('wave_mme_fp8_moe', {}).get('dispatch_mode')} "
         f"arc_fw={w16_q4.get('wave_mme_arc_op9', {}).get('arc_fw')} "
         f"glm_dsa_swap={w16_glm.get('dsa_ecb_ptr_swap', {}).get('eligible')}"
@@ -5778,7 +5920,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     # inspect
     p_ins = sub.add_parser("inspect", help="Inspect HF checkpoint -> emit ModelSpec JSON + Kernel Gap Diff")
     p_ins.add_argument("hf_model_dir", help="Local path or user@host:/path or ssh://user@host/path")
-    p_ins.add_argument("--ssh", default=None, help="Optional SSH host (e.g. beau@100.73.124.39)")
+    p_ins.add_argument("--ssh", default=None, help="Optional SSH host (e.g. user@gaudi-host)")
     p_ins.add_argument(
         "--quant",
         choices=("auto", "bf16", "fp8", "fp4", "mxfp4"),
