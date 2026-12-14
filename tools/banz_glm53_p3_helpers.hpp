@@ -7382,8 +7382,9 @@ inline bool validate_moe_ctrl_block_v5(const BanzMoeCtrlBlockV5& c,
     }
     const bool dyn_patch = (c.flags & kBanzMoeCtrlFlagV5DynPatch) != 0u;
     if (dyn_patch) {
-        if (!in_win(c.slot_meta_core_addr, c.num_slots * 4u) || !in_win(c.dyn_cfg_core_addr, 32u)) {
-            return fail("BanzMoeCtrlBlockV5: V5_DYN_PATCH requires valid slot_meta_core_addr and dyn_cfg_core_addr");
+        const bool v13_packed = (c.slot_meta_core_addr == 0u && c.num_experts <= 1022u);
+        if ((!v13_packed && !in_win(c.slot_meta_core_addr, c.num_slots * 4u)) || !in_win(c.dyn_cfg_core_addr, 32u)) {
+            return fail("BanzMoeCtrlBlockV5: V5_DYN_PATCH requires valid slot_meta_core_addr (or 0 for fw_v1.3 packed) and dyn_cfg_core_addr");
         }
     } else {
         if (c.slot_meta_core_addr != 0u || c.dyn_cfg_core_addr != 0u) {

@@ -4099,6 +4099,8 @@ inline constexpr const char* kExpectedFwV12aCaveSha256 =
     "c01f16f4f70fc73a8322a35c039a30d80f369f8496ad463311418511343b368b"; // 4 KiB cave digest for fw_v1.2a
 inline constexpr const char* kExpectedFwV12bSha256 =
     "17029ff02a398b0d21bbd08290bef62001d6b84a8e34e51a90f0cdac58e43de1"; // fw_v1.2b (ABI v5, 331/331 verifier + 87/87 sim)
+inline constexpr const char* kExpectedFwV13Sha256 =
+    "c715d22ad5f3357c907acfa0c596a71ce3ce7f149fcc0a8390fa6c3e8366caf0"; // fw_v1.3 (1-DMA 8-slot packed + 1-pkt 48B CQ4 + 4x64B ring)
 inline constexpr const char* kExpectedFwV12bCaveSha256 =
     "06674b5da79e7be956b14588b8d406855d90a6e3c8ff1ed0f036228e83526331"; // 4 KiB cave digest for fw_v1.2b
 inline constexpr uint32_t kBanzArcAbiVersionV5        = 5u;
@@ -4319,7 +4321,7 @@ inline bool authenticate_mme_arc_fw(const char* scal_bin_path_override = nullptr
         if (out_sha256)  *out_sha256  = actual_sha;
         // SCAL loads the FIRST eng_mme_cmpt.bin on HABANA_SCAL_BIN_PATH — never scan past a mismatch!
         uint8_t detected_abi = 0u;
-        if (actual_sha == kExpectedFwV12bSha256) {
+        if (actual_sha == kExpectedFwV13Sha256 || actual_sha == kExpectedFwV12bSha256) {
             detected_abi = 5u;
         } else if (actual_sha == kExpectedFwV12Sha256) {
             detected_abi = 4u;
@@ -5411,7 +5413,8 @@ struct Qwen4WaveMmeMoeCtx {
                         c5.b_base_va              = c4.b_base_va;
                         c5.expert_stride          = c4.expert_stride;
                         c5.active_slots_core_addr = out_arena.v5_active_slots_core_addr(l);
-                        c5.slot_meta_core_addr    = dyn_ready ? out_arena.v5_slot_meta_core_addr(l) : 0u;
+                        const bool v13_packed_ok  = (dyn_ready && dedup_ok && c4.num_experts <= 1022u);
+                        c5.slot_meta_core_addr    = (dyn_ready && !v13_packed_ok) ? out_arena.v5_slot_meta_core_addr(l) : 0u;
                         c5.dyn_cfg_core_addr      = dyn_ready ? out_arena.v5_dyn_cfg_core_addr(l, w, e) : 0u;
                         c5.v5_reserved            = 0u;
                         const size_t coff_rel = size_t(out_arena.v5_ctrl_rel_off(l, w, e) - base_arena_bytes);
@@ -8413,6 +8416,9 @@ public:
                 const auto count = make_tpc_1d(count_va, ge::kTpcDtInt32, 2u);
                 if (!banz::compact::bind_count(p_dp0, count, count_va, sv.m_tot)) return false;
             }
+            if (oa.v5_dyn_patch) {
+                p_dp0.srfs[9] |= 64u; // DP_FLAG_V5_PACKED (bit 6; bit 5 is DP_FLAG_META_ONLY!)
+            }
             pt_ga = get_or_prep_tpc(p_dp0);
         } else {
             const std::array<ge::BlockTpcTensor, 6> ts_gather = {
@@ -10486,6 +10492,9 @@ public:
         cfg.chain_opts.enable_qman_compaction        = levers.qman_compaction;
         cfg.chain_opts.enable_qman_delta_compaction  = levers.qman_delta_compaction;
         cfg.chain_opts.enable_mme_b2b_no_eb          = levers.mme_b2b_no_eb;
+        static const bool env_horiz_mme = (std::getenv("BANZ_HORIZ_MME_FUSION") && std::getenv("BANZ_HORIZ_MME_FUSION")[0] == '1');
+        cfg.enable_horiz_mme_fusion                  = env_horiz_mme;
+        cfg.horiz_mme_cache                          = env_horiz_mme ? &mme_cache : nullptr;
         // The larger flash-prefill layout exposes a different SRAM tail.
         // R29 reproduced invalid B=1 tokens with that pool at max_m=128.
         // Keep the static overlay and skip transient relocation outside the tested layout.

@@ -3131,10 +3131,12 @@ bool encode_wave_op9_ctrl_block(const WaveOp9CtrlBlockV4Raw& base_v4,
     const bool dyn_patch_on = (merged_flags & kBanzMoeCtrlFlagV5DynPatch) != 0u;
     if (dyn_patch_on) {
         const uint32_t meta_bytes = (base_v4.num_slots > 0u) ? (base_v4.num_slots * 4u) : 4u;
-        if (slot_meta_core_addr == 0u || (slot_meta_core_addr & 7u) != 0u ||
-            !banz_core_range_ok(slot_meta_core_addr, meta_bytes,
-                                base_v4.hbm_min_core_addr, base_v4.hbm_max_core_addr)) {
-            return fail("encode_wave_op9_ctrl_block: V5_DYN_PATCH requires valid 8B-aligned slot_meta_core_addr");
+        const bool v13_packed = (slot_meta_core_addr == 0u && base_v4.num_experts <= 1022u);
+        if (!v13_packed &&
+            (slot_meta_core_addr == 0u || (slot_meta_core_addr & 7u) != 0u ||
+             !banz_core_range_ok(slot_meta_core_addr, meta_bytes,
+                                 base_v4.hbm_min_core_addr, base_v4.hbm_max_core_addr))) {
+            return fail("encode_wave_op9_ctrl_block: V5_DYN_PATCH requires valid 8B-aligned slot_meta_core_addr (or 0 for fw_v1.3 packed)");
         }
         if (dyn_cfg_core_addr == 0u || (dyn_cfg_core_addr & 7u) != 0u ||
             !banz_core_range_ok(dyn_cfg_core_addr, 32u,
@@ -3849,11 +3851,16 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
                             seg.last_ctl_off = seg.qman_bytes.size() + 4u;
                             append_qman_msg_long(seg.qman_bytes, sob_addr64(sig_sob), make_g2_sob_inc(1u),
                                                  /*eb=*/true, /*mb=*/true, /*swtc=*/false);
+                            tpc_pending_eb[t] = false;
+                        } else if (is_last_box && opts.enable_tpc_shadow_preload_fix &&
+                                   opts.enable_shadow_preload && opts.use_tpc_auto_signal) {
+                            tpc_pending_eb[t] = true;
+                            seg.last_ctl_off  = SIZE_MAX;
                         } else {
                             seg.last_ctl_off = seg.qman_bytes.size() + 4u;
                             append_qman_nop(seg.qman_bytes, /*eb=*/true, /*mb=*/true, /*swtc=*/false);
+                            tpc_pending_eb[t] = false;
                         }
-                        tpc_pending_eb[t] = false;
                         mark_bound(seg.qman_bytes, seg.qman_bounds);
                     }
 #ifdef BANZ_DEVICE_TIMELINE
@@ -3979,11 +3986,16 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
                         tpc_last_ctl[t] = s.size() + 4u;
                         append_qman_msg_long(s, sob_addr64(sig_sob), make_g2_sob_inc(1u),
                                              /*eb=*/true, /*mb=*/true, /*swtc=*/false);
+                        tpc_pending_eb[t] = false;
+                    } else if (is_last_box && opts.enable_tpc_shadow_preload_fix &&
+                               opts.enable_shadow_preload && opts.use_tpc_auto_signal) {
+                        tpc_pending_eb[t] = true;
+                        tpc_last_ctl[t]   = SIZE_MAX;
                     } else {
                         tpc_last_ctl[t] = s.size() + 4u;
                         append_qman_nop(s, /*eb=*/true, /*mb=*/true, /*swtc=*/false);
+                        tpc_pending_eb[t] = false;
                     }
-                    tpc_pending_eb[t] = false;
                     mark_bound(s, b);
                 }
 #ifdef BANZ_DEVICE_TIMELINE
@@ -4756,6 +4768,12 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
                     if (emit_wait_mask(pre.qman_bytes, pre.qman_bounds, sync_cfg.mon_mme[e],
                                        mme_waited[e], mme_wait_sob, wait_mask)) {
                         op_had_wait = true;
+                    }
+                    if (spec.skip_static_desc_for_v5_dyn && opts.enable_mme_hw_autosignal) {
+                        // Guarantee dw[80].signalEn0=0 even if slot 0 is NULL_DESC (0x3FF) and skips tier_qman_blob.
+                        append_qman_wreg32(pre.qman_bytes, kRegMmeBaseAddrCout1Lo + 80u * 4u,
+                                           0x0001BF3Fu, /*swtc=*/false);
+                        mark_bound(pre.qman_bytes, pre.qman_bounds);
                     }
                     if (pre.qman_bytes.empty()) {
                         mme_steps[e].pop_back();

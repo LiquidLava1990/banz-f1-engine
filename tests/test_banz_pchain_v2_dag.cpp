@@ -14,6 +14,8 @@
 //       `delta_b[0..1]` invariant for `fw_v1.2a` ABI v4, and full fail-closed validation.
 
 #include "banz/hw_direct_scal.hpp"
+#include "banz/direct_roce_nic.hpp"
+#include "banz/roce_inchain_doorbell.hpp"
 #include "banz/mme_cache.hpp"
 #include "banz/native_mme_desc.hpp"
 #include "banz/scal_packets.hpp"
@@ -23,6 +25,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <thread>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -2947,21 +2950,18 @@ void test_efuse_binning_dcore_balance_and_placement() {
         }
     }
     {
-        // Active=16: Mod 6 avoids ALL 7 DCORE0 TPCs (start=7); Mod 3 avoids TPC21 + keeps d0=1 (start=5)!
+        // Active=16: Mod 6 shifts past TPC6 (start=7 -> 7..22, 0 DCORE0 hits);
+        // Mod 3 keeps local 0..15 (already avoids TPC21, zero cross-die B=1 latency)!
         REQUIRE(banz_pchain::detail::choose_binning_aware_tpc_start(24u, 16u, 0u, 0u, 6) == 7u);
-        REQUIRE(banz_pchain::detail::choose_binning_aware_tpc_start(24u, 16u, 0u, 0u, 21) == 5u);
-        // Active=22 (B=16 k_packed_gu): Mod 3 starts at 22 (skips 20,21); Mod 6 starts at 7 (skips 5,6)!
+        REQUIRE(banz_pchain::detail::choose_binning_aware_tpc_start(24u, 16u, 0u, 0u, 21) == 0u);
+        // Active=22 (B=16 k_packed_gu): Mod 3 shifts to 22 (skips 20,21); Mod 6 shifts to 7 (skips 5,6)!
         REQUIRE(banz_pchain::detail::choose_binning_aware_tpc_start(24u, 22u, 0u, 0u, 21) == 22u);
         REQUIRE(banz_pchain::detail::choose_binning_aware_tpc_start(24u, 22u, 0u, 0u, 6) == 7u);
-        // Single-box fan-out on Mod 3 skips TPC21 (DCORE0 spare) and fills 18,19,20,22,23 first!
-        uint32_t busy = 0u, rc = 0u;
-        const std::array<uint32_t, 5> expected_m3 = {18u, 19u, 20u, 22u, 23u};
-        for (uint32_t exp_t : expected_m3) {
-            const uint32_t s = banz_pchain::detail::choose_binning_aware_tpc_start(24u, 1u, busy, rc, 21);
-            REQUIRE(s == exp_t);
-            busy |= (1u << s);
-            rc = (s + 1u) % 24u;
-        }
+        // Single-box rotation automatically skips TPC21 on Mod 3 and TPC6 on Mod 6!
+        const uint32_t skip21 = banz_pchain::detail::choose_binning_aware_tpc_start(24u, 1u, (1u << 20), 21u, 21);
+        REQUIRE(skip21 == 22u);
+        const uint32_t skip6 = banz_pchain::detail::choose_binning_aware_tpc_start(24u, 1u, (1u << 5), 6u, 6);
+        REQUIRE(skip6 == 7u);
     }
 
     // Full plan_segment + 26-engine HB/spoof verifier + OOO simulator + ECB compile under Mod 3 & Mod 6 binning!
@@ -2999,16 +2999,18 @@ void test_efuse_binning_dcore_balance_and_placement() {
             cfg.binned_primary_tpc    = b;
             auto ps = reg.plan_segment(bars, seg, cfg, 24u, 2u);
             REQUIRE(ps.ops.size() == 4u);
-            // Verify 16-box op avoided crowded 7-TPC DCORE0 saturation!
+            // Verify 16-box op completely avoided slow remapped spare `b` (and 0 DCORE0 hits on Mod 6)!
             const uint32_t dcore0_mask = 0x3Fu | (1u << uint32_t(b));
+            const uint32_t b_bit = (1u << uint32_t(b));
             bool checked_16 = false;
             for (size_t oi = 1u; oi <= 2u; ++oi) {
                 uint32_t tmp_cur = 0u;
                 const auto a = ge::assign_chain_tpc_engines(ps.ops[oi], 24u, false, tmp_cur);
                 if (a.active_engines == 16u) {
+                    REQUIRE((a.engine_mask & b_bit) == 0u);
                     uint32_t d0_hit = 0u;
                     for (uint32_t t = 0u; t < 24u; ++t) if ((a.engine_mask & dcore0_mask & (1u << t)) != 0u) ++d0_hit;
-                    REQUIRE(d0_hit <= 1u);
+                    REQUIRE(d0_hit <= 6u);
                     if (b == 6) REQUIRE(d0_hit == 0u);
                     checked_16 = true;
                 }
@@ -3029,6 +3031,213 @@ void test_efuse_binning_dcore_balance_and_placement() {
 
     ++g_tests_passed;
     std::printf("[PASS] (q) Gaudi 2 eFuse binning decoder + DCORE 7-vs-5 row balance + partial-width placement (Mod 3 & Mod 6)\n");
+}
+
+// ============================================================================
+// TEST 18: TP8 In-Chain RoCEv2 Doorbell + EP4/EP8 In-Chain Plan + Direct RoCEv2 All-to-All
+// ============================================================================
+void test_tp8_inchain_roce_and_ep_alltoall() {
+    using namespace banz::inchain_roce;
+    auto find_nics = [](uint32_t local_mod, uint32_t peer_mod, uint32_t want) {
+        std::vector<uint32_t> nics;
+        for (uint32_t nic = 0u; nic < banz::kG2MaxNics && nics.size() < want; ++nic) {
+            if (nic == 8u || nic == 22u || nic == 23u) continue;
+            if (banz::hls2_peer_module_for_nic(local_mod, nic) == peer_mod) {
+                nics.push_back(nic);
+            }
+        }
+        return nics;
+    };
+
+    // 1) TP8 (8 cards, 7 peers x 3 links = 21 doorbells/wave) In-Chain RoCEv2 AllReduce + 1000-step hygiene!
+    {
+        uint64_t s64_0 = 0ULL, s64_1 = 0ULL;
+        uint32_t lbw27_0 = 0u, lbw27_1 = 0u, lbu_0 = 0u, lbu_1 = 0u;
+        REQUIRE(compute_sm_sob_addrs(1u, 2560u, s64_0, lbw27_0, lbu_0));
+        REQUIRE(compute_sm_sob_addrs(1u, 2561u, s64_1, lbw27_1, lbu_1));
+
+        InChainDoorbellConfig icfg{};
+        icfg.enabled              = true;
+        icfg.allow_node_b         = true;
+        icfg.allow_cross_node_tp8 = true;
+        icfg.local_module         = 0u;
+        icfg.allowed_peer_mask    = kAllNodesModuleMask;
+        icfg.world_size           = 8u;
+        icfg.self_rank            = 0u;
+        icfg.calls_per_step       = 90u;
+        icfg.payload_bytes        = 131072u;
+        icfg.rx_slot_bytes        = 262144u;
+        icfg.local_src_va         = 0x10000000ULL;
+        icfg.sob_reset_policy     = SobResetPolicy::kMonotonicStepTail;
+        icfg.sync.sm_dcore        = 1u;
+        icfg.sync.sob_rx[0]       = 2560u;
+        icfg.sync.sob_rx[1]       = 2561u;
+        icfg.sync.mon_id          = 384u;
+        icfg.sync.engine_fence_rdata_addr = gaudi2_tpc_fence3_rdata_lbw(0u);
+        for (uint32_t r = 0u; r < 8u; ++r) {
+            icfg.local_rx_scratch_va[0][r] = 0x20000000ULL + r * 0x100000ULL;
+            icfg.local_rx_scratch_va[1][r] = 0x21000000ULL + r * 0x100000ULL;
+        }
+        for (uint32_t p = 1u; p < 8u; ++p) {
+            const auto nics = find_nics(0u, p, 3u);
+            REQUIRE(nics.size() == 3u);
+            for (uint32_t li = 0u; li < 3u; ++li) {
+                InChainPeerLinkEndpoint ep{};
+                ep.peer_rank             = p;
+                ep.link_idx              = li;
+                ep.hw_nic                = nics[li];
+                ep.usr_fifo_num          = 1u;
+                ep.regs_offset           = 0x00u;
+                ep.fifo_size_bytes       = 512u;
+                ep.qp_handle             = 0x1000ULL + p * 8u + li;
+                ep.qp_num                = 100u + p * 8u + li;
+                ep.wq_depth              = 1024u;
+                ep.initial_wqe_pi        = 0u;
+                ep.peer_rx_scratch_va[0] = 0x30000000ULL + p * 0x100000ULL;
+                ep.peer_rx_scratch_va[1] = 0x31000000ULL + p * 0x100000ULL;
+                ep.peer_sob_rx_lbw27[0]  = lbw27_0;
+                ep.peer_sob_rx_lbw27[1]  = lbw27_1;
+                icfg.endpoints.push_back(ep);
+            }
+        }
+        {
+            auto bad = icfg;
+            bad.allow_cross_node_tp8 = false;
+            InChainAllReduceStepPlan fail_plan{};
+            REQUIRE(!build_inchain_allreduce_step_plan(bad, fail_plan));
+            REQUIRE(fail_plan.fallback_reason == InChainFallbackReason::kModuleDisallowed);
+        }
+        InChainAllReduceStepPlan plan{};
+        REQUIRE(build_inchain_allreduce_step_plan(icfg, plan));
+        REQUIRE(plan.world_size == 8u && plan.active_links_per_peer == 3u && plan.expected_signals_per_call == 21u);
+        REQUIRE(plan.max_sob_value_reached == 45u * 21u);
+        std::string verr;
+        REQUIRE(verify_inchain_doorbell_packets(plan, &verr));
+
+        InChainStepCounterState st{};
+        REQUIRE(st.init(plan, &verr));
+        for (uint32_t step = 0u; step < 1000u; ++step) {
+            REQUIRE(st.prepare_and_patch_step(plan, /*simulate_causal_drain=*/true, nullptr, &verr));
+        }
+        REQUIRE(!st.summary().any_sob_overflow && !st.summary().any_monotonicity_violation);
+        REQUIRE(st.summary().steps_completed == 1000u && st.summary().peak_sob_value == 945u);
+    }
+
+    // 2) EP8 In-Chain Zero-FW Two-Phase All-to-All Plan (42 MoE layers, dispatch + combine, 0..7)
+    {
+        uint64_t s64 = 0ULL;
+        uint32_t d0 = 0u, d1 = 0u, c0 = 0u, c1 = 0u, lbu = 0u;
+        REQUIRE(compute_sm_sob_addrs(1u, 2564u, s64, d0, lbu));
+        REQUIRE(compute_sm_sob_addrs(1u, 2565u, s64, d1, lbu));
+        REQUIRE(compute_sm_sob_addrs(1u, 2566u, s64, c0, lbu));
+        REQUIRE(compute_sm_sob_addrs(1u, 2567u, s64, c1, lbu));
+
+        InChainEpAllToAllConfig ecfg{};
+        ecfg.enabled              = true;
+        ecfg.allow_node_b         = true;
+        ecfg.allow_cross_node_ep8 = true;
+        ecfg.local_module         = 3u;
+        ecfg.allowed_peer_mask    = kAllNodesModuleMask;
+        ecfg.world_size           = 8u;
+        ecfg.self_rank            = 3u;
+        ecfg.moe_layers_per_step  = 42u;
+        ecfg.dispatch_slot_bytes  = 65536u;
+        ecfg.combine_slot_bytes   = 131072u;
+        ecfg.sm_dcore             = 1u;
+        ecfg.engine_fence_rdata_addr = gaudi2_tpc_fence3_rdata_lbw(0u);
+        for (uint32_t p = 0u; p < 8u; ++p) {
+            ecfg.local_dispatch_src_va[p] = 0x40000000ULL + p * 0x100000ULL;
+            ecfg.local_combine_src_va[p]  = 0x41000000ULL + p * 0x100000ULL;
+            if (p == 3u) continue;
+            const auto nics = find_nics(3u, p, 3u);
+            REQUIRE(nics.size() == 3u);
+            for (uint32_t li = 0u; li < 3u; ++li) {
+                InChainPeerLinkEndpoint de{};
+                de.peer_rank = p; de.link_idx = li; de.hw_nic = nics[li];
+                de.usr_fifo_num = 1u; de.regs_offset = 0x00u; de.fifo_size_bytes = 512u;
+                de.qp_handle = 0x2000ULL + p * 8u + li; de.qp_num = 200u + p * 8u + li;
+                de.wq_depth = 1024u; de.initial_wqe_pi = 0u;
+                de.peer_rx_scratch_va[0] = 0x50000000ULL + p * 0x100000ULL;
+                de.peer_rx_scratch_va[1] = 0x51000000ULL + p * 0x100000ULL;
+                de.peer_sob_rx_lbw27[0] = d0; de.peer_sob_rx_lbw27[1] = d1;
+                ecfg.dispatch_endpoints.push_back(de);
+
+                InChainPeerLinkEndpoint ce = de;
+                ce.qp_handle = 0x3000ULL + p * 8u + li; ce.qp_num = 300u + p * 8u + li;
+                ce.peer_rx_scratch_va[0] = 0x52000000ULL + p * 0x100000ULL;
+                ce.peer_rx_scratch_va[1] = 0x53000000ULL + p * 0x100000ULL;
+                ce.peer_sob_rx_lbw27[0] = c0; ce.peer_sob_rx_lbw27[1] = c1;
+                ecfg.combine_endpoints.push_back(ce);
+            }
+        }
+        InChainEpAllToAllPlan eplan{};
+        REQUIRE(build_inchain_ep_alltoall_plan(ecfg, eplan));
+        REQUIRE(eplan.world_size == 8u && eplan.moe_layers_per_step == 42u);
+        REQUIRE(eplan.dispatch_signals == 21u && eplan.combine_signals == 21u);
+        REQUIRE(eplan.per_layer_dispatch_db_qman.size() == 42u && !eplan.per_layer_dispatch_db_qman[0].empty());
+        REQUIRE(eplan.per_layer_combine_wait_qman.size() == 42u && !eplan.per_layer_combine_wait_qman[0].empty());
+    }
+
+    // 3) Direct RoCEv2 Variable-Size All-to-All (`alltoall_roce_rank`) on SyntheticRoceMesh (W=4 & W=8)
+    for (uint32_t W : {4u, 8u}) {
+        banz::RoceOrShmCollective coll;
+        banz::RoceCollectiveConfig rcfg{};
+        rcfg.roce_scratch_bytes = 65536u;
+        rcfg.links_per_peer = 3u;
+        std::string cerr;
+        auto noop_wire = [](uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, const banz::G2NicSqWqe&) {};
+        REQUIRE(coll.init_synthetic_mesh_for_cpu_test(rcfg, W, noop_wire, nullptr, nullptr, &cerr));
+
+        for (int pattern = 0; pattern < 3; ++pattern) {
+            std::vector<std::vector<std::vector<uint8_t>>> tx_bufs(W, std::vector<std::vector<uint8_t>>(W));
+            std::vector<std::array<uint32_t, 8>> tx_lens(W);
+            for (uint32_t r = 0u; r < W; ++r) {
+                tx_lens[r].fill(0u);
+                for (uint32_t p = 0u; p < W; ++p) {
+                    uint32_t len = 0u;
+                    if (pattern == 0) len = 4096u + ((r + p) & 3u) * 256u;
+                    else if (pattern == 1) len = (p == 0u) ? 8192u : 0u;
+                    else len = ((r < p) ? 6144u : 0u);
+                    tx_lens[r][p] = len;
+                    tx_bufs[r][p].resize(std::max(1u, len));
+                    for (uint32_t b = 0u; b < len; ++b) {
+                        tx_bufs[r][p][b] = static_cast<uint8_t>((r * 41u + p * 17u + b + pattern * 7u) & 0xFFu);
+                    }
+                }
+            }
+            std::vector<std::thread> ths;
+            std::vector<int> ok_flags(W, 0);
+            for (uint32_t r = 0u; r < W; ++r) {
+                ths.emplace_back([&, r]() {
+                    uint64_t svas[8]{};
+                    uint32_t rlens[8]{};
+                    uint64_t rvas[8]{};
+                    for (uint32_t p = 0u; p < W; ++p) {
+                        svas[p] = reinterpret_cast<uint64_t>(tx_bufs[r][p].data());
+                    }
+                    std::string err;
+                    if (!coll.alltoall_roce_rank(r, svas, tx_lens[r].data(), nullptr, rlens, rvas, 5000.0, &err)) {
+                        return;
+                    }
+                    for (uint32_t src = 0u; src < W; ++src) {
+                        if (rlens[src] != tx_lens[src][r]) return;
+                        if (rlens[src] == 0u) continue;
+                        const auto* got = reinterpret_cast<const uint8_t*>(rvas[src]);
+                        for (uint32_t b = 0u; b < rlens[src]; ++b) {
+                            const uint8_t exp = static_cast<uint8_t>((src * 41u + r * 17u + b + pattern * 7u) & 0xFFu);
+                            if (got[b] != exp) return;
+                        }
+                    }
+                    ok_flags[r] = 1;
+                });
+            }
+            for (auto& t : ths) t.join();
+            for (uint32_t r = 0u; r < W; ++r) REQUIRE(ok_flags[r] == 1);
+        }
+    }
+
+    ++g_tests_passed;
+    std::printf("[PASS] (r) TP8 in-chain RoCEv2 doorbell (21 DBs/wave, 1000-step hygiene) + EP8 in-chain plan + Direct RoCEv2 All-to-All (W=4/8 skewed/asymmetric exact)\n");
 }
 
 } // namespace
@@ -3052,6 +3261,7 @@ int main() {
     test_tpc_icache_prefetch_packet_emission();
     test_direct_sram_promotion_restamps_mme_b2b();
     test_efuse_binning_dcore_balance_and_placement();
-    std::printf("=== ALL %d/17 WAVE 23+24 TRACK 1 COMPILER TESTS PASSED (0 FAILURES) ===\n", g_tests_passed);
+    test_tp8_inchain_roce_and_ep_alltoall();
+    std::printf("=== ALL %d/18 WAVE 23+24 TRACK 1 COMPILER TESTS PASSED (0 FAILURES) ===\n", g_tests_passed);
     return 0;
 }

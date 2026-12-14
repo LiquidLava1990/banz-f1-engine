@@ -53,6 +53,7 @@
 #include <string>
 #include <type_traits>
 #include <unordered_map>
+#include <deque>
 #include <vector>
 
 namespace banz_pchain {
@@ -311,9 +312,13 @@ struct CompileConfig {
     // Wave 24 T1-01: Opt-in Interval-Graph Auto-SRAM Activation Residency Pass (Pass 1.5, default false).
     bool               enable_auto_sram_activations = false;
     SramActivationPool sram_activation_pool{};
+    // Wave 24 T1-02: Opt-in Pass 0.5 Horizontal MME Auto-Fusion (default false).
+    bool                               enable_horiz_mme_fusion = false;
+    const ge::MmeDescriptorCache*      horiz_mme_cache         = nullptr;
+    std::vector<HorizontalFusionEntry> horiz_fusion_table{};
     // Gaudi 2 eFuse TPC binning hint (`-1` on clean dies = legacy placement; `6..23` when
     // primary TPC `b` is fused off and spare `TPC24` on `DCORE0_TPC6` is substituted).
-    int8_t             binned_primary_tpc = -1;
+    int8_t                             binned_primary_tpc      = -1;
 };
 
 namespace detail {
@@ -340,15 +345,16 @@ inline uint32_t choose_binning_aware_tpc_start(uint32_t eff_n_tpc,
                                                uint32_t rot_cur,
                                                int8_t binned_primary_tpc) noexcept {
     if (eff_n_tpc != 24u || active == 0u || active >= 24u ||
-        binned_primary_tpc < 6 || binned_primary_tpc >= 24) {
+        binned_primary_tpc < 0 || binned_primary_tpc >= 24) {
         return 0u;
     }
     const uint32_t b           = static_cast<uint32_t>(binned_primary_tpc);
-    const uint32_t dcore0_mask = 0x3Fu | (1u << b);
-    const uint32_t under_dcore = b / 6u;
-    const uint32_t under_mask  = (0x3Fu << (under_dcore * 6u)) & ~(1u << b);
-    const uint32_t pref_base   = ((under_dcore * 6u) == b) ? (under_dcore * 6u + 1u) : (under_dcore * 6u);
-    const uint32_t start_hint  = (busy_mask == 0u) ? pref_base : (rot_cur % 24u);
+    const uint32_t b_bit       = (1u << b);
+    const uint32_t dcore0_mask = (b >= 6u) ? (0x3Fu | b_bit) : 0x3Fu;
+    // Keep low/local TPC 0..active-1 when it does not hit the slow remapped spare `b`
+    // (avoids cross-die mesh latency on B=1 small ops), and shift past `b` whenever
+    // the default span would touch `b` (e.g. active=22 on Mod 3 -> 22; active=7..23 on Mod 6 -> 7).
+    const uint32_t start_hint  = (busy_mask == 0u) ? 0u : (rot_cur % 24u);
 
     auto span_mask = [](uint32_t s, uint32_t act) noexcept -> uint32_t {
         uint32_t m = 0u;
@@ -362,13 +368,10 @@ inline uint32_t choose_binning_aware_tpc_start(uint32_t eff_n_tpc,
         return n;
     };
 
-    uint32_t best_s      = pref_base;
-    uint32_t best_ov     = 25u;
-    uint32_t best_hit_b  = 2u;
-    uint32_t best_hit7   = 2u;
-    uint32_t best_d0     = 25u;
-    uint32_t best_ul     = 0u;
-    const uint32_t b_bit = (1u << b);
+    uint32_t best_s     = start_hint;
+    uint32_t best_ov    = 25u;
+    uint32_t best_hit_b = 2u;
+    uint32_t best_hit7  = 2u;
     for (uint32_t off = 0u; off < 24u; ++off) {
         const uint32_t s     = (start_hint + off) % 24u;
         const uint32_t m     = span_mask(s, active);
@@ -376,20 +379,16 @@ inline uint32_t choose_binning_aware_tpc_start(uint32_t eff_n_tpc,
         const uint32_t hit_b = ((m & b_bit) != 0u) ? 1u : 0u;
         const uint32_t d0    = popcnt(m & dcore0_mask);
         const uint32_t hit7  = (d0 >= 7u) ? 1u : 0u;
-        const uint32_t ul    = popcnt(m & under_mask);
         const bool better =
             (ov < best_ov) ||
             (ov == best_ov && hit_b < best_hit_b) ||
-            (ov == best_ov && hit_b == best_hit_b && hit7 < best_hit7) ||
-            (ov == best_ov && hit_b == best_hit_b && hit7 == best_hit7 && d0 < best_d0) ||
-            (ov == best_ov && hit_b == best_hit_b && hit7 == best_hit7 && d0 == best_d0 && ul > best_ul);
+            (ov == best_ov && hit_b == best_hit_b && hit7 < best_hit7);
         if (better) {
             best_s     = s;
             best_ov    = ov;
             best_hit_b = hit_b;
             best_hit7  = hit7;
-            best_d0    = d0;
-            best_ul    = ul;
+            if (ov == 0u && hit_b == 0u && hit7 == 0u) break;
         }
     }
     return best_s;
@@ -1525,12 +1524,17 @@ inline VerifyResult verify_chain_schedule(const std::vector<ge::ChainOpSpec>& op
             if (!detail::footprints_conflict(footprints[p], footprints[c])) continue;
             const uint32_t p_base = tr[p].is_mme ? kMaxVerifyTpc : 0u;
             const uint32_t p_lim  = tr[p].is_mme ? n_mme : n_tpc;
+            const bool same_tpc_part =
+                !tr[p].is_mme && !tr[c].is_mme &&
+                (tr[c].eng_mask == tr[p].eng_mask) &&
+                ((ops[c].flags & ge::kChainOpSameTpcPartition) != 0u);
             for (uint32_t lc = 0u; lc < c_lim; ++lc) {
                 if ((tr[c].eng_mask & (1u << lc)) == 0u) continue;
                 const size_t cev = static_cast<size_t>(op_vc_slot[c][c_base + lc]);
                 const VecClk& cv = vc_start[cev];
                 for (uint32_t lp = 0u; lp < p_lim; ++lp) {
                     if ((tr[p].eng_mask & (1u << lp)) == 0u) continue;
+                    if (same_tpc_part && lp != lc) continue;
                     if (cv[p_base + lp] < static_cast<int32_t>(p)) {
                         res.ok = false;
                         res.kind = VerifyFailKind::kDataHazard;
@@ -2749,6 +2753,8 @@ struct PlannedSegment {
     uint64_t                       sram_peak_bytes_used      = 0ULL;
     uint64_t                       sram_hbm_traffic_saved    = 0ULL;
     std::vector<SramPromotionEntry> sram_promotions;
+    uint32_t                       horiz_fused_groups        = 0u;
+    std::deque<ge::MmeDescriptorTemplate> horiz_fused_tmpls;
 };
 
 class ChainRegistry {
@@ -3142,11 +3148,40 @@ private:
             base.emitted_signals  = base.baseline_signals;
         }
 
+        // Wave 24 T1-02 helper: opt-in Pass 0.5 Horizontal MME Auto-Fusion (default OFF).
+        auto maybe_apply_horiz_mme_fusion = [&](PlannedSegment& seg) {
+            if (!cfg.enable_horiz_mme_fusion || !cfg.horiz_mme_cache || seg.ops.size() < 2u) return;
+            const auto groups = detect_horizontal_mme_fusion_groups(
+                seg.ops, seg.footprints, cfg.horiz_fusion_table);
+            if (groups.empty()) return;
+            // Apply in reverse order so earlier op_indices remain valid across compactions.
+            for (size_t gi = groups.size(); gi-- > 0u;) {
+                const auto& g = groups[gi];
+                if (!g.eligible_for_fusion || g.kind != HorizontalFusionKind::kFusedNConcat) continue;
+                const auto& op0 = seg.ops[g.op_indices.front()];
+                if (!op0.mme_tmpl) continue;
+                auto fk = op0.mme_tmpl->key;
+                fk.n = g.fused_n;
+                auto ft_opt = cfg.horiz_mme_cache->lookup_or_synthesize(fk);
+                if (!ft_opt.has_value()) continue;
+                seg.horiz_fused_tmpls.push_back(std::move(*ft_opt));
+                const ge::MmeDescriptorTemplate* ft = &seg.horiz_fused_tmpls.back();
+                const uint64_t fw_va = g.matched_table_entry
+                    ? cfg.horiz_fusion_table[g.table_entry_idx].fused_weight_va
+                    : g.src_weight_vas.front();
+                const uint64_t fc_va = g.src_output_vas.front();
+                if (apply_horizontal_mme_fusion(seg.ops, g, ft, fw_va, fc_va)) {
+                    ++seg.horiz_fused_groups;
+                }
+            }
+        };
+
         // Wave 24 T1-01 helper: opt-in Pass 1.5 Auto-SRAM Activation Residency (default OFF).
         auto maybe_apply_auto_sram = [&](PlannedSegment& seg,
                                          const std::vector<uint32_t>& wms,
                                          const std::vector<bool>& opqs,
                                          bool linear_reach) {
+            maybe_apply_horiz_mme_fusion(seg);
             if (!cfg.enable_auto_sram_activations) return;
             const SramPromotionResult sr = promote_transient_activations_to_sram(
                 seg.ops, seg.footprints, seg.bar_of_op, wms, opqs,
@@ -3451,7 +3486,11 @@ private:
                         (nodes[v].is_mme == nodes[u].is_mme) &&
                         detail::is_single_bit(nodes[u].eng_mask) &&
                         (nodes[v].eng_mask == nodes[u].eng_mask);
-                    if (!same_single_eng) {
+                    const bool same_tpc_part =
+                        !nodes[u].is_mme && !nodes[v].is_mme &&
+                        (nodes[v].eng_mask == nodes[u].eng_mask) &&
+                        ((nodes[v].ro->spec.flags & ge::kChainOpSameTpcPartition) != 0u);
+                    if (!same_single_eng && !same_tpc_part) {
                         needs_sig[k] = true;
                         break;
                     }
@@ -3520,11 +3559,16 @@ private:
                     }
                     const uint32_t p_base = pnd.is_mme ? kMaxVerifyTpc : 0u;
                     const uint32_t p_lim  = pnd.is_mme ? eff_n_mme : eff_n_tpc;
+                    const bool same_tpc_part =
+                        !pnd.is_mme && !nd.is_mme &&
+                        (nd.eng_mask == pnd.eng_mask) &&
+                        ((nd.ro->spec.flags & ge::kChainOpSameTpcPartition) != 0u);
                     bool satisfied = true;
                     for (uint32_t le = 0u; le < lim_e && satisfied; ++le) {
                         if ((nd.eng_mask & (1u << le)) == 0u) continue;
                         for (uint32_t lp = 0u; lp < p_lim; ++lp) {
                             if ((pnd.eng_mask & (1u << lp)) == 0u) continue;
+                            if (same_tpc_part && lp != le) continue;
                             if (cur_vc[le][p_base + lp] < static_cast<int32_t>(pk)) {
                                 satisfied = false;
                                 break;

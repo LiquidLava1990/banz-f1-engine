@@ -3494,6 +3494,10 @@ inline constexpr const char* kExpectedFwV12bSha256 =
     "17029ff02a398b0d21bbd08290bef62001d6b84a8e34e51a90f0cdac58e43de1"; // fw_v1.2b (ABI v5 V5_EARLY_NOOP + dyn-patch)
 inline constexpr const char* kExpectedFwV12bCaveSha256 =
     "06674b5da79e7be956b14588b8d406855d90a6e3c8ff1ed0f036228e83526331"; // 4 KiB cave digest for fw_v1.2b
+inline constexpr const char* kExpectedFwV13Sha256 =
+    "c715d22ad5f3357c907acfa0c596a71ce3ce7f149fcc0a8390fa6c3e8366caf0"; // fw_v1.3 (1-DMA 8-slot packed + 1-pkt 48B CQ4 + 4x64B ring)
+inline constexpr const char* kExpectedFwV13CaveSha256 =
+    "1b501aa701a4ac6357929bf4543e3eccc2dbc04445a25328c0b50ea9c48cabad"; // 4 KiB cave digest for fw_v1.3
 inline constexpr uint32_t kExpectedFwSpecsVer       = 0x1au;
 inline constexpr uint32_t kExpectedFwHbmOff         = 0x802cu;
 inline constexpr uint32_t kExpectedFwCaveOff        = 0x6000u;
@@ -3648,7 +3652,7 @@ inline bool authenticate_mme_arc_fw(const char* scal_bin_path_override = nullptr
         if (out_sha256)  *out_sha256  = actual_sha;
         // SCAL loads the FIRST eng_mme_cmpt.bin on HABANA_SCAL_BIN_PATH -- never scan past a mismatch!
         uint8_t detected_abi = 0u;
-        if (actual_sha == kExpectedFwV12bSha256) {
+        if (actual_sha == kExpectedFwV13Sha256 || actual_sha == kExpectedFwV12bSha256) {
             detected_abi = 5u;
         } else if (actual_sha == kExpectedFwV12Sha256) {
             detected_abi = 4u;
@@ -4244,7 +4248,9 @@ public:
                         const banz_pchain::SramActivationPool* sram_pool = nullptr,
                         bool enable_tpc_icache_prefetch = false,
                         bool enable_mme_b2b_no_eb = false,
-                        int8_t binned_primary_tpc = -1) {
+                        int8_t binned_primary_tpc = -1,
+                        bool enable_horiz_mme_fusion = false,
+                        const ge::MmeDescriptorCache* horiz_mme_cache = nullptr) {
         if (use_prepared_chain && reg && !staged_barriers.empty()) {
             banz_pchain::CompileConfig cfg{};
             cfg.cg_index = cg_index;
@@ -4278,6 +4284,8 @@ public:
             cfg.chain_opts.enable_qman_compaction        = enable_qman_compaction;
             cfg.chain_opts.enable_qman_delta_compaction  = enable_qman_delta_compaction;
             cfg.chain_opts.enable_mme_b2b_no_eb          = enable_mme_b2b_no_eb;
+            cfg.enable_horiz_mme_fusion                  = enable_horiz_mme_fusion && (horiz_mme_cache != nullptr);
+            cfg.horiz_mme_cache                          = cfg.enable_horiz_mme_fusion ? horiz_mme_cache : nullptr;
             const bool ok = reg->compile_ccb(card, staged_barriers, cfg,
                                              out_pkt, out_barriers, out_bundle, err);
             staged_barriers.clear();
@@ -6980,7 +6988,8 @@ struct Glm53WaveMmeMoeCtx {
                         c5.b_base_va              = c4.b_base_va;
                         c5.expert_stride          = c4.expert_stride;
                         c5.active_slots_core_addr = holder->v5_active_slots_core_addr(li, sw);
-                        c5.slot_meta_core_addr    = dyn_ready ? holder->v5_slot_meta_core_addr(li, sw) : 0u;
+                        const bool v13_packed_ok  = (dyn_ready && enable_dedup && c4.num_experts <= 1022u);
+                        c5.slot_meta_core_addr    = (dyn_ready && !v13_packed_ok) ? holder->v5_slot_meta_core_addr(li, sw) : 0u;
                         c5.dyn_cfg_core_addr      = dyn_ready ? holder->v5_dyn_cfg_core_addr(li, wv, e) : 0u;
                         c5.v5_reserved            = 0u;
                         if (!banz_glm53_p3::validate_moe_ctrl_block_v5(
@@ -17046,7 +17055,9 @@ public:
                                                           sram_pool,
                                                           use_tpc_ipref,
                                                           use_mme_b2b,
-                                                          self.auto_binned_tpc);
+                                                          self.auto_binned_tpc,
+                                                          self.levers.horiz_mme_fusion,
+                                                          &self.mme_cache);
                     },
                     [&]() {
                         ent.release(self.card);
@@ -23596,11 +23607,14 @@ public:
             const bool allow_nb = banz::qman_roce::is_node_b_env_allowed();
             const bool is_nb    = banz::qman_roce::is_node_b_module(module_id);
             banz::inchain_roce::InChainDoorbellConfig icfg{};
-            icfg.enabled           = levers.roce_inchain_doorbell;
-            icfg.allow_node_b      = allow_nb;
-            icfg.local_module      = module_id;
-            icfg.allowed_peer_mask = is_nb ? banz::inchain_roce::kNodeBModuleMask
-                                           : banz::inchain_roce::kNodeAModuleMask;
+            icfg.enabled              = levers.roce_inchain_doorbell;
+            icfg.allow_node_b         = allow_nb;
+            icfg.allow_cross_node_tp8 = (ws == 8u) && allow_nb;
+            icfg.local_module         = module_id;
+            icfg.allowed_peer_mask    = (ws == 8u)
+                                            ? banz::inchain_roce::kAllNodesModuleMask
+                                            : (is_nb ? banz::inchain_roce::kNodeBModuleMask
+                                                     : banz::inchain_roce::kNodeAModuleMask);
             icfg.world_size        = ws;
             icfg.self_rank         = rank;
             icfg.calls_per_step    = banz::inchain_roce::kGlm53DefaultArCallsPerStep;
@@ -27276,6 +27290,9 @@ public:
                                 auto count = ge::make_tpc_tensor_2d(count_va, ge::kTpcDtInt32, 2u, 1u);
                                 if (!banz::compact::bind_count(dp_p, count, count_va, op9_pin->dedup_plan.m_tot))
                                     return false;
+                            }
+                            if (op9_pin->is_v5_dyn_patch) {
+                                dp_p.srfs[9] |= 64u; // DP_FLAG_V5_PACKED (bit 6; bit 5 is DP_FLAG_META_ONLY!)
                             }
                             const auto* pl_dp = bx.prep_tpc(dp_p);
                             if (!pl_dp) return false;
@@ -34611,6 +34628,97 @@ public:
                     cfg.tp_size, batch_tokens, iters, ep_us[0], ratio[0], cos_v[0],
                     kNumExperts / cfg.tp_size);
         std::fflush(stdout);
+
+        // Direct Device-to-Device RoCEv2 EP All-to-All (FP8 dispatch + BF16 combine, zero host payload copy!)
+        if (comm.roce_coll && comm.roce_coll->active_backend() == banz::RoceBackendKind::DirectHblRoce) {
+            const uint32_t ws = cfg.tp_size;
+            const uint32_t routes_per_peer = std::max(1u, (batch_tokens * kTopK + ws - 1u) / ws);
+            const uint32_t disp_bytes = routes_per_peer * (kHidden + 20u); // FP8 row + 4B scale + 16B meta
+            const uint32_t comb_bytes = routes_per_peer * (kHidden * 2u);  // BF16 expert output
+            const uint32_t max_slot = static_cast<uint32_t>(
+                std::min<size_t>(comm.roce_coll->rx_slot_bytes(), 0xFFFFFFFFu));
+            if (disp_bytes <= max_slot && comb_bytes <= max_slot) {
+                std::vector<double> roce_disp_us(ws, 0.0);
+                std::vector<double> roce_comb_us(ws, 0.0);
+                std::vector<int>    roce_exact(ws, 0);
+                const bool rok = dispatch_all([&](Glm53TpRank& rk) {
+                    const uint64_t slot_stride = align_up(uint64_t(std::max(disp_bytes, comb_bytes)), 4096ULL);
+                    ge::HbmAlloc tx_buf = rk.card.alloc_hbm(slot_stride * ws, nullptr);
+                    if (!tx_buf.valid()) return false;
+                    // Populate distinct per-(src, dst) sentinel pattern on HBM for exact wire verification.
+                    std::vector<uint8_t> host_pat(slot_stride, 0u);
+                    bool init_ok = true;
+                    for (uint32_t p = 0u; p < ws && init_ok; ++p) {
+                        for (uint32_t b = 0u; b < comb_bytes; ++b) {
+                            host_pat[b] = static_cast<uint8_t>((rk.rank * 37u + p * 13u + b) & 0xFFu);
+                        }
+                        if (rk.card.scratch_host_ptr() && comb_bytes <= rk.card.scratch_bytes()) {
+                            std::memcpy(rk.card.scratch_host_ptr(), host_pat.data(), comb_bytes);
+                            init_ok = rk.card.memcpy_h2d(tx_buf.dev_va + uint64_t(p) * slot_stride,
+                                                         rk.card.scratch_dev_va(), comb_bytes);
+                        }
+                    }
+                    uint64_t send_vas[kMaxTp]{};
+                    uint32_t disp_lens[kMaxTp]{};
+                    uint32_t comb_lens[kMaxTp]{};
+                    uint32_t rx_lens[kMaxTp]{};
+                    uint64_t rx_vas[kMaxTp]{};
+                    for (uint32_t p = 0u; p < ws; ++p) {
+                        send_vas[p]  = tx_buf.dev_va + uint64_t(p) * slot_stride;
+                        disp_lens[p] = disp_bytes;
+                        comb_lens[p] = comb_bytes;
+                    }
+                    std::string aerr;
+                    bool step_ok = init_ok &&
+                        comm.roce_coll->alltoall_roce_rank(rk.rank, send_vas, disp_lens, nullptr, rx_lens, rx_vas, 5000.0, &aerr) &&
+                        comm.roce_coll->alltoall_roce_rank(rk.rank, send_vas, comb_lens, nullptr, rx_lens, rx_vas, 5000.0, &aerr);
+                    // Verify exact byte-for-byte wire parity from every remote peer on HBM readback!
+                    int exact_ok = step_ok ? 1 : 0;
+                    for (uint32_t src = 0u; src < ws && exact_ok; ++src) {
+                        if (src == rk.rank) continue;
+                        if (rx_lens[src] != comb_bytes || !rk.card.scratch_host_ptr() || comb_bytes > rk.card.scratch_bytes()) {
+                            exact_ok = 0; break;
+                        }
+                        if (!rk.card.memcpy_d2h(rk.card.scratch_dev_va(), rx_vas[src], comb_bytes)) {
+                            exact_ok = 0; break;
+                        }
+                        const auto* got = static_cast<const uint8_t*>(rk.card.scratch_host_ptr());
+                        for (uint32_t b = 0u; b < comb_bytes; ++b) {
+                            const uint8_t exp = static_cast<uint8_t>((src * 37u + rk.rank * 13u + b) & 0xFFu);
+                            if (got[b] != exp) { exact_ok = 0; break; }
+                        }
+                    }
+                    roce_exact[rk.rank] = exact_ok;
+                    const uint32_t bench_iters = std::max(10u, iters);
+                    const double td0 = now_us();
+                    for (uint32_t it = 0u; it < bench_iters && step_ok; ++it) {
+                        step_ok = comm.roce_coll->alltoall_roce_rank(rk.rank, send_vas, disp_lens, nullptr, rx_lens, rx_vas, 5000.0, &aerr);
+                    }
+                    roce_disp_us[rk.rank] = (now_us() - td0) / double(bench_iters);
+                    const double tc0 = now_us();
+                    for (uint32_t it = 0u; it < bench_iters && step_ok; ++it) {
+                        step_ok = comm.roce_coll->alltoall_roce_rank(rk.rank, send_vas, comb_lens, nullptr, rx_lens, rx_vas, 5000.0, &aerr);
+                    }
+                    roce_comb_us[rk.rank] = (now_us() - tc0) / double(bench_iters);
+                    rk.card.free_hbm(tx_buf);
+                    return step_ok;
+                });
+                if (rok) {
+                    const double total_roce_us = roce_disp_us[0] + roce_comb_us[0];
+                    int all_exact = 1;
+                    for (uint32_t r = 0u; r < ws; ++r) all_exact &= roce_exact[r];
+                    std::printf("BANZ_EP_ROCE_D2D_JSON {\"world\":%u,\"tokens_per_rank\":%u,"
+                                "\"disp_bytes_per_peer\":%u,\"comb_bytes_per_peer\":%u,"
+                                "\"roce_disp_us\":%.2f,\"roce_comb_us\":%.2f,\"roce_total_us\":%.2f,"
+                                "\"shm_total_us\":%.2f,\"speedup_vs_shm\":%.2f,\"byte_exact\":%d}\n",
+                                ws, batch_tokens, disp_bytes, comb_bytes,
+                                roce_disp_us[0], roce_comb_us[0], total_roce_us,
+                                ep_us[0], (total_roce_us > 0.0) ? (ep_us[0] / total_roce_us) : 0.0,
+                                all_exact);
+                    std::fflush(stdout);
+                }
+            }
+        }
         return true;
     }
 

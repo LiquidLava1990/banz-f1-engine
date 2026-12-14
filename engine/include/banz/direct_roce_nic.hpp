@@ -76,6 +76,7 @@ inline constexpr uint8_t kG2DetPhaseScatter       = 0x20u;
 inline constexpr uint8_t kG2DetPhaseAllGather     = 0x21u;
 inline constexpr uint8_t kG2DetPhaseRecDoubleBase = 0x30u; // 0x30 + step (step in 0..2)
 inline constexpr uint8_t kG2DetPhaseRingBase      = 0x40u; // 0x40 + s    (s in 0..6)
+inline constexpr uint8_t kG2DetPhaseEpAllToAll    = 0x50u; // EP2/EP4/EP8 variable-size RoCE All-to-All
 
 constexpr uint32_t g2_encode_det_cqe_tag(uint8_t seq7,
                                          uint8_t src_rank,
@@ -1321,6 +1322,20 @@ public:
         const DeterministicDeviceWaitFn* wait_fn_override = nullptr,
         bool caller_ok = true);
 
+    // Direct device-to-device variable-size RoCEv2 All-to-All for EP2/EP4/EP8 (zero host payload bounce!).
+    // Sends `send_bytes[dst]` directly from local HBM `send_hbm_vas[dst]` to remote peer HBM
+    // (`peer_dst_vas_opt ? peer_dst_vas_opt[dst] : roce_peer_rx_va(dst, rank)`), striping across up to
+    // 3x 100 GbE links per peer and handling skewed/zero-byte peers cleanly without deadlock.
+    // Supports BOTH live `DirectHblRoce` hardware AND `SyntheticRoceMesh` (W=2, 4, 8).
+    bool alltoall_roce_rank(uint32_t rank,
+                            const uint64_t* send_hbm_vas,
+                            const uint32_t* send_bytes,
+                            const uint64_t* peer_dst_vas_opt,
+                            uint32_t*       recv_bytes_out,
+                            uint64_t*       recv_hbm_vas_out,
+                            double          timeout_ms = 5000.0,
+                            std::string*    err_msg = nullptr);
+
 private:
     using SteadyTimePoint = std::chrono::steady_clock::time_point;
 
@@ -1443,6 +1458,9 @@ private:
     DeterministicDeviceWaitFn        det_wait_fn_{};
     alignas(64) std::atomic<bool>    det_poisoned_{false};
     DetRankSlot                      det_slots_[2][ge::kMaxWorldSize]{};
+    // Lock-free per-(src, dst) byte-count handshake for variable-size EP2/EP4/EP8 RoCE All-to-All.
+    std::atomic<uint32_t>            ep_a2a_len_[ge::kMaxWorldSize][ge::kMaxWorldSize]{};
+    std::atomic<uint8_t>             ep_a2a_ok_[ge::kMaxWorldSize]{};
     // Synthetic CPU-only test mesh backing (never active on live devices).
     bool                             synthetic_mode_ = false;
     std::vector<std::vector<uint8_t>> synth_rx_mem_;

@@ -6031,5 +6031,189 @@ bool RoceOrShmCollective::allreduce_device_bf16_rank(uint32_t rank,
     return true;
 }
 
+bool RoceOrShmCollective::alltoall_roce_rank(uint32_t rank,
+                                             const uint64_t* send_hbm_vas,
+                                             const uint32_t* send_bytes,
+                                             const uint64_t* peer_dst_vas_opt,
+                                             uint32_t*       recv_bytes_out,
+                                             uint64_t*       recv_hbm_vas_out,
+                                             double          timeout_ms,
+                                             std::string*    err_msg) {
+    if (rank >= world_size_ || world_size_ == 0u ||
+        !send_hbm_vas || !send_bytes || !recv_bytes_out || !recv_hbm_vas_out ||
+        !(timeout_ms > 0.0) || !std::isfinite(timeout_ms)) {
+        if (err_msg) *err_msg = "alltoall_roce_rank: invalid arguments";
+        return false;
+    }
+    if (world_size_ == 1u) {
+        recv_bytes_out[0]   = send_bytes[0];
+        recv_hbm_vas_out[0] = send_hbm_vas[0];
+        return true;
+    }
+    if (det_poisoned_.load(std::memory_order_acquire)) {
+        if (err_msg) *err_msg = "alltoall_roce_rank: collective is poisoned";
+        return false;
+    }
+    if (!synthetic_mode_ && backend_ != RoceBackendKind::DirectHblRoce) {
+        if (err_msg) *err_msg = "alltoall_roce_rank requires DirectHblRoce or SyntheticRoceMesh backend";
+        return false;
+    }
+
+    const auto deadline = make_phase_deadline(timeout_ms);
+    bool local_ok = (active_links_per_peer_ > 0u) &&
+                    (synthetic_mode_ || (rank < roce_cards_.size() && roce_cards_[rank] != nullptr));
+    for (uint32_t p = 0u; p < world_size_; ++p) {
+        const uint32_t sb = send_bytes[p];
+        if (sb > rx_slot_bytes_) {
+            local_ok = false;
+            if (err_msg && err_msg->empty()) {
+                *err_msg = "alltoall_roce_rank: send_bytes[" + std::to_string(p) + "]=" +
+                           std::to_string(sb) + " exceeds rx_slot_bytes=" + std::to_string(rx_slot_bytes_);
+            }
+        }
+        if (sb > 0u && (send_hbm_vas[p] == 0ULL || is_va_in_card_sram(rank, send_hbm_vas[p], sb))) {
+            local_ok = false;
+            if (err_msg && err_msg->empty()) {
+                *err_msg = "alltoall_roce_rank: invalid or SRAM send_hbm_vas[" + std::to_string(p) + "]";
+            }
+        }
+        ep_a2a_len_[rank][p].store(sb, std::memory_order_release);
+    }
+    ep_a2a_ok_[rank].store(local_ok ? 1u : 0u, std::memory_order_release);
+
+    if (!roce_bar_.arrive_and_wait_for(remaining_phase_ms(deadline))) {
+        roce_bar_.abort();
+        if (err_msg && err_msg->empty()) *err_msg = "alltoall_roce_rank: entry barrier timeout";
+        return false;
+    }
+
+    bool all_ok = true;
+    uint32_t rx_bytes[ge::kMaxWorldSize]{};
+    for (uint32_t s = 0u; s < world_size_; ++s) {
+        if (ep_a2a_ok_[s].load(std::memory_order_acquire) == 0u) all_ok = false;
+        rx_bytes[s]         = ep_a2a_len_[s][rank].load(std::memory_order_acquire);
+        recv_bytes_out[s]   = rx_bytes[s];
+        recv_hbm_vas_out[s] = (s == rank) ? send_hbm_vas[rank] : roce_peer_rx_va(rank, s);
+    }
+    if (!all_ok) {
+        if (err_msg && err_msg->empty()) *err_msg = "alltoall_roce_rank: peer rejected entry validation";
+        return false;
+    }
+
+    // Synthetic CPU-only mesh path (W=2, 4, 8 unit tests without live NICs).
+    if (synthetic_mode_) {
+        for (uint32_t peer = 0u; peer < world_size_; ++peer) {
+            if (peer == rank) continue;
+            const uint32_t tx_b = send_bytes[peer];
+            if (tx_b == 0u) continue;
+            const uint64_t dst_va = peer_dst_vas_opt ? peer_dst_vas_opt[peer]
+                                                     : roce_peer_rx_va(peer, rank);
+            if (dst_va == 0ULL) {
+                all_ok = false;
+                break;
+            }
+            std::memcpy(reinterpret_cast<uint8_t*>(dst_va),
+                        reinterpret_cast<const uint8_t*>(send_hbm_vas[peer]),
+                        static_cast<size_t>(tx_b));
+        }
+        ep_a2a_ok_[rank].store(all_ok ? 1u : 0u, std::memory_order_release);
+        if (!roce_bar_.arrive_and_wait_for(remaining_phase_ms(deadline))) {
+            roce_bar_.abort();
+            return false;
+        }
+        for (uint32_t s = 0u; s < world_size_; ++s) {
+            if (ep_a2a_ok_[s].load(std::memory_order_acquire) == 0u) all_ok = false;
+        }
+        return all_ok;
+    }
+
+    // Live Direct RoCEv2 device-to-device HBM->NIC->HBM variable-size All-to-All.
+    const uint8_t seq7 = static_cast<uint8_t>(roce_bar_.generation() & 0x7Fu);
+    DirectRoceCard* my_rc = roce_cards_[rank];
+    int batch_qps[kG2MaxNics]{};
+    uint32_t poll_nics[kG2MaxNics]{};
+    G2NicCqeCheckSpec poll_specs[kG2MaxNics]{};
+    size_t n_tx = 0u;
+    size_t n_poll = 0u;
+    bool ok = true;
+
+    for (uint32_t peer = 0u; peer < world_size_ && ok; ++peer) {
+        if (peer == rank) continue;
+        const uint32_t tx_b = send_bytes[peer];
+        const uint32_t rx_b = rx_bytes[peer];
+        if (tx_b == 0u && rx_b == 0u) continue;
+        const RdmaStripedPlan tx_plan = (tx_b > 0u)
+                                            ? compute_rdma_striped_plan(tx_b, active_links_per_peer_)
+                                            : RdmaStripedPlan{};
+        const RdmaStripedPlan rx_plan = (rx_b > 0u)
+                                            ? compute_rdma_striped_plan(rx_b, active_links_per_peer_)
+                                            : RdmaStripedPlan{};
+        const uint32_t max_l = std::max(tx_plan.used_links, rx_plan.used_links);
+        const uint64_t peer_dst = (peer_dst_vas_opt && peer_dst_vas_opt[peer] != 0ULL)
+                                      ? peer_dst_vas_opt[peer]
+                                      : roce_peer_rx_va(peer, rank);
+        for (uint32_t l = 0u; l < max_l; ++l) {
+            const int qidx = peer_qps_[rank][peer][l];
+            const uint32_t nic = peer_nics_[rank][peer][l];
+            const DirectRoceQpState* qs = my_rc->qp_state(qidx);
+            if (!qs || qs->qp_num == 0u) {
+                if (err_msg) *err_msg = "alltoall_roce_rank: invalid peer QP on nic=" + std::to_string(nic);
+                ok = false;
+                break;
+            }
+            const bool do_tx = (l < tx_plan.used_links);
+            const bool do_rx = (l < rx_plan.used_links);
+            if (do_tx) {
+                const uint32_t off = tx_plan.stripes[l].offset_bytes;
+                const uint32_t len = tx_plan.stripes[l].length_bytes;
+                const uint32_t tx_tag = g2_encode_det_cqe_tag(
+                    seq7, static_cast<uint8_t>(rank), kG2DetPhaseEpAllToAll, static_cast<uint8_t>(l));
+                if (!my_rc->post_rdma_write(qidx, send_hbm_vas[peer] + off, peer_dst + off, len,
+                                            /*reduction_cfg=*/0u, G2NicCmplMode::kCqUsr,
+                                            0u, 0u, tx_tag, true, err_msg)) {
+                    ok = false;
+                    break;
+                }
+                batch_qps[n_tx++] = qidx;
+            }
+            poll_nics[n_poll] = nic;
+            G2NicCqeCheckSpec& sp = poll_specs[n_poll];
+            sp.expected_req_cqes = do_tx ? 1u : 0u;
+            sp.expected_res_cqes = do_rx ? 1u : 0u;
+            sp.check_qpn         = true;
+            sp.expected_qpn      = qs->qp_num;
+            sp.check_res_tag     = do_rx;
+            sp.expected_res_tag  = do_rx ? g2_encode_det_cqe_tag(
+                seq7, static_cast<uint8_t>(peer), kG2DetPhaseEpAllToAll, static_cast<uint8_t>(l)) : 0u;
+            sp.res_tag_mask      = 0x7FFFFFFFu;
+            ++n_poll;
+        }
+    }
+
+    if (ok && n_tx > 0u) {
+        ok = my_rc->ring_doorbell_batch(batch_qps, n_tx, remaining_phase_ms(deadline), err_msg);
+        if (!ok) (void)drain_rank_cqs_nonblocking(rank);
+    }
+    if (ok && n_poll > 0u) {
+        ok = my_rc->poll_cq_batch_spin_checked(poll_nics, poll_specs, n_poll, remaining_phase_ms(deadline), err_msg);
+        if (!ok) (void)drain_rank_cqs_nonblocking(rank);
+    }
+
+    ep_a2a_ok_[rank].store(ok ? 1u : 0u, std::memory_order_release);
+    if (!roce_bar_.arrive_and_wait_for(remaining_phase_ms(deadline))) {
+        det_poisoned_.store(true, std::memory_order_release);
+        roce_bar_.abort();
+        if (err_msg && err_msg->empty()) *err_msg = "alltoall_roce_rank: exit barrier timeout";
+        return false;
+    }
+    for (uint32_t s = 0u; s < world_size_; ++s) {
+        if (ep_a2a_ok_[s].load(std::memory_order_acquire) == 0u) ok = false;
+    }
+    if (!ok) {
+        det_poisoned_.store(true, std::memory_order_release);
+    }
+    return ok;
+}
+
 } // namespace banz
 

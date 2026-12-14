@@ -78,6 +78,7 @@
 #define DP_FLAG_USE_ROW_SC   8
 #define DP_FLAG_COMPACT_V5  16
 #define DP_FLAG_META_ONLY    32
+#define DP_FLAG_V5_PACKED    64
 
 #define DP_SWAP_GRP                                                                            \
   (SW_GROUP0_EN | SW_GROUP1_EN | SW_DUAL_GROUP0_EN | SW_DUAL_GROUP1_EN |                       \
@@ -277,6 +278,7 @@ void main(tensor x_in,
   const int x_is_fp8  = ((flags & DP_FLAG_X_IS_FP8) != 0) ? 1 : 0;
   const int meta_only = ((flags & DP_FLAG_META_ONLY) != 0) ? 1 : 0;
   const int compact_v5 = flags & DP_FLAG_COMPACT_V5;
+  const int v5_packed = ((flags & DP_FLAG_V5_PACKED) != 0) ? 1 : 0;
   if (compact_v5 && (n_m8 != total_routes || total_slots != n_m8 ||
                      total_routes > 256 || (int)get_dim_size(res_in, 0) < 2)) return;
 
@@ -418,7 +420,10 @@ void main(tensor x_in,
       }
 
       if (is_leader != 0) {
-        s_i32_st_g(gen_addr((int5){slot_idx, 0, 0, 0, 0}, op9_exp_ids), e);
+        const int op9_val = (v5_packed != 0)
+            ? ((e & 0x3FF) | ((chosen_tier & 3) << 10) | ((row_base & 0x7FFF) << 13))
+            : e;
+        s_i32_st_g(gen_addr((int5){slot_idx, 0, 0, 0, 0}, op9_exp_ids), op9_val);
       }
 
       const int take = s_i32_min(rem, m_w);
@@ -449,11 +454,12 @@ void main(tensor x_in,
     }
   }
 
-  // Step 4: Leader writes -1 (NULL_DESC) for all unused tier slots & their packed rows.
+  // Step 4: Leader writes -1 (or 0x3FF in fw_v1.3 packed mode) for all unused tier slots & their packed rows.
   if (is_leader != 0) {
+    const int null_op9 = (v5_packed != 0) ? 0x3FF : -1;
     #pragma clang loop unroll(disable)
     for (int i = u8; i < n_m8; ++i) {
-      s_i32_st_g(gen_addr((int5){s_base8 + i, 0, 0, 0, 0}, op9_exp_ids), -1);
+      s_i32_st_g(gen_addr((int5){s_base8 + i, 0, 0, 0, 0}, op9_exp_ids), null_op9);
       const int rb = r_base8 + (i << 3);
       #pragma clang loop unroll(disable)
       for (int j = 0; j < 8; ++j) {
@@ -463,7 +469,7 @@ void main(tensor x_in,
     }
     #pragma clang loop unroll(disable)
     for (int i = u4; i < n_m4; ++i) {
-      s_i32_st_g(gen_addr((int5){s_base4 + i, 0, 0, 0, 0}, op9_exp_ids), -1);
+      s_i32_st_g(gen_addr((int5){s_base4 + i, 0, 0, 0, 0}, op9_exp_ids), null_op9);
       const int rb = r_base4 + (i << 2);
       #pragma clang loop unroll(disable)
       for (int j = 0; j < 4; ++j) {
@@ -473,7 +479,7 @@ void main(tensor x_in,
     }
     #pragma clang loop unroll(disable)
     for (int i = u2; i < n_m2; ++i) {
-      s_i32_st_g(gen_addr((int5){s_base2 + i, 0, 0, 0, 0}, op9_exp_ids), -1);
+      s_i32_st_g(gen_addr((int5){s_base2 + i, 0, 0, 0, 0}, op9_exp_ids), null_op9);
       const int rb = r_base2 + (i << 1);
       s_i32_st_g(gen_addr((int5){rb + 0, 0, 0, 0, 0}, slot_eid), -1);
       s_i32_st_g(gen_addr((int5){rb + 0, 0, 0, 0, 0}, slot_tok), -1);
@@ -482,7 +488,7 @@ void main(tensor x_in,
     }
     #pragma clang loop unroll(disable)
     for (int i = u1; i < n_m1; ++i) {
-      s_i32_st_g(gen_addr((int5){s_base1 + i, 0, 0, 0, 0}, op9_exp_ids), -1);
+      s_i32_st_g(gen_addr((int5){s_base1 + i, 0, 0, 0, 0}, op9_exp_ids), null_op9);
       const int rb = r_base1 + i;
       s_i32_st_g(gen_addr((int5){rb, 0, 0, 0, 0}, slot_eid), -1);
       s_i32_st_g(gen_addr((int5){rb, 0, 0, 0, 0}, slot_tok), -1);

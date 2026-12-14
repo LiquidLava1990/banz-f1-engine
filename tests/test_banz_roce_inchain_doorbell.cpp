@@ -628,11 +628,17 @@ void test_fail_closed_rejections() {
         expect_fail(cfg, InChainFallbackReason::kLeverDisabled);
     }
 
-    // 2. Unsupported TP sizes (0, 1, 3, 5, 8).
-    for (uint32_t bad_ws : {0u, 1u, 3u, 5u, 8u}) {
+    // 2. Unsupported TP sizes (0, 1, 3, 5, 6, 16) + TP8 without allow_cross_node_tp8 opt-in.
+    for (uint32_t bad_ws : {0u, 1u, 3u, 5u, 6u, 16u}) {
         auto cfg = make_valid_config(4u, 0u, 8192u, 90u, SobResetPolicy::kCausalPerCall, false, 1024u);
         cfg.world_size = bad_ws;
         expect_fail(cfg, InChainFallbackReason::kUnsupportedWorldSize);
+    }
+    {
+        auto cfg = make_valid_config(4u, 0u, 8192u, 90u, SobResetPolicy::kCausalPerCall, false, 1024u);
+        cfg.world_size = 8u;
+        cfg.allow_cross_node_tp8 = false;
+        expect_fail(cfg, InChainFallbackReason::kModuleDisallowed);
     }
 
     // 3. Invalid DB_FIFO LBW addresses (out of BAR window, unaligned, wrong UMR slot, scale-out NIC).

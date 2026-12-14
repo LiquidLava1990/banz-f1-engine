@@ -49,7 +49,7 @@ inline constexpr const char* kLeverEnvVar                 = "BANZ_ROCE_INCHAIN_D
 
 inline constexpr uint32_t kGlm53DefaultArCallsPerStep     = 90u;   // 45 layers x 2 ARs/layer
 inline constexpr uint32_t kNumPingPongBanks               = 2u;
-inline constexpr uint32_t kMaxSupportedWorldSize          = 4u;    // TP2 and TP4
+inline constexpr uint32_t kMaxSupportedWorldSize          = 8u;    // TP2, TP4, and TP8
 inline constexpr uint32_t kAdaptive3LinkMinBytes          = 65536u;// <= 32 KiB -> 1L, >= 64 KiB -> 3L
 inline constexpr uint32_t kStripeAlignBytes               = kG2RdmaStripeAlignBytes; // 128 B
 
@@ -93,9 +93,10 @@ inline constexpr uint16_t kG2SafeMaxSobValue              = 28000u; // Safe head
 inline constexpr uint32_t kG2Sob27Mask                    = 0x07FFFFFFu;
 inline constexpr uint32_t kG2SobBankGroupShift            = 11u;    // 2048 SOBs per monitor group
 
-// Node A / Node B strict module isolation masks.
+// Node A / Node B / 8-card TP8 module masks.
 inline constexpr uint8_t  kNodeBModuleMask                = 0x0Fu;  // modules 0..3
 inline constexpr uint8_t  kNodeAModuleMask                = 0xF0u;  // modules 4..7
+inline constexpr uint8_t  kAllNodesModuleMask             = 0xFFu;  // modules 0..7 (explicit TP8/EP8 opt-in)
 
 static_assert(sizeof(G2NicUserDb) == kG2NicDbEntryBytes,
               "G2NicUserDb must be exactly 8 bytes");
@@ -174,7 +175,8 @@ bool derive_and_validate_db_fifo_lbw(uint32_t local_module,
                                      uint32_t& out_lbu32,
                                      uint8_t& out_remote_module,
                                      InChainFallbackReason* out_reason = nullptr,
-                                     std::string* err_msg = nullptr);
+                                     std::string* err_msg = nullptr,
+                                     bool allow_cross_node = false);
 
 // Validates power-of-2 DB FIFO byte size (`>= 32 B`) and returns total entries & usable credits
 // preserving 1 ring sentinel + `kG2DbFifoValidatedExtraGuard = 1` HW CI lag.
@@ -305,9 +307,10 @@ struct InChainSobSyncConfig {
 struct InChainDoorbellConfig {
     bool                 enabled                 = kDefaultLeverEnabled; // OFF by default!
     bool                 allow_node_b            = false;                // Node A only by default
+    bool                 allow_cross_node_tp8    = false;                // Explicit opt-in for 8-card TP8 (0..7)
     uint32_t             local_module            = 0xFFu;
     uint8_t              allowed_peer_mask       = kNodeAModuleMask;
-    uint32_t             world_size              = 0u;                   // Must be 2 or 4
+    uint32_t             world_size              = 0u;                   // Must be 2, 4, or 8
     uint32_t             self_rank               = 0u;                   // < world_size
     uint32_t             calls_per_step          = kGlm53DefaultArCallsPerStep;
     uint32_t             payload_bytes           = 0u;                   // Even BF16 bytes > 0
@@ -339,8 +342,8 @@ struct DeterministicReductionBinding {
     uint32_t                world_size             = 0u;
     uint32_t                self_rank              = 0u;
     uint32_t                payload_bytes          = 0u;
-    std::array<uint64_t, 4> canonical_slot_va      = {0ULL, 0ULL, 0ULL, 0ULL};
-    std::array<uint8_t, 4>  canonical_rank_order   = {0u, 1u, 2u, 3u};
+    std::array<uint64_t, kMaxSupportedWorldSize> canonical_slot_va    = {};
+    std::array<uint8_t,  kMaxSupportedWorldSize> canonical_rank_order = {0u, 1u, 2u, 3u, 4u, 5u, 6u, 7u};
     uint16_t                wait_sob_id            = 0u;
     uint16_t                wait_sob_target        = 0u;
     bool                    reset_sob_after_reduce = false;
@@ -508,5 +511,68 @@ void reduce_bf16_canonical_fp32_rne(const uint16_t* const* rank_slots,
                                     uint32_t world_size,
                                     size_t numel,
                                     uint16_t* out_bf16) noexcept;
+
+// ============================================================================
+// In-Chain Zero-FW kSob + QMAN MSG_LONG EP2/EP4/EP8 Two-Phase All-to-All Plan
+// ============================================================================
+// Enables zero-host-bounce MoE Expert Parallelism (EP2/EP4/EP8) inside an unbroken
+// PreparedChain, splitting dispatch doorbells BEFORE shared-expert MME ops and
+// SM_MON + FENCE wait AFTER shared-expert MME ops to overlap RoCE dispatch with compute.
+
+struct InChainEpAllToAllConfig {
+    bool                 enabled                  = false;
+    bool                 allow_node_b             = false;
+    bool                 allow_cross_node_ep8     = false; // Required for world_size == 8 (modules 0..7)
+    uint32_t             local_module             = 0xFFu;
+    uint8_t              allowed_peer_mask        = kNodeAModuleMask;
+    uint32_t             world_size               = 0u;    // 2, 4, or 8
+    uint32_t             self_rank                = 0u;
+    uint32_t             moe_layers_per_step      = 42u;   // Even count for ping-pong parity
+    uint32_t             dispatch_slot_bytes      = 0u;    // Per-peer FP8+scale dispatch payload
+    uint32_t             combine_slot_bytes       = 0u;    // Per-peer BF16 combine payload
+    uint32_t             links_per_peer_override  = 0u;    // 0 = adaptive, else 1..3
+    uint64_t             local_dispatch_src_va[kMaxSupportedWorldSize] = {};
+    uint64_t             local_combine_src_va[kMaxSupportedWorldSize]  = {};
+    uint32_t             sm_dcore                 = 1u;
+    uint16_t             sob_dispatch[kNumPingPongBanks] = {2564u, 2565u};
+    uint16_t             sob_combine[kNumPingPongBanks]  = {2566u, 2567u};
+    uint16_t             mon_id                   = 385u;
+    uint64_t             engine_fence_rdata_addr  = 0ULL;
+    uint8_t              fence_id                 = kG2ChainQmanFenceId;
+    std::vector<uint16_t> reserved_compute_sobs;
+    std::vector<InChainPeerLinkEndpoint> dispatch_endpoints;
+    std::vector<InChainPeerLinkEndpoint> combine_endpoints;
+};
+
+struct InChainEpAllToAllPlan {
+    bool                  valid                    = false;
+    InChainFallbackReason fallback_reason          = InChainFallbackReason::kLeverDisabled;
+    std::string           error_detail;
+
+    uint32_t              world_size               = 0u;
+    uint32_t              self_rank                = 0u;
+    uint32_t              local_module             = 0u;
+    uint32_t              moe_layers_per_step      = 0u;
+    uint32_t              dispatch_links_per_peer  = 0u;
+    uint32_t              combine_links_per_peer   = 0u;
+    uint32_t              dispatch_signals         = 0u; // (W-1) * dispatch_links
+    uint32_t              combine_signals          = 0u; // (W-1) * combine_links
+    uint32_t              dispatch_slot_bytes      = 0u;
+    uint32_t              combine_slot_bytes       = 0u;
+
+    std::vector<uint8_t>              init_monitor_qman_stream;
+    // Per-layer QMAN snippets for overlapped `dispatch_db -> shared_expert -> dispatch_wait -> local_experts -> combine_db -> combine_wait`.
+    std::vector<std::vector<uint8_t>> per_layer_dispatch_db_qman;
+    std::vector<std::vector<uint8_t>> per_layer_dispatch_wait_qman;
+    std::vector<std::vector<uint8_t>> per_layer_dispatch_reset_qman;
+    std::vector<std::vector<uint8_t>> per_layer_combine_db_qman;
+    std::vector<std::vector<uint8_t>> per_layer_combine_wait_qman;
+    std::vector<std::vector<uint8_t>> per_layer_combine_reset_qman;
+    std::vector<VerifiedEndpointMeta> dispatch_endpoints;
+    std::vector<VerifiedEndpointMeta> combine_endpoints;
+};
+
+bool build_inchain_ep_alltoall_plan(const InChainEpAllToAllConfig& cfg,
+                                    InChainEpAllToAllPlan& out_plan);
 
 } // namespace banz::inchain_roce

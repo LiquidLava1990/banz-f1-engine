@@ -184,7 +184,8 @@ bool derive_and_validate_db_fifo_lbw(uint32_t local_module,
                                      uint32_t& out_lbu32,
                                      uint8_t& out_remote_module,
                                      InChainFallbackReason* out_reason,
-                                     std::string* err_msg) {
+                                     std::string* err_msg,
+                                     bool allow_cross_node) {
     out_lbw64         = 0ULL;
     out_lbu32         = 0u;
     out_remote_module = 0xFFu;
@@ -207,7 +208,9 @@ bool derive_and_validate_db_fifo_lbw(uint32_t local_module,
     }
 
     const uint8_t peer_mod = hls2_peer_module_for_nic(local_module, hw_nic);
-    const uint8_t domain_mask = use_node_b ? kNodeBModuleMask : kNodeAModuleMask;
+    const uint8_t domain_mask = (allow_cross_node && allow_node_b)
+                                    ? kAllNodesModuleMask
+                                    : (use_node_b ? kNodeBModuleMask : kNodeAModuleMask);
     const uint8_t eff_mask = static_cast<uint8_t>(allowed_peer_mask & domain_mask);
     if (peer_mod >= 8u || peer_mod == local_module ||
         (eff_mask & static_cast<uint8_t>(1u << peer_mod)) == 0u) {
@@ -608,11 +611,16 @@ bool build_inchain_allreduce_step_plan(const InChainDoorbellConfig& cfg,
                              "roce_inchain_doorbell=off (opt-in lever disabled; using host Direct RoCEv2)");
     }
 
-    // 2. Supported TP world size check (TP2 and TP4 only).
-    if (cfg.world_size != 2u && cfg.world_size != 4u) {
+    // 2. Supported TP world size check (TP2, TP4, and TP8 with explicit cross-node opt-in).
+    if (cfg.world_size != 2u && cfg.world_size != 4u && cfg.world_size != 8u) {
         return set_plan_fail(out_plan, InChainFallbackReason::kUnsupportedWorldSize,
                              "Unsupported TP world_size " + std::to_string(cfg.world_size) +
-                                 " (only TP2 and TP4 are supported)");
+                                 " (only TP2, TP4, and TP8 are supported)");
+    }
+    const bool allow_cross_node = (cfg.world_size == 8u && cfg.allow_cross_node_tp8 && cfg.allow_node_b);
+    if (cfg.world_size == 8u && !allow_cross_node) {
+        return set_plan_fail(out_plan, InChainFallbackReason::kModuleDisallowed,
+                             "TP8 in-chain RoCE requires explicit allow_cross_node_tp8=true and allow_node_b=true");
     }
     if (cfg.self_rank >= cfg.world_size) {
         return set_plan_fail(out_plan, InChainFallbackReason::kUnsupportedWorldSize,
@@ -797,7 +805,8 @@ bool build_inchain_allreduce_step_plan(const InChainDoorbellConfig& cfg,
         if (!derive_and_validate_db_fifo_lbw(cfg.local_module, ep.hw_nic, ep.usr_fifo_num,
                                              ep.regs_offset, cfg.allowed_peer_mask,
                                              cfg.allow_node_b, ep.explicit_db_fifo_lbw,
-                                             lbw64, lbu32, remote_mod, &lbw_reason, &lbw_err)) {
+                                             lbw64, lbu32, remote_mod, &lbw_reason, &lbw_err,
+                                             allow_cross_node)) {
             return set_plan_fail(out_plan, lbw_reason, lbw_err);
         }
         if ((seen_nic_mask & (1u << ep.hw_nic)) != 0u) {
@@ -1340,6 +1349,251 @@ void reduce_bf16_canonical_fp32_rne(const uint16_t* const* rank_slots,
         }
         out_bf16[i] = fp32_to_bf16_rne(acc);
     }
+}
+
+bool build_inchain_ep_alltoall_plan(const InChainEpAllToAllConfig& cfg,
+                                    InChainEpAllToAllPlan& out_plan) {
+    out_plan = InChainEpAllToAllPlan{};
+    auto fail = [&](InChainFallbackReason reason, const std::string& msg) {
+        out_plan = InChainEpAllToAllPlan{};
+        out_plan.valid           = false;
+        out_plan.fallback_reason = reason;
+        out_plan.error_detail    = msg;
+        return false;
+    };
+
+    if (!cfg.enabled) {
+        return fail(InChainFallbackReason::kLeverDisabled, "in-chain EP All-to-All disabled");
+    }
+    if (cfg.world_size != 2u && cfg.world_size != 4u && cfg.world_size != 8u) {
+        return fail(InChainFallbackReason::kUnsupportedWorldSize,
+                    "Unsupported EP world_size (must be 2, 4, or 8)");
+    }
+    if (cfg.self_rank >= cfg.world_size) {
+        return fail(InChainFallbackReason::kUnsupportedWorldSize, "self_rank >= world_size");
+    }
+    const bool allow_cross = (cfg.world_size == 8u && cfg.allow_cross_node_ep8 && cfg.allow_node_b);
+    if (cfg.world_size == 8u && !allow_cross) {
+        return fail(InChainFallbackReason::kModuleDisallowed,
+                    "EP8 in-chain RoCE requires allow_cross_node_ep8=true and allow_node_b=true");
+    }
+    if (cfg.moe_layers_per_step == 0u || (cfg.moe_layers_per_step & 1u) != 0u) {
+        return fail(InChainFallbackReason::kInvalidPayloadSpec,
+                    "moe_layers_per_step must be positive and even for ping-pong bank parity");
+    }
+    if (cfg.dispatch_slot_bytes == 0u || cfg.combine_slot_bytes == 0u ||
+        (cfg.combine_slot_bytes & 1u) != 0u) {
+        return fail(InChainFallbackReason::kInvalidPayloadSpec,
+                    "Invalid EP dispatch_slot_bytes or combine_slot_bytes");
+    }
+
+    // Validate disjointness of the 4 EP SOBs against each other and reserved compute SOBs.
+    if (cfg.sm_dcore > kG2MaxDcoreIndex || cfg.mon_id > kG2MaxMonId ||
+        !validate_engine_fence_lbw_addr(cfg.engine_fence_rdata_addr)) {
+        return fail(InChainFallbackReason::kInvalidSobMapping, "Invalid EP SM dcore/mon/fence address");
+    }
+    const std::array<uint16_t, 4> ep_sobs = {
+        cfg.sob_dispatch[0], cfg.sob_dispatch[1], cfg.sob_combine[0], cfg.sob_combine[1]
+    };
+    for (size_t i = 0u; i < ep_sobs.size(); ++i) {
+        if (ep_sobs[i] > kG2MaxSobId) {
+            return fail(InChainFallbackReason::kInvalidSobMapping, "EP SOB out of range");
+        }
+        for (size_t j = i + 1u; j < ep_sobs.size(); ++j) {
+            if (ep_sobs[i] == ep_sobs[j]) {
+                return fail(InChainFallbackReason::kInvalidSobMapping, "Duplicate EP SOB id");
+            }
+        }
+        for (uint16_t res : cfg.reserved_compute_sobs) {
+            if (ep_sobs[i] == res) {
+                return fail(InChainFallbackReason::kInvalidSobMapping, "EP SOB collides with compute SOB");
+            }
+        }
+    }
+
+    const uint32_t disp_links = (cfg.links_per_peer_override != 0u)
+                                    ? std::min(cfg.links_per_peer_override, kG2LinksPerPeer)
+                                    : select_adaptive_links_per_peer(cfg.dispatch_slot_bytes);
+    const uint32_t comb_links = (cfg.links_per_peer_override != 0u)
+                                    ? std::min(cfg.links_per_peer_override, kG2LinksPerPeer)
+                                    : select_adaptive_links_per_peer(cfg.combine_slot_bytes);
+    const uint32_t num_peers = cfg.world_size - 1u;
+    const uint32_t disp_sigs = num_peers * disp_links;
+    const uint32_t comb_sigs = num_peers * comb_links;
+    if (disp_sigs == 0u || disp_sigs > kG2DbFifoValidatedWaveCap ||
+        comb_sigs == 0u || comb_sigs > kG2DbFifoValidatedWaveCap) {
+        return fail(InChainFallbackReason::kFifoCreditExhausted, "EP wave doorbells exceed validated cap");
+    }
+
+    auto validate_phase_eps = [&](const std::vector<InChainPeerLinkEndpoint>& in_eps,
+                                  uint32_t links,
+                                  uint32_t slot_bytes,
+                                  const uint64_t src_vas[kMaxSupportedWorldSize],
+                                  std::vector<VerifiedEndpointMeta>& out_eps) -> bool {
+        if (in_eps.size() != static_cast<size_t>(num_peers) * links) {
+            return fail(InChainFallbackReason::kInvalidQpHandle,
+                        "EP phase endpoint count mismatch with (world_size - 1) * links");
+        }
+        const RdmaStripedPlan stripe = compute_rdma_striped_plan(slot_bytes, links);
+        if (stripe.used_links != links) {
+            return fail(InChainFallbackReason::kInvalidPayloadSpec, "EP slot_bytes too small to stripe");
+        }
+        std::array<std::array<bool, kG2LinksPerPeer>, kMaxSupportedWorldSize> seen{};
+        uint32_t seen_nic_mask = 0u;
+        out_eps.clear();
+        out_eps.reserve(in_eps.size());
+        for (const auto& ep : in_eps) {
+            if (ep.peer_rank >= cfg.world_size || ep.peer_rank == cfg.self_rank ||
+                ep.link_idx >= links || seen[ep.peer_rank][ep.link_idx]) {
+                return fail(InChainFallbackReason::kInvalidQpHandle, "Duplicate or out-of-range EP peer/link");
+            }
+            seen[ep.peer_rank][ep.link_idx] = true;
+            if (ep.qp_handle == 0ULL || ep.qp_num == 0u || ep.qp_num > kG2MaxQpNum ||
+                !is_power_of_two_u32(ep.wq_depth) || ep.wq_depth < 4u ||
+                ep.initial_wqe_pi >= ep.wq_depth || (ep.initial_wqe_pi & 1u) != 0u) {
+                return fail(InChainFallbackReason::kInvalidQpHandle, "Invalid EP QP handle/ring");
+            }
+            if (src_vas[ep.peer_rank] == 0ULL ||
+                ep.peer_rx_scratch_va[0] == 0ULL || ep.peer_rx_scratch_va[1] == 0ULL ||
+                !validate_remote_sob_lbw27(ep.peer_sob_rx_lbw27[0]) ||
+                !validate_remote_sob_lbw27(ep.peer_sob_rx_lbw27[1])) {
+                return fail(InChainFallbackReason::kInvalidPayloadSpec, "Invalid EP HBM VA or remote SOB LBW27");
+            }
+            uint64_t lbw64 = 0ULL;
+            uint32_t lbu32 = 0u;
+            uint8_t remote_mod = 0xFFu;
+            InChainFallbackReason rsn = InChainFallbackReason::kNone;
+            std::string err;
+            if (!derive_and_validate_db_fifo_lbw(cfg.local_module, ep.hw_nic, ep.usr_fifo_num,
+                                                 ep.regs_offset, cfg.allowed_peer_mask,
+                                                 cfg.allow_node_b, ep.explicit_db_fifo_lbw,
+                                                 lbw64, lbu32, remote_mod, &rsn, &err, allow_cross)) {
+                return fail(rsn, err);
+            }
+            if ((seen_nic_mask & (1u << ep.hw_nic)) != 0u) {
+                return fail(InChainFallbackReason::kInvalidDbFifoAddr, "Duplicate hw_nic in EP phase");
+            }
+            seen_nic_mask |= (1u << ep.hw_nic);
+            uint32_t max_ent = 0u, free_cred = 0u;
+            if (!validate_db_fifo_credits(ep.fifo_size_bytes, ep.fifo_pi, ep.fifo_ci, 1u, max_ent, free_cred)) {
+                return fail(InChainFallbackReason::kFifoCreditExhausted, "EP DB FIFO credit check failed");
+            }
+            const uint32_t off = stripe.stripes[ep.link_idx].offset_bytes;
+            const uint32_t len = stripe.stripes[ep.link_idx].length_bytes;
+            if (ep.swq_ring != nullptr) {
+                const uint32_t dummy_tx[kNumPingPongBanks] = {0u, 0u};
+                if (!prestage_pingpong_ksob_wqe_ring(ep.swq_ring, ep.rwq_ring, ep.wq_depth,
+                                                     src_vas[ep.peer_rank], off, len,
+                                                     ep.peer_rx_scratch_va, ep.peer_sob_rx_lbw27,
+                                                     dummy_tx, false, &err)) {
+                    return fail(InChainFallbackReason::kPlanBuildFailed, err);
+                }
+            }
+            VerifiedEndpointMeta vm{};
+            vm.peer_rank        = ep.peer_rank;
+            vm.remote_module    = remote_mod;
+            vm.link_idx         = ep.link_idx;
+            vm.hw_nic           = ep.hw_nic;
+            vm.usr_fifo_num     = ep.usr_fifo_num;
+            vm.regs_offset      = ep.regs_offset;
+            vm.fifo_max_entries = max_ent;
+            vm.qp_num           = ep.qp_num;
+            vm.wq_depth         = ep.wq_depth;
+            vm.initial_wqe_pi   = ep.initial_wqe_pi;
+            vm.initial_fifo_pi  = ep.fifo_pi;
+            vm.initial_fifo_ci  = ep.fifo_ci;
+            vm.stripe_offset    = off;
+            vm.stripe_bytes     = len;
+            vm.db_fifo_lbw_addr = lbw64;
+            vm.db_fifo_lbu_addr = lbu32;
+            out_eps.push_back(vm);
+        }
+        return true;
+    };
+
+    if (!validate_phase_eps(cfg.dispatch_endpoints, disp_links, cfg.dispatch_slot_bytes,
+                            cfg.local_dispatch_src_va, out_plan.dispatch_endpoints)) {
+        return false;
+    }
+    if (!validate_phase_eps(cfg.combine_endpoints, comb_links, cfg.combine_slot_bytes,
+                            cfg.local_combine_src_va, out_plan.combine_endpoints)) {
+        return false;
+    }
+
+    // Initialize SM monitor + zero all 4 EP ping-pong SOBs.
+    std::string berr;
+    if (!append_monitor_init_qman(out_plan.init_monitor_qman_stream, cfg.sm_dcore, cfg.mon_id,
+                                  cfg.sob_dispatch[0], cfg.sob_dispatch[1],
+                                  cfg.engine_fence_rdata_addr, &berr) ||
+        !append_sob_write_qman(out_plan.init_monitor_qman_stream, cfg.sm_dcore, cfg.sob_combine[0], 0u, false, true, &berr) ||
+        !append_sob_write_qman(out_plan.init_monitor_qman_stream, cfg.sm_dcore, cfg.sob_combine[1], 0u, false, true, &berr)) {
+        return fail(InChainFallbackReason::kPlanBuildFailed, berr);
+    }
+
+    out_plan.valid                   = true;
+    out_plan.fallback_reason         = InChainFallbackReason::kNone;
+    out_plan.world_size              = cfg.world_size;
+    out_plan.self_rank               = cfg.self_rank;
+    out_plan.local_module            = cfg.local_module;
+    out_plan.moe_layers_per_step     = cfg.moe_layers_per_step;
+    out_plan.dispatch_links_per_peer = disp_links;
+    out_plan.combine_links_per_peer  = comb_links;
+    out_plan.dispatch_signals        = disp_sigs;
+    out_plan.combine_signals         = comb_sigs;
+    out_plan.dispatch_slot_bytes     = cfg.dispatch_slot_bytes;
+    out_plan.combine_slot_bytes      = cfg.combine_slot_bytes;
+
+    const uint32_t L = cfg.moe_layers_per_step;
+    out_plan.per_layer_dispatch_db_qman.resize(L);
+    out_plan.per_layer_dispatch_wait_qman.resize(L);
+    out_plan.per_layer_dispatch_reset_qman.resize(L);
+    out_plan.per_layer_combine_db_qman.resize(L);
+    out_plan.per_layer_combine_wait_qman.resize(L);
+    out_plan.per_layer_combine_reset_qman.resize(L);
+
+    auto emit_phase = [&](uint32_t layer, uint32_t bank,
+                          const std::vector<VerifiedEndpointMeta>& eps,
+                          uint16_t sob_id, uint16_t target_sigs,
+                          std::vector<uint8_t>& db_out,
+                          std::vector<uint8_t>& wait_out,
+                          std::vector<uint8_t>& rst_out) -> bool {
+        (void)bank;
+        for (size_t ei = 0u; ei < eps.size(); ++ei) {
+            const auto& vm = eps[ei];
+            const uint32_t wqe_pi = (vm.initial_wqe_pi + layer) & (vm.wq_depth - 1u);
+            DoorbellDwords dw{};
+            if (!encode_doorbell_dwords(wqe_pi, vm.qp_num, vm.hw_nic, vm.wq_depth, dw, &berr)) {
+                return fail(InChainFallbackReason::kPlanBuildFailed, berr);
+            }
+            const auto pair = encode_doorbell_msg_long_pair(vm.db_fifo_lbw_addr, dw, ei == 0u);
+            append_raw_bytes(db_out, pair.data(), sizeof(pair));
+        }
+        if (!append_sob_monitor_wait_qman(wait_out, cfg.sm_dcore, cfg.mon_id, sob_id,
+                                          target_sigs, cfg.fence_id, false, &berr) ||
+            !append_sob_write_qman(rst_out, cfg.sm_dcore, sob_id, 0u, true, true, &berr)) {
+            return fail(InChainFallbackReason::kPlanBuildFailed, berr);
+        }
+        return true;
+    };
+
+    for (uint32_t l = 0u; l < L; ++l) {
+        const uint32_t bank = l & 1u;
+        if (!emit_phase(l, bank, out_plan.dispatch_endpoints, cfg.sob_dispatch[bank],
+                        static_cast<uint16_t>(disp_sigs),
+                        out_plan.per_layer_dispatch_db_qman[l],
+                        out_plan.per_layer_dispatch_wait_qman[l],
+                        out_plan.per_layer_dispatch_reset_qman[l])) {
+            return false;
+        }
+        if (!emit_phase(l, bank, out_plan.combine_endpoints, cfg.sob_combine[bank],
+                        static_cast<uint16_t>(comb_sigs),
+                        out_plan.per_layer_combine_db_qman[l],
+                        out_plan.per_layer_combine_wait_qman[l],
+                        out_plan.per_layer_combine_reset_qman[l])) {
+            return false;
+        }
+    }
+    return true;
 }
 
 } // namespace banz::inchain_roce
