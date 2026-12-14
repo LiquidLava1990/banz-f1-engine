@@ -121,6 +121,9 @@ void main(tensor dn_bkt,
   float tw_cache[32];
   float ms_cache[32];
   float w_ms_cache[32];
+  // ==== BEGIN ADDED: per-tile combined scale cache (n_act <= top_k <= 32, guarded at entry) ====
+  float comb_cache[32];
+  // ==== END ADDED ====
 
   if (flat_1d_grid && (n_blks == 16 || n_blks == 32)) {
     const int n_shift = (n_blks == 32) ? 5 : 4;
@@ -170,6 +173,23 @@ void main(tensor dn_bkt,
         const float128 sh = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(op, shared_out, 0));
         a0 = a0 + sh.v1; a1 = a1 + sh.v2;
       }
+      // ==== BEGIN ADDED: hoisted scalar scale loads (flat grid, !bf16_round_mid) ====
+      if (!bf16_round_mid) {
+        #pragma clang loop unroll(disable)
+        for (int k = 0; k < n_act; ++k) {
+          const float ws = s_f32_ld_g(gen_addr((int5){nb, 0, eid_cache[k], 0, 0}, w_scales));
+          comb_cache[k] = ws * w_ms_cache[k];
+        }
+        #pragma clang loop unroll(disable)
+        for (int k = 0; k < n_act; ++k) {
+          dp[1] = sl_cache[k];
+          const float128 v = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(dp, dn_bkt, SW_L0CS));
+          const float comb = comb_cache[k];
+          a0 = v_f32_mac_b(v.v1, comb, a0);
+          a1 = v_f32_mac_b(v.v2, comb, a1);
+        }
+      } else {
+      // ==== END ADDED (original loop below kept byte-identical; runs for bf16_round_mid) ====
       #pragma clang loop unroll(disable)
       for (int k = 0; k < n_act; ++k) {
         dp[1] = sl_cache[k];
@@ -188,6 +208,9 @@ void main(tensor dn_bkt,
           a1 = v_f32_mac_b(v.v2, comb, a1);
         }
       }
+      // ==== BEGIN ADDED: close else ====
+      }
+      // ==== END ADDED ====
       v_bf16_st_tnsr(op, x_out, convert_float128_to_bfloat128((float128){a0, a1}, SW_RHNE));
     }
     return;
@@ -245,6 +268,23 @@ void main(tensor dn_bkt,
         a1 = a1 + sh.v2;
       }
 
+      // ==== BEGIN ADDED: hoisted scalar scale loads (2D grid, !bf16_round_mid) ====
+      if (!bf16_round_mid) {
+        #pragma clang loop unroll(disable)
+        for (int k = 0; k < n_act; ++k) {
+          const float ws = s_f32_ld_g(gen_addr((int5){nb, 0, eid_cache[k], 0, 0}, w_scales));
+          comb_cache[k] = w_ms_cache[k] * ws;
+        }
+        #pragma clang loop unroll(disable)
+        for (int k = 0; k < n_act; ++k) {
+          dp[1] = sl_cache[k];
+          const float128 v = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(dp, dn_bkt, SW_L0CS));
+          const float sc = comb_cache[k];
+          a0 = v_f32_mac_b(v.v1, sc, a0, 0);
+          a1 = v_f32_mac_b(v.v2, sc, a1, 0);
+        }
+      } else {
+      // ==== END ADDED (original loop below kept byte-identical; runs for bf16_round_mid) ====
       #pragma clang loop unroll(disable)
       for (int k = 0; k < n_act; ++k) {
         dp[1] = sl_cache[k];
@@ -263,6 +303,9 @@ void main(tensor dn_bkt,
           a1 = v_f32_mac_b(v.v2, sc, a1, 0);
         }
       }
+      // ==== BEGIN ADDED: close else ====
+      }
+      // ==== END ADDED ====
 
       v_bf16_st_tnsr(op, x_out, convert_float128_to_bfloat128((float128){a0, a1}, SW_RHNE), 0);
       op[0] += 128;

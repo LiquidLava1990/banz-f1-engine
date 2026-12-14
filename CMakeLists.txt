@@ -623,6 +623,13 @@ if(BANZ_BUILD_TESTS)
     target_compile_options(test_banz_fw_v14_even_odd PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
     add_test(NAME banz_fw_v14_even_odd COMMAND test_banz_fw_v14_even_odd)
 
+    add_executable(test_banz_fw_v15_waveloop
+        tests/test_banz_fw_v15_waveloop.cpp
+    )
+    target_link_libraries(test_banz_fw_v15_waveloop PRIVATE banz_f1)
+    target_compile_options(test_banz_fw_v15_waveloop PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME banz_fw_v15_waveloop COMMAND test_banz_fw_v15_waveloop)
+
     add_executable(test_banz_ep4_repack_and_ksob
         tests/test_banz_ep4_repack_and_ksob.cpp
     )

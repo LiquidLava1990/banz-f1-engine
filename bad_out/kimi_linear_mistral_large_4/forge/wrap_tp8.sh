@@ -7,8 +7,26 @@ set -euo pipefail
 export LD_LIBRARY_PATH="/mnt/fastmodels/banz-f1/build/cmake:/usr/lib/habanalabs:${LD_LIBRARY_PATH:-}"
 export SCAL_DISABLE_HOST_WAIT_LOG=1
 export BANZ_PREFIX_CACHE_MIB="${BANZ_PREFIX_CACHE_MIB:-4096}"
+export BANZ_HORIZ_MME_FUSION="${BANZ_HORIZ_MME_FUSION:-1}"
+export BANZ_GROUP_EQUAL_WAITS="${BANZ_GROUP_EQUAL_WAITS:-1}"
+export BANZ_INLINE_FIRST_BOX="${BANZ_INLINE_FIRST_BOX:-1}"
 # NO-GO env lock: keep host 4-way striped sampler (BANZ_GLM53_DEVICE_SAMPLER=1 proven slower).
 unset BANZ_GLM53_DEVICE_SAMPLER || true
+
+# Wave-25 auto-opt: mount fw_v1.4 (Even/Odd 2-MME + CQ4=8) or fw_v1.3 automatically when present on host.
+FW_V14_DIR="${BANZ_FW_V14_DIR:-/mnt/fastmodels/banz-f1/build/arc_fw/fw_v14}"
+FW_V13_DIR="${BANZ_FW_V13_DIR:-/mnt/fastmodels/banz-f1/build/arc_fw/fw_v13}"
+FW_V13_ARGS=()
+if [ "${BANZ_WAVE25_FW_V14:-1}" = "1" ] && [ -d "${FW_V14_DIR}" ]; then
+  export HABANA_SCAL_BIN_PATH="${FW_V14_DIR}"
+  export BANZ_OP9_EVEN_ODD_2MME="${BANZ_OP9_EVEN_ODD_2MME:-1}"
+  export BANZ_ALLOW_EXPERIMENTAL=1
+  FW_V13_ARGS=(--lever wave_mme_fp8_moe=on --lever wave_mme_arc_op9=on --lever wave_mme_arc_op9_dedup=on --lever wave_mme_arc_v5=on --lever wave_mme_arc_v5_dyn_patch=on)
+elif [ "${BANZ_WAVE25_FW_V13:-1}" = "1" ] && [ -d "${FW_V13_DIR}" ]; then
+  export HABANA_SCAL_BIN_PATH="${FW_V13_DIR}"
+  export BANZ_ALLOW_EXPERIMENTAL=1
+  FW_V13_ARGS=(--lever wave_mme_fp8_moe=on --lever wave_mme_arc_op9=on --lever wave_mme_arc_op9_dedup=on --lever wave_mme_arc_v5=on --lever wave_mme_arc_v5_dyn_patch=on)
+fi
 
 # Default avoids Module 6 unless BANZ_ALLOW_MODULE_6=1. Set BANZ_<MODEL>_MODULES explicitly for TP4/TP8.
 MODULES="${BANZ_HF_MODULES:-}"
@@ -64,8 +82,10 @@ exec /mnt/fastmodels/banz-f1/build/bin/banz_glm53_runner \
   --lever static_qman_5edma=off \
   --lever sub4_weight_unpack=off \
   --lever adaptive_spec_depth=off \
+  --lever auto_sram_activations=on \
   --lever batch16_qabs_oabs_mme=on \
   --lever batch_mla_absorb=on \
+  --lever cache_shared_bf16=on \
   --lever cached_ccb=on \
   --lever cascade_prefix_attn=off \
   --lever clear_thinking=off \
@@ -76,6 +96,7 @@ exec /mnt/fastmodels/banz-f1/build/bin/banz_glm53_runner \
   --lever device_route_sort_dn=on \
   --lever device_topk_sample=on \
   --lever df2_draft_fused_kernel=on \
+  --lever df2_oncard_topk64=on \
   --lever direct_scaleup_nic=on \
   --lever enable_epoch_snapshot=on \
   --lever fast_conv_commit=on \
@@ -90,6 +111,7 @@ exec /mnt/fastmodels/banz-f1/build/bin/banz_glm53_runner \
   --lever glm_down_24box=on \
   --lever glm_down_24box_verify=on \
   --lever h2d_coalesce=on \
+  --lever kda_mega=on \
   --lever kda_prefill_causal=off \
   --lever kda_vlm_fast=on \
   --lever kda_wy_delta_hilo=off \
@@ -98,10 +120,15 @@ exec /mnt/fastmodels/banz-f1/build/bin/banz_glm53_runner \
   --lever load_odirect=on \
   --lever lossy_oracle_verified=off \
   --lever mla_attn_box1=on \
+  --lever mla_batch16_t1=on \
+  --lever mme_b2b_no_eb=on \
+  --lever mme_hw_autosignal=on \
   --lever mme_moe_scale_mode=sram_bf16 \
   --lever mme_prefill_flash_attn=on \
   --lever moe_ecb_template_patch=on \
   --lever moe_mla_overlap=on \
+  --lever overlap_ar_dequant=on \
+  --lever pchain_v2_dag=on \
   --lever prefill_interleave_slice=1024 \
   --lever prefix_prefill_skip=on \
   --lever prepared_chain=on \
@@ -109,9 +136,12 @@ exec /mnt/fastmodels/banz-f1/build/bin/banz_glm53_runner \
   --lever prmoe_expert_major=off \
   --lever prmoe_f8mac=on \
   --lever prmoe_gu_swiglu_fp8=on \
-  --lever roce_min_bytes=262144 \
+  --lever qman_compaction=on \
+  --lever qman_delta_compaction=on \
+  --lever roce_min_bytes=65536 \
   --lever roce_zero_copy_post=on \
   --lever sampled_spec_verify=on \
+  --lever shm_mapped_ar=on \
   --lever slim_splitkv_short=on \
   --lever slim_swiglu=on \
   --lever split_half_ar=on \
@@ -119,6 +149,8 @@ exec /mnt/fastmodels/banz-f1/build/bin/banz_glm53_runner \
   --lever sram_hot_act=on \
   --lever sram_scratch=on \
   --lever system_prefix_checkpoint=on \
+  --lever tpc_icache_prefetch=off \
+  --lever tpc_shadow_preload_fix=on \
   --lever uniform_tail_verify=on \
   --lever warm_icache=on \
   --lever wave_mme_arc_op9=off \
@@ -131,4 +163,5 @@ exec /mnt/fastmodels/banz-f1/build/bin/banz_glm53_runner \
   --lever lm_head_fp8_143=off \
   --lever reasoning_effort=high \
   ${DFLASH2_ARGS[@]+"${DFLASH2_ARGS[@]}"} \
+  ${FW_V13_ARGS[@]+"${FW_V13_ARGS[@]}"} \
   "$@"

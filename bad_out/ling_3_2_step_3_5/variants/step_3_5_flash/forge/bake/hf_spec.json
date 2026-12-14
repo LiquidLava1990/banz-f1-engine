@@ -7,7 +7,7 @@
     "architectures": [
       "Step3p5ForCausalLM"
     ],
-    "checkpoint_hint": "C:\\AI Test\\Gemini Test\\Temporary\\pub_v120\\banz-f1-engine\\bad_out\\ling_3_2_step_3_5\\variants\\step_3_5_flash\\hf",
+    "checkpoint_hint": "C:\\AI Test\\Gemini Test\\Temporary\\gh_push_v14\\banz-f1-engine\\bad_out\\ling_3_2_step_3_5\\variants\\step_3_5_flash\\hf",
     "quantization": "fp8_e4m3_block128",
     "multimodal_vision": false
   },
@@ -276,7 +276,13 @@
     "mme_prefill_flash_fp8": false,
     "direct_scaleup_nic": true,
     "split_half_ar": true,
-    "roce_min_bytes": 524288,
+    "roce_min_bytes": 65536,
+    "qman_delta_compaction": true,
+    "tpc_shadow_preload_fix": true,
+    "mme_hw_autosignal": true,
+    "qman_compaction": true,
+    "mme_b2b_no_eb": true,
+    "tpc_icache_prefetch": false,
     "prefill_chunk": 2048,
     "lm_head_fp8": true,
     "fused_hc_pre_mix": false,

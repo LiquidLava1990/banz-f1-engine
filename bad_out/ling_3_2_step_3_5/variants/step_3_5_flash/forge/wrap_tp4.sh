@@ -7,6 +7,9 @@ set -euo pipefail
 export LD_LIBRARY_PATH="/mnt/fastmodels/banz-f1/build/cmake:/usr/lib/habanalabs:${LD_LIBRARY_PATH:-}"
 export SCAL_DISABLE_HOST_WAIT_LOG=1
 export BANZ_PREFIX_CACHE_MIB="${BANZ_PREFIX_CACHE_MIB:-4096}"
+export BANZ_HORIZ_MME_FUSION="${BANZ_HORIZ_MME_FUSION:-1}"
+export BANZ_GROUP_EQUAL_WAITS="${BANZ_GROUP_EQUAL_WAITS:-1}"
+export BANZ_INLINE_FIRST_BOX="${BANZ_INLINE_FIRST_BOX:-1}"
 # NO-GO env lock: keep host 4-way striped sampler (BANZ_GLM53_DEVICE_SAMPLER=1 proven slower).
 unset BANZ_GLM53_DEVICE_SAMPLER || true
 
@@ -65,6 +68,8 @@ exec /mnt/fastmodels/banz-f1/build/bin/banz_qwen4_tp_runner \
   --lever lm_head_fp8=on \
   --lever load_odirect=on \
   --lever mme_attn_fp8=on \
+  --lever mme_b2b_no_eb=on \
+  --lever mme_hw_autosignal=on \
   --lever mme_prefill_flash_attn=on \
   --lever moe_ecb_template_patch=on \
   --lever moe_scale_mode=sram_bf16 \
@@ -73,9 +78,11 @@ exec /mnt/fastmodels/banz-f1/build/bin/banz_qwen4_tp_runner \
   --lever prepared_chain=on \
   --lever prmoe_f8mac=on \
   --lever prmoe_ksplit=1 \
+  --lever qman_compaction=on \
+  --lever qman_delta_compaction=on \
   --lever qo_fwht=on \
   --lever roce_deterministic=on \
-  --lever roce_min_bytes=524288 \
+  --lever roce_min_bytes=65536 \
   --lever slim_splitkv_short=on \
   --lever slim_swiglu=on \
   --lever split_half_ar=on \
@@ -84,6 +91,8 @@ exec /mnt/fastmodels/banz-f1/build/bin/banz_qwen4_tp_runner \
   --lever splitkv_l0_cache=on \
   --lever sram_hot_pin=on \
   --lever sram_scratch=on \
+  --lever tpc_icache_prefetch=off \
+  --lever tpc_shadow_preload_fix=on \
   --lever unify_dflash2_skv_splits=on \
   --lever warm_icache=on \
   --lever enforce_4bit_kv_policy=on \

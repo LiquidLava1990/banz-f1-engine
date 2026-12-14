@@ -4108,6 +4108,10 @@ inline constexpr const char* kExpectedFwV14Sha256 =
     "436c395c80aed8a3cf9b1b61518021da89aeab918ea2ed260f4f0421822c1506"; // fw_v1.4 (CQ4=8 ring + cached DCCM tier_tbl + pow2 stride + trailing jump + even/odd 2-MME)
 inline constexpr const char* kExpectedFwV14CaveSha256 =
     "b5bab181f6aa9b76ca82a57e2beeb99160c163fe4d80ba424e8baabf1a70b9ef"; // 4 KiB cave digest for fw_v1.4
+inline constexpr const char* kExpectedFwV15Sha256 =
+    "fc4b227fa104e6827bf87d38f088b4a7e468093dc212bafdae47eee49060dc90"; // fw_v1.5 (hoisted ctrl validate + single-op9 wave loop + even/odd 2-MME)
+inline constexpr const char* kExpectedFwV15CaveSha256 =
+    "75caf492b133db66abd836ed5ae334f3beae3c2a06cf85cffdcf61a1d47aa54e"; // 4 KiB cave digest for fw_v1.5
 inline constexpr const char* kExpectedFwV12bCaveSha256 =
     "06674b5da79e7be956b14588b8d406855d90a6e3c8ff1ed0f036228e83526331"; // 4 KiB cave digest for fw_v1.2b
 inline constexpr uint32_t kBanzArcAbiVersionV5        = 5u;
@@ -4115,6 +4119,8 @@ inline constexpr uint32_t kBanzArcCtrlSizeV5          = 112u; // Exact 0x70 B Ba
 inline constexpr uint32_t kBanzArcCtrlStrideV5        = 128u; // 128 B cache-line-aligned slot stride in hbm_shared
 inline constexpr uint16_t kBanzMoeCtrlFlagV5EarlyNoop = 1u << 1;
 inline constexpr uint16_t kBanzMoeCtrlFlagV5DynPatch  = 1u << 2;
+inline constexpr uint16_t kBanzMoeCtrlFlagV5WaveLoop  = 1u << 4;
+inline constexpr uint16_t kBanzMoeCtrlFlagV5EvenOdd   = 1u << 5;
 
 struct BanzMoeCtrlBlockV5Host {
     uint32_t abi_version            = kBanzArcAbiVersionV5; // +0x00
@@ -4328,8 +4334,8 @@ inline bool authenticate_mme_arc_fw(const char* scal_bin_path_override = nullptr
         if (out_sha256)  *out_sha256  = actual_sha;
         // SCAL loads the FIRST eng_mme_cmpt.bin on HABANA_SCAL_BIN_PATH -- never scan past a mismatch!
         uint8_t detected_abi = 0u;
-        if (actual_sha == kExpectedFwV14Sha256 || actual_sha == kExpectedFwV13Sha256 ||
-            actual_sha == kExpectedFwV12bSha256) {
+        if (actual_sha == kExpectedFwV15Sha256 || actual_sha == kExpectedFwV14Sha256 ||
+            actual_sha == kExpectedFwV13Sha256 || actual_sha == kExpectedFwV12bSha256) {
             detected_abi = 5u;
         } else if (actual_sha == kExpectedFwV12Sha256) {
             detected_abi = 4u;
@@ -4338,7 +4344,8 @@ inline bool authenticate_mme_arc_fw(const char* scal_bin_path_override = nullptr
         } else {
             if (err) {
                 *err = "eng_mme_cmpt.bin SHA-256 mismatch at " + cand +
-                       " (got " + actual_sha + ", expected fw_v1.4 " + kExpectedFwV14Sha256 +
+                       " (got " + actual_sha + ", expected fw_v1.5 " + kExpectedFwV15Sha256 +
+                       ", fw_v1.4 " + kExpectedFwV14Sha256 +
                        ", fw_v1.3 " + kExpectedFwV13Sha256 +
                        ", fw_v1.2b " + kExpectedFwV12bSha256 +
                        ", fw_v1.2a " + kExpectedFwV12Sha256 +
@@ -4725,6 +4732,7 @@ struct Qwen4WaveMmeMoeCtx {
         bool     v5_dyn_patch = false; // [Wave 24 R57-04] Phase 2C V5_DYN_PATCH (slot_meta + BanzV5DynBase + tier_tbl)
         bool     v5_tier_tbl_ready = false; // True when per-engine tier_tbl[4] + 704B QMAN blobs are baked in tail
         bool     even_odd_2mme = false; // [Monster M1] BANZ_OP9_EVEN_ODD_2MME=1 independent 2-MME even/odd dispatch
+        bool     wave_loop_single_op9 = false; // [Wave 26] BANZ_OP9_WAVELOOP=1 single-op9 wave loop on fw_v1.5
         uint32_t v5_active_slots_off = 0u; // Relative byte offset inside `scal_buf` (40 * 64 B)
         uint32_t v5_ctrl_region_off  = 0u; // Relative byte offset inside `scal_buf` (80 or 160 * 128 B)
         uint32_t v5_slot_meta_off    = 0u; // Relative byte offset inside `scal_buf` (40 * 1024 B when v5_dyn_patch)
@@ -5122,6 +5130,47 @@ struct Qwen4WaveMmeMoeCtx {
         out_view.m_tot      = m_tot_req;
         out_view.dedup_mode = use_dedup_meta;
         out_view.in_sram    = false;
+        // [Wave-26] Greedy per-tensor SRAM fallback: when compact_v5 inflates m_tot to 1024/2048
+        // (8.5-17.0 MiB) and exceeds sram_free_tail_bytes, promote hot op9 buckets greedily into
+        // verified-disjoint SRAM instead of all-or-nothing spilling 100% of scratch to HBM!
+        if (sram_cand && sram_cand->allow_sram &&
+            sram_cand->sram_base != 0ULL && sram_cand->sram_total_bytes >= (40ULL << 20) &&
+            sram_cand->region_base >= sram_cand->sram_base + ge::kSramReservedBottom &&
+            (sram_cand->region_base & 255ULL) == 0ULL) {
+            const uint64_t sram_end = sram_cand->sram_base + sram_cand->sram_total_bytes;
+            const uint64_t avail = (sram_cand->region_base < sram_end)
+                ? std::min(sram_cand->region_bytes, sram_end - sram_cand->region_base) : 0ULL;
+            bool ok_sram = (avail >= 4096ULL);
+            const uint32_t nf = std::min<uint32_t>(sram_cand->num_forbidden,
+                                                   static_cast<uint32_t>(sram_cand->forbidden.size()));
+            for (uint32_t fi = 0u; ok_sram && fi < nf; ++fi) {
+                const auto& r = sram_cand->forbidden[fi];
+                if (r.base != 0ULL && r.bytes != 0ULL &&
+                    banz_qwen4_p3::va_spans_overlap(sram_cand->region_base, avail, r.base, r.bytes)) {
+                    ok_sram = false;
+                }
+            }
+            if (ok_sram) {
+                uint64_t cur_s = 0ULL;
+                bool any_sram = false;
+                auto try_place = [&](uint64_t& dst_va, uint64_t nbytes) {
+                    const uint64_t sz = align_up(nbytes, 256ULL);
+                    if (sz > 0ULL && cur_s + sz <= avail) {
+                        dst_va = sram_cand->region_base + cur_s;
+                        cur_s += sz;
+                        any_sram = true;
+                    }
+                };
+                const uint64_t r64 = uint64_t(m_tot_req);
+                try_place(out_view.v_x_sc,    r64 * 4ULL);
+                try_place(out_view.v_mid_sc,  r64 * 4ULL);
+                try_place(out_view.v_gu_bkt,  r64 * uint64_t(kMoeGateUp) * 2ULL);
+                try_place(out_view.v_mid_bkt, r64 * uint64_t(kMoeInter));
+                try_place(out_view.v_x_bkt,   r64 * uint64_t(kHidden));
+                try_place(out_view.v_dn_bkt,  r64 * uint64_t(kHidden) * 2ULL);
+                out_view.in_sram = any_sram;
+            }
+        }
         return out_view.valid();
     }
 
@@ -5392,6 +5441,15 @@ struct Qwen4WaveMmeMoeCtx {
                     }
                 }
             }
+            const char* wl_env = std::getenv("BANZ_OP9_WAVELOOP");
+            const bool want_wl = (wl_env && (wl_env[0] == '1' || wl_env[0] == 'y' || wl_env[0] == 't'));
+            bool fw_is_v15 = false;
+            if (want_wl && dyn_ready) {
+                std::string cur_sha;
+                fw_is_v15 = banz_w19_arc_auth::authenticate_mme_arc_fw(nullptr, nullptr, &cur_sha) &&
+                            (cur_sha == banz_w19_arc_auth::kExpectedFwV15Sha256);
+            }
+            out_arena.wave_loop_single_op9 = want_wl && dyn_ready && fw_is_v15;
             const uint32_t n_eng_ctrl = dyn_ready ? 2u : 1u;
             for (uint32_t l = 0u; l < kNumLayers; ++l) {
                 // Fail-closed default active_slots = U (written on-card by dedup packer when active).
@@ -5417,7 +5475,9 @@ struct Qwen4WaveMmeMoeCtx {
                         c5.flags                  = static_cast<uint16_t>(
                             (enable_telem ? banz_wave_mme::kBanzMoeCtrlFlagTelem : 0u) |
                             banz_w19_arc_auth::kBanzMoeCtrlFlagV5EarlyNoop |
-                            (dyn_ready ? banz_w19_arc_auth::kBanzMoeCtrlFlagV5DynPatch : 0u));
+                            (dyn_ready ? banz_w19_arc_auth::kBanzMoeCtrlFlagV5DynPatch : 0u) |
+                            (out_arena.wave_loop_single_op9 ? banz_w19_arc_auth::kBanzMoeCtrlFlagV5WaveLoop : 0u) |
+                            ((out_arena.wave_loop_single_op9 && out_arena.even_odd_2mme) ? banz_w19_arc_auth::kBanzMoeCtrlFlagV5EvenOdd : 0u));
                         c5.wave_nonce             = c4.wave_nonce;
                         c5.reserved0              = 0u;
                         c5.delta_b[0]             = c4.delta_b[0];
@@ -8412,11 +8472,14 @@ public:
         const auto* pt_rt = get_or_prep_tpc(p_rt_layer);
         const auto* pt_sw = get_or_prep_tpc(p_sw_s);
         const ge::PreparedLaunch* pt_ga = nullptr;
+        const bool prequant_mixed = is_dedup && has_swiglu_f8_for(kHidden) &&
+            banz_qwen4_p3::read_bool_env_flag("BANZ_OP9_PREQUANT_MIXED", false);
         if (is_dedup) {
             auto p_dp0 = make_tpc_params(
                 k_moe_dedup_pack,
-                {ge::make_tpc_tensor_2d(s_mixed, ge::kTpcDtBf16, kHidden, T_rows),
-                 dum,
+                {prequant_mixed ? ge::make_tpc_tensor_2d(s_mixed_f8, ge::kTpcDtUint8, kHidden, T_rows)
+                                : ge::make_tpc_tensor_2d(s_mixed, ge::kTpcDtBf16, kHidden, T_rows),
+                 prequant_mixed ? make_tpc_1d(s_mixed_f8_sc, ge::kTpcDtFp32, T_rows) : dum,
                  ge::make_tpc_tensor_2d(s_topk_ids, ge::kTpcDtInt32, kTopK, T_rows),
                  ge::make_tpc_tensor_2d(s_topk_w, ge::kTpcDtFp32, kTopK, T_rows),
                  make_tpc_1d(layer_topk_ids_va, ge::kTpcDtInt32, S_slots),
@@ -8428,7 +8491,7 @@ public:
                  dum},
                 {0u /*mode=0 plan+pack*/, kHidden, T_rows, kTopK, kNumExperts,
                  oa.tier.n_m8, oa.tier.n_m4, oa.tier.n_m2, oa.tier.n_m1,
-                 0u /*flags: BF16 in*/, f2u(1.0f)},
+                 prequant_mixed ? 1u : 0u /*flags: bit0=DP_FLAG_X_IS_FP8*/, f2u(1.0f)},
                 {m_tot, 1u, 1u, 1u, 1u}, {mb0, 1u, 1u, 1u, 1u});
             p_dp0.small_vlm = false; // 10 KiB SLM + 16 KiB VLM
             if (banz::compact::selected(T_rows)) {
@@ -8473,8 +8536,18 @@ public:
             } else {
                 const auto* pm_sg = get_or_prep_mme(M_mme, kHidden, kMoeGateUp, s_mixed, lw.sh_gate_up, s_sh_gu);
                 if (!pm_sg) return false;
-                const ge::PreparedLaunch* m_grp[2] = {pm_r, pm_sg};
-                if (!async_stream.enqueue_barrier_ops(m_grp, 2u)) return false;
+                if (prequant_mixed) {
+                    const auto* pt_qmix = get_or_prep_tpc(
+                        p_f8_quant_only(s_mixed, s_mixed_f8, s_mixed_f8_sc, kHidden, T_rows));
+                    if (!pt_qmix) return false;
+                    const ge::PreparedLaunch* m_grp[3] = {pm_r, pm_sg, pt_qmix};
+                    if (!async_stream.enqueue_barrier_ops(m_grp, 3u)) return false;
+                    if (rec_tpc_ops) *rec_tpc_ops += 1u;
+                    timers.tpc_launches += 1u; timers.prep_tpc_hits += 1u;
+                } else {
+                    const ge::PreparedLaunch* m_grp[2] = {pm_r, pm_sg};
+                    if (!async_stream.enqueue_barrier_ops(m_grp, 2u)) return false;
+                }
                 if (rec_mme_ops) *rec_mme_ops += 2u;
                 timers.mme_launches += 2u; timers.prep_mme_hits += 2u;
             }
@@ -8532,18 +8605,34 @@ public:
             const auto* pm_sg = get_or_prep_mme(M_mme, kHidden, kMoeGateUp, s_mixed, lw.sh_gate_up, s_sh_gu);
             const auto* pm_sd = get_or_prep_mme(M_mme, kMoeInter, kHidden, s_sh_act, lw.sh_down, s_sh_out);
             if (!pm_sg || !pm_sd) return false;
-            const ge::PreparedLaunch* m_grp[2] = {pm_r, pm_sg};
-            const ge::PreparedLaunch* t_grp[2] = {pt_rt, pt_sw};
-            const ge::PreparedLaunch* p_grp[2] = {pm_sd, pt_ga};
-            if (!async_stream.enqueue_barrier_ops(m_grp, 2u) ||
-                !async_stream.enqueue_barrier_ops(t_grp, 2u) ||
-                !async_stream.enqueue_barrier_ops(p_grp, 2u)) {
-                return false;
+            if (prequant_mixed) {
+                const auto* pt_qmix = get_or_prep_tpc(
+                    p_f8_quant_only(s_mixed, s_mixed_f8, s_mixed_f8_sc, kHidden, T_rows));
+                if (!pt_qmix) return false;
+                const ge::PreparedLaunch* m_grp[3] = {pm_r, pm_sg, pt_qmix};
+                const ge::PreparedLaunch* t_grp[2] = {pt_rt, pt_sw};
+                const ge::PreparedLaunch* p_grp[2] = {pm_sd, pt_ga};
+                if (!async_stream.enqueue_barrier_ops(m_grp, 3u) ||
+                    !async_stream.enqueue_barrier_ops(t_grp, 2u) ||
+                    !async_stream.enqueue_barrier_ops(p_grp, 2u)) {
+                    return false;
+                }
+                if (rec_tpc_ops) *rec_tpc_ops += 4u;
+                timers.tpc_launches += 4u; timers.prep_tpc_hits += 4u;
+            } else {
+                const ge::PreparedLaunch* m_grp[2] = {pm_r, pm_sg};
+                const ge::PreparedLaunch* t_grp[2] = {pt_rt, pt_sw};
+                const ge::PreparedLaunch* p_grp[2] = {pm_sd, pt_ga};
+                if (!async_stream.enqueue_barrier_ops(m_grp, 2u) ||
+                    !async_stream.enqueue_barrier_ops(t_grp, 2u) ||
+                    !async_stream.enqueue_barrier_ops(p_grp, 2u)) {
+                    return false;
+                }
+                if (rec_tpc_ops) *rec_tpc_ops += 3u;
+                timers.tpc_launches += 3u; timers.prep_tpc_hits += 3u;
             }
             if (rec_mme_ops) *rec_mme_ops += 3u;
-            if (rec_tpc_ops) *rec_tpc_ops += 3u;
             timers.mme_launches += 3u; timers.prep_mme_hits += 3u;
-            timers.tpc_launches += 3u; timers.prep_tpc_hits += 3u;
         }
 
         // Boundary 1: Splice `ChainOpKind::kWaveMmeOp9` (GU, standard m_slot=1 or Het-M dedup, kWaitTpc) in-chain!
@@ -8852,8 +8941,12 @@ public:
         std::array<ge::WaveMmeOp9ChainSpec, kNumLayers> gu_specs{};
         std::array<ge::WaveMmeOp9ChainSpec, kNumLayers> dn_specs{};
         const bool use_v5_tier_skip = oa.v5_active && oa.v5_dyn_patch && oa.v5_tier_tbl_ready;
+        const bool use_v15_wave_loop = oa.wave_loop_single_op9 && use_v5_tier_skip;
         const uint32_t eff_v5_flags = oa.v5_active
-            ? (ge::kBanzMoeCtrlFlagV5EarlyNoop | (use_v5_tier_skip ? ge::kBanzMoeCtrlFlagV5DynPatch : 0u))
+            ? (ge::kBanzMoeCtrlFlagV5EarlyNoop |
+               (use_v5_tier_skip ? ge::kBanzMoeCtrlFlagV5DynPatch : 0u) |
+               (use_v15_wave_loop ? ge::kBanzMoeCtrlFlagV5WaveLoop : 0u) |
+               ((use_v15_wave_loop && oa.even_odd_2mme) ? ge::kBanzMoeCtrlFlagV5EvenOdd : 0u))
             : 0u;
         for (uint32_t l = 0u; l < kNumLayers; ++l) {
             gu_specs[l].mme_tmpl           = &oa.gu_tmpl;
@@ -8864,6 +8957,7 @@ public:
             gu_specs[l].abi_version        = op9_abi_u8;
             gu_specs[l].inter_eb_all_slots = false;
             gu_specs[l].even_odd_2mme      = oa.even_odd_2mme;
+            gu_specs[l].wave_loop_single_op9 = use_v15_wave_loop;
             gu_specs[l].patch_ctrl_sob     = oa.v5_active ? oa.make_v5_sob_patch_callback(l, 0u) : oa.arena.make_sob_patch_callback(l, 0u);
             gu_specs[l].use_abi_v5         = oa.v5_active;
             gu_specs[l].v5_flags           = eff_v5_flags;
@@ -8883,6 +8977,7 @@ public:
             dn_specs[l].abi_version        = op9_abi_u8;
             dn_specs[l].inter_eb_all_slots = false;
             dn_specs[l].even_odd_2mme      = oa.even_odd_2mme;
+            dn_specs[l].wave_loop_single_op9 = use_v15_wave_loop;
             dn_specs[l].patch_ctrl_sob     = oa.v5_active ? oa.make_v5_sob_patch_callback(l, 1u) : oa.arena.make_sob_patch_callback(l, 1u);
             dn_specs[l].use_abi_v5         = oa.v5_active;
             dn_specs[l].v5_flags           = eff_v5_flags;
@@ -14852,11 +14947,14 @@ public:
                 uint64_t pin_va = sr_guard;
                 sram_pin_base_va = sr_guard;
                 uint64_t pin_limit = levers.sram_hot_pin ? (sr_guard + splan.pin_budget_bytes) : sr_guard;
-                // [W20 Die Lever #4] When `wave_mme_arc_op9=on`, guarantee >= 2.13 MiB free SRAM tail
-                // after `decode_ovl` even in decode-only (`flash_res==0 && attn_res==0`) sessions!
+                // [W20 Die Lever #4 + Wave-26] When `wave_mme_arc_op9=on`, guarantee enough free SRAM tail
+                // after `decode_ovl` even in decode-only sessions (including compact_v5 B=16/32 scratch!).
                 if (want_any_arc_op9() && wave_arc_op9_fw_authed && pin_limit > sr_guard) {
+                    const uint32_t tail_T = std::min<uint32_t>(std::max<uint32_t>(max_batch, 1u),
+                                                               Qwen4WaveMmeMoeCtx::kMaxNonDedupWaveT);
+                    const uint32_t tail_m = banz::compact::enabled ? (tail_T * 64u) : (tail_T * kTopK);
                     const uint64_t op9_tail_need =
-                        Qwen4WaveMmeMoeCtx::compute_op9_scratch_bytes(Qwen4WaveMmeMoeCtx::kMaxNonDedupWaveT) + 256ULL;
+                        Qwen4WaveMmeMoeCtx::compute_op9_scratch_offsets(tail_T, tail_m, banz::compact::enabled).total_b + 256ULL;
                     const uint64_t ovl_plus_kv =
                         align_up(splan.ovl_bytes, 256ULL) + (splan.kv_deq_in_sram ? (2ULL * kv_deq_sz) : 0ULL);
                     const uint64_t max_pin_end =
@@ -20887,6 +20985,15 @@ public:
         // Step 1 (`wave_mme_fp8_moe`) or baseline TPC `prmoe_f8mac` when unavailable!
         const bool dec_wave_is_c2 = wave_mme_is_c2_splitk0();
         const bool dec_want_op9_dedup = can_use_op9_dedup_for(B);
+        // [Wave-26 Opus 5.5 Gap #3] Opt-in batch cutoff (`BANZ_OP9_MIN_BATCH=24`) so Qwen4 uses
+        // faster TPC PRMoE for B<=16 (17.99ms vs 20.05ms) and fw_v1.4/1.5 2-MME op9 for B>=24 (27.66ms)!
+        static const uint32_t op9_min_batch = [] {
+            const char* e = std::getenv("BANZ_OP9_MIN_BATCH");
+            if (!e || !*e) return 1u;
+            char* ep = nullptr;
+            const unsigned long x = std::strtoul(e, &ep, 10);
+            return (ep && *ep == '\0' && x >= 1ul && x <= 64ul) ? static_cast<uint32_t>(x) : 1u;
+        }();
         Qwen4WaveMmeMoeCtx::Op9ScratchView dec_op9_sv{};
         bool use_op9_wave_dec = false;
         if (is_async && want_any_arc_op9() && wave_arc_op9_fw_authed &&
@@ -20895,7 +21002,7 @@ public:
             levers.prepared_chain && !use_c5_dec && !levers.edma_sram_prefetch &&
             has_moe_mme_ops && !swz_f8 &&
             levers.sub4_weight_unpack == banz::Sub4WeightUnpack::Off &&
-            dec_wave_is_c2 && B >= 1u &&
+            dec_wave_is_c2 && B >= op9_min_batch &&
             B <= (dec_want_op9_dedup ? Qwen4WaveMmeMoeCtx::kMaxWaveT : Qwen4WaveMmeMoeCtx::kMaxNonDedupWaveT) &&
             wave_moe_ctx.can_use_arc_op9(card)) {
             std::string op9_err;

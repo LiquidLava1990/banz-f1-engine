@@ -1,5 +1,5 @@
 {
-  "elapsed_seconds": 1.135,
+  "elapsed_seconds": 1.162,
   "families": [
     {
       "abi": {
@@ -19,7 +19,7 @@
       "bake_dry_run_ok": true,
       "default_tp": 4,
       "display_name": "ERNIE-5.5-Flash (GQA + Sigmoid MoE FP8)",
-      "elapsed_ms": 151.5,
+      "elapsed_ms": 165.3,
       "errors": [],
       "mme_p7_shapes": 476,
       "parity": {
@@ -53,7 +53,7 @@
       "bake_dry_run_ok": true,
       "default_tp": 4,
       "display_name": "Ling-3.2 / Step-3.5 (MLA & GQA Grouped MoE)",
-      "elapsed_ms": 114.4,
+      "elapsed_ms": 119.5,
       "errors": [],
       "mme_p7_shapes": 476,
       "parity": {
@@ -86,7 +86,7 @@
           "bake_dry_run_ok": true,
           "default_tp": 4,
           "display_name": "Step-3.5-Flash (GQA Grouped MoE)",
-          "elapsed_ms": 130.1,
+          "elapsed_ms": 130.4,
           "errors": [],
           "mme_p7_shapes": 476,
           "parity": {
@@ -107,7 +107,7 @@
       "abi": {
         "abi_source": "kernels_src_scan",
         "errors": [],
-        "required_op_count": 36,
+        "required_op_count": 37,
         "schema_error_count": 0,
         "staged_pending_elfs": [],
         "unknown_op_count": 0
@@ -121,7 +121,7 @@
       "bake_dry_run_ok": true,
       "default_tp": 4,
       "display_name": "Kimi-Linear / Mistral-Large-4 (3:1 KDA:MLA & LatentMoE)",
-      "elapsed_ms": 218.3,
+      "elapsed_ms": 223.1,
       "errors": [],
       "mme_p7_shapes": 646,
       "parity": {
@@ -154,7 +154,7 @@
           "bake_dry_run_ok": true,
           "default_tp": 4,
           "display_name": "Mistral-Large-4 (MLA + LatentMoE)",
-          "elapsed_ms": 67.5,
+          "elapsed_ms": 59.8,
           "errors": [],
           "mme_p7_shapes": 476,
           "parity": {
@@ -189,7 +189,7 @@
       "bake_dry_run_ok": true,
       "default_tp": 4,
       "display_name": "MiniMax-M3.1-Flash (Lightning Static-Slope + MoE)",
-      "elapsed_ms": 111.4,
+      "elapsed_ms": 111.0,
       "errors": [],
       "mme_p7_shapes": 612,
       "parity": {
@@ -223,7 +223,7 @@
       "bake_dry_run_ok": true,
       "default_tp": 8,
       "display_name": "DeepSeek-V4.1-Flash (MLA+DSA, Asym MoE, TP8 768 GiB)",
-      "elapsed_ms": 124.2,
+      "elapsed_ms": 131.1,
       "errors": [],
       "mme_p7_shapes": 544,
       "parity": {
@@ -257,7 +257,7 @@
       "bake_dry_run_ok": true,
       "default_tp": 1,
       "display_name": "Gemma-4 / Ministral / Llama-4 (SWA, Softcap, Dense/MoE)",
-      "elapsed_ms": 51.8,
+      "elapsed_ms": 44.8,
       "errors": [],
       "mme_p7_shapes": 340,
       "parity": {
@@ -290,7 +290,7 @@
           "bake_dry_run_ok": true,
           "default_tp": 1,
           "display_name": "Ministral (SWA + Global GQA Dense)",
-          "elapsed_ms": 56.2,
+          "elapsed_ms": 51.9,
           "errors": [],
           "mme_p7_shapes": 340,
           "parity": {
@@ -323,7 +323,7 @@
           "bake_dry_run_ok": true,
           "default_tp": 4,
           "display_name": "Llama-4 (GQA + Softmax MoE)",
-          "elapsed_ms": 93.7,
+          "elapsed_ms": 108.5,
           "errors": [],
           "mme_p7_shapes": 374,
           "parity": {
@@ -346,7 +346,7 @@
   "format": "banz_synth_model_lab_report",
   "models_passed": 10,
   "models_total": 10,
-  "root": "C:\\AI Test\\Gemini Test\\Temporary\\pub_v120\\banz-f1-engine\\bad_out",
+  "root": "C:\\AI Test\\Gemini Test\\Temporary\\gh_push_v14\\banz-f1-engine\\bad_out",
   "schema_version": 1,
   "seed": 1234,
   "staged_pending_elfs": [],

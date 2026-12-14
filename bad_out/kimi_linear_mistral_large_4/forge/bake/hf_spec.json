@@ -7,7 +7,7 @@
     "architectures": [
       "KimiLinearForCausalLM"
     ],
-    "checkpoint_hint": "C:\\AI Test\\Gemini Test\\Temporary\\pub_v120\\banz-f1-engine\\bad_out\\kimi_linear_mistral_large_4\\hf",
+    "checkpoint_hint": "C:\\AI Test\\Gemini Test\\Temporary\\gh_push_v14\\banz-f1-engine\\bad_out\\kimi_linear_mistral_large_4\\hf",
     "quantization": "fp8_e4m3_block128",
     "multimodal_vision": false
   },
@@ -312,7 +312,17 @@
     "direct_scaleup_nic": true,
     "split_half_ar": true,
     "roce_zero_copy_post": true,
-    "roce_min_bytes": 262144,
+    "roce_min_bytes": 65536,
+    "shm_mapped_ar": true,
+    "pchain_v2_dag": true,
+    "overlap_ar_dequant": true,
+    "auto_sram_activations": true,
+    "qman_delta_compaction": true,
+    "tpc_shadow_preload_fix": true,
+    "mme_hw_autosignal": true,
+    "qman_compaction": true,
+    "mme_b2b_no_eb": true,
+    "tpc_icache_prefetch": false,
     "prefill_interleave_slice": 1024,
     "lm_head_fp8": false,
     "clear_thinking": false,
@@ -327,6 +337,8 @@
     "split_half_min_bytes": 262144,
     "batch_mla_absorb": true,
     "batch16_qabs_oabs_mme": true,
+    "mla_batch16_t1": true,
+    "cache_shared_bf16": true,
     "fused_mla_tr": true,
     "fused_kvq_scatter": true,
     "mla_attn_box1": true,
@@ -340,6 +352,7 @@
     "moe_verify_pin_tpc": false,
     "kda_prefill_causal": false,
     "kda_vlm_fast": true,
+    "kda_mega": true,
     "fused_kda_onorm": true,
     "fast_conv_commit": true,
     "wy_chunk_size": 16,
@@ -371,6 +384,7 @@
     "sampled_spec_verify": true,
     "uniform_tail_verify": true,
     "df2_draft_fused_kernel": true,
+    "df2_oncard_topk64": true,
     "wave_mme_fp8_moe": false,
     "wave_mme_arc_op9": false
   }

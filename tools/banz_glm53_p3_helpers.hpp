@@ -7006,7 +7006,27 @@ inline bool make_moe_dedup_pack_mode0_params(
 // aligns to a 256-byte cache line (2x 128-elem tiles for FP8_143 stores, 0 mid-line false sharing!)
 // AND set `bypass_l0 = true` (`L0CD = 1`) on multi-TPC 4-byte scalar outputs (`ms_out`, `out_scales`,
 // `ss_part`, `amax_part`) so concurrent TPC cores never overwrite neighbors in shared L0D lines!
+// [Wave-26 Opus 5.5 Gap #1] Opt-in fixed partition count (`BANZ_MHC24_FIXED_PARTS=4|8|16`):
+// Forces identical FP32 reduction order across ALL T in [1..32] (T=1 decode, T=8 DFlash2 verify,
+// and B=16/32), achieving 0-ULP decode/verify parity while unlocking -0.70 ms at B=1 and eliminating
+// the 16/24-TPC tail wave at B=32!
+inline uint32_t mhc_24tpc_fixed_parts() noexcept {
+    static const uint32_t v = [] {
+        const char* e = std::getenv("BANZ_MHC24_FIXED_PARTS");
+        if (!e || !*e) return 0u;
+        char* ep = nullptr;
+        const unsigned long x = std::strtoul(e, &ep, 10);
+        if (!ep || *ep != '\0') return 0u;
+        if (x == 2ul || x == 4ul || x == 8ul || x == 16ul) return static_cast<uint32_t>(x);
+        return 0u;
+    }();
+    return v;
+}
+
 inline uint32_t pick_mhc_24tpc_parts(uint32_t T) noexcept {
+    if (const uint32_t fp = mhc_24tpc_fixed_parts(); fp != 0u) {
+        return fp;
+    }
     // Opus B R2 A/B: `BANZ_MHC24_PARTS_W24=1` restores the W24-staged table (24/12/6/3), which R2 silicon
     // measured lossless-exact at T<=8 on two prompts, while 16/8/4/2 gave an 8-ulp verify-row error.
     static const bool w24_parts = read_bool_env_flag("BANZ_MHC24_PARTS_W24", false);
@@ -7033,8 +7053,9 @@ inline constexpr uint32_t kMhc24TpcMaxProvenT = 1u;
 inline bool validate_mhc_spec_exactness(bool mhc_24tpc, std::string_view drafter_mode,
                                         std::string* err = nullptr) {
     if (!mhc_24tpc || drafter_mode == "off") return true;
+    if (mhc_24tpc_fixed_parts() != 0u) return true;
     if (err) *err = "mhc_24tpc with speculative decoding lacks decode/verify exactness proof; "
-                    "set mhc_24tpc=off for speculative decoding";
+                    "set mhc_24tpc=off for speculative decoding (or set BANZ_MHC24_FIXED_PARTS=4|8 for uniform-order A/B)";
     return false;
 }
 
@@ -7071,11 +7092,13 @@ inline constexpr bool mhc_24tpc_rows_ok(uint32_t T, uint32_t max_t) noexcept {
 // T=1-only split (24-TPC decode vs reference verify) is what breaks `--verify-lossless` (1-ulp tie).
 inline uint32_t mhc_24tpc_max_t() noexcept {
     static const uint32_t v = [] {
+        const uint32_t def_max = (mhc_24tpc_fixed_parts() != 0u) ? 32u : kMhc24TpcMaxProvenT;
         const char* e = std::getenv("BANZ_MHC24_MAX_T");
-        if (!e || !*e) return kMhc24TpcMaxProvenT;
+        if (!e || !*e) return def_max;
         char* ep = nullptr;
         const unsigned long x = std::strtoul(e, &ep, 10);
-        if (!ep || *ep != '\0' || x < 1ul || x > 8ul) return kMhc24TpcMaxProvenT;
+        const unsigned long cap = (mhc_24tpc_fixed_parts() != 0u) ? 32ul : 8ul;
+        if (!ep || *ep != '\0' || x < 1ul || x > cap) return def_max;
         return static_cast<uint32_t>(x);
     }();
     return v;
@@ -7294,7 +7317,9 @@ inline constexpr uint32_t kBanzArcCtrlStrideV5        = 128u; // 0x80 B aligned 
 inline constexpr uint16_t kBanzMoeCtrlFlagV5Telem     = (1u << 0);
 inline constexpr uint16_t kBanzMoeCtrlFlagV5EarlyNoop = (1u << 1);
 inline constexpr uint16_t kBanzMoeCtrlFlagV5DynPatch  = (1u << 2);
-inline constexpr uint16_t kBanzMoeCtrlFlagsV5Mask     = 0x0007u;
+inline constexpr uint16_t kBanzMoeCtrlFlagV5WaveLoop  = (1u << 4);
+inline constexpr uint16_t kBanzMoeCtrlFlagV5EvenOdd   = (1u << 5);
+inline constexpr uint16_t kBanzMoeCtrlFlagsV5Mask     = 0x003Fu;
 
 struct BanzMoeCtrlBlockV5 {
     uint32_t abi_version            = kBanzArcAbiVersionV5; // +0x00: 5

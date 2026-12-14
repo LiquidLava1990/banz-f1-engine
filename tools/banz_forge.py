@@ -4109,12 +4109,13 @@ def recommend_lever_profile(
             "eligible": wave_mme_eligible,
             "recommended": wave_mme_eligible,
             "default": False,
-            "auto_when_fw_v14_or_v13_mounted": wave_mme_eligible,
+            "auto_when_fw_v15_or_v14_mounted": wave_mme_eligible,
             "safety": "experimental",
-            "arc_fw": "fw_v1.4" if wave_mme_eligible else "none",
+            "arc_fw": "fw_v1.5" if wave_mme_eligible else "none",
             "arc_abi_version": 5 if wave_mme_eligible else 0,
-            "fw_sha256_prefix": "436c395c" if wave_mme_eligible else "",
+            "fw_sha256_prefix": "fc4b227f" if wave_mme_eligible else "",
             "even_odd_2mme": wave_mme_eligible,
+            "waveloop": wave_mme_eligible,
             "kernels": (
                 [
                     "tpc_kernels/banz_patch_mme_ecb.c",
@@ -4126,7 +4127,7 @@ def recommend_lever_profile(
                 else []
             ),
             "reason": (
-                "Silicon-proven custom MME ARC fw_v1.4 ABI v5 (CQ4=8 ring + Even/Odd 2-MME BANZ_OP9_EVEN_ODD_2MME=1 + Compact v5 + Wave-25 SRAM/24-TPC scatter/dead-zero skip; auto-mounted in wrapper when fw_v14/fw_v13 exists)."
+                "Silicon-proven custom MME ARC fw_v1.5 ABI v5 (single-op9 WaveLoop BANZ_OP9_WAVELOOP=1 + Even/Odd 2-MME BANZ_OP9_EVEN_ODD_2MME=1 + DEQ_SRAM_PROMOTE + Wave-26 zero-spill E_ff=512 ELFs; auto-mounted in wrapper)."
                 if wave_mme_eligible
                 else "Not applicable (dense FFN or non-FP8/MXFP4 experts)."
             ),
@@ -4216,8 +4217,8 @@ def recommend_lever_profile(
         "roce_min_bytes": 65536,
         "dflash2_block_size": "auto" if (has_dflash2 and eff_tp == 1) else "fixed",
         "hc_wdown_split2": bool(is_mhc and eff_tp == 1),
-        "fw_v14_even_odd_2mme_auto_mount": bool(wave_mme_eligible),
-        "wave25_moe_sram_24tpc_deadzero": bool(wave_mme_eligible),
+        "fw_v15_waveloop_even_odd_auto_mount": bool(wave_mme_eligible),
+        "wave26_deq_sram_and_prequant": bool(wave_mme_eligible),
     }
 
     # Kernel map derived strictly from spec primitives (`78`-source catalog: 75 Wave-6 ELFs + 3 Wave-7/8 staged)
@@ -4465,14 +4466,26 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
             if opt_k in accepted:
                 v5_flags.extend(["--lever", f"{opt_k}=on"])
         fw_v13_block: List[str] = [
-            "# Wave-25 auto-opt: mount fw_v1.4 (Even/Odd 2-MME + CQ4=8) or fw_v1.3 automatically when present on host.",
+            "# Wave-26 auto-opt: mount fw_v1.5 (WaveLoop + Even/Odd 2-MME + DEQ_SRAM) or fw_v1.4/v1.3 automatically when present.",
+            'FW_V15_DIR="${BANZ_FW_V15_DIR:-/mnt/fastmodels/banz-f1/build/arc_fw/fw_v15}"',
             'FW_V14_DIR="${BANZ_FW_V14_DIR:-/mnt/fastmodels/banz-f1/build/arc_fw/fw_v14}"',
             'FW_V13_DIR="${BANZ_FW_V13_DIR:-/mnt/fastmodels/banz-f1/build/arc_fw/fw_v13}"',
             "FW_V13_ARGS=()",
-            'if [ "${BANZ_WAVE25_FW_V14:-1}" = "1" ] && [ -d "${FW_V14_DIR}" ]; then',
+            'if [ "${BANZ_WAVE26_FW_V15:-1}" = "1" ] && [ -d "${FW_V15_DIR}" ]; then',
+            '  export HABANA_SCAL_BIN_PATH="${FW_V15_DIR}"',
+            '  export BANZ_OP9_EVEN_ODD_2MME="${BANZ_OP9_EVEN_ODD_2MME:-1}"',
+            '  export BANZ_OP9_WAVELOOP="${BANZ_OP9_WAVELOOP:-1}"',
+            '  export BANZ_OP9_DEQ_SRAM_PROMOTE="${BANZ_OP9_DEQ_SRAM_PROMOTE:-1}"',
+            '  export BANZ_OP9_PREQUANT_MIXED="${BANZ_OP9_PREQUANT_MIXED:-1}"',
+        ]
+        if runner_name == "banz_glm53_runner" and not plan.get("requires_allow_experimental"):
+            fw_v13_block.append("  export BANZ_ALLOW_EXPERIMENTAL=1")
+        fw_v13_block.extend([
+            f"  FW_V13_ARGS=({' '.join(v5_flags)})",
+            'elif [ "${BANZ_WAVE25_FW_V14:-1}" = "1" ] && [ -d "${FW_V14_DIR}" ]; then',
             '  export HABANA_SCAL_BIN_PATH="${FW_V14_DIR}"',
             '  export BANZ_OP9_EVEN_ODD_2MME="${BANZ_OP9_EVEN_ODD_2MME:-1}"',
-        ]
+        ])
         if runner_name == "banz_glm53_runner" and not plan.get("requires_allow_experimental"):
             fw_v13_block.append("  export BANZ_ALLOW_EXPERIMENTAL=1")
         fw_v13_block.extend([
@@ -5831,7 +5844,7 @@ def run_self_test(kernels_dir: Path = DEFAULT_KERNELS_DIR, schema_path: Path = D
         and w16_q4.get("wave_mme_fp8_moe", {}).get("dispatch_mode") == "single_ccb_sched_fence"
         and w16_q4.get("wave_mme_fp8_moe", {}).get("default") is False
         and w16_q4.get("wave_mme_arc_op9", {}).get("eligible") is True
-        and w16_q4.get("wave_mme_arc_op9", {}).get("arc_fw") == "fw_v1.4"
+        and w16_q4.get("wave_mme_arc_op9", {}).get("arc_fw") == "fw_v1.5"
         and w16_q4.get("wave_mme_arc_op9", {}).get("arc_abi_version") == 5
         and w16_q4.get("wave_mme_arc_op9", {}).get("default") is False
         and w16_q4.get("edma_sram_prefetch", {}).get("eligible") is True
@@ -5841,7 +5854,7 @@ def run_self_test(kernels_dir: Path = DEFAULT_KERNELS_DIR, schema_path: Path = D
         and w16_glm.get("device_penalty_mask", {}).get("default") is True
         and w16_glm.get("wave_mme_fp8_moe", {}).get("eligible") is True
         and w16_glm.get("wave_mme_arc_op9", {}).get("eligible") is True
-        and w16_glm.get("wave_mme_arc_op9", {}).get("arc_fw") == "fw_v1.4"
+        and w16_glm.get("wave_mme_arc_op9", {}).get("arc_fw") == "fw_v1.5"
         and w16_glm.get("wave_mme_arc_op9", {}).get("default") is False
         and w16_glm.get("dsa_ecb_ptr_swap", {}).get("eligible") is True
         and w16_glm.get("dsa_ecb_ptr_swap", {}).get("default") is True

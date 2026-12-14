@@ -463,7 +463,7 @@ def test_wave16_levers_all_8_shipped_models_and_experimental_gates() -> None:
     assert w16_exp["wave_mme_arc_op9"] is True
     assert w16_exp["wave_mme_eligible"] is True
     assert w16_exp["wave_mme_dispatch_mode"] == "single_ccb_sched_fence"
-    assert w16_exp["wave_mme_arc_fw"] == "fw_v1.4"
+    assert w16_exp["wave_mme_arc_fw"] == "fw_v1.5"
     assert w16_exp["wave_mme_arc_abi_version"] == 5
     assert w16_exp["dsa_ecb_ptr_swap"] is True
     assert w16_exp["dsa_swap_eligible"] is True

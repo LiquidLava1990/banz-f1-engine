@@ -136,6 +136,146 @@ void main(tensor gu_in,
   const int chunks256 = e_ff >> 8;
   (void)0;
 
+  // ==== BEGIN ADDED: E_ff == 512 FP8 zero-VLM fast path (chunks256 == 2 && !out_bf16) ====
+  // Same per-element math as the generic loop below; the 8 SwiGLU outputs stay in VRF
+  // instead of g_sw_buf, and the 8 raw w_scales are cached across rows with the same eid.
+#define W20_GU_CHUNK(COL0, SG0, SG1, SU0, SU1, Y0, Y1, Y2, Y3) do {                            \
+    const float fq_sg0 = (SG0);                                                               \
+    const float fq_sg1 = (SG1);                                                               \
+    const float fq_su0 = (SU0);                                                               \
+    const float fq_su1 = (SU1);                                                               \
+    const bfloat128 fq_g0b = v_bf16_ld_tnsr_b((int5){(COL0), m, 0, 0, 0}, gu_in, SW_L0CS);     \
+    const bfloat128 fq_g1b = v_bf16_ld_tnsr_b((int5){(COL0) + 128, m, 0, 0, 0}, gu_in, SW_L0CS); \
+    const float128 fq_gf0 = v_convert_bf16_to_f32_all_b(fq_g0b);                              \
+    const float128 fq_gf1 = v_convert_bf16_to_f32_all_b(fq_g1b);                              \
+    float64 fq_gv0 = fq_gf0.v1 * fq_sg0;                                                      \
+    float64 fq_gv1 = fq_gf0.v2 * fq_sg0;                                                      \
+    float64 fq_gv2 = fq_gf1.v1 * fq_sg1;                                                      \
+    float64 fq_gv3 = fq_gf1.v2 * fq_sg1;                                                      \
+    if (bf16_round_mid) {                                                                     \
+      const float128 fq_rg0 = v_convert_bf16_to_f32_all_b(                                    \
+          convert_float128_to_bfloat128((float128){fq_gv0, fq_gv1}, SW_RHNE));                \
+      const float128 fq_rg1 = v_convert_bf16_to_f32_all_b(                                    \
+          convert_float128_to_bfloat128((float128){fq_gv2, fq_gv3}, SW_RHNE));                \
+      fq_gv0 = fq_rg0.v1;                                                                     \
+      fq_gv1 = fq_rg0.v2;                                                                     \
+      fq_gv2 = fq_rg1.v1;                                                                     \
+      fq_gv3 = fq_rg1.v2;                                                                     \
+    }                                                                                         \
+    fq_gv0 = w20_sanitize_f32(fq_gv0);                                                        \
+    fq_gv1 = w20_sanitize_f32(fq_gv1);                                                        \
+    fq_gv2 = w20_sanitize_f32(fq_gv2);                                                        \
+    fq_gv3 = w20_sanitize_f32(fq_gv3);                                                        \
+    if (do_clamp) {                                                                           \
+      fq_gv0 = v_f32_min_b(fq_gv0, limit);                                                    \
+      fq_gv1 = v_f32_min_b(fq_gv1, limit);                                                    \
+      fq_gv2 = v_f32_min_b(fq_gv2, limit);                                                    \
+      fq_gv3 = v_f32_min_b(fq_gv3, limit);                                                    \
+    }                                                                                         \
+    float64 fq_sgm0, fq_sgm1, fq_sgm2, fq_sgm3;                                               \
+    TPC_SIGMOID_F32_QUAD(fq_gv0, fq_gv1, fq_gv2, fq_gv3, fq_sgm0, fq_sgm1, fq_sgm2, fq_sgm3);  \
+    const bfloat128 fq_u0b =                                                                  \
+        v_bf16_ld_tnsr_b((int5){(COL0) + e_ff, m, 0, 0, 0}, gu_in, SW_L0CS);                  \
+    const bfloat128 fq_u1b =                                                                  \
+        v_bf16_ld_tnsr_b((int5){(COL0) + 128 + e_ff, m, 0, 0, 0}, gu_in, SW_L0CS);            \
+    const float128 fq_uf0 = v_convert_bf16_to_f32_all_b(fq_u0b);                              \
+    const float128 fq_uf1 = v_convert_bf16_to_f32_all_b(fq_u1b);                              \
+    float64 fq_uv0 = fq_uf0.v1 * fq_su0;                                                      \
+    float64 fq_uv1 = fq_uf0.v2 * fq_su0;                                                      \
+    float64 fq_uv2 = fq_uf1.v1 * fq_su1;                                                      \
+    float64 fq_uv3 = fq_uf1.v2 * fq_su1;                                                      \
+    if (bf16_round_mid) {                                                                     \
+      const float128 fq_ru0 = v_convert_bf16_to_f32_all_b(                                    \
+          convert_float128_to_bfloat128((float128){fq_uv0, fq_uv1}, SW_RHNE));                \
+      const float128 fq_ru1 = v_convert_bf16_to_f32_all_b(                                    \
+          convert_float128_to_bfloat128((float128){fq_uv2, fq_uv3}, SW_RHNE));                \
+      fq_uv0 = fq_ru0.v1;                                                                     \
+      fq_uv1 = fq_ru0.v2;                                                                     \
+      fq_uv2 = fq_ru1.v1;                                                                     \
+      fq_uv3 = fq_ru1.v2;                                                                     \
+    }                                                                                         \
+    fq_uv0 = w20_sanitize_f32(fq_uv0);                                                        \
+    fq_uv1 = w20_sanitize_f32(fq_uv1);                                                        \
+    fq_uv2 = w20_sanitize_f32(fq_uv2);                                                        \
+    fq_uv3 = w20_sanitize_f32(fq_uv3);                                                        \
+    if (do_clamp) {                                                                           \
+      fq_uv0 = v_f32_min_b(v_f32_max_b(fq_uv0, neg_lim), limit);                              \
+      fq_uv1 = v_f32_min_b(v_f32_max_b(fq_uv1, neg_lim), limit);                              \
+      fq_uv2 = v_f32_min_b(v_f32_max_b(fq_uv2, neg_lim), limit);                              \
+      fq_uv3 = v_f32_min_b(v_f32_max_b(fq_uv3, neg_lim), limit);                              \
+    }                                                                                         \
+    (Y0) = w20_sanitize_f32((fq_gv0 * fq_sgm0) * fq_uv0);                                     \
+    (Y1) = w20_sanitize_f32((fq_gv1 * fq_sgm1) * fq_uv1);                                     \
+    (Y2) = w20_sanitize_f32((fq_gv2 * fq_sgm2) * fq_uv2);                                     \
+    (Y3) = w20_sanitize_f32((fq_gv3 * fq_sgm3) * fq_uv3);                                     \
+  } while (0)
+
+#define W20_GU_ST_FP8(COL, Y0, Y1, Y2, Y3) do {                                                \
+    const float64 fq_c0 = v_f32_min_b(v_f32_max_b((Y0) * isc, -240.0f), 240.0f);             \
+    const float64 fq_c1 = v_f32_min_b(v_f32_max_b((Y1) * isc, -240.0f), 240.0f);             \
+    const float64 fq_c2 = v_f32_min_b(v_f32_max_b((Y2) * isc, -240.0f), 240.0f);             \
+    const float64 fq_c3 = v_f32_min_b(v_f32_max_b((Y3) * isc, -240.0f), 240.0f);             \
+    const bfloat128 fq_q0 = convert_float128_to_bfloat128((float128){fq_c0, fq_c1}, SW_RHNE); \
+    const bfloat128 fq_q1 = convert_float128_to_bfloat128((float128){fq_c2, fq_c3}, SW_RHNE); \
+    const minifloat256 fq_mf = convert_bfloat256_to_minifloat256(                             \
+        (bfloat256){fq_q0, fq_q1}, SW_LINEAR | SW_RHNE | SW_CLIP_FP);                         \
+    v_u8_st_tnsr((int5){(COL), m, 0, 0, 0}, mid_out, (uchar256)fq_mf, 0);                    \
+  } while (0)
+
+  if (chunks256 == 2 && !out_bf16) {
+    int prev_eid = -1;
+    float ws0 = 0.0f;
+    float ws1 = 0.0f;
+    float ws2 = 0.0f;
+    float ws3 = 0.0f;
+    float ws4 = 0.0f;
+    float ws5 = 0.0f;
+    float ws6 = 0.0f;
+    float ws7 = 0.0f;
+    #pragma clang loop unroll(disable)
+    for (int m = mb; m < me; ++m) {
+      const int eid = (m < sexp_max) ? s_i32_ld_g(gen_addr((int5){m, 0, 0, 0, 0}, slot_exp)) : 0;
+      if (eid < 0 || eid >= num_e) {
+        continue;
+      }
+      const float xs = skip_xsc ? 1.0f : s_f32_ld_g(gen_addr((int5){m, 0, 0, 0, 0}, slot_xsc));
+      if (eid != prev_eid) {
+        // E_ff == 512: gate blocks nb 0..3, up blocks nb 4..7 (n_blks_half == 4).
+        prev_eid = eid;
+        ws0 = s_f32_ld_g(gen_addr((int5){0, 0, eid, 0, 0}, w_scales));
+        ws1 = s_f32_ld_g(gen_addr((int5){1, 0, eid, 0, 0}, w_scales));
+        ws2 = s_f32_ld_g(gen_addr((int5){2, 0, eid, 0, 0}, w_scales));
+        ws3 = s_f32_ld_g(gen_addr((int5){3, 0, eid, 0, 0}, w_scales));
+        ws4 = s_f32_ld_g(gen_addr((int5){4, 0, eid, 0, 0}, w_scales));
+        ws5 = s_f32_ld_g(gen_addr((int5){5, 0, eid, 0, 0}, w_scales));
+        ws6 = s_f32_ld_g(gen_addr((int5){6, 0, eid, 0, 0}, w_scales));
+        ws7 = s_f32_ld_g(gen_addr((int5){7, 0, eid, 0, 0}, w_scales));
+      }
+
+      float64 y00, y01, y02, y03, y10, y11, y12, y13;
+      W20_GU_CHUNK(0, ws0 * xs, ws1 * xs, ws4 * xs, ws5 * xs, y00, y01, y02, y03);
+      float64 vmax = (float64)0.0f;
+      const float64 am0a = v_f32_max_b(v_f32_abs_b(y00), v_f32_abs_b(y01));
+      const float64 am0b = v_f32_max_b(v_f32_abs_b(y02), v_f32_abs_b(y03));
+      vmax = v_f32_max_b(vmax, v_f32_max_b(am0a, am0b));
+      W20_GU_CHUNK(256, ws2 * xs, ws3 * xs, ws6 * xs, ws7 * xs, y10, y11, y12, y13);
+      const float64 am1a = v_f32_max_b(v_f32_abs_b(y10), v_f32_abs_b(y11));
+      const float64 am1b = v_f32_max_b(v_f32_abs_b(y12), v_f32_abs_b(y13));
+      vmax = v_f32_max_b(vmax, v_f32_max_b(am1a, am1b));
+
+      const float64 rmax = w20_reduce_max_f32(vmax);
+      const float64 sc_v = v_f32_max_b(rmax * (1.0f / 240.0f), (float64)1e-12f);
+      const float64 isc = w20_rcp_pos_f32(sc_v);
+      v_f32_st_tnsr_partial((int5){m, 0, 0, 0, 0}, mid_sc_or_rw, sc_v, 0, 0, 0);
+      W20_GU_ST_FP8(0, y00, y01, y02, y03);
+      W20_GU_ST_FP8(256, y10, y11, y12, y13);
+    }
+    return;
+  }
+#undef W20_GU_ST_FP8
+#undef W20_GU_CHUNK
+  // ==== END ADDED: E_ff == 512 FP8 zero-VLM fast path ====
+
   #pragma clang loop unroll(disable)
   for (int m = mb; m < me; ++m) {
     const int eid = (m < sexp_max) ? s_i32_ld_g(gen_addr((int5){m, 0, 0, 0, 0}, slot_exp)) : 0;

@@ -7,8 +7,24 @@ set -euo pipefail
 export LD_LIBRARY_PATH="/mnt/fastmodels/banz-f1/build/cmake:/usr/lib/habanalabs:${LD_LIBRARY_PATH:-}"
 export SCAL_DISABLE_HOST_WAIT_LOG=1
 export BANZ_PREFIX_CACHE_MIB="${BANZ_PREFIX_CACHE_MIB:-4096}"
+export BANZ_HORIZ_MME_FUSION="${BANZ_HORIZ_MME_FUSION:-1}"
+export BANZ_GROUP_EQUAL_WAITS="${BANZ_GROUP_EQUAL_WAITS:-1}"
+export BANZ_INLINE_FIRST_BOX="${BANZ_INLINE_FIRST_BOX:-1}"
 # NO-GO env lock: keep host 4-way striped sampler (BANZ_GLM53_DEVICE_SAMPLER=1 proven slower).
 unset BANZ_GLM53_DEVICE_SAMPLER || true
+
+# Wave-25 auto-opt: mount fw_v1.4 (Even/Odd 2-MME + CQ4=8) or fw_v1.3 automatically when present on host.
+FW_V14_DIR="${BANZ_FW_V14_DIR:-/mnt/fastmodels/banz-f1/build/arc_fw/fw_v14}"
+FW_V13_DIR="${BANZ_FW_V13_DIR:-/mnt/fastmodels/banz-f1/build/arc_fw/fw_v13}"
+FW_V13_ARGS=()
+if [ "${BANZ_WAVE25_FW_V14:-1}" = "1" ] && [ -d "${FW_V14_DIR}" ]; then
+  export HABANA_SCAL_BIN_PATH="${FW_V14_DIR}"
+  export BANZ_OP9_EVEN_ODD_2MME="${BANZ_OP9_EVEN_ODD_2MME:-1}"
+  FW_V13_ARGS=(--lever wave_mme_fp8_moe=on --lever wave_mme_arc_op9=on --lever wave_mme_arc_op9_dedup=on --lever wave_mme_arc_v5=on --lever wave_mme_arc_v5_dyn_patch=on)
+elif [ "${BANZ_WAVE25_FW_V13:-1}" = "1" ] && [ -d "${FW_V13_DIR}" ]; then
+  export HABANA_SCAL_BIN_PATH="${FW_V13_DIR}"
+  FW_V13_ARGS=(--lever wave_mme_fp8_moe=on --lever wave_mme_arc_op9=on --lever wave_mme_arc_op9_dedup=on --lever wave_mme_arc_v5=on --lever wave_mme_arc_v5_dyn_patch=on)
+fi
 
 MOD="${BANZ_HF_MODULE:-4}"
 if [ "${MOD}" = "6" ] && [ "${BANZ_ALLOW_MODULE_6:-0}" != "1" ]; then
@@ -42,6 +58,7 @@ exec /mnt/fastmodels/banz-f1/build/bin/banz_qwen4_runner \
   --lever dynamic_edma_wd_ctxt=off \
   --lever fp6_weight_unpack=off \
   --lever fused_hc_pre_mix=off \
+  --lever horiz_gemm_fusion=off \
   --lever mme_prefill_flash_fp8=off \
   --lever mme_prefill_flash_sm1p=off \
   --lever prefill_fused_ops=off \
@@ -49,10 +66,15 @@ exec /mnt/fastmodels/banz-f1/build/bin/banz_qwen4_runner \
   --lever prmoe_f8mac_dedup_t8=off \
   --lever prmoe_f8mac_grp=off \
   --lever prmoe_f8mac_reg2_t8=off \
+  --lever sram_resident_gdn_state=off \
   --lever static_qman_5edma=off \
   --lever sub4_weight_unpack=off \
   --lever swz_f8=off \
+  --lever topk64_fast=off \
   --lever adaptive_spec_depth=on \
+  --lever async_step_ring_v2=on \
+  --lever auto_sram_activations=on \
+  --lever b16_wall_opt=on \
   --lever b2b_no_fence=off \
   --lever barrier_collapse=on \
   --lever c5_causal_ver_suf=on \
@@ -71,16 +93,23 @@ exec /mnt/fastmodels/banz-f1/build/bin/banz_qwen4_runner \
   --lever fp8_hw=on \
   --lever fused_qsa_norm_rope=on \
   --lever fused_swiglu_f8=on \
+  --lever inchain_topk64=on \
   --lever incr_kv_deq=on \
   --lever int4_kv_swizzled=on \
   --lever kv_deq_idx=on \
+  --lever kv_idx_box1=on \
   --lever kv_quant_idx=on \
+  --lever lazy_cow_spec=on \
   --lever lm_head_fp8=on \
+  --lever mixed_prefill_decode=on \
+  --lever mme_b2b_no_eb=on \
   --lever mme_prefill_flash_attn=on \
   --lever mme_prefill_flash_resident=on \
   --lever moe_ecb_template_patch=on \
   --lever moe_scale_mode=sram_bf16 \
+  --lever o1_conv1d_cow=on \
   --lever pchain_dep_waits=on \
+  --lever pchain_v2_dag=on \
   --lever prefill_chunk=0 \
   --lever prefill_chunk_2048=on \
   --lever prefill_fa_bf16_shadow=on \
@@ -89,14 +118,17 @@ exec /mnt/fastmodels/banz-f1/build/bin/banz_qwen4_runner \
   --lever prmoe_f8mac=on \
   --lever prmoe_gu_swiglu_fp8=on \
   --lever prmoe_ksplit=1 \
+  --lever qman_delta_compaction=on \
   --lever raw_fence_spin=on \
   --lever skip_crc=on \
   --lever slim_splitkv_short=on \
   --lever slim_swiglu=on \
   --lever spec_sampled_verify=on \
+  --lever splitkv_int4_24tpc=on \
   --lever sram_hot_pin=on \
   --lever sram_scratch=on \
   --lever system_prefix_checkpoint=on \
+  --lever tpc_shadow_preload_fix=on \
   --lever warm_icache=on \
   --lever wave_mme_arc_op9=off \
   --lever wave_mme_fp8_moe=off \
@@ -105,4 +137,5 @@ exec /mnt/fastmodels/banz-f1/build/bin/banz_qwen4_runner \
   --lever dense_fp8_143=on \
   --lever lm_head_fp8_143=on \
   --lever reasoning_effort=high \
+  ${FW_V13_ARGS[@]+"${FW_V13_ARGS[@]}"} \
   "$@"

@@ -129,6 +129,13 @@ inline constexpr uint32_t kBanzMoeCtrlFlagV5EarlyNoop = 1u << 1; // ABI v5: skip
 inline constexpr uint32_t kBanzMoeCtrlFlagV5DynPatch  = 1u << 2; // ABI v5: enable per-slot m_tier + dynamic A/C patching
 inline constexpr uint32_t kBanzMoeCtrlFlagsV5Mask     =
     kBanzMoeCtrlFlagTelem | kBanzMoeCtrlFlagV5EarlyNoop | kBanzMoeCtrlFlagV5DynPatch;
+// fw_v1.5 (arc_fw/fw_v15/banz_arc_abi_v5.h): bit 3 is BANZ_MOE_CTRL_FLAG_V5_DYN_PACKED, so the
+// wave-loop bits are 4 and 5. fw_v1.4 rejects both bits fail-closed (err_code=2, NULL_DESC + terminal).
+inline constexpr uint32_t kBanzMoeCtrlFlagV5WaveLoop  = 1u << 4; // ONE op9 per engine loops over all wave slots
+inline constexpr uint32_t kBanzMoeCtrlFlagV5EvenOdd   = 1u << 5; // Wave loop step 2 (eng 0 even, eng 1 odd)
+// Allowed ABI v5 flags when `WaveMmeOp9ChainSpec::wave_loop_single_op9 == true` (fw_v1.5 only).
+inline constexpr uint32_t kBanzMoeCtrlFlagsV15Mask    =
+    kBanzMoeCtrlFlagsV5Mask | kBanzMoeCtrlFlagV5WaveLoop | kBanzMoeCtrlFlagV5EvenOdd;
 inline constexpr const char* kFwV12bSha256            =
     "17029ff02a398b0d21bbd08290bef62001d6b84a8e34e51a90f0cdac58e43de1";
 inline constexpr const char* kFwV12bCaveSha256        =
@@ -141,6 +148,11 @@ inline constexpr const char* kFwV14Sha256             =
     "436c395c80aed8a3cf9b1b61518021da89aeab918ea2ed260f4f0421822c1506";
 inline constexpr const char* kFwV14CaveSha256         =
     "b5bab181f6aa9b76ca82a57e2beeb99160c163fe4d80ba424e8baabf1a70b9ef";
+// Stamped from arc_fw/fw_v15/patch_fw_v15.py (4084 B cave, 96 B max stack, 114/114 SIM, 396/396 verify).
+inline constexpr const char* kFwV15Sha256             =
+    "fc4b227fa104e6827bf87d38f088b4a7e468093dc212bafdae47eee49060dc90";
+inline constexpr const char* kFwV15CaveSha256         =
+    "75caf492b133db66abd836ed5ae334f3beae3c2a06cf85cffdcf61a1d47aa54e";
 inline constexpr uint32_t kBanzMmeRmwBf16AddUserData  = 0x03F0340Du;
 
 // Wave 23 Exotic Lever 6A: PDMA workload_type selection (`0` = throughput/fragmentation >= 1 MiB,
@@ -256,6 +268,12 @@ struct WaveMmeOp9ChainSpec {
     std::array<uint32_t, 2> eng_ctrl_core_addrs = {0u, 0u};
     bool     skip_static_desc_for_v5_dyn        = false;
     bool     even_odd_2mme                    = false; // fw_v1.4: eng 0 emits even slots (0,2,..), eng 1 emits odd slots (1,3,..)
+    // fw_v1.5: emit ONE 8-byte op9 per engine per wave (slot_idx = even_odd_2mme ? e : 0) and let the
+    // ARC firmware loop over every slot. Requires ABI v5 + skip_static_desc_for_v5_dyn (V5_DYN_PATCH
+    // tier templates, no per-slot STATIC_DESC_V2), v5_flags with kBanzMoeCtrlFlagV5WaveLoop, the
+    // kBanzMoeCtrlFlagV5EvenOdd bit set iff even_odd_2mme, and inter_eb_all_slots == false (the loop
+    // emits INTER_EB / SWTC only on the final slot). false keeps fw_v1.4 output bit-identical.
+    bool     wave_loop_single_op9             = false;
 };
 
 // Encodes either an exact 96 B ABI v4 control block (`!spec.use_abi_v5 && spec.abi_version != 5`)
@@ -675,7 +693,16 @@ bool verify_chain_mme_op9_ecb_image_per_eng(const std::vector<uint8_t>& mme_img,
                                             uint8_t min_abi_version,
                                             std::string* err_msg = nullptr,
                                             bool allow_v5_dyn_standalone_op9 = false,
-                                            bool even_odd_2mme = false);
+                                            bool even_odd_2mme = false,
+                                            bool wave_loop_single_op9 = false);
+
+// fw_v1.5 wave-loop spec gate shared by `compile_chain_images` and `encode_wave_op9_ctrl_block`.
+// `ctrl_flags` is the merged ABI v5 ctrl flag word that will be written to the control block.
+// Returns true when `spec.wave_loop_single_op9 == false` and no wave-loop bit is set, or when every
+// wave-loop requirement holds; otherwise writes an actionable reason to `err_msg`.
+bool validate_wave_loop_single_op9(const WaveMmeOp9ChainSpec& spec,
+                                   uint32_t ctrl_flags,
+                                   std::string* err_msg = nullptr);
 
 // Pure-CPU `PreparedChain` compiler supporting interleaved normal TPC ops, normal MME ops,
 // and `ChainOpKind::kWaveMmeOp9` dynamic MoE waves inside ONE unbroken single-barrier chain.

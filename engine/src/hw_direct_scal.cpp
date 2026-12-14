@@ -2855,6 +2855,41 @@ inline void ecb_pad_to_chunks(std::vector<uint8_t>& s, uint32_t target_chunks) {
 
 } // namespace
 
+bool validate_wave_loop_single_op9(const WaveMmeOp9ChainSpec& spec,
+                                   uint32_t ctrl_flags,
+                                   std::string* err_msg) {
+    auto fail = [&](const char* why) -> bool {
+        if (err_msg) *err_msg = std::string("wave_loop_single_op9: ") + why;
+        return false;
+    };
+    const uint32_t loop_bits = ctrl_flags & (kBanzMoeCtrlFlagV5WaveLoop | kBanzMoeCtrlFlagV5EvenOdd);
+    if (!spec.wave_loop_single_op9) {
+        return (loop_bits == 0u) ||
+               fail("WAVE_LOOP/EVEN_ODD ctrl flags set while wave_loop_single_op9=false "
+                    "(every per-slot op9 would loop the whole wave)");
+    }
+    const uint8_t eff_abi = spec.use_abi_v5 ? 5u : spec.abi_version;
+    if (eff_abi != 5u) {
+        return fail("requires ABI v5 (set use_abi_v5=true)");
+    }
+    if (!spec.skip_static_desc_for_v5_dyn) {
+        return fail("requires skip_static_desc_for_v5_dyn=true (no per-slot STATIC_DESC_V2 in a 1-op9 wave)");
+    }
+    if ((ctrl_flags & kBanzMoeCtrlFlagV5DynPatch) == 0u) {
+        return fail("requires kBanzMoeCtrlFlagV5DynPatch in v5_flags");
+    }
+    if ((ctrl_flags & kBanzMoeCtrlFlagV5WaveLoop) == 0u) {
+        return fail("requires kBanzMoeCtrlFlagV5WaveLoop in v5_flags");
+    }
+    if (((ctrl_flags & kBanzMoeCtrlFlagV5EvenOdd) != 0u) != spec.even_odd_2mme) {
+        return fail("kBanzMoeCtrlFlagV5EvenOdd must be set exactly when even_odd_2mme=true");
+    }
+    if (spec.inter_eb_all_slots) {
+        return fail("inter_eb_all_slots=true is unsupported (firmware emits INTER_EB only on the final slot)");
+    }
+    return true;
+}
+
 bool verify_chain_mme_op9_ecb_image(const std::vector<uint8_t>& mme_img,
                                     uint16_t mme_stat_chunks,
                                     uint16_t mme_eng_off_chunks,
@@ -2889,7 +2924,8 @@ bool verify_chain_mme_op9_ecb_image_per_eng(const std::vector<uint8_t>& mme_img,
                                             uint8_t min_abi_version,
                                             std::string* err_msg,
                                             bool allow_v5_dyn_standalone_op9,
-                                            bool even_odd_2mme) {
+                                            bool even_odd_2mme,
+                                            bool wave_loop_single_op9) {
     auto fail = [&](const std::string& msg) -> bool {
         if (err_msg) *err_msg = msg;
         return false;
@@ -3052,6 +3088,17 @@ bool verify_chain_mme_op9_ecb_image_per_eng(const std::vector<uint8_t>& mme_img,
                                     std::to_string(e) + " slot " + std::to_string(slot_idx));
                     }
                 }
+                if (wave_loop_single_op9) {
+                    // fw_v1.5: each wave is ONE op9 starting at the engine's first slot; the firmware
+                    // owns INTER_EB / SWTC placement, so the host command never carries INTER_EB.
+                    const uint32_t slot_idx  = (w0 >> 16) & 0xFFu;
+                    const uint32_t exp_start = even_odd_2mme ? e : 0u;
+                    if (slot_idx != exp_start || (w0 & kBanzMoeW0InterEbBit) != 0u) {
+                        return fail("verify_chain_mme_op9_ecb_image: wave_loop_single_op9 op9 on engine " +
+                                    std::to_string(e) + " must start at slot " + std::to_string(exp_start) +
+                                    " without INTER_EB (got slot " + std::to_string(slot_idx) + ")");
+                    }
+                }
                 if (min_abi_version == 2u && ((w0 >> 24) != 0u)) {
                     return fail("verify_chain_mme_op9_ecb_image: ABI v2 op9 must have word0[31:24] == 0");
                 }
@@ -3100,6 +3147,11 @@ bool encode_wave_op9_ctrl_block(const WaveOp9CtrlBlockV4Raw& base_v4,
     if (eff_abi != 4u && eff_abi != 5u) {
         return fail("encode_wave_op9_ctrl_block: requires effective ABI version 4 or 5");
     }
+    std::string loop_why;
+    if (spec.wave_loop_single_op9 &&
+        !validate_wave_loop_single_op9(spec, static_cast<uint32_t>(base_v4.flags) | spec.v5_flags, &loop_why)) {
+        return fail("encode_wave_op9_ctrl_block: " + loop_why);
+    }
 
     if (eff_abi == 4u) {
         if (spec.v5_flags != 0u || spec.active_slots_hbm_va != 0ULL || spec.tier_tmpl_table_va != 0ULL ||
@@ -3118,8 +3170,9 @@ bool encode_wave_op9_ctrl_block(const WaveOp9CtrlBlockV4Raw& base_v4,
     }
 
     // ABI v5 (`fw_v1.2b`): 112 B exact wire struct (`struct_size == 112`) in 128 B aligned block.
-    if ((spec.v5_flags & ~kBanzMoeCtrlFlagsV5Mask) != 0u ||
-        (base_v4.flags & ~kBanzMoeCtrlFlagsV5Mask) != 0u) {
+    const uint32_t allowed_v5 = spec.wave_loop_single_op9 ? kBanzMoeCtrlFlagsV15Mask : kBanzMoeCtrlFlagsV5Mask;
+    if ((spec.v5_flags & ~allowed_v5) != 0u ||
+        (base_v4.flags & ~allowed_v5) != 0u) {
         return fail("encode_wave_op9_ctrl_block: unknown ABI v5 flag bits set");
     }
     const uint16_t merged_flags = static_cast<uint16_t>(base_v4.flags | spec.v5_flags);
@@ -3232,6 +3285,7 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
     bool     any_op9_skip_static_desc = false;
     bool     any_op9_even_odd         = false;
     bool     all_op9_even_odd         = true;
+    bool     all_op9_wave_loop        = true;  // fw_v1.5: every op9 wave is a single-op9 wave loop
     for (size_t oi = 0u; oi < ops.size(); ++oi) {
         if (ops[oi].kind == ChainOpKind::kWaveMmeOp9) {
             if (ops[oi].engine_group != kScalGroupMme || !ops[oi].wave_op9) {
@@ -4434,8 +4488,13 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
                 }
                 return false;
             }
+            if (!spec.wave_loop_single_op9) {
+                all_op9_wave_loop = false;
+            }
             if (eff_abi_ver == 5u) {
-                if ((spec.v5_flags & ~kBanzMoeCtrlFlagsV5Mask) != 0u) {
+                const uint32_t allowed_v5 =
+                    spec.wave_loop_single_op9 ? kBanzMoeCtrlFlagsV15Mask : kBanzMoeCtrlFlagsV5Mask;
+                if ((spec.v5_flags & ~allowed_v5) != 0u) {
                     if (err_msg) *err_msg = "kWaveMmeOp9 ABI v5 unknown v5_flags bits at op " + std::to_string(oi);
                     return false;
                 }
@@ -4473,6 +4532,13 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
                         }
                         return false;
                     }
+                }
+            }
+            if (spec.wave_loop_single_op9) {
+                std::string loop_why;
+                if (!validate_wave_loop_single_op9(spec, (eff_abi_ver == 5u) ? spec.v5_flags : 0u, &loop_why)) {
+                    if (err_msg) *err_msg = "kWaveMmeOp9 " + loop_why + " at op " + std::to_string(oi);
+                    return false;
                 }
             }
             const uint32_t ctrl_sz = (eff_abi_ver == 2u)
@@ -4897,8 +4963,14 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
                             return false;
                         }
 
-                        // Immediately paired 8-byte ECB_CMD_BANZ_MOE_EXEC (op9) command.
-                        const bool is_last_slot_act = (s + s_step >= num_slots) && (ai + 1u == slot_list.size());
+                        // fw_v1.5: ONE op9 per engine per wave; the ARC firmware loops over every slot.
+                        if (spec.wave_loop_single_op9 && s != s_start) {
+                            continue;
+                        }
+                        // Immediately paired 8-byte ECB_CMD_BANZ_MOE_EXEC (op9) command. A wave-loop op9
+                        // stands for the whole wave, so it carries the final-slot (no INTER_EB) shape.
+                        const bool is_last_slot_act = spec.wave_loop_single_op9 ||
+                                                      ((s + s_step >= num_slots) && (ai + 1u == slot_list.size()));
                         const bool use_inter_eb = !is_last_slot_act && (spec.inter_eb_all_slots || rmw_boundary);
                         const bool use_wait_sob = (s == s_start && ai == 0u && need_op9_wait_sob);
                         uint32_t w0 = kEcbCmdBanzMoeExec;
@@ -5420,7 +5492,8 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
             }
             if (!verify_chain_mme_op9_ecb_image_per_eng(out.mme_img, out.mme_stat_chunks, out.mme_eng_off_chunks,
                                                         n_mme, op9_cmds_per_eng, op9_abi_ver, err_msg,
-                                                        any_op9_skip_static_desc, all_op9_even_odd)) {
+                                                        any_op9_skip_static_desc, all_op9_even_odd,
+                                                        all_op9_wave_loop)) {
                 return false;
             }
         }
