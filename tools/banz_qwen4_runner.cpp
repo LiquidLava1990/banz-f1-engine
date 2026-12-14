@@ -9487,6 +9487,7 @@ public:
         return (!loaded_c2_pack && !c2_rescaled) || levers.mme_moe_lossy_oracle_verified;
     }
     bool                                      wave_arc_op9_fw_authed = false;
+    bool                                      wave_arc_op9_fw_is_v5_slim = false;
     bool                                      wave_arc_op9_telem_debug = false;
     banz_wave_mme::WaveOp9AbiVersion          wave_arc_op9_abi = banz_wave_mme::WaveOp9AbiVersion::kV3FwV1_1;
     uint8_t                                   wave_arc_op9_abi_u8 = 3u; // 3=fw_v1.1b, 4=fw_v1.2a, 5=fw_v1.2b
@@ -14522,6 +14523,9 @@ public:
             if (banz_w19_arc_auth::authenticate_mme_arc_fw(
                     nullptr, &wave_arc_op9_fw_path, &fw_sha, &wave_arc_op9_cave_sha256, &authed_abi, &fw_err)) {
                 wave_arc_op9_fw_authed = true;
+                wave_arc_op9_fw_is_v5_slim =
+                    (fw_sha == banz_w19_arc_auth::kExpectedFwV16Sha256 ||
+                     fw_sha == banz_w19_arc_auth::kExpectedFwV17Sha256);
                 wave_arc_op9_abi_u8 = authed_abi;
                 wave_arc_op9_abi = (authed_abi >= 4u)
                                        ? banz_wave_mme::WaveOp9AbiVersion::kV4FwV1_2
@@ -21013,9 +21017,12 @@ public:
             const unsigned long x = std::strtoul(e, &ep, 10);
             return (ep && *ep == '\0' && x >= 1ul && x <= 64ul) ? static_cast<uint32_t>(x) : 1u;
         }();
+        const bool dec_v5_slim_ok =
+            !wave_arc_op9_fw_is_v5_slim ||
+            (want_arc_op9_v5() && want_arc_op9_v5_dyn_patch() && dec_want_op9_dedup);
         Qwen4WaveMmeMoeCtx::Op9ScratchView dec_op9_sv{};
         bool use_op9_wave_dec = false;
-        if (is_async && want_any_arc_op9() && wave_arc_op9_fw_authed &&
+        if (is_async && want_any_arc_op9() && wave_arc_op9_fw_authed && dec_v5_slim_ok &&
             banz_moe_mme::scale_mode_allowed(banz_moe_mme::BlockScaleMode::kPerNBlock128Fp8,
                                              levers.mme_moe_lossy_oracle_verified) &&
             levers.prepared_chain && !use_c5_dec && !levers.edma_sram_prefetch &&
@@ -21038,7 +21045,7 @@ public:
         }
         const Qwen4WaveMmeMoeCtx::EmbeddedWaveBucket* dec_embed_bkt = nullptr;
         bool use_embed_wave_dec = false;
-        const bool op9_min_b_bypass = (B < op9_min_batch);
+        const bool op9_min_b_bypass = (B < op9_min_batch) || !dec_v5_slim_ok;
         if (op9_min_b_bypass) {
             use_mme_moe_dec = use_grouped_moe_dec;
         }
@@ -25398,7 +25405,10 @@ public:
             const unsigned long x = std::strtoul(e, &ep, 10);
             return (ep && *ep == '\0' && x >= 1ul && x <= 64ul) ? static_cast<uint32_t>(x) : 1u;
         }();
-        const bool ver_op9_min_b_bypass = (T < ver_op9_min_batch);
+        const bool ver_v5_slim_ok =
+            !wave_arc_op9_fw_is_v5_slim ||
+            (want_arc_op9_v5() && want_arc_op9_v5_dyn_patch() && ver_want_op9_dedup);
+        const bool ver_op9_min_b_bypass = (T < ver_op9_min_batch) || !ver_v5_slim_ok;
         if (ver_op9_min_b_bypass) {
             use_mme_moe_v = use_grouped_moe_v;
         }

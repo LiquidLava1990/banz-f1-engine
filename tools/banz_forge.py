@@ -4129,7 +4129,7 @@ def recommend_lever_profile(
                 else []
             ),
             "reason": (
-                "Silicon-proven custom MME ARC fw_v1.7 ABI v5 ARC Turbo (cached CQ4 CI + O(1) pow2 stride + register CQ4 prod + WaveLoop + Even/Odd 2-MME + DEQ_SRAM_PROMOTE + Qwen4 MIN_BATCH=16 hybrid + Wave-28 direct-reg SplitKV/DSA ELFs; auto-mounted in wrapper)."
+                "Silicon-proven custom MME ARC fw_v1.7 ABI v5 ARC Turbo + Wave-29 v1.8 runners (cached CQ4 CI + O(1) pow2 stride + register CQ4 prod + WaveLoop + Even/Odd 2-MME + DEQ_SRAM_PROMOTE + Qwen4 MIN_BATCH=16 hybrid + fail-closed v5-slim B1 guard + batched sparse DSA decode + Wave-28 direct-reg SplitKV/DSA ELFs; auto-mounted in wrapper)."
                 if wave_mme_eligible
                 else "Not applicable (dense FFN or non-FP8/MXFP4 experts)."
             ),
@@ -4486,8 +4486,10 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
                 '  export BANZ_OP9_MIN_BATCH="${BANZ_OP9_MIN_BATCH:-16}"',
                 '  export BANZ_QWEN4_PREFILL_MOE_C2="${BANZ_QWEN4_PREFILL_MOE_C2:-0}"',
             ])
-        if runner_name == "banz_glm53_runner" and not plan.get("requires_allow_experimental"):
-            fw_v13_block.append("  export BANZ_ALLOW_EXPERIMENTAL=1")
+        if runner_name == "banz_glm53_runner":
+            fw_v13_block.append('  export BANZ_GLM_BATCH_DSA_DECODE="${BANZ_GLM_BATCH_DSA_DECODE:-1}"')
+            if not plan.get("requires_allow_experimental"):
+                fw_v13_block.append("  export BANZ_ALLOW_EXPERIMENTAL=1")
         fw_v13_block.extend([
             f"  FW_V13_ARGS=({' '.join(v5_flags)})",
             'elif [ "${BANZ_WAVE26_FW_V15:-1}" = "1" ] && [ -d "${FW_V15_DIR}" ]; then',
@@ -4497,23 +4499,29 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
             '  export BANZ_OP9_DEQ_SRAM_PROMOTE="${BANZ_OP9_DEQ_SRAM_PROMOTE:-1}"',
             '  export BANZ_OP9_PREQUANT_MIXED="${BANZ_OP9_PREQUANT_MIXED:-1}"',
         ])
-        if runner_name == "banz_glm53_runner" and not plan.get("requires_allow_experimental"):
-            fw_v13_block.append("  export BANZ_ALLOW_EXPERIMENTAL=1")
+        if runner_name == "banz_glm53_runner":
+            fw_v13_block.append('  export BANZ_GLM_BATCH_DSA_DECODE="${BANZ_GLM_BATCH_DSA_DECODE:-1}"')
+            if not plan.get("requires_allow_experimental"):
+                fw_v13_block.append("  export BANZ_ALLOW_EXPERIMENTAL=1")
         fw_v13_block.extend([
             f"  FW_V13_ARGS=({' '.join(v5_flags)})",
             'elif [ "${BANZ_WAVE25_FW_V14:-1}" = "1" ] && [ -d "${FW_V14_DIR}" ]; then',
             '  export HABANA_SCAL_BIN_PATH="${FW_V14_DIR}"',
             '  export BANZ_OP9_EVEN_ODD_2MME="${BANZ_OP9_EVEN_ODD_2MME:-1}"',
         ])
-        if runner_name == "banz_glm53_runner" and not plan.get("requires_allow_experimental"):
-            fw_v13_block.append("  export BANZ_ALLOW_EXPERIMENTAL=1")
+        if runner_name == "banz_glm53_runner":
+            fw_v13_block.append('  export BANZ_GLM_BATCH_DSA_DECODE="${BANZ_GLM_BATCH_DSA_DECODE:-1}"')
+            if not plan.get("requires_allow_experimental"):
+                fw_v13_block.append("  export BANZ_ALLOW_EXPERIMENTAL=1")
         fw_v13_block.extend([
             f"  FW_V13_ARGS=({' '.join(v5_flags)})",
             'elif [ "${BANZ_WAVE25_FW_V13:-1}" = "1" ] && [ -d "${FW_V13_DIR}" ]; then',
             '  export HABANA_SCAL_BIN_PATH="${FW_V13_DIR}"',
         ])
-        if runner_name == "banz_glm53_runner" and not plan.get("requires_allow_experimental"):
-            fw_v13_block.append("  export BANZ_ALLOW_EXPERIMENTAL=1")
+        if runner_name == "banz_glm53_runner":
+            fw_v13_block.append('  export BANZ_GLM_BATCH_DSA_DECODE="${BANZ_GLM_BATCH_DSA_DECODE:-1}"')
+            if not plan.get("requires_allow_experimental"):
+                fw_v13_block.append("  export BANZ_ALLOW_EXPERIMENTAL=1")
         fw_v13_block.extend([
             f"  FW_V13_ARGS=({' '.join(v5_flags)})",
             "fi",

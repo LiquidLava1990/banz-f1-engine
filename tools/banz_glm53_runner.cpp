@@ -13089,6 +13089,7 @@ public:
     uint64_t                                      nblk_down_sc[kNumLayers]{};
     // [W20-GLM53-ARC-OP9] Custom MME ARC fw_v1.2b (ABI v5) / fw_v1.2a (ABI v4) / fw_v1.1b (ABI v3) auth & runtime state
     bool                                          wave_arc_op9_fw_authed   = false;
+    bool                                          wave_arc_op9_fw_is_v5_slim = false;
     bool                                          wave_arc_op9_telem_debug = false;
     uint8_t                                       wave_arc_op9_detected_abi = 0u; // 3=v1.1b, 4=v1.2a, 5=v1.2b
     banz_wave_mme::WaveOp9AbiVersion              wave_arc_op9_abi         = banz_wave_mme::WaveOp9AbiVersion::kV3FwV1_1;
@@ -14667,6 +14668,9 @@ public:
             if (banz_w19_arc_auth::authenticate_mme_arc_fw(
                     nullptr, &wave_arc_op9_fw_path, &fw_sha, &wave_arc_op9_cave_sha256, &authed_abi, &local_op9_fw_err)) {
                 local_op9_fw_authed  = true;
+                wave_arc_op9_fw_is_v5_slim =
+                    (fw_sha == banz_w19_arc_auth::kExpectedFwV16Sha256 ||
+                     fw_sha == banz_w19_arc_auth::kExpectedFwV17Sha256);
                 local_op9_fw_abi     = authed_abi;
                 local_op9_fw_sha64   = banz_w19_arc_auth::parse_sha256_prefix_u64(fw_sha);
                 local_op9_cave_sha64 = banz_w19_arc_auth::parse_sha256_prefix_u64(wave_arc_op9_cave_sha256);
@@ -19136,6 +19140,315 @@ public:
             std::fprintf(stderr,
                          "[R0 WARN] lever dsa_mme_prefill=on requested but banz_mme_dsa_softmax_bf16.o "
                          "is not loaded; falling back cleanly to TPC sparse MLA.\n");
+        }
+        // Wave-29 (v1.8): Batched B>=2 single-token decode fast path (`BANZ_GLM_BATCH_DSA_DECODE=1`, default ON).
+        // Eliminates the 704 sync flushes/step + 176 full-KV SRAM dequants/step serial cliff (655 ms/step host CPU
+        // at B=16 P=4096) by batching indexer scoring into 1 flush/D2H, uploading combined sparse/block tables in
+        // 3 H2Ds, and executing ONE cached PreparedChain for batched q_abs + Wave-27 direct-reg SplitKV-INT4 + o_abs!
+        static const bool batch_dsa_decode_en =
+            banz_glm53_p3::read_bool_env_flag("BANZ_GLM_BATCH_DSA_DECODE", true);
+        if (batch_dsa_decode_en && B >= 2u && T == B && B <= kMaxBatchHard &&
+            B <= kMaxDsaAttnBatch && !cow_verify && k_splitkv_int4.valid()) {
+            bool all_len1 = true;
+            uint32_t max_nbl_b = 1u;
+            uint32_t max_sl_b  = 1u;
+            for (uint32_t b = 0u; b < B; ++b) {
+                if (seq_lens[b] != 1u) { all_len1 = false; break; }
+                const uint32_t sid = seq_ids[b];
+                const uint32_t nbl = static_cast<uint32_t>(seqs[sid].kv_blocks.size());
+                const uint32_t sl  = start_pos[b] + 1u;
+                max_nbl_b = std::max(max_nbl_b, nbl);
+                max_sl_b  = std::max(max_sl_b, sl);
+            }
+            if (all_len1 && max_nbl_b <= kMaxSkvBlks) {
+                std::vector<int32_t> batch_nf(B, 0);
+                std::vector<uint8_t> has_shared(B, 0u);
+                std::vector<uint8_t> need_score(B, 0u);
+                uint32_t n_need_score = 0u;
+                for (uint32_t b = 0u; b < B; ++b) {
+                    const uint32_t sid = seq_ids[b];
+                    const uint32_t sl  = start_pos[b] + 1u;
+                    const uint32_t nf  = sl / kIdxKpoolSize;
+                    batch_nf[b] = static_cast<int32_t>(nf);
+                    const bool sh = allow_index_share && (nf > kIdxTopKPools) &&
+                        (dsa_shared_topk.lookup(mi, sid, nullptr, nullptr) != nullptr);
+                    has_shared[b] = sh ? 1u : 0u;
+                    if (!sh && nf > kIdxTopKPools) {
+                        if (!is_slot_dsa_tracked(sid)) {
+                            std::fprintf(stderr,
+                                         "[R%u ERROR] run_live_dsa_sparse_mla_layer(batched) refused: "
+                                         "untracked slot %u reached %u pools (> %u).\n",
+                                         rank, sid, nf, kIdxTopKPools);
+                            return false;
+                        }
+                        need_score[b] = 1u;
+                        ++n_need_score;
+                    }
+                }
+                if (n_need_score > 0u) {
+                    const double ti0 = now_ms();
+                    struct BatchIdxItem {
+                        uint32_t b              = 0u;
+                        uint32_t sid            = 0u;
+                        uint32_t nf             = 0u;
+                        uint32_t np_128         = 128u;
+                        uint32_t tlim_off       = 0u;
+                        bool     use_sram_pair  = false;
+                        uint64_t sram_sc_offset = 0ULL;
+                        std::vector<std::pair<uint32_t, uint32_t>> spans;
+                    };
+                    std::vector<BatchIdxItem> items;
+                    items.reserve(n_need_score);
+                    dsa_tile_lims_.clear();
+                    for (uint32_t b = 0u; b < B; ++b) {
+                        if (!need_score[b]) continue;
+                        const uint32_t sid = seq_ids[b];
+                        const uint32_t nf  = static_cast<uint32_t>(batch_nf[b]);
+                        const uint32_t np_128 = std::max<uint32_t>(128u, (nf + 127u) & ~127u);
+                        if (np_128 > dsa_pools_per_seq) return false;
+                        const auto splan = banz_glm53_p3::pick_dsa_indexer_subtile_sm(
+                            1u, max_mb, kIdxHeads, np_128, allow_sram_idx, 32ULL << 20,
+                            [&](uint32_t m_rows) noexcept {
+                                return mme_cache.lookup({m_rows, kIdxHeadDim, 2048u,
+                                                         ge::MmeDType::BF16, 0u, 1u, ge::MmeDType::BF16, 1u}).has_value();
+                            });
+                        bool use_fp8_tile = false;
+                        const uint32_t tile_n = (!splan.use_sram_pair && can_sram_large)
+                            ? banz_glm53_p3::select_glm53_dsa_tile_n(
+                                  mme_cache, kIdxHeads, nf, 32ULL << 20, false, use_fp8_tile)
+                            : 2048u;
+                        (void)use_fp8_tile;
+                        BatchIdxItem it{};
+                        it.b              = b;
+                        it.sid            = sid;
+                        it.nf             = nf;
+                        it.np_128         = np_128;
+                        it.tlim_off       = static_cast<uint32_t>(dsa_tile_lims_.size());
+                        it.use_sram_pair  = splan.use_sram_pair;
+                        it.sram_sc_offset = splan.sram_sc_offset;
+                        for (uint32_t p0 = 0u; p0 < nf; ) {
+                            const uint32_t nt = (tile_n > 2048u && p0 + tile_n <= dsa_pools_per_seq) ? tile_n : 2048u;
+                            it.spans.push_back({p0, nt});
+                            const uint32_t loc = std::min<uint32_t>(nt, nf - p0);
+                            dsa_tile_lims_.push_back(static_cast<int32_t>(loc));
+                            p0 += nt;
+                        }
+                        items.push_back(std::move(it));
+                    }
+                    if (dsa_tile_lims_.size() <= size_t(dsa_max_tiles) * kMaxDsaAttnBatch) {
+                        if (!h2d_bytes(s_dsa_w_bf16, dsa_w_bf16_.data(), size_t(B) * kIdxHeads * 2ULL) ||
+                            (!dsa_tile_lims_.empty() &&
+                             !h2d_bytes(s_dsa_tile_lims, dsa_tile_lims_.data(), dsa_tile_lims_.size() * 4ULL)) ||
+                            !h2d_bytes(s_dsa_lim, batch_nf.data(), size_t(B) * 4ULL)) {
+                            return false;
+                        }
+                        for (const auto& it : items) {
+                            const uint32_t n_tiles = static_cast<uint32_t>(it.spans.size());
+                            const uint32_t need_bars = n_tiles * 2u + 1u;
+                            if (!stream.staged_barriers.empty() &&
+                                stream.staged_barriers.size() + need_bars > 64u) {
+                                if (!dbx.flush()) return false;
+                            }
+                            const uint64_t kb_base = kp_layer + uint64_t(it.sid) * dsa_pools_per_seq * kIdxHeadDim * 2ULL;
+                            const uint64_t q_mb_va = s_idx_q + uint64_t(it.b) * kIdxHeads * kIdxHeadDim * 2ULL;
+                            const uint64_t w_mb_va = s_dsa_w_bf16 + uint64_t(it.b) * kIdxHeads * 2ULL;
+                            const uint64_t sc_base = it.use_sram_pair ? (s_deq_sram + it.sram_sc_offset) : s_dsa_scores;
+                            const uint32_t sc_stride = it.use_sram_pair ? it.np_128 : dsa_pools_per_seq;
+                            for (uint32_t ti = 0u; ti < n_tiles; ++ti) {
+                                const uint32_t p0 = it.spans[ti].first;
+                                const uint32_t nt = it.spans[ti].second;
+                                const uint32_t plen = std::min<uint32_t>(nt, it.nf - p0);
+                                const uint32_t nt128 = (plen + 127u) / 128u;
+                                const uint64_t kp_tile = kb_base + uint64_t(p0) * kIdxHeadDim * 2ULL;
+                                const uint64_t tlim_va = s_dsa_tile_lims + uint64_t(it.tlim_off + ti) * 4ULL;
+                                const uint64_t raw_va = (it.use_sram_pair || nt > 2048u) ? s_deq_sram : s_dsa_raw;
+                                if (!dbx.add_mme(kIdxHeads, kIdxHeadDim, nt, q_mb_va, kp_tile, raw_va)) {
+                                    return false;
+                                }
+                                uint32_t sb0 = 1u, sb1 = 1u;
+                                choose_boxes_2d(nt128, 1u, sb0, sb1, 24u);
+                                if (!dbx.add_tpc(make_tpc(
+                                        k_idx_score,
+                                        {make_tpc_3d(raw_va, ge::kTpcDtBf16, nt, kIdxHeads, 1u),
+                                         make_tpc_2d(w_mb_va, ge::kTpcDtBf16, kIdxHeads, 1u),
+                                         make_tpc_1d(tlim_va, ge::kTpcDtInt32, 1u),
+                                         make_tpc_2d_strided(sc_base + uint64_t(p0) * 2ULL, ge::kTpcDtBf16,
+                                                             nt128 * 128u, 1u, sc_stride)},
+                                        {}, {nt128, 1u, 1u}, {sb0, sb1, 1u}))) {
+                                    return false;
+                                }
+                                if (stream.staged_barriers.size() >= 64u) {
+                                    if (!dbx.flush()) return false;
+                                }
+                            }
+                            if (!dbx.add_tpc(make_tpc(
+                                    k_dsa_topk,
+                                    {make_tpc_2d_strided(sc_base, ge::kTpcDtBf16, it.np_128, 1u, sc_stride),
+                                     make_tpc_1d(s_dsa_lim + uint64_t(it.b) * 4ULL, ge::kTpcDtInt32, 1u),
+                                     make_tpc_2d(s_dsa_tk_idx + uint64_t(it.b) * kIdxTopKPools * 4ULL,
+                                                 ge::kTpcDtInt32, kIdxTopKPools, 1u),
+                                     make_tpc_2d(s_dsa_tk_sc + uint64_t(it.b) * kIdxTopKPools * 2ULL,
+                                                 ge::kTpcDtBf16, kIdxTopKPools, 1u)},
+                                    {1u /*radix topk*/, 0u, kIdxTopKPools},
+                                    {1u, 1u, 1u}, {1u, 1u, 1u}))) {
+                                return false;
+                            }
+                        }
+                        if (!stream.staged_barriers.empty()) {
+                            if (!dbx.flush()) return false;
+                        }
+                        dsa_tk_seq_host_.resize(size_t(B) * kIdxTopKPools);
+                        if (!d2h_bytes(dsa_tk_seq_host_.data(), s_dsa_tk_idx,
+                                       dsa_tk_seq_host_.size() * sizeof(int32_t))) {
+                            return false;
+                        }
+                        for (const auto& it : items) {
+                            dsa_shared_topk.store(
+                                mi, it.sid, start_pos[it.b] + 1u,
+                                dsa_tk_seq_host_.data() + size_t(it.b) * kIdxTopKPools, kIdxTopKPools);
+                        }
+                    } else {
+                        dsa_tk_seq_host_.resize(size_t(B) * kIdxTopKPools);
+                        for (const auto& it : items) {
+                            const uint64_t kb_base = kp_layer + uint64_t(it.sid) * dsa_pools_per_seq * kIdxHeadDim * 2ULL;
+                            if (!score_rows_to_tk(kb_base, it.b, 1u, &batch_nf[it.b], it.nf, dsa_tk_host_)) {
+                                return false;
+                            }
+                            std::memcpy(dsa_tk_seq_host_.data() + size_t(it.b) * kIdxTopKPools,
+                                        dsa_tk_host_.data(), kIdxTopKPools * sizeof(int32_t));
+                            dsa_shared_topk.store(
+                                mi, it.sid, start_pos[it.b] + 1u,
+                                dsa_tk_host_.data(), kIdxTopKPools);
+                        }
+                    }
+                    timers.dsa_idx_ms += (now_ms() - ti0);
+                }
+
+                // Step 2: Build combined sparse token index table [kIdxOutWidth, B], block table [max_nbl_b, B],
+                // and seq_lens [B] on host and upload in 3 single H2Ds!
+                {
+                    const double th0 = now_ms();
+                    dsa_sp_host_.resize(size_t(B) * kIdxOutWidth);
+                    dsa_sbt_host_.assign(size_t(B) * max_nbl_b, 0);
+                    dsa_sln_host_.resize(B);
+                    for (uint32_t b = 0u; b < B; ++b) {
+                        const uint32_t sid = seq_ids[b];
+                        const uint32_t sl  = start_pos[b] + 1u;
+                        const uint32_t nf  = sl / kIdxKpoolSize;
+                        dsa_sln_host_[b]   = static_cast<int32_t>(sl);
+                        const auto& blks   = seqs[sid].kv_blocks;
+                        std::memcpy(dsa_sbt_host_.data() + size_t(b) * max_nbl_b,
+                                    blks.data(), blks.size() * sizeof(int32_t));
+                        const int32_t* p_ptr = nullptr;
+                        uint32_t p_cnt = 0u;
+                        if (has_shared[b]) {
+                            p_ptr = dsa_shared_topk.lookup(mi, sid, &p_cnt, nullptr);
+                        } else if (nf > kIdxTopKPools) {
+                            p_ptr = dsa_tk_seq_host_.data() + size_t(b) * kIdxTopKPools;
+                            p_cnt = kIdxTopKPools;
+                        }
+                        banz_glm53_p3::build_dsa_sparse_token_indices(
+                            p_ptr, p_cnt, sl, kIdxTopKPools, kIdxKpoolSize,
+                            /*always_select_tail=*/true,
+                            dsa_sp_host_.data() + size_t(b) * kIdxOutWidth, kIdxOutWidth);
+                    }
+                    if (!h2d_bytes(s_mla_sparse, dsa_sp_host_.data(), dsa_sp_host_.size() * 4ULL) ||
+                        !h2d_bytes(s_skv_bt, dsa_sbt_host_.data(), dsa_sbt_host_.size() * 4ULL) ||
+                        !h2d_bytes(s_skv_lens, dsa_sln_host_.data(), dsa_sln_host_.size() * 4ULL)) {
+                        return false;
+                    }
+                    timers.dsa_host_ms += (now_ms() - th0);
+                }
+
+                // Step 3: ONE batched & cached PreparedChain across ALL B sequences:
+                //   batched q_abs -> Q-FWHT -> Wave-27 direct-reg SplitKV-INT4 (sparse top-2048) -> O-FWHT -> batched o_abs!
+                const double ta0 = now_ms();
+                const uint32_t skv_flags = banz_glm53_p3::kGlm53SkvFlagSwizzled |
+                                           banz_glm53_p3::kGlm53SkvFlagL0Cache;
+                const uint32_t nsplits = banz_glm53_p3::pick_glm53_skv_splits(B, kIdxOutWidth);
+                const LoadedKernel& skv_k = pick_splitkv_kernel(max_sl_b, nsplits);
+                const bool do_fwht = levers.fwht_kv && levers.reg.qo_side_fwht;
+                const bool use_b16_uk = levers.batch16_qabs_oabs_mme && (lw.mla_w_uk != 0ULL);
+                const bool use_b16_uv = levers.batch16_qabs_oabs_mme && (lw.mla_w_uv != 0ULL);
+                const bool use_b_cache = levers.cached_ccb;
+                uint64_t bkey = 0ULL;
+                bool bhit = false;
+                if (use_b_cache) {
+                    const uint64_t lsig = lever_cache_sig();
+                    if (dsa_macro_sig != lsig) {
+                        clear_seg_map(dsa_macro_cache);
+                        dsa_macro_sig = lsig;
+                    }
+                    const uint64_t kfields[14] = {
+                        uint64_t(mi), uint64_t(B), uint64_t(max_nbl_b), uint64_t(nsplits),
+                        uint64_t(skv_flags), skv_k.code_hash,
+                        (do_fwht ? 1ULL : 0ULL) | (use_b16_uk ? 2ULL : 0ULL) | (use_b16_uv ? 4ULL : 0ULL),
+                        va_mla_q, va_mla_q_abs, va_mla_o_abs, va_mla_o, kp_base, ks_base, lw.mla_kv_b
+                    };
+                    bkey = (0xB8ULL << 56) | (fnv1a_bytes(kfields, sizeof(kfields)) & ((1ULL << 56) - 1ULL));
+                    if (!replay_seg(dsa_macro_cache, bkey, bhit)) return false;
+                }
+                if (!bhit) {
+                    if (use_b_cache && dsa_macro_cache.size() >= 64u) clear_seg_map(dsa_macro_cache);
+                    std::vector<const ge::PreparedLaunch*> qops;
+                    qops.reserve(size_t(B) * geom.mla_heads);
+                    if (!append_absorbed_q_abs_ops(bx, B, va_mla_q, lw.mla_kv_b, va_mla_q_abs, qops,
+                                                   use_b16_uk, lw.mla_w_uk)) return false;
+                    stream.enqueue_barrier_ops(qops);
+                    if (do_fwht) {
+                        const uint32_t nrows = B * geom.mla_heads;
+                        uint32_t fb0 = 1u, fb1 = 1u;
+                        choose_boxes_2d(4u, nrows, fb0, fb1, 24u);
+                        if (!bx.add_tpc(make_tpc(
+                                k_fwht,
+                                {make_tpc_3d(va_mla_q_abs, ge::kTpcDtBf16, 128u, 4u, nrows),
+                                 make_tpc_3d(va_mla_q_abs, ge::kTpcDtBf16, 128u, 4u, nrows)},
+                                {nrows, 4u, 128u, 0u}, {4u, nrows, 1u}, {fb0, fb1, 1u}))) return false;
+                    }
+                    ge::TpcLaunchParams skv_p{};
+                    if (!banz_glm53_p3::make_splitkv_int4_mla_params(
+                            skv_k.dev_va, skv_k.code_hash,
+                            va_mla_q_abs, kp_base, ks_base, s_skv_bt, s_skv_lens, s_mla_sparse,
+                            va_mla_o_abs, s_skv_out_part, s_skv_m_part, s_skv_l_part,
+                            geom.mla_heads, B, kKvBlockToks, num_kv_blocks, max_nbl_b,
+                            nsplits, kIdxOutWidth, skv_flags,
+                            256u, kMlaScale, /*finalize_mode2=*/false, skv_p)) return false;
+                    if (!bx.add_tpc(skv_p)) return false;
+                    if (nsplits > 1u) {
+                        ge::TpcLaunchParams fin_p{};
+                        if (!banz_glm53_p3::make_splitkv_int4_mla_params(
+                                skv_k.dev_va, skv_k.code_hash,
+                                va_mla_q_abs, kp_base, ks_base, s_skv_bt, s_skv_lens, s_mla_sparse,
+                                va_mla_o_abs, s_skv_out_part, s_skv_m_part, s_skv_l_part,
+                                geom.mla_heads, B, kKvBlockToks, num_kv_blocks, max_nbl_b,
+                                nsplits, kIdxOutWidth, skv_flags,
+                                256u, kMlaScale, /*finalize_mode2=*/true, fin_p)) return false;
+                        if (!bx.add_tpc(fin_p)) return false;
+                    }
+                    if (do_fwht) {
+                        const uint32_t nrows = B * geom.mla_heads;
+                        uint32_t fb0 = 1u, fb1 = 1u;
+                        choose_boxes_2d(4u, nrows, fb0, fb1, 24u);
+                        if (!bx.add_tpc(make_tpc(
+                                k_fwht,
+                                {make_tpc_3d(va_mla_o_abs, ge::kTpcDtBf16, 128u, 4u, nrows),
+                                 make_tpc_3d(va_mla_o_abs, ge::kTpcDtBf16, 128u, 4u, nrows)},
+                                {nrows, 4u, 128u, 0u}, {4u, nrows, 1u}, {fb0, fb1, 1u}))) return false;
+                    }
+                    std::vector<const ge::PreparedLaunch*> oops;
+                    oops.reserve(size_t(B) * geom.mla_heads);
+                    if (!append_absorbed_o_abs_ops(bx, B, va_mla_o_abs, lw.mla_kv_b, va_mla_o, oops,
+                                                   use_b16_uv, lw.mla_w_uv)) return false;
+                    stream.enqueue_barrier_ops(oops);
+                    if (!bx.flush_into_cache(use_b_cache ? &dsa_macro_cache : nullptr, bkey)) return false;
+                }
+                timers.dsa_attn_ms += (now_ms() - ta0);
+                timers.dsa_last_first_mb = B;
+                timers.dsa_last_used_nbl = max_nbl_b;
+                timers.dsa_last_sram_idx = timers.dsa_last_sram_idx || allow_sram_idx;
+                ++last_dsa_gen_layers;
+                return true;
+            }
         }
         uint32_t seq_row_base = 0u;
         for (uint32_t b = 0u; b < B; ++b) {
@@ -25060,6 +25373,7 @@ public:
             mla_meta_ptr = mla_meta_all.data();
         }
         uint64_t kv_sig = 14695981039346656037ULL;
+        bool any_unaligned_deq = false;
         {
             uint32_t qb = 0u;
             for (uint32_t b = 0; b < B; ++b) {
@@ -25074,6 +25388,7 @@ public:
                 const uint32_t nblk  = blk_e - blk_s;
                 const uint32_t deq_base = blk_s * kKvBlockToks;
                 const uint32_t use_pad_deq = (nblk * kKvBlockToks <= kMaxDeqToks) ? 1u : 0u;
+                if (!use_pad_deq) any_unaligned_deq = true;
                 const uint32_t kvs = use_pad_deq ? deq_base : raw_start;
                 const uint32_t kvl = use_pad_deq ? (kv_tot - deq_base) : vis;
                 mla_blk_start[b] = blk_s;
@@ -26065,7 +26380,8 @@ public:
                 const uint64_t ks_base = kv_scale_layer_va(mi);
                 const bool ar_va_ok = (l == 0u) || (cur_ar_va == exp_ar_va);
                 const bool qb_in_pre = mla_multi_deq && !is_oracle;
-                const bool merge_mla_seg = use_kvq_scatter && can_cache && ar_va_ok && !is_oracle && !step_dsa_track && !use_live_dsa_attn;
+                // Wave-29 Fix B: never cache 1-use unaligned dense >4K MLA post-segs (kv_sig shifts +1/step -> 643 ms/step thrash).
+                const bool merge_mla_seg = use_kvq_scatter && can_cache && ar_va_ok && !is_oracle && !step_dsa_track && !use_live_dsa_attn && !any_unaligned_deq;
                 const uint64_t post_key = (3ULL << 40) | uint64_t(l);
                 bool post_hit = false;
                 uint64_t ckv_store_src = levers.fwht_kv ? va_mla_ckv_rot : va_mla_ckv;
@@ -26272,7 +26588,7 @@ public:
                 }
 
                 // Post-KV MLA segment (or full merged MLA segment when merge_mla_seg!): cached for entire 128-tok epoch!
-                const bool mla_post_cache = can_cache && !use_live_dsa_attn;
+                const bool mla_post_cache = can_cache && !use_live_dsa_attn && !any_unaligned_deq;
                 const double tpost0 = (do_prof && !post_hit) ? now_ms() : 0.0;
                 if (!merge_mla_seg && mla_post_cache) {
                     if (!replay_seg(seg_cache, post_key, post_hit)) return false;
@@ -27128,8 +27444,11 @@ public:
                 (!banz::compact::selected(T) || use_op9_v5) &&
                 levers.wave_mme_arc_op9_dedup && k_moe_dedup_pack.valid() &&
                 (T >= 2u) && (T <= Glm53WaveMmeMoeCtx::kMaxDedupWaveTokens);
+            const bool glm_v5_slim_ok =
+                !wave_arc_op9_fw_is_v5_slim ||
+                (use_op9_v5 && levers.wave_mme_arc_v5_dyn_patch && (use_op9_dedup || !levers.op9_skip_gather_f8));
             const bool ffn_wants_op9 =
-                !lw.is_dense && !is_oracle && use_pc &&
+                !lw.is_dense && !is_oracle && use_pc && glm_v5_slim_ok &&
                 banz_moe_mme::scale_mode_allowed(banz_moe_mme::BlockScaleMode::kPerNBlock128Fp8,
                                                  levers.lossy_oracle_verified) &&
                 (levers.wave_mme_arc_op9 || use_op9_dedup || use_op9_v5) && wave_arc_op9_fw_authed &&
@@ -33194,6 +33513,11 @@ public:
                 return true;
             })) return false;
 
+        // Wave-29 Fix A: match live serve/gen mode when benching >4K context so prefill populates
+        // live DSA kpool arenas and decode runs `run_live_dsa_sparse_mla_layer` (no-op for <=4K).
+        LiveDsaScope dsa_scope(*this, batch, static_cast<size_t>(need_per_seq));
+        if (dsa_scope.failed) return false;
+
         // Deterministic synthetic prompt tokens cycled from golden Paris prompt
         static constexpr int32_t kSeed[5] = {785, 6722, 315, 9621, 374};
         std::vector<uint32_t> sids(batch);
@@ -33363,6 +33687,7 @@ public:
                 rk.timers.reset();
                 return true;
             })) return false;
+
         LiveDsaScope dsa_scope(*this, 1u, prompt.size() + max_new);
         if (dsa_scope.failed) return false;
         if (!prefill_single(0u, prompt, false)) return false;
@@ -34121,6 +34446,7 @@ public:
                 rk.timers.reset();
                 return true;
             })) return false;
+
         LiveDsaScope dsa_scope(*this, batch, prompt.size() + max_new);
         if (dsa_scope.failed) return false;
         // Pass-6 [P6-02]: Lossless >4K batched speculative decode via per-seq 11L DSA kpool CoW snapshots!

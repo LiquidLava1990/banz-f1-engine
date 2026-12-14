@@ -1100,3 +1100,12 @@ def test_build_mme_plan_rename_invariance_and_dflash2_dir() -> None:
     dense = dict(_make_family_specs())["dense_gqa_rope_ar"]
     w_dense = bf.recommend_lever_profile(dense, tp=1, kernels_dir=KERNELS_DIR)["deploy_wrapper_sh"]
     assert "--dflash2-dir" not in w_dense
+
+
+def test_wave29_v18_batched_sparse_dsa_and_fw_v17_wrapper() -> None:
+    """Wave-29 v1.8: GLM-5.3 deploy wrapper exports BANZ_GLM_BATCH_DSA_DECODE=1 alongside fw_v1.7."""
+    glm = json.loads((MODELS_DIR / "glm53_flash.json").read_text(encoding="utf-8"))
+    plan = bf.recommend_lever_profile(glm, tp=4, kernels_dir=KERNELS_DIR)
+    wrapper = plan["deploy_wrapper_sh"]
+    assert 'BANZ_GLM_BATCH_DSA_DECODE="${BANZ_GLM_BATCH_DSA_DECODE:-1}"' in wrapper
+    assert "batched sparse DSA decode" in plan["wave16_lever_plan"]["wave_mme_arc_op9"]["reason"]
