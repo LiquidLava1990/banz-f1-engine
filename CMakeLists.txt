@@ -500,6 +500,14 @@ if(BANZ_BUILD_TESTS)
     target_compile_options(test_banz_flash_resident_template PRIVATE -Wall -Wextra -Wpedantic -O2)
     add_test(NAME banz_flash_resident_template COMMAND test_banz_flash_resident_template)
 
+    add_executable(test_banz_flash_template_inline_box
+        engine/tests/test_flash_template_inline_box.cpp
+    )
+    target_include_directories(test_banz_flash_template_inline_box PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_banz_flash_template_inline_box PRIVATE banz_f1)
+    target_compile_options(test_banz_flash_template_inline_box PRIVATE -Wall -Wextra -Wpedantic -O2)
+    add_test(NAME banz_flash_template_inline_box COMMAND test_banz_flash_template_inline_box)
+
     add_executable(test_banz_shared_m64_dispatch
         engine/tests/test_shared_m64_dispatch.cpp
     )

@@ -1958,7 +1958,7 @@ def test_p0_2_api_key_auth_bearer_x_api_key_probes_and_bind_warning(monkeypatch)
     # 3) Non-loopback unauthenticated bind warning.
     for lo in ("127.0.0.1", "127.0.0.2", "::1", "[::1]", "localhost"):
         assert dp4.format_unauthenticated_bind_warning(lo, 18274) is None
-    for pub in ("0.0.0.0", "::", "100.73.124.39"):
+    for pub in ("0.0.0.0", "::", "198.51.100.1"):
         w = dp4.format_unauthenticated_bind_warning(pub, 18274)
         assert w is not None and "WARNING" in w and "BANZ_API_KEY" in w
 
@@ -3692,3 +3692,147 @@ def test_w23_r4_high_concurrency_sse_stream_throughput_benchmark():
 
     asyncio.run(_run())
 
+
+
+# ---------------------------------------------------------------------------
+# Dec 14 regression: long coding-lane prompts must stay on the warm card
+# ---------------------------------------------------------------------------
+
+_DEC14_BACKENDS = (
+    "http://127.0.0.1:18284",
+    "http://127.0.0.1:18285",
+    "http://127.0.0.1:18286",
+    "http://127.0.0.1:18287",
+)
+_LARGE_BODY = 200 * 1024  # about 50K tokens, a typical coding-lane turn
+_MID_BODY = 32 * 1024  # above the idle-spill threshold, below the large-prompt threshold
+
+
+def _dec14_state(clock: Any = None, **overrides: Any) -> dp4.Dp4RouterState:
+    """Live Dec 14 shape: 4 configured cards, card 2 (index 2) down for another tenant."""
+    cfg = dp4.RouterConfig(backends=_DEC14_BACKENDS, initial_healthy=True, **overrides)
+    st = dp4.Dp4RouterState(cfg) if clock is None else dp4.Dp4RouterState(cfg, clock=clock)
+    st.backends[2].healthy = False
+    return st
+
+
+def _set_inflight(st: dp4.Dp4RouterState, loads: dict[int, int]) -> None:
+    for idx, val in loads.items():
+        st.backends[idx].inflight = val
+
+
+def test_dec14_large_prompt_defaults_cli_and_validation():
+    """New large-prompt slack and 4 h affinity TTL are the defaults on constants, config and CLI."""
+    assert dp4.DEFAULT_STICKY_LARGE_SLACK == 6
+    assert dp4.DEFAULT_STICKY_LARGE_BODY_BYTES == 64 * 1024
+    assert dp4.DEFAULT_PREFIX_TTL_S == 14400.0
+    cfg = dp4.RouterConfig(backends=_DEC14_BACKENDS)
+    assert cfg.sticky_large_slack == 6
+    assert cfg.sticky_large_body_bytes == 64 * 1024
+    assert cfg.prefix_ttl_s == 14400.0
+
+    ap = dp4.build_arg_parser()
+    parsed = ap.parse_args([])
+    assert parsed.sticky_large_slack == 6
+    assert parsed.sticky_large_body_bytes == 64 * 1024
+    assert parsed.prefix_ttl_secs == 14400.0
+    parsed_opt = ap.parse_args(["--sticky-large-slack", "9", "--sticky-large-body-bytes", "0"])
+    assert parsed_opt.sticky_large_slack == 9
+    assert parsed_opt.sticky_large_body_bytes == 0
+    assert dp4.main(["--sticky-large-slack", "-1"]) == 2
+    assert dp4.main(["--sticky-large-body-bytes", "-5"]) == 2
+
+
+def test_dec14_large_full_hit_stays_on_warm_card_beyond_base_slack():
+    """A 50K-token session turn must not be pushed to a cold card just because the warm card is 2+ busier."""
+    st = _dec14_state()
+    st.record_prefix("lane-session", 1)
+    _set_inflight(st, {0: 0, 1: 5, 3: 1})
+
+    pick = st.acquire_backend("lane-session", body_bytes=_LARGE_BODY)
+    assert pick is not None and pick[0].index == 1 and pick[1] is True
+    assert st.last_acquire_hit_kind == "full"
+    assert st.full_prefix_rejections_total == 0
+    st.release_backend(pick[0])
+
+    # Mid-size bodies keep the base slack (5 > 0 + 2): the rejection is counted as a busy miss.
+    mid = st.acquire_backend("lane-session", body_bytes=_MID_BODY)
+    assert mid is not None and mid[0].index != 1 and mid[1] is False
+    assert st.full_prefix_rejections_total == 1
+    assert st.prefix_misses_busy_total == 1 and st.prefix_misses_cold_total == 0
+    st.release_backend(mid[0])
+
+    # Large slack is a ceiling too: 7 > 0 + 6 spills even a large turn.
+    _set_inflight(st, {0: 0, 1: 7, 3: 1})
+    over = st.acquire_backend("lane-session", body_bytes=_LARGE_BODY)
+    assert over is not None and over[0].index != 1
+    assert st.full_prefix_rejections_total == 2
+    st.release_backend(over[0])
+
+    # Disabling the large threshold restores base-slack behaviour.
+    st_off = _dec14_state(sticky_large_body_bytes=0)
+    st_off.record_prefix("lane-session", 1)
+    _set_inflight(st_off, {0: 0, 1: 5, 3: 1})
+    off = st_off.acquire_backend("lane-session", body_bytes=_LARGE_BODY)
+    assert off is not None and off[0].index != 1
+
+
+def test_dec14_large_slack_applies_to_provisional_full_hit_only():
+    """Provisional full hits get the large slack; system-tier hits keep the base slack (no pile-up)."""
+    st = _dec14_state()
+    first = st.acquire_backend("burst-session", body_bytes=_LARGE_BODY)
+    assert first is not None
+    warm = first[0].index
+    others = [i for i in (0, 1, 3) if i != warm]
+    _set_inflight(st, {warm: 5, others[0]: 0, others[1]: 1})
+    again = st.acquire_backend("burst-session", body_bytes=_LARGE_BODY)
+    assert again is not None and again[0].index == warm and again[1] is True
+    assert st.last_acquire_was_provisional is True
+
+    st_sys = _dec14_state()
+    st_sys.record_system_prefix("shared-system", 1)
+    _set_inflight(st_sys, {0: 0, 1: 5, 3: 1})
+    new_session = st_sys.acquire_backend("brand-new", system_key="shared-system", body_bytes=_LARGE_BODY)
+    assert new_session is not None and new_session[0].index != 1
+
+
+def test_dec14_cold_vs_busy_miss_counters_and_exports():
+    st = _dec14_state()
+    cold = st.acquire_backend("never-seen", body_bytes=_LARGE_BODY)
+    assert cold is not None and cold[1] is False
+    assert st.prefix_misses_cold_total == 1 and st.prefix_misses_busy_total == 0
+    assert st.prefix_misses_total == 1
+    st.release_backend(cold[0])
+
+    payload = st.status_payload()
+    for key in (
+        "prefix_misses_cold_total",
+        "prefix_misses_busy_total",
+        "full_prefix_rejections_total",
+        "sticky_large_slack",
+        "sticky_large_body_bytes",
+        "prefix_ttl_s",
+    ):
+        assert key in payload, key
+    assert payload["prefix_ttl_s"] == 14400.0
+    metrics = st.render_prometheus_metrics()
+    for name in (
+        "banz_dp4_router_prefix_misses_cold_total 1",
+        "banz_dp4_router_prefix_misses_busy_total 0",
+        "banz_dp4_router_full_prefix_rejections_total 0",
+    ):
+        assert name in metrics, name
+
+
+def test_dec14_affinity_survives_one_hour_idle_gap():
+    """Coding lanes idle for 30 to 60 minutes; affinity must outlive the old 30 minute TTL."""
+    now = [1000.0]
+    st = _dec14_state(clock=lambda: now[0])
+    st.record_prefix("idle-lane", 3)
+    now[0] += 3600.0
+    hit = st.acquire_backend("idle-lane", body_bytes=_LARGE_BODY)
+    assert hit is not None and hit[0].index == 3 and hit[1] is True
+    st.release_backend(hit[0])
+    now[0] += 14400.0 + 1.0
+    gone = st.acquire_backend("idle-lane", body_bytes=_LARGE_BODY)
+    assert gone is not None and gone[1] is False

@@ -19,7 +19,9 @@ Design properties:
     / 1 MiB, plus a 4096 B rolling tail digest whenever a section exceeds its
     head cap) and explicit domain separators into a bounded LRU + TTL SHA-256
     table. Sticks to the warm backend only when it is healthy, within
-    `inflight <= min_inflight + sticky_slack` (default `1`), AND either the
+    `inflight <= min_inflight + sticky_slack` (default `2`; exact session-prefix
+    hits with bodies >= `--sticky-large-body-bytes` (64 KiB) use
+    `--sticky-large-slack` (default `6`) instead), AND either the
     warm backend is idle (`inflight == 0`), all healthy backends are already
     busy (`min_inflight > 0`), or `--sticky-allow-colocate-over-idle` is set.
     When any healthy backend is idle (`inflight == 0`) and the warm backend is
@@ -122,6 +124,14 @@ DEFAULT_SYSTEM_PREFIX_MIN_BYTES = 512  # Wave-7: min normalized system+tools UTF
 DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB (Audit P2-N2)
 DEFAULT_STICKY_SLACK = 2  # W23-R3: keep multi-turn Auto-Team bursts on warm card
 DEFAULT_SPILL_MAX_BODY_BYTES = 8 * 1024  # 8 KiB (W23-R3: keep <8K-token Auto-Team turns warm)
+# Long session turns (>= 64 KiB body, about 16K tokens) may stay on their warm card up to this many
+# requests above the least-busy card: a cold re-prefill of 16K to 60K tokens on another card costs
+# far more than sharing the warm card's decode steps.
+DEFAULT_STICKY_LARGE_SLACK = 6
+DEFAULT_STICKY_LARGE_BODY_BYTES = 64 * 1024
+# 4 h affinity: coding lanes idle 30 to 60 minutes between turns, and card prefix caches keep a
+# session's prefix for hours under live load, so a 30 minute TTL dropped warm cards too early.
+DEFAULT_PREFIX_TTL_S = 14400.0
 DEFAULT_UNHEALTHY_THRESHOLD = 3  # Audit P1-3: hysteresis against single slow /ready probe
 DEFAULT_RECOVERY_THRESHOLD = 2  # Audit P1-3: require 2 consecutive good probes to recover
 
@@ -237,8 +247,10 @@ class RouterConfig:
     prefix_tools_bytes: int = DEFAULT_PREFIX_TOOLS_BYTES
     prefix_tail_bytes: int = DEFAULT_PREFIX_TAIL_BYTES
     prefix_max_entries: int = 4096
-    prefix_ttl_s: float = 1800.0
+    prefix_ttl_s: float = DEFAULT_PREFIX_TTL_S
     sticky_slack: int = DEFAULT_STICKY_SLACK
+    sticky_large_slack: int = DEFAULT_STICKY_LARGE_SLACK
+    sticky_large_body_bytes: int = DEFAULT_STICKY_LARGE_BODY_BYTES
     sticky_allow_colocate_over_idle: bool = False
     sticky_allow_colocate_over_idle_for_full_hit: bool = False
     spill_max_body_bytes: int = DEFAULT_SPILL_MAX_BODY_BYTES
@@ -907,6 +919,31 @@ class ProvisionalAffinity:
     active: bool = True
 
 
+@dataclass
+class _AcquireCtx:
+    """Per-call routing inputs and outcome flags for `Dp4RouterState.acquire_backend`."""
+
+    prefix_key: str | None
+    system_key: str | None
+    leading_system_key: str | None
+    exclude: set[int] | None
+    min_inflight: int
+    now: float
+    large_prompt: bool
+    full_hit_slack: int
+    warm_seen: bool = False  # some tier knew a healthy warm card for this request
+
+    def allows(self, idx: int) -> bool:
+        return self.exclude is None or idx not in self.exclude
+
+    def has_any_key(self) -> bool:
+        return (
+            self.prefix_key is not None
+            or self.system_key is not None
+            or self.leading_system_key is not None
+        )
+
+
 class Dp4RouterState:
     """Thread-single-loop router scheduler tracking inflight counts, health, and prefix LRU."""
 
@@ -938,6 +975,9 @@ class Dp4RouterState:
         self.provisional_affinity_hits_total: int = 0
         self.provisional_affinity_rollbacks_total: int = 0
         self.prefix_misses_total: int = 0
+        self.prefix_misses_cold_total: int = 0  # no tier knew a healthy warm card
+        self.prefix_misses_busy_total: int = 0  # a warm card existed but was over slack or excluded by spill
+        self.full_prefix_rejections_total: int = 0  # exact session prefix known on a healthy card, not used
         self.failovers_total: int = 0
         self.client_aborts_total: int = 0
         self.auth_rejections_total: int = 0
@@ -1189,6 +1229,204 @@ class Dp4RouterState:
             self.prefix_lru.popitem(last=False)
         return True
 
+    def _new_acquire_ctx(
+        self,
+        candidates: list[BackendState],
+        *,
+        prefix_key: str | None,
+        system_key: str | None,
+        leading_system_key: str | None,
+        exclude: set[int] | None,
+        body_bytes: int,
+    ) -> _AcquireCtx:
+        """Snapshot load, clock and per-request slack for one `acquire_backend` call."""
+        cfg = self.cfg
+        large_body = cfg.sticky_large_body_bytes > 0 and body_bytes >= cfg.sticky_large_body_bytes
+        return _AcquireCtx(
+            prefix_key=prefix_key,
+            system_key=system_key,
+            leading_system_key=leading_system_key,
+            exclude=exclude,
+            min_inflight=min(b.inflight for b in candidates),
+            now=float(self._clock()),
+            large_prompt=cfg.spill_max_body_bytes == 0 or body_bytes >= cfg.spill_max_body_bytes,
+            full_hit_slack=max(cfg.sticky_slack, cfg.sticky_large_slack) if large_body else cfg.sticky_slack,
+        )
+
+    def _can_colocate(self, ctx: _AcquireCtx, sb: BackendState, *, is_full_hit: bool = False) -> bool:
+        cfg = self.cfg
+        return (
+            sb.inflight == 0
+            or ctx.min_inflight > 0
+            or ctx.large_prompt
+            or cfg.sticky_allow_colocate_over_idle
+            or (is_full_hit and cfg.sticky_allow_colocate_over_idle_for_full_hit)
+        )
+
+    def _rr_pick(self, pool: list[BackendState], prefer: set[int] | None = None) -> BackendState:
+        """Least-inflight card of `pool`; ties prefer `prefer` members, then round-robin order."""
+        n = len(self.backends)
+        low = min(b.inflight for b in pool)
+        chosen = min(
+            (b for b in pool if b.inflight == low),
+            key=lambda b: (0 if prefer is None or b.index in prefer else 1, (b.index - self._rr_cursor) % n),
+        )
+        self._rr_cursor = (chosen.index + 1) % n
+        return chosen
+
+    def _warm_cards(self, ctx: _AcquireCtx, idxs: set[int]) -> list[BackendState]:
+        """Healthy, non-excluded cards among `idxs`; marks the request as having a warm candidate."""
+        out = [
+            self.backends[i]
+            for i in idxs
+            if 0 <= i < len(self.backends) and ctx.allows(i) and self.backends[i].healthy
+        ]
+        if out:
+            ctx.warm_seen = True
+        return out
+
+    def _count_hit(self, chosen_b: BackendState, hit_kind: str, is_provisional_hit: bool) -> None:
+        chosen_b.prefix_hits_total += 1
+        self.prefix_hits_total += 1
+        if hit_kind == "system":
+            self.system_prefix_hits_total += 1
+        elif hit_kind == "leading_system":
+            self.leading_system_prefix_hits_total += 1
+        if is_provisional_hit:
+            self.provisional_affinity_hits_total += 1
+
+    def _count_miss(self, ctx: _AcquireCtx) -> None:
+        self.prefix_misses_total += 1
+        if ctx.warm_seen:
+            self.prefix_misses_busy_total += 1
+        else:
+            self.prefix_misses_cold_total += 1
+
+    def _finalize_acquire(
+        self,
+        ctx: _AcquireCtx,
+        chosen_b: BackendState,
+        *,
+        hit_kind: str,
+        is_provisional_hit: bool,
+    ) -> tuple[BackendState, bool]:
+        is_hit = hit_kind != "miss"
+        chosen_b.inflight += 1
+        chosen_b.requests_total += 1
+        if is_hit:
+            self._count_hit(chosen_b, hit_kind, is_provisional_hit)
+        elif ctx.has_any_key():
+            self._count_miss(ctx)
+        self.last_acquire_hit_kind = hit_kind
+        self.last_acquire_was_provisional = is_provisional_hit
+        prov_prefix = ctx.prefix_key if not self.last_acquire_q4_spill else None
+        self.last_provisional_affinity = self._register_provisional(
+            chosen_b.index,
+            prefix_key=prov_prefix,
+            system_key=ctx.system_key,
+            leading_system_key=ctx.leading_system_key,
+            now=ctx.now,
+        )
+        return chosen_b, is_hit
+
+    def _pick_full_confirmed(self, ctx: _AcquireCtx) -> BackendState | None:
+        """Priority 1a: confirmed exact session prefix; long prompts get `sticky_large_slack`."""
+        key = ctx.prefix_key
+        entry = self.prefix_lru.get(key) if key is not None else None
+        if entry is None:
+            return None
+        sticky_idx, ts = entry
+        if self.cfg.prefix_ttl_s > 0 and (ctx.now - ts) > self.cfg.prefix_ttl_s:
+            self.prefix_lru.pop(key, None)
+            return None
+        if not ctx.allows(sticky_idx) or not self.backends[sticky_idx].healthy:
+            return None
+        sb = self.backends[sticky_idx]
+        ctx.warm_seen = True
+        can_colocate = self._can_colocate(ctx, sb, is_full_hit=True)
+        if can_colocate and sb.inflight <= ctx.min_inflight + ctx.full_hit_slack:
+            self.prefix_lru[key] = (sticky_idx, ctx.now)
+            self.prefix_lru.move_to_end(key)
+            return sb
+        self.full_prefix_rejections_total += 1
+        if not can_colocate:
+            self.last_acquire_q4_spill = True
+        return None
+
+    def _pick_full_provisional(self, ctx: _AcquireCtx) -> BackendState | None:
+        """Priority 1b: exact session prefix still warming (pre-2xx) on some card."""
+        prov = self._provisional_prefix.get(ctx.prefix_key) if ctx.prefix_key is not None else None
+        if not prov or self.last_acquire_q4_spill:
+            return None
+        eligible: list[BackendState] = []
+        spilled = False
+        for sb in self._warm_cards(ctx, set(prov)):
+            if not self._can_colocate(ctx, sb, is_full_hit=True):
+                spilled = True
+            elif sb.inflight <= ctx.min_inflight + ctx.full_hit_slack:
+                eligible.append(sb)
+        if eligible:
+            return self._rr_pick(eligible)
+        if spilled:
+            self.last_acquire_q4_spill = True
+        return None
+
+    def _live_confirmed_cards(
+        self,
+        key: str,
+        confirmed_lru: OrderedDict[str, dict[int, float]],
+        now: float,
+    ) -> set[int]:
+        """Prune TTL-expired cards for `key` and return the cards still holding it."""
+        card_map = confirmed_lru.get(key)
+        if card_map is None:
+            return set()
+        ttl = self.cfg.prefix_ttl_s
+        if ttl > 0:
+            for idx in [i for i, ts in card_map.items() if (now - ts) > ttl]:
+                card_map.pop(idx, None)
+        if not card_map:
+            confirmed_lru.pop(key, None)
+            return set()
+        return set(card_map)
+
+    def _pick_multi_card_tier(
+        self,
+        ctx: _AcquireCtx,
+        key: str | None,
+        confirmed_lru: OrderedDict[str, dict[int, float]],
+        provisional_map: OrderedDict[str, dict[int, tuple[int, float]]],
+    ) -> tuple[BackendState, bool] | None:
+        """Priority 2/3: shared system or leading-system prefix; base slack so new sessions spread."""
+        if key is None:
+            return None
+        confirmed = self._live_confirmed_cards(key, confirmed_lru, ctx.now)
+        all_idxs = confirmed | set(provisional_map.get(key) or ())
+        eligible = [
+            sb
+            for sb in self._warm_cards(ctx, all_idxs)
+            if self._can_colocate(ctx, sb) and sb.inflight <= ctx.min_inflight + self.cfg.sticky_slack
+        ]
+        if not eligible:
+            return None
+        chosen = self._rr_pick(eligible, prefer=confirmed)
+        is_prov = chosen.index not in confirmed
+        if not is_prov:
+            confirmed_lru[key][chosen.index] = ctx.now
+            confirmed_lru.move_to_end(key)
+        return chosen, is_prov
+
+    def _pick_least_busy(self, ctx: _AcquireCtx) -> BackendState:
+        """Priority 4: least-busy eligible card with fair round-robin tie-break."""
+        n = len(self.backends)
+        for offset in range(n):
+            idx = (self._rr_cursor + offset) % n
+            b = self.backends[idx]
+            if b.healthy and ctx.allows(idx) and b.inflight == ctx.min_inflight:
+                self._rr_cursor = (idx + 1) % n
+                return b
+        raise RuntimeError("No eligible backend selected in acquire_backend")
+
     def acquire_backend(
         self,
         prefix_key: str | None,
@@ -1201,12 +1439,13 @@ class Dp4RouterState:
         """Select a healthy backend using three-tier prefix-aware least-busy scoring and increment `inflight`.
 
         Priority 1: `prefix_key` (`full_hash` = system + tools + leading user turn; confirmed or provisional).
+          Bodies >= `sticky_large_body_bytes` use `sticky_large_slack`, because re-prefilling a long
+          session on a cold card costs far more than sharing the warm card.
         Priority 2: `system_key` (`system_hash` = exact system + tools >= 512 B; confirmed or provisional).
-        Priority 3: `leading_system_key` (W23-R3 volatile-stripped leading system prefix; confirmed or provisional).
+        Priority 3: `leading_system_key` (volatile-stripped leading system prefix; confirmed or provisional).
         Priority 4: Least-busy eligible backend with round-robin tie-break.
 
-        Records pre-TTFT provisional affinity immediately on acquisition (`self.last_provisional_affinity`)
-        so concurrent Auto-Team bursts coalesce onto the same warming card before turn #1 finishes prefill.
+        Records pre-TTFT provisional affinity immediately on acquisition (`self.last_provisional_affinity`).
         Caller MUST pair every non-None return with `release_backend(backend)` (and on HTTP 2xx call
         `confirm_provisional_affinity`, or on pre-200 failure call `rollback_provisional_affinity`).
         """
@@ -1219,204 +1458,40 @@ class Dp4RouterState:
         ]
         if not candidates:
             return None
-
-        min_inflight = min(b.inflight for b in candidates)
-        now = float(self._clock())
-        self._evict_expired_prefix(now)
-        large_prompt = (
-            self.cfg.spill_max_body_bytes == 0
-            or body_bytes >= self.cfg.spill_max_body_bytes
+        ctx = self._new_acquire_ctx(
+            candidates,
+            prefix_key=prefix_key,
+            system_key=system_key,
+            leading_system_key=leading_system_key,
+            exclude=exclude,
+            body_bytes=body_bytes,
         )
-        n = len(self.backends)
+        self._evict_expired_prefix(ctx.now)
 
-        def _can_colocate(sb: BackendState, *, is_full_hit: bool = False) -> bool:
-            return (
-                sb.inflight == 0
-                or min_inflight > 0
-                or large_prompt
-                or self.cfg.sticky_allow_colocate_over_idle
-                or (is_full_hit and self.cfg.sticky_allow_colocate_over_idle_for_full_hit)
-            )
-
-        def _finalize(
-            chosen_b: BackendState,
-            *,
-            is_hit: bool,
-            hit_kind: str,
-            is_provisional_hit: bool,
-        ) -> tuple[BackendState, bool]:
-            chosen_b.inflight += 1
-            chosen_b.requests_total += 1
-            if is_hit:
-                chosen_b.prefix_hits_total += 1
-                self.prefix_hits_total += 1
-                if hit_kind == "system":
-                    self.system_prefix_hits_total += 1
-                elif hit_kind == "leading_system":
-                    self.leading_system_prefix_hits_total += 1
-                if is_provisional_hit:
-                    self.provisional_affinity_hits_total += 1
-            elif (
-                prefix_key is not None
-                or system_key is not None
-                or leading_system_key is not None
-            ):
-                self.prefix_misses_total += 1
-            self.last_acquire_hit_kind = hit_kind
-            self.last_acquire_was_provisional = is_provisional_hit
-            prov_prefix = prefix_key if not self.last_acquire_q4_spill else None
-            self.last_provisional_affinity = self._register_provisional(
-                chosen_b.index,
-                prefix_key=prov_prefix,
-                system_key=system_key,
-                leading_system_key=leading_system_key,
-                now=now,
-            )
-            return chosen_b, is_hit
-
-        def _pick_multi_card_tier(
-            key: str | None,
-            confirmed_lru: OrderedDict[str, dict[int, float]],
-            provisional_map: OrderedDict[str, dict[int, tuple[int, float]]],
-        ) -> tuple[BackendState, bool] | None:
-            if key is None:
-                return None
-            confirmed_idxs: set[int] = set()
-            card_map = confirmed_lru.get(key)
-            if card_map is not None:
-                ttl = self.cfg.prefix_ttl_s
-                if ttl > 0:
-                    stale = [idx for idx, ts in card_map.items() if (now - ts) > ttl]
-                    for idx in stale:
-                        card_map.pop(idx, None)
-                if not card_map:
-                    confirmed_lru.pop(key, None)
-                    card_map = None
-                else:
-                    confirmed_idxs.update(card_map.keys())
-            prov_cards = provisional_map.get(key)
-            all_idxs: set[int] = set(confirmed_idxs)
-            if prov_cards:
-                all_idxs.update(prov_cards.keys())
-            if not all_idxs:
-                return None
-            warm_eligible: list[BackendState] = []
-            for b_idx in all_idxs:
-                if not (0 <= b_idx < n):
-                    continue
-                if exclude is not None and b_idx in exclude:
-                    continue
-                sb = self.backends[b_idx]
-                if (
-                    sb.healthy
-                    and _can_colocate(sb)
-                    and sb.inflight <= min_inflight + self.cfg.sticky_slack
-                ):
-                    warm_eligible.append(sb)
-            if not warm_eligible:
-                return None
-            warm_min = min(b.inflight for b in warm_eligible)
-            # Prefer confirmed over provisional on exact inflight tie, with RR tie-break.
-            chosen_warm = min(
-                (b for b in warm_eligible if b.inflight == warm_min),
-                key=lambda b: (0 if b.index in confirmed_idxs else 1, (b.index - self._rr_cursor) % n),
-            )
-            self._rr_cursor = (chosen_warm.index + 1) % n
-            is_prov = chosen_warm.index not in confirmed_idxs
-            if not is_prov and card_map is not None:
-                card_map[chosen_warm.index] = now
-                confirmed_lru.move_to_end(key)
-            return chosen_warm, is_prov
-
-        # Priority 1: exact full conversation prefix hit (confirmed LRU, then pre-TTFT provisional).
-        if prefix_key is not None:
-            if prefix_key in self.prefix_lru:
-                sticky_idx, ts = self.prefix_lru[prefix_key]
-                if self.cfg.prefix_ttl_s > 0 and (now - ts) > self.cfg.prefix_ttl_s:
-                    self.prefix_lru.pop(prefix_key, None)
-                elif exclude is None or sticky_idx not in exclude:
-                    sb = self.backends[sticky_idx]
-                    can_colocate = _can_colocate(sb, is_full_hit=True)
-                    if (
-                        sb.healthy
-                        and can_colocate
-                        and sb.inflight <= min_inflight + self.cfg.sticky_slack
-                    ):
-                        self.prefix_lru[prefix_key] = (sticky_idx, now)
-                        self.prefix_lru.move_to_end(prefix_key)
-                        return _finalize(
-                            sb, is_hit=True, hit_kind="full", is_provisional_hit=False
-                        )
-                    if sb.healthy and not can_colocate:
-                        self.last_acquire_q4_spill = True
-
-            prov_full = self._provisional_prefix.get(prefix_key)
-            if prov_full and not self.last_acquire_q4_spill:
-                prov_eligible: list[BackendState] = []
-                prov_spilled = False
-                for b_idx in prov_full:
-                    if not (0 <= b_idx < n):
-                        continue
-                    if exclude is not None and b_idx in exclude:
-                        continue
-                    sb = self.backends[b_idx]
-                    if not sb.healthy:
-                        continue
-                    can_colocate = _can_colocate(sb, is_full_hit=True)
-                    if can_colocate and sb.inflight <= min_inflight + self.cfg.sticky_slack:
-                        prov_eligible.append(sb)
-                    elif not can_colocate:
-                        prov_spilled = True
-                if prov_eligible:
-                    warm_min = min(b.inflight for b in prov_eligible)
-                    chosen_prov = min(
-                        (b for b in prov_eligible if b.inflight == warm_min),
-                        key=lambda b: (b.index - self._rr_cursor) % n,
-                    )
-                    self._rr_cursor = (chosen_prov.index + 1) % n
-                    return _finalize(
-                        chosen_prov, is_hit=True, hit_kind="full", is_provisional_hit=True
-                    )
-                if prov_spilled:
-                    self.last_acquire_q4_spill = True
-
-        # Priority 2 (Wave-7): exact system+tools warm-card affinity (confirmed + provisional).
-        sys_pick = _pick_multi_card_tier(
-            system_key, self.system_prefix_lru, self._provisional_system_prefix
+        full = self._pick_full_confirmed(ctx)
+        if full is not None:
+            return self._finalize_acquire(ctx, full, hit_kind="full", is_provisional_hit=False)
+        prov = self._pick_full_provisional(ctx)
+        if prov is not None:
+            return self._finalize_acquire(ctx, prov, hit_kind="full", is_provisional_hit=True)
+        tiers = (
+            ("system", system_key, self.system_prefix_lru, self._provisional_system_prefix),
+            (
+                "leading_system",
+                leading_system_key,
+                self.leading_system_prefix_lru,
+                self._provisional_leading_system_prefix,
+            ),
         )
-        if sys_pick is not None:
-            chosen_sys, is_prov_sys = sys_pick
-            return _finalize(
-                chosen_sys, is_hit=True, hit_kind="system", is_provisional_hit=is_prov_sys
-            )
-
-        # Priority 3 (W23-R3): tertiary volatile-stripped leading-system-prefix affinity.
-        lead_pick = _pick_multi_card_tier(
-            leading_system_key,
-            self.leading_system_prefix_lru,
-            self._provisional_leading_system_prefix,
+        for hit_kind, key, confirmed_lru, provisional_map in tiers:
+            pick = self._pick_multi_card_tier(ctx, key, confirmed_lru, provisional_map)
+            if pick is not None:
+                return self._finalize_acquire(
+                    ctx, pick[0], hit_kind=hit_kind, is_provisional_hit=pick[1]
+                )
+        return self._finalize_acquire(
+            ctx, self._pick_least_busy(ctx), hit_kind="miss", is_provisional_hit=False
         )
-        if lead_pick is not None:
-            chosen_lead, is_prov_lead = lead_pick
-            return _finalize(
-                chosen_lead,
-                is_hit=True,
-                hit_kind="leading_system",
-                is_provisional_hit=is_prov_lead,
-            )
-
-        # Priority 4: least-busy with fair round-robin tie-break across backends at `min_inflight`.
-        chosen: BackendState | None = None
-        for offset in range(n):
-            idx = (self._rr_cursor + offset) % n
-            b = self.backends[idx]
-            if b.healthy and (exclude is None or idx not in exclude) and b.inflight == min_inflight:
-                chosen = b
-                self._rr_cursor = (idx + 1) % n
-                break
-        if chosen is None:
-            raise RuntimeError("No eligible backend selected in acquire_backend")
-        return _finalize(chosen, is_hit=False, hit_kind="miss", is_provisional_hit=False)
 
     def release_backend(self, backend: BackendState) -> None:
         if backend.inflight > 0:
@@ -1427,12 +1502,12 @@ class Dp4RouterState:
 
     def status_payload(self) -> dict[str, Any]:
         healthy = self.healthy_count()
-        total = len(self.backends)
+        cfg = self.cfg
         return {
             "status": "ok" if healthy > 0 else "degraded",
             "router": "banz_dp4_router",
             "healthy_backends": healthy,
-            "total_backends": total,
+            "total_backends": len(self.backends),
             "requests_total": self.requests_total,
             "prefix_hits_total": self.prefix_hits_total,
             "system_prefix_hits_total": self.system_prefix_hits_total,
@@ -1440,17 +1515,23 @@ class Dp4RouterState:
             "provisional_affinity_hits_total": self.provisional_affinity_hits_total,
             "provisional_affinity_rollbacks_total": self.provisional_affinity_rollbacks_total,
             "prefix_misses_total": self.prefix_misses_total,
+            "prefix_misses_cold_total": self.prefix_misses_cold_total,
+            "prefix_misses_busy_total": self.prefix_misses_busy_total,
+            "full_prefix_rejections_total": self.full_prefix_rejections_total,
             "prefix_cache_entries": len(self.prefix_lru),
             "system_prefix_cache_entries": len(self.system_prefix_lru),
             "leading_system_prefix_cache_entries": len(self.leading_system_prefix_lru),
-            "sticky_slack": self.cfg.sticky_slack,
-            "sticky_allow_colocate_over_idle": self.cfg.sticky_allow_colocate_over_idle,
-            "sticky_allow_colocate_over_idle_for_full_hit": self.cfg.sticky_allow_colocate_over_idle_for_full_hit,
-            "spill_max_body_bytes": self.cfg.spill_max_body_bytes,
-            "unhealthy_threshold": self.cfg.unhealthy_threshold,
-            "recovery_threshold": self.cfg.recovery_threshold,
-            "first_byte_timeout_s": self.cfg.effective_first_byte_timeout_s(),
-            "auth_enabled": bool(self.cfg.api_key),
+            "prefix_ttl_s": cfg.prefix_ttl_s,
+            "sticky_slack": cfg.sticky_slack,
+            "sticky_large_slack": cfg.sticky_large_slack,
+            "sticky_large_body_bytes": cfg.sticky_large_body_bytes,
+            "sticky_allow_colocate_over_idle": cfg.sticky_allow_colocate_over_idle,
+            "sticky_allow_colocate_over_idle_for_full_hit": cfg.sticky_allow_colocate_over_idle_for_full_hit,
+            "spill_max_body_bytes": cfg.spill_max_body_bytes,
+            "unhealthy_threshold": cfg.unhealthy_threshold,
+            "recovery_threshold": cfg.recovery_threshold,
+            "first_byte_timeout_s": cfg.effective_first_byte_timeout_s(),
+            "auth_enabled": bool(cfg.api_key),
             "auth_rejections_total": self.auth_rejections_total,
             "failovers_total": self.failovers_total,
             "client_aborts_total": self.client_aborts_total,
@@ -1458,102 +1539,77 @@ class Dp4RouterState:
             "backends": [b.to_status_dict() for b in self.backends],
         }
 
+    def _router_metric_families(self) -> tuple[tuple[str, str, str, Any], ...]:
+        """Router-wide Prometheus families as (name, type, help, value), in exposition order."""
+        p = "banz_dp4_router_"
+        return (
+            (p + "healthy_backends", "gauge", "Number of healthy DP4 backends.", self.healthy_count()),
+            (p + "total_backends", "gauge", "Total configured DP4 backends.", len(self.backends)),
+            (p + "requests_total", "counter", "Total proxied HTTP requests.", self.requests_total),
+            (p + "prefix_hits_total", "counter",
+             "Sticky prefix-cache route hits (full + system + leading_system).", self.prefix_hits_total),
+            (p + "system_prefix_hits_total", "counter",
+             "Secondary system+tools warm-card affinity hits.", self.system_prefix_hits_total),
+            (p + "leading_system_prefix_hits_total", "counter",
+             "Tertiary volatile-stripped leading-system-prefix affinity hits.",
+             self.leading_system_prefix_hits_total),
+            (p + "provisional_affinity_hits_total", "counter",
+             "Pre-TTFT provisional affinity hits.", self.provisional_affinity_hits_total),
+            (p + "provisional_affinity_rollbacks_total", "counter",
+             "Pre-200 provisional affinity rollbacks.", self.provisional_affinity_rollbacks_total),
+            (p + "prefix_misses_total", "counter",
+             "Prefix-keyed requests routed least-busy.", self.prefix_misses_total),
+            (p + "auth_rejections_total", "counter",
+             "Unauthorized (401) requests rejected by API key auth.", self.auth_rejections_total),
+            (p + "prefix_cache_entries", "gauge", "Active full-prefix LRU entries.", len(self.prefix_lru)),
+            (p + "system_prefix_cache_entries", "gauge",
+             "Active system+tools prefix LRU entries.", len(self.system_prefix_lru)),
+            (p + "leading_system_prefix_cache_entries", "gauge",
+             "Active leading-system-prefix LRU entries.", len(self.leading_system_prefix_lru)),
+            (p + "failovers_total", "counter",
+             "Pre-first-byte failovers across backends.", self.failovers_total),
+            (p + "client_aborts_total", "counter",
+             "Mid-stream client disconnects propagated.", self.client_aborts_total),
+            (p + "prefix_misses_cold_total", "counter",
+             "Prefix-keyed misses with no known warm card (new session or expired affinity).",
+             self.prefix_misses_cold_total),
+            (p + "prefix_misses_busy_total", "counter",
+             "Prefix-keyed misses where a warm card existed but was over slack or spilled.",
+             self.prefix_misses_busy_total),
+            (p + "full_prefix_rejections_total", "counter",
+             "Exact session prefix known on a healthy card but routed elsewhere.",
+             self.full_prefix_rejections_total),
+        )
+
     def render_prometheus_metrics(self) -> str:
-        lines = [
-            "# HELP banz_dp4_router_healthy_backends Number of healthy DP4 backends.",
-            "# TYPE banz_dp4_router_healthy_backends gauge",
-            f"banz_dp4_router_healthy_backends {self.healthy_count()}",
-            "# HELP banz_dp4_router_total_backends Total configured DP4 backends.",
-            "# TYPE banz_dp4_router_total_backends gauge",
-            f"banz_dp4_router_total_backends {len(self.backends)}",
-            "# HELP banz_dp4_router_requests_total Total proxied HTTP requests.",
-            "# TYPE banz_dp4_router_requests_total counter",
-            f"banz_dp4_router_requests_total {self.requests_total}",
-            "# HELP banz_dp4_router_prefix_hits_total Sticky prefix-cache route hits (full + system + leading_system).",
-            "# TYPE banz_dp4_router_prefix_hits_total counter",
-            f"banz_dp4_router_prefix_hits_total {self.prefix_hits_total}",
-            "# HELP banz_dp4_router_system_prefix_hits_total Secondary system+tools warm-card affinity hits.",
-            "# TYPE banz_dp4_router_system_prefix_hits_total counter",
-            f"banz_dp4_router_system_prefix_hits_total {self.system_prefix_hits_total}",
-            "# HELP banz_dp4_router_leading_system_prefix_hits_total Tertiary volatile-stripped leading-system-prefix affinity hits.",
-            "# TYPE banz_dp4_router_leading_system_prefix_hits_total counter",
-            f"banz_dp4_router_leading_system_prefix_hits_total {self.leading_system_prefix_hits_total}",
-            "# HELP banz_dp4_router_provisional_affinity_hits_total Pre-TTFT provisional affinity hits.",
-            "# TYPE banz_dp4_router_provisional_affinity_hits_total counter",
-            f"banz_dp4_router_provisional_affinity_hits_total {self.provisional_affinity_hits_total}",
-            "# HELP banz_dp4_router_provisional_affinity_rollbacks_total Pre-200 provisional affinity rollbacks.",
-            "# TYPE banz_dp4_router_provisional_affinity_rollbacks_total counter",
-            f"banz_dp4_router_provisional_affinity_rollbacks_total {self.provisional_affinity_rollbacks_total}",
-            "# HELP banz_dp4_router_prefix_misses_total Prefix-keyed requests routed least-busy.",
-            "# TYPE banz_dp4_router_prefix_misses_total counter",
-            f"banz_dp4_router_prefix_misses_total {self.prefix_misses_total}",
-            "# HELP banz_dp4_router_auth_rejections_total Unauthorized (401) requests rejected by API key auth.",
-            "# TYPE banz_dp4_router_auth_rejections_total counter",
-            f"banz_dp4_router_auth_rejections_total {self.auth_rejections_total}",
-            "# HELP banz_dp4_router_prefix_cache_entries Active full-prefix LRU entries.",
-            "# TYPE banz_dp4_router_prefix_cache_entries gauge",
-            f"banz_dp4_router_prefix_cache_entries {len(self.prefix_lru)}",
-            "# HELP banz_dp4_router_system_prefix_cache_entries Active system+tools prefix LRU entries.",
-            "# TYPE banz_dp4_router_system_prefix_cache_entries gauge",
-            f"banz_dp4_router_system_prefix_cache_entries {len(self.system_prefix_lru)}",
-            "# HELP banz_dp4_router_leading_system_prefix_cache_entries Active leading-system-prefix LRU entries.",
-            "# TYPE banz_dp4_router_leading_system_prefix_cache_entries gauge",
-            f"banz_dp4_router_leading_system_prefix_cache_entries {len(self.leading_system_prefix_lru)}",
-            "# HELP banz_dp4_router_failovers_total Pre-first-byte failovers across backends.",
-            "# TYPE banz_dp4_router_failovers_total counter",
-            f"banz_dp4_router_failovers_total {self.failovers_total}",
-            "# HELP banz_dp4_router_client_aborts_total Mid-stream client disconnects propagated.",
-            "# TYPE banz_dp4_router_client_aborts_total counter",
-            f"banz_dp4_router_client_aborts_total {self.client_aborts_total}",
-        ]
-        # Audit P2-13: strictly group all samples per metric family (Prometheus 0.0.4 spec).
+        lines: list[str] = []
+        for mname, mtype, mhelp, value in self._router_metric_families():
+            lines.extend((f"# HELP {mname} {mhelp}", f"# TYPE {mname} {mtype}", f"{mname} {value}"))
+        # Strictly group all samples per metric family (Prometheus 0.0.4 spec).
         labels = [
             f'index="{b.index}",backend="{_prom_escape(b.url)}"' for b in self.backends
         ]
-        families: tuple[tuple[str, str, str, Any], ...] = (
-            (
-                "banz_dp4_backend_healthy",
-                "gauge",
-                "Backend health status (1=healthy, 0=down).",
-                lambda b: 1 if b.healthy else 0,
-            ),
-            (
-                "banz_dp4_backend_inflight",
-                "gauge",
-                "Active in-flight requests on backend.",
-                lambda b: b.inflight,
-            ),
-            (
-                "banz_dp4_backend_requests_total",
-                "counter",
-                "Total requests assigned to backend.",
-                lambda b: b.requests_total,
-            ),
-            (
-                "banz_dp4_backend_errors_total",
-                "counter",
-                "Upstream connection/protocol errors on backend.",
-                lambda b: b.errors_total,
-            ),
-            (
-                "banz_dp4_backend_prefix_hits_total",
-                "counter",
-                "Sticky prefix hits served by backend.",
-                lambda b: b.prefix_hits_total,
-            ),
-            (
-                "banz_dp4_backend_bytes_streamed_total",
-                "counter",
-                "Upstream response body bytes forwarded.",
-                lambda b: b.bytes_streamed_total,
-            ),
-        )
-        for mname, mtype, mhelp, getter in families:
+        for mname, mtype, mhelp, getter in _BACKEND_METRIC_FAMILIES:
             lines.append(f"# HELP {mname} {mhelp}")
             lines.append(f"# TYPE {mname} {mtype}")
             for b, lbl in zip(self.backends, labels, strict=True):
                 lines.append(f"{mname}{{{lbl}}} {getter(b)}")
         return "\n".join(lines) + "\n"
+
+
+_BACKEND_METRIC_FAMILIES: tuple[tuple[str, str, str, Any], ...] = (
+    ("banz_dp4_backend_healthy", "gauge", "Backend health status (1=healthy, 0=down).",
+     lambda b: 1 if b.healthy else 0),
+    ("banz_dp4_backend_inflight", "gauge", "Active in-flight requests on backend.", lambda b: b.inflight),
+    ("banz_dp4_backend_requests_total", "counter", "Total requests assigned to backend.",
+     lambda b: b.requests_total),
+    ("banz_dp4_backend_errors_total", "counter", "Upstream connection/protocol errors on backend.",
+     lambda b: b.errors_total),
+    ("banz_dp4_backend_prefix_hits_total", "counter", "Sticky prefix hits served by backend.",
+     lambda b: b.prefix_hits_total),
+    ("banz_dp4_backend_bytes_streamed_total", "counter", "Upstream response body bytes forwarded.",
+     lambda b: b.bytes_streamed_total),
+)
 
 
 async def _http_probe_once(
@@ -2764,8 +2820,27 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument(
         "--prefix-ttl-secs",
         type=float,
-        default=1800.0,
-        help="Prefix affinity TTL in seconds (default: 1800)",
+        default=DEFAULT_PREFIX_TTL_S,
+        help=f"Prefix affinity TTL in seconds (default: {DEFAULT_PREFIX_TTL_S:g})",
+    )
+    ap.add_argument(
+        "--sticky-large-slack",
+        type=int,
+        default=DEFAULT_STICKY_LARGE_SLACK,
+        help=(
+            "Inflight slack for exact session-prefix hits whose body is >= --sticky-large-body-bytes "
+            f"(cold re-prefill of a long session costs more than sharing the warm card; default: "
+            f"{DEFAULT_STICKY_LARGE_SLACK})"
+        ),
+    )
+    ap.add_argument(
+        "--sticky-large-body-bytes",
+        type=int,
+        default=DEFAULT_STICKY_LARGE_BODY_BYTES,
+        help=(
+            "Body size at which exact session-prefix hits use --sticky-large-slack "
+            f"(0 disables; default: {DEFAULT_STICKY_LARGE_BODY_BYTES})"
+        ),
     )
     ap.add_argument(
         "--sticky-slack",
@@ -2886,6 +2961,8 @@ def main(argv: list[str] | None = None) -> int:
         args.max_connections < 1
         or args.max_body_bytes <= 0
         or args.sticky_slack < 0
+        or args.sticky_large_slack < 0
+        or args.sticky_large_body_bytes < 0
         or args.spill_max_body_bytes < 0
         or args.unhealthy_threshold < 1
         or args.recovery_threshold < 1
@@ -2927,6 +3004,8 @@ def main(argv: list[str] | None = None) -> int:
         prefix_max_entries=args.prefix_max_entries,
         prefix_ttl_s=args.prefix_ttl_secs,
         sticky_slack=args.sticky_slack,
+        sticky_large_slack=args.sticky_large_slack,
+        sticky_large_body_bytes=args.sticky_large_body_bytes,
         sticky_allow_colocate_over_idle=args.sticky_allow_colocate_over_idle,
         sticky_allow_colocate_over_idle_for_full_hit=args.sticky_allow_colocate_over_idle_for_full_hit,
         spill_max_body_bytes=args.spill_max_body_bytes,

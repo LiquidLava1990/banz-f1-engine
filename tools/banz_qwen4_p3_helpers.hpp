@@ -8139,6 +8139,32 @@ struct Qwen4PrefillFlashContext {
     uint64_t                                                      flash_rebuilds          = 0ULL; // [Wave 9 W9-05] SCAL-OOM rebuild/chunk-retry counter
     uint64_t                                                      plan_cache_evictions    = 0ULL;
     uint64_t                                                      oom_bypasses            = 0ULL; // [Wave 12 #7/#8] Fail-closed flash OOM bypass counter
+    // Non-OOM resident template failures that fell through to the non-resident flash plan
+    // (instead of dropping the layer to TPC attention). After `kResidentSoftFailLatch`
+    // consecutive failures the resident path is skipped for the rest of the process.
+    static constexpr uint32_t                                     kResidentSoftFailLatch  = 4u;
+    uint64_t                                                      resident_soft_failures  = 0ULL;
+    uint32_t                                                      resident_soft_fail_streak = 0u;
+    bool                                                          resident_disabled       = false;
+
+    void note_resident_success() noexcept { resident_soft_fail_streak = 0u; }
+
+    void note_resident_soft_failure(const char* phase_tag) noexcept {
+        ++resident_soft_failures;
+        ++resident_soft_fail_streak;
+        const bool latch = !resident_disabled && resident_soft_fail_streak >= kResidentSoftFailLatch;
+        if (resident_soft_failures == 1u || latch) {
+            std::fprintf(stderr,
+                         "[P5-FLASH-ATTN] phase=%s resident template replay failed without OOM "
+                         "(total=%llu streak=%u); %s\n",
+                         phase_tag ? phase_tag : "qwen4_prefill",
+                         static_cast<unsigned long long>(resident_soft_failures),
+                         resident_soft_fail_streak,
+                         latch ? "resident path disabled, non-resident flash plans only"
+                               : "retrying this layer with a non-resident flash plan");
+        }
+        if (latch) resident_disabled = true;
+    }
 
     static inline uint64_t mix_u64(uint64_t h, uint64_t x) noexcept {
         h ^= x;

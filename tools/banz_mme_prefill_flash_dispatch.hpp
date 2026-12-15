@@ -2056,6 +2056,38 @@ inline void write_tpc_tensor_patch(uint8_t* img,
     if (hi > max_dirty) max_dirty = hi;
 }
 
+// Non-tensor descriptor dwords written by the `WREG_BULK(kRegTpcNonTensorBase + 4, 26 QW)` packet
+// (`ntw[1..52]`). With BANZ_INLINE_FIRST_BOX=1, `compile_chain_images` folds box 0 coordinates
+// (`tid_base_dim_0 .. tid_size_dim_4`) into this bulk instead of emitting separate box writes.
+// Those dwords are launch geometry that the resident template never patches, so the sentinel
+// compare skips them; every other dword (kernel base, SRFs, flags) must still match exactly.
+inline constexpr uint32_t kNtBulkDwords = 52u;
+inline constexpr uint32_t kNtBoxFirstDword =
+    static_cast<uint32_t>(offsetof(ge::BlockTpcNonTensorDesc, tid_base_dim_0) / sizeof(uint32_t));
+inline constexpr uint32_t kNtBoxLastDword =
+    static_cast<uint32_t>(offsetof(ge::BlockTpcNonTensorDesc, tid_size_dim_4) / sizeof(uint32_t));
+static_assert(offsetof(ge::BlockTpcNonTensorDesc, tid_base_dim_0) % sizeof(uint32_t) == 0u,
+              "tid_base_dim_0 must be dword aligned");
+static_assert(kNtBoxFirstDword >= 1u && kNtBoxFirstDword <= kNtBoxLastDword,
+              "box coordinate dwords must sit inside the non-tensor bulk write");
+static_assert(kNtBoxLastDword - kNtBoxFirstDword + 1u == 10u,
+              "box coordinates are 5 (base, size) dword pairs");
+static_assert(kNtBoxLastDword < offsetof(ge::BlockTpcNonTensorDesc, srf) / sizeof(uint32_t),
+              "box coordinates must precede the SRF block so SRF patch offsets stay unchanged");
+static_assert(sizeof(ge::BlockTpcNonTensorDesc) >= (kNtBulkDwords + 1u) * sizeof(uint32_t),
+              "BlockTpcNonTensorDesc must cover dw0 plus the 52-dword bulk");
+
+// `bulk` points at the image copy of `ntw[1..52]`; `ntw` is the canonical expected descriptor.
+inline bool non_tensor_bulk_matches(const uint8_t* bulk, const uint32_t* ntw) noexcept {
+    for (uint32_t w = 1u; w <= kNtBulkDwords; ++w) {
+        if (w >= kNtBoxFirstDword && w <= kNtBoxLastDword) continue;
+        uint32_t got = 0u;
+        std::memcpy(&got, bulk + size_t(w - 1u) * sizeof(uint32_t), sizeof(got));
+        if (got != ntw[w]) return false;
+    }
+    return true;
+}
+
 inline bool verify_tpc_tensor_at(const uint8_t* img,
                                  size_t img_bytes,
                                  const TpcTensorPatchLoc& loc,
@@ -2225,9 +2257,9 @@ inline bool scan_tpc_chain_patch_table(const uint8_t* img,
                 tp.small_vlm, tp.wr_rate_limit_rst_token, tp.rd_rate_limit_rst_token);
             const auto* ntw = reinterpret_cast<const uint32_t*>(&exp_nt);
             if (uint64_t(cur.nt0_off) + 4ULL > img_bytes ||
-                uint64_t(cur.ntbulk_off) + 52ULL * sizeof(uint32_t) > img_bytes ||
+                uint64_t(cur.ntbulk_off) + uint64_t(kNtBulkDwords) * sizeof(uint32_t) > img_bytes ||
                 std::memcmp(img + cur.nt0_off, ntw + 0, sizeof(uint32_t)) != 0 ||
-                std::memcmp(img + cur.ntbulk_off, ntw + 1, 52u * sizeof(uint32_t)) != 0) {
+                !non_tensor_bulk_matches(img + cur.ntbulk_off, ntw)) {
                 return fail("Sentinel non-tensor/SRF dword mismatch at op " + std::to_string(cur.op_idx));
             }
 
