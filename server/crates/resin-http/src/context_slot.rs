@@ -73,6 +73,11 @@ pub fn admit(limit: &ContextLimit, slot: &Arc<AtomicBool>, tokens: usize, openai
     Ok(Some(SlotGuard(Arc::clone(slot))))
 }
 
+/// True when the prompt is small enough in bytes that it cannot pass the normal limit.
+pub fn surely_within(limit: &ContextLimit, prompt_bytes: usize) -> bool {
+    prompt_bytes.saturating_add(COUNT_MARGIN_BYTES) <= limit.max_tokens as usize
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,9 +94,4 @@ mod tests {
         drop(guard);
         assert!(admit(&limit, &slot, 15, true).unwrap().is_some());
     }
-}
-
-/// True when the prompt is small enough in bytes that it cannot pass the normal limit.
-pub fn surely_within(limit: &ContextLimit, prompt_bytes: usize) -> bool {
-    prompt_bytes.saturating_add(COUNT_MARGIN_BYTES) <= limit.max_tokens as usize
 }
