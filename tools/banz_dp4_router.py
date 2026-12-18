@@ -765,7 +765,15 @@ def extract_all_prefix_hashes(
         ls_sha.update(leading_sys_digest)
         leading_system_hash = ls_sha.hexdigest()
 
-    return full_hash, system_hash, leading_system_hash
+    full_hash_val = full_hash
+    raw_cache_key = payload.get("prompt_cache_key")
+    if isinstance(raw_cache_key, str) and raw_cache_key.strip():
+        sk_sha = hashlib.sha256()
+        sk_sha.update(b"sesskey\x00")
+        sk_sha.update(raw_cache_key.strip()[:512].encode("utf-8", errors="ignore"))
+        full_hash_val = sk_sha.hexdigest()
+
+    return full_hash_val, system_hash, leading_system_hash
 
 
 def extract_prefix_hashes(
@@ -2370,6 +2378,16 @@ class BanzDp4Router:
                     max_tools_bytes=self.cfg.prefix_tools_bytes,
                     tail_bytes=self.cfg.prefix_tail_bytes,
                 )
+            hdr_sess = ""
+            for hk, hv in req_headers:
+                if hk.lower() in ("x-prompt-cache-key", "x-session-id") and hv.strip():
+                    hdr_sess = hv.strip()[:512]
+                    break
+            if hdr_sess:
+                sk_sha = hashlib.sha256()
+                sk_sha.update(b"sesskey\x00")
+                sk_sha.update(hdr_sess.encode("utf-8", errors="ignore"))
+                prefix_key = sk_sha.hexdigest()
         peer = client_writer.get_extra_info("peername")
         peer_ip = str(peer[0]) if isinstance(peer, tuple) and peer else ""
 
