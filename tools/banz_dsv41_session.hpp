@@ -173,6 +173,7 @@ struct BucketPlan {
     uint64_t                        meta_va = 0u;
     uint64_t                        arena   = 0u;
     std::vector<int32_t>            table_slots;  // a slot a launch row, -1 a padding row; empty before the first write
+    std::vector<dw::TableWrite>     table_bufs;   // persistent host staging buffers (zero mmap/munmap on slot switch)
 };
 
 // The TP4 Direct-RoCE FP32 collective the ranks of one Config share (BANZ_DSV41_ROCE_FP32=1, open_roce_fp32): every
@@ -1630,7 +1631,7 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
                 if (rec.layer_idx >= 0 && static_cast<size_t>(rec.layer_idx) < lmask.size() &&
                     lmask[static_cast<size_t>(rec.layer_idx)] != 0u &&
                     dw::MmeAttnCache::is_q_rope_op(rec.op_name)) {
-                    return r.mme_attn.run_layer(r.card.dev(), *ma, rec.layer_idx, ma_active_rows, e);
+                    return r.mme_attn.run_layer(r.card.dev(), *ma, rec.layer_idx, ma_active_rows, e, r.reduce, r.rank, r.cfg->world);
                 }
                 return true;
             };
@@ -1945,12 +1946,29 @@ inline bool bucket_kv(BucketPlan& b, const std::vector<size_t>& lists, uint32_t 
         parts.push_back({b.views.kv[i].layer, kSeqMetaBytes * rows, list});
     }
     b.slab    = std::make_unique<meta::MetaSlab>(std::span<const meta::LayerBytes>(parts));
+    for (size_t i = 0; i < lists.size(); ++i) {
+        const auto& sl = b.slab->slice(i);
+        if (sl.mask_bytes > 0u) std::memset(b.slab->data() + sl.mask_offset, 0xFF, sl.mask_bytes);
+    }
     b.meta_va = take(b.slab->size());
     for (size_t i = 0; i < lists.size() && b.meta_va != 0u; ++i) {
         dw::DenseKvVa& kv = b.views.kv[i];
         kv.table_rows     = rows;
-        kv.block_va       = take(uint64_t(kv.read_blocks) * 4u * rows);
-        kv.table_va       = kv.write_blocks == 0u ? 0u : take(uint64_t(kv.write_blocks) * 4u * rows);
+        uint64_t shared_blk = 0u;
+        if (kv.read_split && kv.list_width > 0u && kv.read_ratio > 0u) {
+            for (size_t j = 0; j < i; ++j) {
+                const dw::DenseKvVa& prev = b.views.kv[j];
+                if (prev.read_split && prev.list_width > 0u && prev.kv_source == kv.kv_source &&
+                    prev.read_ratio == kv.read_ratio && prev.read_blocks == kv.read_blocks && prev.slots == kv.slots) {
+                    shared_blk = prev.block_va;
+                    break;
+                }
+            }
+        }
+        kv.block_va       = shared_blk != 0u ? shared_blk : take(uint64_t(kv.read_blocks) * 4u * rows);
+        const bool share_wt = kv.write_blocks > 0u && kv.read_split && kv.list_width > 0u &&
+                              kv.write_blocks == kv.read_blocks && kv.kv_source == kv.layer && kv.read_ratio == kv.ratio;
+        kv.table_va       = kv.write_blocks == 0u ? 0u : (share_wt ? kv.block_va : take(uint64_t(kv.write_blocks) * 4u * rows));
         kv.meta_va        = b.meta_va + b.slab->slice(i).seq_meta_offset;
         kv.mask_va        = b.meta_va + b.slab->slice(lists[i]).mask_offset;
         if (kv.block_va == 0u || (kv.write_blocks > 0u && kv.table_va == 0u)) {
@@ -2056,9 +2074,14 @@ inline void log_error(const Rank& r, const std::string& what, const std::string&
 // calls it after setup and before the rank reports its free HBM, so no bucket compiles or takes card memory mid
 // request. A failure is logged as an [ERROR] line.
 inline bool plan_buckets(Rank& r, uint32_t max_rows, std::string& err) {
-    const uint32_t top = top_bucket(max_rows, r.chunk, r.max_bucket);
-    bool           ok  = top > 0u || (err = std::to_string(max_rows) + " rows fit no padded row bucket", false);
     const auto& allowed = allowed_buckets();
+    uint32_t top = top_bucket(max_rows, r.chunk, r.max_bucket);
+    if (!allowed.empty()) {
+        for (const uint32_t ab : allowed) {
+            if (ab <= r.max_bucket && ab > top) top = ab;
+        }
+    }
+    bool ok = top > 0u || (err = std::to_string(max_rows) + " rows fit no padded row bucket", false);
     for (const uint32_t rows : banz::kPaddedRowBuckets) {
         if (!allowed.empty() && std::find(allowed.begin(), allowed.end(), rows) == allowed.end()) continue;
         if (ok && rows > 1u && rows <= top) ok = bucket_of(r, rows, err) != nullptr;
@@ -2070,14 +2093,34 @@ inline bool plan_buckets(Rank& r, uint32_t max_rows, std::string& err) {
 // The bucket's tables pointed at each launch row's slot (dw::batch_slot_tables; padding rows reach no block), written
 // only when the launch's slots change.
 inline bool point_batch_tables(Rank& r, BucketPlan& b, const std::vector<int32_t>& slots, std::string& err) {
-    if (slots == b.table_slots) return true;
-    std::vector<dw::TableWrite> writes;
-    if (!dw::batch_slot_tables(b.views, r.pool, slots, writes, &err)) return false;
-    b.table_slots.clear();  // a write failing part way leaves no slot pattern that would skip the rewrite
-    for (const dw::TableWrite& w : writes) {
-        if (!r.card.put(w.va, w.values.data(), w.values.size() * 4u, err)) return (err = "batch tables: " + err, false);
+    const size_t nrows = slots.size();
+    size_t active_end = 0u;
+    for (size_t j = 0; j < nrows; ++j) {
+        if (slots[j] >= 0) active_end = j + 1u;
     }
-    b.table_slots = slots;
+    if (b.table_slots.size() == nrows) {
+        bool all_match = true;
+        for (size_t j = 0; j < active_end; ++j) {
+            if (slots[j] >= 0 && b.table_slots[j] != slots[j]) { all_match = false; break; }
+        }
+        if (all_match) return true;
+    }
+    const bool first_init = b.table_slots.empty();
+    if (!dw::batch_slot_tables(b.views, r.pool, slots, b.table_bufs, &err)) return false;
+    std::vector<int32_t> prev_slots = std::move(b.table_slots);
+    b.table_slots.clear();  // a write failing part way leaves no slot pattern that would skip the rewrite
+    const size_t copy_rows = (first_init || active_end == 0u) ? nrows : active_end;
+    for (const dw::TableWrite& w : b.table_bufs) {
+        const size_t per_row = nrows > 0u ? (w.values.size() / nrows) : 0u;
+        const size_t bytes   = copy_rows * per_row * 4u;
+        if (bytes > 0u && !r.card.put(w.va, w.values.data(), bytes, err)) return (err = "batch tables: " + err, false);
+    }
+    if (!first_init && prev_slots.size() == nrows && copy_rows < nrows) {
+        for (size_t j = 0; j < copy_rows; ++j) prev_slots[j] = slots[j];
+        b.table_slots = std::move(prev_slots);
+    } else {
+        b.table_slots = slots;
+    }
     return true;
 }
 
@@ -2149,6 +2192,62 @@ inline bool put_lists(Rank& r, const dw::DenseKvVa& kv, const std::vector<int32_
 // bucket's slab, or with the card's indexer (or BANZ_DSV41_META_SLAB=0) each buffer alone, the card's part untouched.
 inline bool write_batch_meta(Rank& r, BucketPlan& b, const std::vector<int32_t>& positions, std::string& err) {
     const bool card_topk = r.cfg->indexer, whole = meta_slab_on();
+    if (whole && card_topk && b.slab != nullptr && b.views.kv.size() == r.list_slice.size()) {
+        const size_t nrows = positions.size();
+        for (size_t i = 0; i < b.views.kv.size(); ++i) {
+            const dw::DenseKvVa& kv = b.views.kv[i];
+            const auto& sl = b.slab->slice(i);
+            if (sl.seq_meta_bytes < nrows * 16u) {
+                return (err = "layer " + std::to_string(kv.layer) + ": batched seq_meta past its slab part", false);
+            }
+            int32_t* sdst = reinterpret_cast<int32_t*>(b.slab->data() + sl.seq_meta_offset);
+            const bool comp = dw::reads_compressed(kv);
+            const uint32_t w = kv.window;
+            for (size_t j = 0; j < nrows; ++j) {
+                const int32_t p = positions[j];
+                int32_t* sj = sdst + j * 4u;
+                if (p < 0) {
+                    sj[0] = 0; sj[1] = -1; sj[2] = 0; sj[3] = 0;
+                } else if (comp) {
+                    const uint32_t groups = uint32_t(p + 1) / kv.read_ratio;
+                    sj[0] = static_cast<int32_t>(w + groups);
+                    sj[1] = p;
+                    sj[2] = 0;
+                    sj[3] = static_cast<int32_t>(w + std::min(groups, kTopK));
+                } else {
+                    sj[0] = static_cast<int32_t>(w);
+                    sj[1] = p;
+                    sj[2] = 0;
+                    sj[3] = static_cast<int32_t>(w);
+                }
+            }
+            const bool owns_list = r.list_slice[i] == i;
+            if (owns_list && w > 0u) {
+                if (sl.mask_bytes < nrows * size_t(kv.list_width) * 4u) {
+                    return (err = "layer " + std::to_string(kv.layer) + ": batched list past its slab part", false);
+                }
+                int32_t* mdst = reinterpret_cast<int32_t*>(b.slab->data() + sl.mask_offset);
+                const bool w_pow2 = (w & (w - 1u)) == 0u;
+                const uint32_t w_mask = w - 1u;
+                for (size_t j = 0; j < nrows; ++j) {
+                    const int32_t p = positions[j];
+                    int32_t* mrow = mdst + j * kv.list_width;
+                    if (p < 0) {
+                        std::memset(mrow, 0xFF, size_t(w) * 4u);
+                    } else {
+                        const uint32_t oldest = (w_pow2 ? (static_cast<uint32_t>(p) & w_mask)
+                                                        : (static_cast<uint32_t>(p) % w)) + 1u;
+                        for (uint32_t k = 0; k < w; ++k) {
+                            uint32_t s = oldest + k;
+                            if (s >= w) s -= w;
+                            mrow[k] = static_cast<int32_t>(s) > p ? -1 : static_cast<int32_t>(s);
+                        }
+                    }
+                }
+            }
+        }
+        return r.card.put(b.meta_va, b.slab->data(), b.slab->size(), err);
+    }
     static const std::vector<int32_t> kEmptyList;
     std::vector<int32_t> seq, list;
     for (size_t i = 0; i < b.views.kv.size(); ++i) {
@@ -2280,7 +2379,7 @@ struct SharedEngramState {
 inline uint32_t engram_threads() {
     if (const char* v = std::getenv("BANZ_DSV41_ENGRAM_THREADS")) {
         const unsigned long n = std::strtoul(v, nullptr, 10);
-        return n == 0ul ? 1u : uint32_t(std::min<unsigned long>(n, 16ul));
+        return n == 0ul ? 1u : uint32_t(std::min<unsigned long>(n, 32ul));
     }
     return 4u;
 }
@@ -2288,9 +2387,8 @@ inline uint32_t engram_threads() {
 inline bool batch_inputs(Rank& r, const BatchRow* rows, const Launch& l, const act::ActivationPlan& plan, Inputs& in,
                          std::string& err) {
     const size_t        n = l.at.size();
-    std::vector<Inputs> per_row(l.bucket);
     if (n >= 2u && r.cfg != nullptr && r.cfg->engram != nullptr && r.cfg->engram->tables().layers() > 0u) {
-        const uint32_t          hc     = r.driver.graph().spec().residual.hc_mult;
+        const uint32_t          hc     = std::max(1u, r.driver.graph().spec().residual.hc_mult);
         const dw::EngramTables& t      = r.cfg->engram->tables();
         const uint32_t          layers = t.layers();
         const size_t            stride = size_t(layers) * t.cols();
@@ -2300,7 +2398,6 @@ inline bool batch_inputs(Rank& r, const BatchRow* rows, const Launch& l, const a
             if (w.slot_id >= r.ngram.size()) {
                 return (err = "no n-gram history for slot " + std::to_string(w.slot_id), false);
             }
-            per_row[j]        = text_row(r.views, hc, w.position, w.token, w.slot_id);
             const int64_t tok = w.token;
             if (!dw::engram_hash(t, r.ngram[w.slot_id], &tok, nullptr, 1u, &ids[j * stride], &err)) return false;
         }
@@ -2313,7 +2410,7 @@ inline bool batch_inputs(Rank& r, const BatchRow* rows, const Launch& l, const a
                 auto buf = std::make_shared<SharedEngramRows>(layers, std::vector<uint16_t>(n * width));
                 std::vector<uint16_t*> out_ptrs(layers);
                 for (uint32_t li = 0; li < layers; ++li) out_ptrs[li] = (*buf)[li].data();
-                const uint32_t workers = std::max(engram_threads(), 8u);
+                const uint32_t workers = std::max(engram_threads(), 16u);
                 if (!st->pool || st->pool->workers() != workers) {
                     st->pool = std::make_unique<dw::EngramGatherPool>(*r.cfg->engram, workers);
                 }
@@ -2356,6 +2453,81 @@ inline bool batch_inputs(Rank& r, const BatchRow* rows, const Launch& l, const a
             gathered_sp = std::move(buf);
         }
         const size_t row_bytes = width * sizeof(uint16_t);
+        const size_t bkt = l.bucket;
+        const int32_t pad_slot = static_cast<int32_t>(slots_of(r));
+        in.clear();
+        auto make_i32 = [&](const std::string& name, size_t expected, int32_t pad_val, auto fn) -> bool {
+            Bytes buf(bkt * 4u, 0u);
+            int32_t* p = reinterpret_cast<int32_t*>(buf.data());
+            for (size_t j = 0; j < n; ++j) p[j] = fn(rows[l.at[j]]);
+            for (size_t j = n; j < bkt; ++j) p[j] = pad_val;
+            if (buf.size() != expected) return false;
+            in.emplace(name, std::move(buf));
+            return true;
+        };
+        bool direct_ok = true;
+        for (const act::PlannedBuffer& pb : plan.buffers) {
+            if (pb.kind != act::Role::StepIn) continue;
+            if (pb.name == "step.token_ids") {
+                direct_ok = direct_ok && make_i32(pb.name, pb.bytes, 0, [](const BatchRow& w) { return w.token; });
+            } else if (pb.name == "step.positions") {
+                direct_ok = direct_ok && make_i32(pb.name, pb.bytes, -1, [](const BatchRow& w) { return w.position; });
+            } else if (pb.name == "step.row_slots") {
+                direct_ok = direct_ok && make_i32(pb.name, pb.bytes, pad_slot, [](const BatchRow& w) { return int32_t(w.slot_id); });
+            } else if (pb.name == "step.is_image") {
+                direct_ok = direct_ok && make_i32(pb.name, pb.bytes, 0, [](const BatchRow&) { return 0; });
+            } else if (pb.name == "step.eg_keep") {
+                direct_ok = direct_ok && make_i32(pb.name, pb.bytes, 0, [](const BatchRow&) { return 1; });
+            } else if (pb.name == "step.ffn_pre") {
+                const size_t need = bkt * hc * 4u;
+                if (pb.bytes == need) {
+                    Bytes buf(need, 0u);
+                    float* p = reinterpret_cast<float*>(buf.data());
+                    for (size_t j = 0; j < bkt; ++j) p[j] = 1.0f;
+                    in.emplace(pb.name, std::move(buf));
+                } else if (pb.bytes == hc * 4u) {
+                    Bytes buf(hc * 4u, 0u);
+                    float* p = reinterpret_cast<float*>(buf.data());
+                    p[0] = 1.0f;
+                    in.emplace(pb.name, std::move(buf));
+                } else {
+                    direct_ok = false;
+                }
+            } else {
+                bool matched = false;
+                for (uint32_t li = 0; li < layers; ++li) {
+                    if (pb.name == ("L" + std::to_string(t.layer_ids[li]) + ".eg_rows")) {
+                        if (pb.bytes != bkt * row_bytes) { direct_ok = false; break; }
+                        Bytes buf(pb.bytes, 0u);
+                        std::memcpy(buf.data(), (*gathered_sp)[li].data(), n * row_bytes);
+                        in.emplace(pb.name, std::move(buf));
+                        matched = true;
+                        break;
+                    }
+                }
+                if (!matched && direct_ok) {
+                    for (const dw::DenseKvVa& kv : r.views.kv) {
+                        if (kv.ratio > 0u && pb.name == ("L" + std::to_string(kv.layer) + ".csa_positions")) {
+                            const int32_t ratio = int32_t(kv.ratio);
+                            direct_ok = direct_ok && make_i32(pb.name, pb.bytes, 0, [ratio](const BatchRow& w) {
+                                return std::max(0, w.position + 1 - ratio);
+                            });
+                            matched = true;
+                            break;
+                        }
+                    }
+                }
+                if (!matched) direct_ok = false;
+            }
+            if (!direct_ok) break;
+        }
+        if (direct_ok) return true;
+        // Fallback if a custom plan introduces an unexpected StepIn buffer.
+        std::vector<Inputs> per_row(l.bucket);
+        for (size_t j = 0; j < n; ++j) {
+            const BatchRow& w = rows[l.at[j]];
+            per_row[j] = text_row(r.views, hc, w.position, w.token, w.slot_id);
+        }
         for (uint32_t li = 0; li < layers; ++li) {
             const std::string key = "L" + std::to_string(t.layer_ids[li]) + ".eg_rows";
             const uint8_t*    base = reinterpret_cast<const uint8_t*>((*gathered_sp)[li].data());
@@ -2363,11 +2535,13 @@ inline bool batch_inputs(Rank& r, const BatchRow* rows, const Launch& l, const a
                 per_row[j][key].assign(base + j * row_bytes, base + (j + 1u) * row_bytes);
             }
         }
-    } else {
-        for (size_t j = 0; j < n; ++j) {
-            const BatchRow& w = rows[l.at[j]];
-            if (!step_inputs(r, w.position, w.token, per_row[j], err, w.slot_id)) return false;
-        }
+        for (size_t j = n; j < per_row.size(); ++j) per_row[j] = padding_row(per_row.front(), slots_of(r));
+        return merge_rows(per_row, plan, in, err);
+    }
+    std::vector<Inputs> per_row(l.bucket);
+    for (size_t j = 0; j < n; ++j) {
+        const BatchRow& w = rows[l.at[j]];
+        if (!step_inputs(r, w.position, w.token, per_row[j], err, w.slot_id)) return false;
     }
     for (size_t j = n; j < per_row.size(); ++j) per_row[j] = padding_row(per_row.front(), slots_of(r));
     return merge_rows(per_row, plan, in, err);
@@ -2482,17 +2656,32 @@ inline bool step_launch(Rank& r, const BatchRow* rows, const Launch& l, std::vec
         return (err = std::to_string(l.at.size()) + " rows fit no padded row bucket", false);
     }
     if (l.bucket == 1u) return step_row(r, rows[l.at[0]], out[l.at[0]], err);
+    static const bool sl_prof = []() { const char* v = std::getenv("BANZ_DSV41_PROF_STEP"); return v && v[0] == '1'; }();
+    const bool do_p = sl_prof && r.rank == 0u;
+    using clk = std::chrono::steady_clock;
+    auto pms = [](clk::time_point a, clk::time_point b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+    const auto t0 = do_p ? clk::now() : clk::time_point{};
     BucketPlan* b = bucket_of(r, l.bucket, err);
     if (b != nullptr && b->driver.traces_batch_diff()) b->driver.set_trace_rows(trace_rows(rows, l));
     Inputs in;
-    if (b == nullptr || !point_batch_tables(r, *b, launch_slots(rows, l), err) ||
-        !write_batch_meta(r, *b, launch_positions(rows, l), err) ||
-        !batch_inputs(r, rows, l, b->driver.activation_plan(), in, err) ||
-        !execute_on(r, b->driver, b->arena, in, collective_on(r, b->driver, b->arena), err)) {
-        return false;
-    }
+    if (b == nullptr || !point_batch_tables(r, *b, launch_slots(rows, l), err)) return false;
+    const auto t1 = do_p ? clk::now() : t0;
+    if (!write_batch_meta(r, *b, launch_positions(rows, l), err)) return false;
+    const auto t2 = do_p ? clk::now() : t0;
+    if (!batch_inputs(r, rows, l, b->driver.activation_plan(), in, err)) return false;
+    const auto t3 = do_p ? clk::now() : t0;
+    if (!execute_on(r, b->driver, b->arena, in, collective_on(r, b->driver, b->arena), err)) return false;
+    const auto t4 = do_p ? clk::now() : t0;
     if (r.tap_sink && !r.tap_sink(b->driver, b->arena, launch_tap_rows(rows, l), err)) return false;
-    return read_batch_logits(r, *b, rows, l, out, err);
+    const auto t5 = do_p ? clk::now() : t0;
+    const bool ok = read_batch_logits(r, *b, rows, l, out, err);
+    if (do_p) {
+        const auto t6 = clk::now();
+        std::fprintf(stderr, "[PROF_SL] b=%u rows=%zu tbl=%.1f meta=%.1f in=%.1f exec=%.1f tap=%.1f log=%.1f tot=%.1f ms\n",
+                     l.bucket, l.at.size(), pms(t0, t1), pms(t1, t2), pms(t2, t3), pms(t3, t4),
+                     pms(t4, t5), pms(t5, t6), pms(t0, t6));
+    }
+    return ok;
 }
 
 // Launch `i` of `count` as the error of a failing step names it: "launch 3 of 128 (16 rows in the 16 row bucket)".

@@ -5,6 +5,9 @@
 #include "banz/step_executor.hpp"
 
 #include <algorithm>
+#include <cstring>
+#include <unordered_map>
+#include <unordered_set>
 #include <string>
 #include <variant>
 
@@ -438,30 +441,83 @@ std::vector<int32_t> slot_table(const std::vector<int32_t>& table, uint32_t slot
 bool slot_tables(const StepViews& views, const KvPoolLayout& pool, uint32_t slot, std::vector<TableWrite>& out,
                  std::string* err) {
     out.clear();
+    std::unordered_set<uint64_t> seen_va;
     for (size_t i = 0; i < views.kv.size(); ++i) {
+        const size_t before = out.size();
         if (!layer_slot_tables(views.kv[i], pool, i, slot, out, err)) return false;
+        size_t w = before;
+        for (size_t k = before; k < out.size(); ++k) {
+            if (out[k].va == 0u || seen_va.insert(out[k].va).second) {
+                if (w != k) out[w] = std::move(out[k]);
+                ++w;
+            }
+        }
+        out.resize(w);
     }
     for (const IndexerVa& x : views.indexer) {
+        const size_t before = out.size();
         if (x.key_source == x.layer && !key_slot_table(x, slot, out, err)) return false;
+        size_t w = before;
+        for (size_t k = before; k < out.size(); ++k) {
+            if (out[k].va == 0u || seen_va.insert(out[k].va).second) {
+                if (w != k) out[w] = std::move(out[k]);
+                ++w;
+            }
+        }
+        out.resize(w);
     }
     return true;
 }
 
 bool batch_slot_tables(const StepViews& views, const KvPoolLayout& pool, const std::vector<int32_t>& row_slots,
                        std::vector<TableWrite>& out, std::string* err) {
-    out.clear();
-    if (row_slots.empty()) return fail(err, "dsv41 views: a batched launch needs at least one row");
-    const size_t            rows = row_slots.size();
-    std::vector<TableWrite> one;
+    if (row_slots.empty()) {
+        out.clear();
+        return fail(err, "dsv41 views: a batched launch needs at least one row");
+    }
+    const size_t rows = row_slots.size();
+    std::unordered_map<uint32_t, std::vector<TableWrite>> cache;
+    auto get_slot = [&](uint32_t sl, const std::vector<TableWrite>*& ptr) -> bool {
+        auto it = cache.find(sl);
+        if (it == cache.end()) {
+            std::vector<TableWrite> raw;
+            if (!slot_tables(views, pool, sl, raw, err)) return false;
+            it = cache.emplace(sl, std::move(raw)).first;
+        }
+        ptr = &it->second;
+        return true;
+    };
+    bool reused = false;
     for (size_t r = 0; r < rows; ++r) {
         const bool pad = row_slots[r] < 0;
-        if (!slot_tables(views, pool, pad ? 0u : static_cast<uint32_t>(row_slots[r]), one, err)) return false;
-        if (r == 0u) {
-            for (const TableWrite& w : one) out.push_back({w.va, std::vector<int32_t>(w.values.size() * rows, -1)});
+        const std::vector<TableWrite>* one = nullptr;
+        if (!get_slot(pad ? 0u : static_cast<uint32_t>(row_slots[r]), one)) {
+            out.clear();
+            return false;
         }
-        for (size_t t = 0; t < one.size() && !pad; ++t) {
-            std::copy(one[t].values.begin(), one[t].values.end(), out[t].values.begin() +
-                                                                      static_cast<std::ptrdiff_t>(r * one[t].values.size()));
+        if (r == 0u) {
+            reused = (out.size() == one->size());
+            for (size_t t = 0; reused && t < one->size(); ++t) {
+                if (out[t].va != (*one)[t].va || out[t].values.size() != (*one)[t].values.size() * rows) {
+                    reused = false;
+                }
+            }
+            if (!reused) {
+                out.clear();
+                out.reserve(one->size());
+                for (const TableWrite& w : *one) out.push_back({w.va, std::vector<int32_t>(w.values.size() * rows, -1)});
+            }
+        }
+        if (!pad) {
+            for (size_t t = 0; t < one->size(); ++t) {
+                const auto& vals = (*one)[t].values;
+                std::memcpy(out[t].values.data() + r * vals.size(), vals.data(), vals.size() * sizeof(int32_t));
+            }
+        } else if (reused) {
+            for (size_t t = 0; t < one->size(); ++t) {
+                const size_t n = (*one)[t].values.size();
+                std::memset(out[t].values.data() + r * n, 0xFF, n * sizeof(int32_t));
+            }
         }
     }
     return true;

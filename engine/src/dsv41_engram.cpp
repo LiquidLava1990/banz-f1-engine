@@ -275,12 +275,15 @@ struct GatherJob {
 
 bool rows_inside(const GatherJob& g, size_t n, std::string* err) {
     const uint64_t rows = g.t->tables[g.li].rows;
-    for (size_t i = 0; i < n * g.t->cols(); ++i) {
-        const int64_t id = g.id(i / g.t->cols(), static_cast<uint32_t>(i % g.t->cols()));
-        if (id < 0 || uint64_t(id) >= rows) {
-            return fail(err, "engram gather: row " + std::to_string(id) + " of layer " +
-                                 std::to_string(g.t->layer_ids[g.li]) + " is outside its " + std::to_string(rows) +
-                                 " rows");
+    const uint32_t cols = g.t->cols();
+    for (size_t pos = 0; pos < n; ++pos) {
+        for (uint32_t col = 0; col < cols; ++col) {
+            const int64_t id = g.id(pos, col);
+            if (id < 0 || uint64_t(id) >= rows) {
+                return fail(err, "engram gather: row " + std::to_string(id) + " of layer " +
+                                     std::to_string(g.t->layer_ids[g.li]) + " is outside its " + std::to_string(rows) +
+                                     " rows");
+            }
         }
     }
     return true;
@@ -296,8 +299,24 @@ void gather_row(const GatherJob& g, size_t pos, uint32_t col) noexcept {
 }
 
 void gather_range(const GatherJob& g, size_t b, size_t e) noexcept {
-    for (size_t i = b; i < e; ++i) {
-        for (uint32_t j = 0; j < g.t->cols(); ++j) gather_row(g, i, j);
+    const EngramTables& t = *g.t;
+    const uint32_t cols = t.cols();
+    const size_t rb = t.row_bytes;
+    const size_t total = (e - b) * size_t(cols);
+    constexpr size_t kPrefetchDist = 6u;
+    for (size_t idx = 0; idx < total; ++idx) {
+#if defined(__GNUC__) || defined(__clang__)
+        if (idx + kPrefetchDist < total) {
+            const size_t p_idx = idx + kPrefetchDist;
+            const size_t p_pos = b + p_idx / cols;
+            const uint32_t p_col = static_cast<uint32_t>(p_idx % cols);
+            const uint8_t* pf = g.table + uint64_t(g.id(p_pos, p_col)) * rb;
+            for (size_t off = 0; off < rb; off += 64u) __builtin_prefetch(pf + off, 0, 0);
+        }
+#endif
+        const size_t pos = b + idx / cols;
+        const uint32_t col = static_cast<uint32_t>(idx % cols);
+        gather_row(g, pos, col);
     }
 }
 

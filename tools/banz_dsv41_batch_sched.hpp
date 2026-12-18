@@ -80,6 +80,7 @@ struct SchedConfig {
     uint32_t               max_positions             = kBaseMaxPositions;
     uint32_t               solo_prefill_budget       = kDefaultSoloPrefillBudget;
     uint32_t               concurrent_prefill_budget = kDefaultConcurrentBudget;
+    uint32_t               max_slot_prefill_chunk    = 0u;
     bool                   indexer_active            = false;
     zos::AdaptiveZosPolicy zos_policy{};
     yoco::YocoLadderConfig yoco_cfg{};
@@ -314,6 +315,7 @@ private:
             if (s.state != SlotState::kPrefill || s.cancelled || s.prefilled >= s.prompt_len) continue;
             const uint32_t prompt_rem = s.prompt_len - s.prefilled;
             uint32_t       slot_cap   = remaining;
+            if (cfg_.max_slot_prefill_chunk > 0u) slot_cap = std::min(slot_cap, cfg_.max_slot_prefill_chunk);
             if (s.prefill_budget_hint > 0u) slot_cap = std::min(slot_cap, s.prefill_budget_hint);
             const uint32_t chunk = std::min(prompt_rem, slot_cap);
             const bool     final = (s.prefilled + chunk == s.prompt_len);

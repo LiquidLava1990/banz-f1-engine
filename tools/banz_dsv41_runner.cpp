@@ -716,6 +716,14 @@ bool serve_v2(Crew& crew, sv::Wire& wire, sv::Inbox& inbox, const Flags& f, cons
         scfg.solo_prefill_budget       = f.prefill_budget;
         scfg.concurrent_prefill_budget = f.prefill_budget;
     }
+    {
+        uint32_t pc = 0u;
+        std::string pc_err;
+        if (ss::prefill_chunk(pc, pc_err) && pc > 0u &&
+            (scfg.solo_prefill_budget > pc || scfg.concurrent_prefill_budget > pc)) {
+            scfg.max_slot_prefill_chunk = pc;
+        }
+    }
     // Crew handles multi-row batches directly when BANZ_DSV41_BATCH_STEP=1 (and rows.size() > 1).
     sv::SerialBatchStepper serial_adapter(crew);
     sv::BatchStepper&      adapter = crew.batch_step_enabled()

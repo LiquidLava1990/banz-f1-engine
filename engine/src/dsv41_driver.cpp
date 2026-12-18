@@ -1038,15 +1038,36 @@ bool collapse_hc_rows(const uint8_t* raw, size_t bytes, uint32_t rows, uint32_t 
         return fail(err, std::to_string(bytes) + " B is not " + std::to_string(rows) + " rows of " +
                              std::to_string(hc) + " x " + std::to_string(hidden) + " BF16 streams");
     }
-    std::vector<uint16_t> in(values);
-    std::memcpy(in.data(), raw, bytes);
-    out.assign(size_t(rows) * hidden, 0u);
-    for (size_t r = 0; r < rows; ++r) {
-        const uint16_t* row = in.data() + r * hc * hidden;
-        for (size_t c = 0; c < hidden; ++c) {
-            float sum = 0.0f;
-            for (size_t k = 0; k < hc; ++k) sum += bf16_to_f32(row[k * hidden + c]);
-            out[r * hidden + c] = f32_to_bf16(sum / float(hc));
+    out.resize(size_t(rows) * hidden);
+    auto load_u16 = [](const uint8_t* p) noexcept -> uint16_t {
+        uint16_t v = 0u;
+        std::memcpy(&v, p, sizeof(v));
+        return v;
+    };
+    const size_t h_bytes = size_t(hidden) * 2u;
+    if (hc == 4u) {
+        for (size_t r = 0; r < rows; ++r) {
+            const uint8_t* p0 = raw + (r * 4u) * h_bytes;
+            const uint8_t* p1 = p0 + h_bytes;
+            const uint8_t* p2 = p1 + h_bytes;
+            const uint8_t* p3 = p2 + h_bytes;
+            uint16_t* dst = out.data() + r * hidden;
+            for (size_t c = 0; c < hidden; ++c) {
+                const float sum = ((bf16_to_f32(load_u16(p0 + c * 2u)) + bf16_to_f32(load_u16(p1 + c * 2u))) +
+                                   bf16_to_f32(load_u16(p2 + c * 2u))) + bf16_to_f32(load_u16(p3 + c * 2u));
+                dst[c] = f32_to_bf16(sum * 0.25f);
+            }
+        }
+    } else {
+        const float div = float(hc);
+        for (size_t r = 0; r < rows; ++r) {
+            const uint8_t* rbase = raw + r * hc * h_bytes;
+            uint16_t* dst = out.data() + r * hidden;
+            for (size_t c = 0; c < hidden; ++c) {
+                float sum = 0.0f;
+                for (size_t k = 0; k < hc; ++k) sum += bf16_to_f32(load_u16(rbase + k * h_bytes + c * 2u));
+                dst[c] = f32_to_bf16(sum / div);
+            }
         }
     }
     return true;

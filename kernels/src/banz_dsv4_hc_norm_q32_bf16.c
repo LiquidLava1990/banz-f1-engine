@@ -56,6 +56,29 @@ static inline float128 hcn_ld(tensor x, int col, int copy, int row, int linear) 
 
 // One 128-value chunk of the collapsed row y, rounded to BF16 and held as FP32: even values in v1 and odd in v2, or
 // with `linear` values 0..63 in v1 and 64..127 in v2.
+#define HCN_VLM_MAX_CHUNKS 64
+#ifdef __TPC__
+static __local__ bfloat128 g_hcn_y[HCN_VLM_MAX_CHUNKS];
+#else
+static bfloat128 g_hcn_y[HCN_VLM_MAX_CHUNKS];
+#endif
+
+// One 128-value chunk of the collapsed row y in linear BF16 lane order (0..127), rounded once with SW_RHNE.
+static inline bfloat128 hcn_y_bf16(tensor x, int col, int row, hcn_mix m) {
+  if (!m.hc) {
+    const int5 at = {col, row, 0, 0, 0};
+    return v_bf16_ld_tnsr_b(at, x);
+  }
+  const float128 x0 = hcn_ld(x, col, 0, row, 1);
+  const float128 x1 = hcn_ld(x, col, 1, row, 1);
+  const float128 x2 = hcn_ld(x, col, 2, row, 1);
+  const float128 x3 = hcn_ld(x, col, 3, row, 1);
+  float128 y;
+  y.v1 = hcn_mix_half(x0.v1, x1.v1, x2.v1, x3.v1, m);
+  y.v2 = hcn_mix_half(x0.v2, x1.v2, x2.v2, x3.v2, m);
+  return convert_float128_to_bfloat128(y, SW_LINEAR | SW_RHNE);
+}
+
 static inline float128 hcn_y(tensor x, int col, int row, hcn_mix m, int linear) {
   if (!m.hc) return hcn_ld(x, col, row, 0, linear);
   const float128 x0 = hcn_ld(x, col, 0, row, linear);
@@ -76,8 +99,15 @@ static inline float64 hcn_upper(float64 v) {
 // Adds one chunk's squares to torch's 32 running lanes (lanes 0..31). torch sums 8-lane vectors 4 at a time, so its
 // rows are 32 values; a linear chunk holds 4 of them (v1 lanes 0..31, v1 lanes 32..63, v2 lanes 0..31, v2 lanes
 // 32..63), added in that order. y is BF16, so y * y is exact.
-static inline float64 hcn_add_chunk(float64 acc, tensor x, int col, int row, hcn_mix m) {
-  const float128 y = hcn_y(x, col, row, m, 1);
+static inline float64 hcn_add_chunk(float64 acc, tensor x, int col, int row, hcn_mix m, int use_cache) {
+  float128 y;
+  if (use_cache) {
+    const bfloat128 yb = hcn_y_bf16(x, col, row, m);
+    g_hcn_y[col >> 7] = yb;
+    y = convert_bfloat128_to_float128(yb, SW_LINEAR);
+  } else {
+    y = hcn_y(x, col, row, m, 1);
+  }
   const float64 q1 = y.v1 * y.v1;
   const float64 q2 = y.v2 * y.v2;
   acc = acc + q1;
@@ -119,7 +149,7 @@ static inline float64 hcn_total32(float64 s) {
 
 // S(y^2) in torch's CPU order (SumKernel.cpp cascade_sum, the AVX2 build torch dispatches: Vectorized<float> of
 // 8 lanes, ILP 4, multi_row_sum levels of 16 rows of 32 values), in every lane.
-static inline float64 hcn_sumsq(tensor x, int row, int dim, hcn_mix m) {
+static inline float64 hcn_sumsq(tensor x, int row, int dim, hcn_mix m, int use_cache) {
   const int rows = dim >> 5;
   hcn_levels lv;
   lv.l1 = 0.0f;
@@ -128,11 +158,11 @@ static inline float64 hcn_sumsq(tensor x, int row, int dim, hcn_mix m) {
   int done = 0;
   for (; done + 16 <= rows; done += 16) {
     float64 block = 0.0f;
-    for (int c = 0; c < 4; ++c) block = hcn_add_chunk(block, x, (done + 4 * c) << 5, row, m);
+    for (int c = 0; c < 4; ++c) block = hcn_add_chunk(block, x, (done + 4 * c) << 5, row, m, use_cache);
     lv = hcn_push(lv, block, done + 16);
   }
   float64 tail = 0.0f;
-  for (; done < rows; done += 4) tail = hcn_add_chunk(tail, x, done << 5, row, m);
+  for (; done < rows; done += 4) tail = hcn_add_chunk(tail, x, done << 5, row, m, use_cache);
   tail = tail + lv.l1;
   tail = tail + lv.l2;
   return hcn_total32(tail + lv.l3);
@@ -185,9 +215,9 @@ static inline float64 hcn_rcp_rn(float64 s, float64 r0) {
 }
 
 // torch's rsqrt(mean(y^2) + eps) of the row, in every lane: rstd 0 when the sum overflows (1 / sqrt(inf)).
-static inline float64 hcn_rstd(tensor x, int row, int dim, float eps, hcn_mix m) {
+static inline float64 hcn_rstd(tensor x, int row, int dim, float eps, hcn_mix m, int use_cache) {
   const float64 d = (float)dim;
-  const float64 ms = hcn_div_rn(hcn_sumsq(x, row, dim, m), d, tpc_rcp_nonneg_f32(d));
+  const float64 ms = hcn_div_rn(hcn_sumsq(x, row, dim, m, use_cache), d, tpc_rcp_nonneg_f32(d));
   const float64 v = ms + eps;
   const float64 s = hcn_sqrt_rn(v, tpc_rsqrt_f32_safe(v));
   const float64 r = hcn_rcp_rn(s, tpc_rcp_nonneg_f32(s));
@@ -195,9 +225,10 @@ static inline float64 hcn_rstd(tensor x, int row, int dim, float eps, hcn_mix m)
 }
 
 static inline void hcn_write(tensor x, tensor weight, tensor out, tensor out_q, int row, int dim, int flags,
-                             float64 rstd, hcn_mix m) {
+                             float64 rstd, hcn_mix m, int use_cache) {
   for (int col = 0; col < dim; col += 128) {
-    const float128 y = hcn_y(x, col, row, m, 0);
+    const float128 y = use_cache ? convert_bfloat128_to_float128(g_hcn_y[col >> 7], 0)
+                                 : hcn_y(x, col, row, m, 0);
     const int5 at_w = {col, 0, 0, 0, 0};
     const float128 w = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b(at_w, weight), 0);
     float128 n;
@@ -227,7 +258,8 @@ void main(tensor x, tensor pre, tensor weight, tensor out, tensor out_q, float e
       m.p2 = s_f32_ld_g(gen_addr(a2, pre));
       m.p3 = s_f32_ld_g(gen_addr(a3, pre));
     }
-    const float64 rstd = hcn_rstd(x, row, dim, eps, m);
-    hcn_write(x, weight, out, out_q, row, dim, flags, rstd, m);
+    const int use_cache = (dim <= HCN_VLM_MAX_CHUNKS * 128);
+    const float64 rstd = hcn_rstd(x, row, dim, eps, m, use_cache);
+    hcn_write(x, weight, out, out_q, row, dim, flags, rstd, m, use_cache);
   }
 }
