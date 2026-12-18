@@ -90,8 +90,8 @@ struct StepExecConfig {
     bool     enable_b2b_no_fence             = false; // HwFaultGated: unfenced ALLOC_BARRIER_V2 disabled forever
     bool     enable_mme_rmw_residual         = true; // MME RMW USER_DATA = 0x03F0340Du (Win #9)
     bool     enable_mme_fp8_out              = true; // FP8 output when not using BF16 RMW
-    bool     enable_sram_ping_pong           = ::ge::kEdmaPingPongSiliconValidated; // Off until 2-engine EDMA silicon gate passes (internal A R2)
-    bool     use_prepared_launches           = true; // Persistent HBM ECB images (0 PDMA staging/step when card != nullptr, internal A P0-1)
+    bool     enable_sram_ping_pong           = ::ge::kEdmaPingPongSiliconValidated; // Off until 2-engine EDMA silicon gate passes (R2)
+    bool     use_prepared_launches           = true; // Persistent HBM ECB images (0 PDMA staging/step when card != nullptr, P0-1)
     bool     enable_engram_async_prefetch    = true; // PDMA_ENGRAM(L+1) during layer L (Win #3)
     bool     enable_dual_step_ab             = true; // Interleave Lane A MME with Lane B TPC/EDMA/PDMA/AR
     bool     enable_layer_timing             = false;// Default false; true records per-layer us
@@ -264,7 +264,7 @@ struct StepOpHooks {
 
 // Fixed padded decode row buckets of reused plans, prepared launches and chains: the smallest of {1, 4, 8, 16, 24,
 // 32} that holds `rows`; 0 for 0 and `rows` itself above 32 (no bucket; a caller that wanted one notes a fallback).
-inline constexpr std::array<uint32_t, 9> kPaddedRowBuckets{1u, 4u, 8u, 16u, 24u, 32u, 64u, 128u, 256u};
+inline constexpr std::array<uint32_t, 10> kPaddedRowBuckets{1u, 4u, 8u, 16u, 24u, 32u, 64u, 128u, 256u, 512u};
 uint32_t padded_row_bucket(uint32_t rows) noexcept;
 
 // Process-wide count of slower paths taken than the ones asked for (staged launches in place of prepared ones, no

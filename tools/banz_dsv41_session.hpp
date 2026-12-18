@@ -2017,6 +2017,45 @@ inline bool merge_rows(const std::vector<Inputs>& per_row, const act::Activation
 
 // The launch's step inputs: each real row's (step_inputs on its slot, so its n-gram history moves as a one row step
 // moves it, rows of one slot in order), each padding row's (padding_row), merged for the bucket's plan.
+inline bool shared_engram_on() {
+    const char* v = std::getenv("BANZ_DSV41_SHARED_ENGRAM");
+    return v == nullptr || v[0] != '0';
+}
+
+// Single-flight 4-rank shared engram gather: L1.eg_rows and L14.eg_rows are strictly rank-invariant,
+// so rank 0 gathers once (12,288 random mmap lookups instead of 49,152 across 4 ranks) and publishes
+// a shared_ptr for ranks 1..3. Keyed by FNV-1a of (n, world, ids); 10s timeout falls back locally.
+using SharedEngramRows = std::vector<std::vector<uint16_t>>;
+struct SharedEngramState {
+    std::mutex                                mu;
+    std::condition_variable                   cv;
+    uint64_t                                  last_key = 0ull;
+    uint64_t                                  gen      = 0ull;
+    bool                                      ok       = false;
+    std::string                               err;
+    std::shared_ptr<const SharedEngramRows>   rows;
+    std::unique_ptr<dw::EngramGatherPool>     pool;
+
+    static std::shared_ptr<SharedEngramState> for_crew(const void* crew_key) {
+        static std::mutex g_mu;
+        static std::unordered_map<const void*, std::shared_ptr<SharedEngramState>> g_map;
+        const std::lock_guard<std::mutex> lk(g_mu);
+        auto& sp = g_map[crew_key];
+        if (!sp) sp = std::make_shared<SharedEngramState>();
+        return sp;
+    }
+
+    static uint64_t hash_ids(const int64_t* ids, size_t count, uint32_t world) noexcept {
+        uint64_t h = 14695981039346656037ULL;
+        h = (h ^ count) * 1099511628211ULL;
+        h = (h ^ world) * 1099511628211ULL;
+        for (size_t i = 0; i < count; ++i) {
+            h = (h ^ static_cast<uint64_t>(ids[i])) * 1099511628211ULL;
+        }
+        return h | 1ull;
+    }
+};
+
 inline uint32_t engram_threads() {
     if (const char* v = std::getenv("BANZ_DSV41_ENGRAM_THREADS")) {
         const unsigned long n = std::strtoul(v, nullptr, 10);
@@ -2044,25 +2083,61 @@ inline bool batch_inputs(Rank& r, const BatchRow* rows, const Launch& l, const a
             const int64_t tok = w.token;
             if (!dw::engram_hash(t, r.ngram[w.slot_id], &tok, nullptr, 1u, &ids[j * stride], &err)) return false;
         }
-        const size_t                       width = t.width();
-        std::vector<std::vector<uint16_t>> gathered(layers, std::vector<uint16_t>(n * width));
-        std::vector<uint16_t*>             out_ptrs(layers);
-        for (uint32_t li = 0; li < layers; ++li) out_ptrs[li] = gathered[li].data();
-        const uint32_t workers = engram_threads();
-        if (workers > 1u) {
-            if (!r.engram_pool || r.engram_pool->workers() != workers) {
-                r.engram_pool = std::make_unique<dw::EngramGatherPool>(*r.cfg->engram, workers);
+        const size_t width = t.width();
+        std::shared_ptr<const SharedEngramRows> gathered_sp;
+        if (shared_engram_on() && r.cfg->world > 1u && r.reduce != nullptr && n >= 16u) {
+            const auto st = SharedEngramState::for_crew(r.reduce);
+            const uint64_t key = SharedEngramState::hash_ids(ids.data(), ids.size(), r.cfg->world);
+            if (r.rank == 0u) {
+                auto buf = std::make_shared<SharedEngramRows>(layers, std::vector<uint16_t>(n * width));
+                std::vector<uint16_t*> out_ptrs(layers);
+                for (uint32_t li = 0; li < layers; ++li) out_ptrs[li] = (*buf)[li].data();
+                const uint32_t workers = std::max(engram_threads(), 8u);
+                if (!st->pool || st->pool->workers() != workers) {
+                    st->pool = std::make_unique<dw::EngramGatherPool>(*r.cfg->engram, workers);
+                }
+                std::string gerr;
+                const bool gok = st->pool->gather(ids.data(), n, r.cfg->world, out_ptrs.data(), &gerr);
+                {
+                    const std::lock_guard<std::mutex> lk(st->mu);
+                    st->last_key = key;
+                    st->ok       = gok;
+                    st->err      = gerr;
+                    st->rows     = gok ? buf : nullptr;
+                    ++st->gen;
+                }
+                st->cv.notify_all();
+                if (!gok) { err = std::move(gerr); return false; }
+                gathered_sp = std::move(buf);
+            } else {
+                std::unique_lock<std::mutex> lk(st->mu);
+                if (st->cv.wait_for(lk, std::chrono::seconds(10), [&] { return st->last_key == key; })) {
+                    if (!st->ok) { err = st->err; return false; }
+                    gathered_sp = st->rows;
+                }
             }
-            if (!r.engram_pool->gather(ids.data(), n, r.cfg->world, out_ptrs.data(), &err)) return false;
-        } else {
-            for (uint32_t li = 0; li < layers; ++li) {
-                if (!r.cfg->engram->gather(li, ids.data(), n, r.cfg->world, 1u, out_ptrs[li], &err)) return false;
+        }
+        if (!gathered_sp) {
+            auto buf = std::make_shared<SharedEngramRows>(layers, std::vector<uint16_t>(n * width));
+            std::vector<uint16_t*> out_ptrs(layers);
+            for (uint32_t li = 0; li < layers; ++li) out_ptrs[li] = (*buf)[li].data();
+            const uint32_t workers = engram_threads();
+            if (workers > 1u) {
+                if (!r.engram_pool || r.engram_pool->workers() != workers) {
+                    r.engram_pool = std::make_unique<dw::EngramGatherPool>(*r.cfg->engram, workers);
+                }
+                if (!r.engram_pool->gather(ids.data(), n, r.cfg->world, out_ptrs.data(), &err)) return false;
+            } else {
+                for (uint32_t li = 0; li < layers; ++li) {
+                    if (!r.cfg->engram->gather(li, ids.data(), n, r.cfg->world, 1u, out_ptrs[li], &err)) return false;
+                }
             }
+            gathered_sp = std::move(buf);
         }
         const size_t row_bytes = width * sizeof(uint16_t);
         for (uint32_t li = 0; li < layers; ++li) {
             const std::string key = "L" + std::to_string(t.layer_ids[li]) + ".eg_rows";
-            const uint8_t*    base = reinterpret_cast<const uint8_t*>(gathered[li].data());
+            const uint8_t*    base = reinterpret_cast<const uint8_t*>((*gathered_sp)[li].data());
             for (size_t j = 0; j < n; ++j) {
                 per_row[j][key].assign(base + j * row_bytes, base + (j + 1u) * row_bytes);
             }
