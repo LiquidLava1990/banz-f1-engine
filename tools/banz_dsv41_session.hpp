@@ -23,6 +23,7 @@
 #pragma once
 
 #include "banz_dsv41_card.hpp"
+#include "banz_dsv41_engram_pool.hpp"
 #include "banz_dsv41_meta_batch.hpp"
 #include "banz_dsv41_mtp.hpp"
 #include "banz_dsv41_roce_fp32.hpp"
@@ -266,6 +267,7 @@ struct Rank {
     std::shared_ptr<RoceFp32Mesh> roce_mesh;       // keeps the shared collective open while the rank may use it
     std::unique_ptr<MtpRank>      mtp;             // Config::mtp: the DSpark plans and rings (setup_mtp), else none
     TapSink                       tap_sink;        // the DSpark hidden tap logger, set on rank 0 of a DSpark run
+    std::unique_ptr<dw::EngramGatherPool> engram_pool;  // persistent gather workers for batched engram_rows
 };
 
 // Chat slots of a rank's KV room (Config::max_slots, at least 1).
@@ -973,18 +975,19 @@ inline bool write_meta(Rank& r, int32_t p, std::string& err) {
     if (r.meta_slab == nullptr || r.list_slice.size() != r.views.kv.size()) {
         return (err = "seq_meta and list slab: not set up", false);
     }
-    const bool whole = !r.cfg->indexer && meta_slab_on();
+    const bool whole = meta_slab_on();
     for (size_t i = 0; i < r.views.kv.size(); ++i) {
         const dw::DenseKvVa& kv = r.views.kv[i];
         std::vector<int32_t> seq, list;
         if (!kv_meta(kv, p, r.cfg->indexer, seq, list, err)) {
             return (err = "layer " + std::to_string(kv.layer) + ": " + err, false);
         }
-        if (!pack_meta(*r.meta_slab, r.list_slice, i, seq, list)) {
+        const bool owns_list = r.list_slice[i] == i;
+        if (whole && !pack_meta(*r.meta_slab, r.list_slice, i, seq, owns_list ? list : std::vector<int32_t>{})) {
             return (err = "layer " + std::to_string(kv.layer) + ": seq_meta or list past its slab part", false);
         }
         if (!whole && (!r.card.put(kv.meta_va, seq.data(), seq.size() * 4u, err) ||
-                       !r.card.put(kv.mask_va, list.data(), list.size() * 4u, err))) {
+                       (owns_list && !r.card.put(kv.mask_va, list.data(), list.size() * 4u, err)))) {
             return false;
         }
     }
@@ -1585,17 +1588,19 @@ inline bool put_lists(Rank& r, const dw::DenseKvVa& kv, const std::vector<int32_
 // Every sink layer's seq_meta and list at the launch rows' `positions` (write_meta a row each): one H2D copy of the
 // bucket's slab, or with the card's indexer (or BANZ_DSV41_META_SLAB=0) each buffer alone, the card's part untouched.
 inline bool write_batch_meta(Rank& r, BucketPlan& b, const std::vector<int32_t>& positions, std::string& err) {
-    const bool card_topk = r.cfg->indexer, whole = !card_topk && meta_slab_on();
+    const bool card_topk = r.cfg->indexer, whole = meta_slab_on();
+    static const std::vector<int32_t> kEmptyList;
     for (size_t i = 0; i < b.views.kv.size(); ++i) {
         const dw::DenseKvVa& kv = b.views.kv[i];
         std::vector<int32_t> seq, list;
         size_t               host_len = 0u;
         if (!layer_meta(kv, positions, card_topk, seq, list, host_len, err)) return false;
-        if (whole && !pack_meta(*b.slab, r.list_slice, i, seq, list)) {
+        const bool owns_list = i < r.list_slice.size() && r.list_slice[i] == i;
+        if (whole && !pack_meta(*b.slab, r.list_slice, i, seq, owns_list ? list : kEmptyList)) {
             return (err = "layer " + std::to_string(kv.layer) + ": batched seq_meta or list past its slab part", false);
         }
         if (!whole && (!r.card.put(kv.meta_va, seq.data(), seq.size() * 4u, err) ||
-                       !put_lists(r, kv, list, host_len, err))) {
+                       (owns_list && !put_lists(r, kv, list, host_len, err)))) {
             return false;
         }
     }
@@ -1643,6 +1648,7 @@ inline bool merge_rows(const std::vector<Inputs>& per_row, const act::Activation
     for (const act::PlannedBuffer& b : plan.buffers) {
         if (b.kind != act::Role::StepIn) continue;
         Bytes all;
+        all.reserve(b.bytes);
         bool  same = true;
         for (const Inputs& row : per_row) {
             const auto it = row.find(b.name);
@@ -1670,14 +1676,63 @@ inline bool merge_rows(const std::vector<Inputs>& per_row, const act::Activation
 
 // The launch's step inputs: each real row's (step_inputs on its slot, so its n-gram history moves as a one row step
 // moves it, rows of one slot in order), each padding row's (padding_row), merged for the bucket's plan.
+inline uint32_t engram_threads() {
+    if (const char* v = std::getenv("BANZ_DSV41_ENGRAM_THREADS")) {
+        const unsigned long n = std::strtoul(v, nullptr, 10);
+        return n == 0ul ? 1u : uint32_t(std::min<unsigned long>(n, 16ul));
+    }
+    return 4u;
+}
+
 inline bool batch_inputs(Rank& r, const BatchRow* rows, const Launch& l, const act::ActivationPlan& plan, Inputs& in,
                          std::string& err) {
+    const size_t        n = l.at.size();
     std::vector<Inputs> per_row(l.bucket);
-    for (size_t j = 0; j < l.at.size(); ++j) {
-        const BatchRow& w = rows[l.at[j]];
-        if (!step_inputs(r, w.position, w.token, per_row[j], err, w.slot_id)) return false;
+    if (n >= 2u && r.cfg != nullptr && r.cfg->engram != nullptr && r.cfg->engram->tables().layers() > 0u) {
+        const uint32_t          hc     = r.driver.graph().spec().residual.hc_mult;
+        const dw::EngramTables& t      = r.cfg->engram->tables();
+        const uint32_t          layers = t.layers();
+        const size_t            stride = size_t(layers) * t.cols();
+        std::vector<int64_t>    ids(n * stride);
+        for (size_t j = 0; j < n; ++j) {
+            const BatchRow& w = rows[l.at[j]];
+            if (w.slot_id >= r.ngram.size()) {
+                return (err = "no n-gram history for slot " + std::to_string(w.slot_id), false);
+            }
+            per_row[j]        = text_row(r.views, hc, w.position, w.token, w.slot_id);
+            const int64_t tok = w.token;
+            if (!dw::engram_hash(t, r.ngram[w.slot_id], &tok, nullptr, 1u, &ids[j * stride], &err)) return false;
+        }
+        const size_t                       width = t.width();
+        std::vector<std::vector<uint16_t>> gathered(layers, std::vector<uint16_t>(n * width));
+        std::vector<uint16_t*>             out_ptrs(layers);
+        for (uint32_t li = 0; li < layers; ++li) out_ptrs[li] = gathered[li].data();
+        const uint32_t workers = engram_threads();
+        if (workers > 1u) {
+            if (!r.engram_pool || r.engram_pool->workers() != workers) {
+                r.engram_pool = std::make_unique<dw::EngramGatherPool>(*r.cfg->engram, workers);
+            }
+            if (!r.engram_pool->gather(ids.data(), n, r.cfg->world, out_ptrs.data(), &err)) return false;
+        } else {
+            for (uint32_t li = 0; li < layers; ++li) {
+                if (!r.cfg->engram->gather(li, ids.data(), n, r.cfg->world, 1u, out_ptrs[li], &err)) return false;
+            }
+        }
+        const size_t row_bytes = width * sizeof(uint16_t);
+        for (uint32_t li = 0; li < layers; ++li) {
+            const std::string key = "L" + std::to_string(t.layer_ids[li]) + ".eg_rows";
+            const uint8_t*    base = reinterpret_cast<const uint8_t*>(gathered[li].data());
+            for (size_t j = 0; j < n; ++j) {
+                per_row[j][key].assign(base + j * row_bytes, base + (j + 1u) * row_bytes);
+            }
+        }
+    } else {
+        for (size_t j = 0; j < n; ++j) {
+            const BatchRow& w = rows[l.at[j]];
+            if (!step_inputs(r, w.position, w.token, per_row[j], err, w.slot_id)) return false;
+        }
     }
-    for (size_t j = l.at.size(); j < per_row.size(); ++j) per_row[j] = padding_row(per_row.front(), slots_of(r));
+    for (size_t j = n; j < per_row.size(); ++j) per_row[j] = padding_row(per_row.front(), slots_of(r));
     return merge_rows(per_row, plan, in, err);
 }
 
