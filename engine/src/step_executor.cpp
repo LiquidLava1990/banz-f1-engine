@@ -5,13 +5,18 @@
 #include "banz/speed_levers.hpp"
 
 #include <algorithm>
+#include <atomic>
+#include <bit>
 #include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
+#include <optional>
 #include <sstream>
 #include <unordered_set>
 #include <utility>
@@ -91,8 +96,19 @@ double kv_dtype_bpp(const std::string& kv_dtype) noexcept {
 }
 
 bool is_residual_out_role(const std::string& role) noexcept {
-    return role == "attn_o_proj" || role == "recurrent_out_proj" ||
+    return role == "attn_o_proj" || role == "attn_o_b_proj" || role == "recurrent_out_proj" ||
            role == "ffn_dense_down" || role == "moe_shared_down";
+}
+
+// Token mixer output GEMMs, in plan order: one o_proj, or the grouped wo_a then wo_b.
+bool is_mixer_out_role(const std::string& role) noexcept {
+    return role == "attn_o_proj" || role == "attn_o_a_proj" || role == "attn_o_b_proj" ||
+           role == "recurrent_out_proj";
+}
+
+// MLA latent norms between the latent projection and wq_b: one joint norm, or (latent_kv) q_norm and kv_norm.
+bool is_mixer_mid_norm(const std::string& name) noexcept {
+    return name == "mla_latent_norm" || name == "mla_q_norm" || name == "mla_kv_norm";
 }
 
 struct ExecHwConstants {
@@ -198,6 +214,59 @@ void append_bucket(std::vector<OpDispatchRecord>& dst, std::vector<OpDispatchRec
         dst.push_back(std::move(rec));
     }
     src.clear();
+}
+
+// Every bucket in the layer order above, emptied into `dst`: a node-order lowering drains them after each node.
+void drain_buckets(LaneLayerBuckets& b, std::vector<OpDispatchRecord>& dst) {
+    for (auto* v : {&b.pre_mixer_tpc, &b.mixer_in_mme, &b.mixer_mid_tpc, &b.mixer_mid_mme, &b.mixer_core_tpc,
+                    &b.mixer_out_mme, &b.post_mixer_ar_tpc, &b.ffn_router_tpc, &b.ffn_up_mme, &b.ffn_act_tpc,
+                    &b.ffn_down_mme, &b.post_ffn_ar_tpc}) {
+        append_bucket(dst, *v);
+    }
+}
+
+// One TPC launch of an OpRope, OpActQuant, OpCompressor, OpKvWrite or OpIndexer node: its kernel, work units, HBM bytes (each
+// BF16 value read and written once; the pool reads kv and score, writes both tails and reads a group's rows; the KV
+// write copies each row once, no arithmetic) and FLOPs.
+struct TpcPassCost {
+    std::string kernel;
+    uint32_t    work_units = 1u;
+    uint64_t    hbm_bytes  = 0u;
+    double      flops      = 0.0;
+};
+
+TpcPassCost tpc_pass_cost(const ::ge::LayerOpNode& node, uint32_t rows) {
+    if (const auto* rp = std::get_if<::ge::OpRopePayload>(&node.payload)) {
+        const uint64_t values = static_cast<uint64_t>(rows) * rp->heads_local * rp->head_dim;
+        return {rp->kernel_name, rows * std::max(1u, rp->heads_local), values * 4ull,
+                static_cast<double>(rows) * rp->heads_local * rp->rope_dim * 3.0};
+    }
+    if (const auto* cp = std::get_if<::ge::OpCompressorPayload>(&node.payload)) { // a member per 128 values of a row
+        const uint64_t values = static_cast<uint64_t>(rows) * cp->width;
+        return {cp->kernel_name, rows * std::max(1u, cp->width / 128u), values * 4ull * (4ull + 2ull * cp->ratio),
+                static_cast<double>(values) * cp->ratio * 6.0};
+    }
+    if (const auto* kp = std::get_if<::ge::OpKvWritePayload>(&node.payload)) { // a member per 128 values of a row
+        const uint64_t values = static_cast<uint64_t>(rows) * kp->width;
+        return {kp->kernel_name, rows * std::max(1u, kp->width / 128u), values * 4ull, 0.0};
+    }
+    if (const auto* ip = std::get_if<::ge::OpIndexerPayload>(&node.payload)) { // the lowering's cost; K1: a member a tile
+        const bool score = ip->kernel_name == ::ge::kDsv41IdxScoreKernel;
+        return {ip->kernel_name, rows * (score ? std::max(1u, ip->slots / 128u) : 1u), node.hbm_bytes, node.flops};
+    }
+    const auto&    qp     = std::get<::ge::OpActQuantPayload>(node.payload);
+    const uint64_t values = static_cast<uint64_t>(rows) * qp.width * qp.rows_per_token;
+    return {qp.kernel_name, rows * std::max(1u, qp.rows_per_token), values * 4ull, static_cast<double>(values) * 4.0};
+}
+
+// Where a TPC pass of the attention mixer runs: before its input projection; between that and the attention (the
+// latent KV row's RoPE and fake quant, ahead of wq_b); between the attention and the output projection (o's inverse
+// RoPE and fake quant); or after the output projection.
+std::vector<OpDispatchRecord>& mixer_pass_bucket(LaneLayerBuckets& b, bool seen_mixer_in, bool seen_attention,
+                                                 bool past_mixer_out) {
+    if (past_mixer_out) return b.post_mixer_ar_tpc;
+    if (seen_attention) return b.mixer_core_tpc;
+    return seen_mixer_in ? b.mixer_mid_tpc : b.pre_mixer_tpc;
 }
 
 inline void fnv1a_mix_bytes(uint64_t& h, const void* data, size_t n) noexcept {
@@ -308,7 +377,18 @@ struct OnlineCurveKBucket {
 struct PreparedChainCacheEntry {
     ::ge::PreparedChain chain{};
     uint64_t            signature = 0ull;
-    DirectScalCard*     owner = nullptr;
+    LaunchPort*         owner = nullptr;
+    // What the last full check of the segment saw (LiveDispatch::chain_fits): a later step under the same nonzero
+    // bind key, plan, record pass, registry reload and icache mode launches the chain without building it again.
+    uint64_t            bind_key       = 0ull;
+    uint64_t            plan_key       = 0ull;
+    uint64_t            plan_epoch     = 0ull;
+    uint64_t            registry_epoch = 0ull;
+    bool                cold_icache    = false;
+    // Least recently used first out (step_executor.hpp chain_evictions): the chain tick of its last launch, and the
+    // card it was prepared on (the port's own address for a port without one), shared by every executor of that card.
+    std::atomic<uint64_t> last_use{0ull};
+    const void*         device         = nullptr;
 
     ~PreparedChainCacheEntry() {
         if (owner != nullptr) {
@@ -336,8 +416,8 @@ inline uint64_t make_curve_k_key(uint32_t active_seqs, uint32_t ctx_len, uint32_
     return (bb << 40u) | (rg << 32u) | static_cast<uint64_t>(k);
 }
 
-std::mutex& aux_state_mutex() noexcept {
-    static std::mutex m;
+std::shared_mutex& aux_state_mutex() noexcept {
+    static std::shared_mutex m;
     return m;
 }
 
@@ -384,7 +464,7 @@ bool resolve_effective_levers(const StepExecutor* self,
                               std::string& err_out) {
     bool used_explicit = false;
     {
-        std::lock_guard<std::mutex> lock(aux_state_mutex());
+        std::unique_lock<std::shared_mutex> lock(aux_state_mutex());
         auto& map = aux_state_map();
         if (auto it = map.find(self); it != map.end() && it->second.has_explicit_levers) {
             out = it->second.explicit_levers;
@@ -472,11 +552,11 @@ inline bool is_chainable_op_kind(StepOpKind kind) noexcept {
     return kind == StepOpKind::TPC || kind == StepOpKind::MTP_VERIFY || kind == StepOpKind::MME;
 }
 
-::ge::TpcRowBalance resolve_binned_row_balance(const DirectScalCard& card,
+::ge::TpcRowBalance resolve_binned_row_balance(const LaunchPort& port,
                                                const ::ge::TpcLaunchParams& p) noexcept {
     ::ge::TpcRowBalance balance{};
-    const ::ge::TpcBinningInfo binning = card.tpc_binning();
-    if (!::ge::binning_aware_tpc_env_enabled() || card.chain_num_tpc() != 24u ||
+    const ::ge::TpcBinningInfo binning = port.tpc_binning();
+    if (!::ge::binning_aware_tpc_env_enabled() || port.chain_num_tpc() != 24u ||
         !binning.has_dcore_asymmetry()) {
         return balance;
     }
@@ -506,10 +586,160 @@ inline bool is_chainable_op_kind(StepOpKind kind) noexcept {
     return balance;
 }
 
-void free_aux_chains_locked(StepExecAuxState& st, DirectScalCard* card) noexcept {
-    (void)card;
+// Each entry frees its chain through the port that prepared it (PreparedChainCacheEntry::owner).
+void free_aux_chains_locked(StepExecAuxState& st) noexcept {
     st.chain_cache.clear();
     st.chain_kernel_epoch = 0ull;
+}
+
+// ---- The kept chains, least recently used first out ----
+
+// One tick for every executor's chains (under aux_state_mutex), so the oldest chain on a card is found across them.
+std::atomic<uint64_t>& chain_tick_counter() noexcept {
+    static std::atomic<uint64_t> tick{0ull};
+    return tick;
+}
+
+void touch_chain_locked(PreparedChainCacheEntry& entry) noexcept {
+    entry.last_use.store(chain_tick_counter().fetch_add(1ull, std::memory_order_relaxed) + 1ull,
+                         std::memory_order_relaxed);
+}
+
+std::atomic<uint64_t>& chain_eviction_counter() noexcept {
+    static std::atomic<uint64_t> count{0ull};
+    return count;
+}
+
+// Adds `n` evictions; the running count goes to stderr each time it reaches a power of two.
+void note_chain_evictions(uint64_t n) noexcept {
+    if (n == 0ull) {
+        return;
+    }
+    const uint64_t before = chain_eviction_counter().fetch_add(n, std::memory_order_relaxed);
+    const uint64_t after  = before + n;
+    uint64_t       mark   = 1ull;
+    while (mark <= after / 2ull) {
+        mark *= 2ull;
+    }
+    if (mark > before) {
+        std::fprintf(stderr, "[STATS] chain cache: scal_evictions=%llu\n", static_cast<unsigned long long>(after));
+    }
+}
+
+// The card a port launches on, else the port itself: chains of one device share its chain image room.
+const void* port_device(LaunchPort& port) noexcept {
+    if (const auto* card_port = dynamic_cast<const DirectScalLaunchPort*>(&port);
+        card_port != nullptr && card_port->card() != nullptr) {
+        return card_port->card();
+    }
+    return &port;
+}
+
+// Executor `st`'s least recently launched chains while it keeps more than `cap` (0: no cap); `keep` (the chain just
+// kept) stays. A chain in flight is only let go here: its async entry frees it after the wait that drains it.
+uint64_t trim_to_cap_locked(StepExecAuxState& st, size_t cap, const PreparedChainCacheEntry* keep) {
+    uint64_t dropped = 0ull;
+    while (cap > 0u && st.chain_cache.size() > cap) {
+        auto oldest = st.chain_cache.end();
+        for (auto it = st.chain_cache.begin(); it != st.chain_cache.end(); ++it) {
+            const bool older = oldest == st.chain_cache.end() || it->second->last_use.load(std::memory_order_relaxed) < oldest->second->last_use.load(std::memory_order_relaxed);
+            if (it->second.get() != keep && older) {
+                oldest = it;
+            }
+        }
+        if (oldest == st.chain_cache.end()) {
+            break;
+        }
+        st.chain_cache.erase(oldest);
+        ++dropped;
+    }
+    return dropped;
+}
+
+struct ChainVictim {
+    uint64_t          last_use = 0ull;
+    StepExecAuxState* st       = nullptr;
+    uint64_t          key      = 0ull;
+    uint32_t          tier     = 0u;  // chain_evict_tier of the key's row bucket: the lower goes first
+};
+
+// The padded row bucket a chain cache key carries in its top byte (LiveDispatch::segment_key).
+uint32_t key_row_bucket(uint64_t key) noexcept {
+    return static_cast<uint32_t>(key >> 56u);
+}
+
+// Every kept chain on `device` that nothing but its cache holds (no step has it in flight or in hand).
+std::vector<ChainVictim> free_chains_on_locked(const void* device) {
+    std::vector<ChainVictim> out;
+    for (auto& [exec, st] : aux_state_map()) {
+        for (const auto& [key, entry] : st.chain_cache) {
+            if (entry->device == device && entry.use_count() == 1) {
+                out.push_back(ChainVictim{entry->last_use.load(std::memory_order_relaxed), &st, key, chain_evict_tier(key_row_bucket(key))});
+            }
+        }
+    }
+    return out;
+}
+
+// Only the victims of the lowest tier among `v`: prefill chunk chains go before any decode chain.
+void keep_first_tier(std::vector<ChainVictim>& v) {
+    if (v.empty()) {
+        return;
+    }
+    const uint32_t first =
+        std::min_element(v.begin(), v.end(), [](const ChainVictim& a, const ChainVictim& b) { return a.tier < b.tier; })
+            ->tier;
+    std::erase_if(v, [first](const ChainVictim& c) { return c.tier != first; });
+}
+
+// Every chain kept by every executor, for the [STATS] line.
+size_t kept_chains_locked() {
+    size_t n = 0u;
+    for (const auto& [exec, st] : aux_state_map()) {
+        n += st.chain_cache.size();
+    }
+    return n;
+}
+
+std::atomic<uint64_t>& chain_prepare_counter() noexcept {
+    static std::atomic<uint64_t> count{0ull};
+    return count;
+}
+
+// One more chain prepared; at 1, 2, 4, 8 ... prepares stderr gets the count and the chains every executor keeps.
+void note_chain_prepared() {
+    const uint64_t n = chain_prepare_counter().fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+    if (!std::has_single_bit(n)) {
+        return;
+    }
+    size_t kept = 0u;
+    {
+        std::unique_lock<std::shared_mutex> lock(aux_state_mutex());
+        kept = kept_chains_locked();
+    }
+    std::fprintf(stderr, "[STATS] chain cache: prepared=%llu kept=%zu scal_evictions=%llu\n",
+                 static_cast<unsigned long long>(n), kept,
+                 static_cast<unsigned long long>(chain_eviction_counter().load(std::memory_order_relaxed)));
+}
+
+// The least recently launched chains on `device` nothing holds, of the lowest eviction tier present
+// (chain_evict_tier), a sixteenth of them and at least one, freed now through `port` (a port of the same card: another
+// executor's own port may be detached between its steps); how many.
+uint64_t free_oldest_chains_locked(const void* device, LaunchPort& port) {
+    std::vector<ChainVictim> victims = free_chains_on_locked(device);
+    keep_first_tier(victims);
+    if (victims.empty()) {
+        return 0ull;
+    }
+    const size_t n = std::max<size_t>(1u, victims.size() / 16u);
+    std::nth_element(victims.begin(), victims.begin() + static_cast<std::ptrdiff_t>(n - 1u), victims.end(),
+                     [](const ChainVictim& a, const ChainVictim& b) { return a.last_use < b.last_use; });
+    for (size_t i = 0; i < n; ++i) {
+        const auto it = victims[i].st->chain_cache.find(victims[i].key);
+        it->second->owner = &port;
+        victims[i].st->chain_cache.erase(it);
+    }
+    return n;
 }
 
 } // namespace
@@ -557,7 +787,7 @@ bool step_executor_set_levers(const StepExecutor& exec,
         if (err_out) *err_out = "splitkv_int4_inline requires kv_mode=int4 or fwht_int4";
         return false;
     }
-    std::lock_guard<std::mutex> lock(aux_state_mutex());
+    std::unique_lock<std::shared_mutex> lock(aux_state_mutex());
     auto& st = aux_state_map()[&exec];
     st.explicit_levers = levers;
     st.has_explicit_levers = true;
@@ -565,7 +795,7 @@ bool step_executor_set_levers(const StepExecutor& exec,
 }
 
 void step_executor_clear_levers(const StepExecutor& exec) {
-    std::lock_guard<std::mutex> lock(aux_state_mutex());
+    std::unique_lock<std::shared_mutex> lock(aux_state_mutex());
     if (auto it = aux_state_map().find(&exec); it != aux_state_map().end()) {
         it->second.has_explicit_levers = false;
         it->second.explicit_levers = SpeedLevers{};
@@ -575,7 +805,7 @@ void step_executor_clear_levers(const StepExecutor& exec) {
 uint32_t step_executor_set_prefix_skip_tokens(const StepExecutor& exec, uint32_t raw_cached_tokens) {
     const bool has_rec = exec.graph().compiled() && graph_has_recurrent_layers(exec.graph());
     const uint32_t aligned = align_prefix_skip_tokens(raw_cached_tokens, has_rec);
-    std::lock_guard<std::mutex> lock(aux_state_mutex());
+    std::unique_lock<std::shared_mutex> lock(aux_state_mutex());
     aux_state_map()[&exec].cached_prefix_tokens = aligned;
     return aligned;
 }
@@ -591,7 +821,7 @@ void step_executor_observe_curve_k(const StepExecutor& exec,
         return;
     }
     const double clamped_acc = std::clamp(mean_accepted_drafts, 0.0, static_cast<double>(k));
-    std::lock_guard<std::mutex> lock(aux_state_mutex());
+    std::unique_lock<std::shared_mutex> lock(aux_state_mutex());
     auto& st = aux_state_map()[&exec];
     auto& bucket = st.curve_k_stats[make_curve_k_key(active_seqs, context_len, k)];
     if (bucket.samples == 0ull) {
@@ -613,7 +843,7 @@ uint32_t step_executor_recommend_curve_k(const StepExecutor& exec,
     const uint32_t ws = (exec.config().world_size > 0u)
                             ? exec.config().world_size
                             : (exec.graph().compiled() ? exec.graph().world_size() : 1u);
-    std::lock_guard<std::mutex> lock(aux_state_mutex());
+    std::unique_lock<std::shared_mutex> lock(aux_state_mutex());
     auto& map = aux_state_map();
     const auto it = map.find(&exec);
     if (it == map.end()) {
@@ -624,14 +854,14 @@ uint32_t step_executor_recommend_curve_k(const StepExecutor& exec,
 }
 
 uint32_t step_executor_last_prefix_skipped(const StepExecutor& exec) {
-    std::lock_guard<std::mutex> lock(aux_state_mutex());
+    std::unique_lock<std::shared_mutex> lock(aux_state_mutex());
     const auto& map = aux_state_map();
     const auto it = map.find(&exec);
     return (it == map.end()) ? 0u : it->second.last_prefix_skipped;
 }
 
 uint64_t step_executor_last_chain_launches(const StepExecutor& exec) {
-    std::lock_guard<std::mutex> lock(aux_state_mutex());
+    std::unique_lock<std::shared_mutex> lock(aux_state_mutex());
     const auto& map = aux_state_map();
     const auto it = map.find(&exec);
     return (it == map.end()) ? 0ull : it->second.last_chain_launches;
@@ -738,6 +968,7 @@ StepExecutor::StepExecutor(const CompiledModelGraph& graph,
       sram_arena_(sram_arena),
       config_(config),
       card_(card),
+      card_port_(card),
       abort_coord_(abort_coord) {
     HybridAllReducePolicy ar_pol{};
     ar_pol.shm_max_bytes_per_rank        = config_.shm_max_bytes_per_rank;
@@ -746,51 +977,253 @@ StepExecutor::StepExecutor(const CompiledModelGraph& graph,
     ar_pol.enable_parallel_rank_slicing  = true;
     ar_pol.enable_nic_wide_accumulation  = true;
     hybrid_ar_.set_policy(ar_pol);
-    sync_card_abort_binding();
+    sync_abort_binding();
 }
 
 StepExecutor::~StepExecutor() {
-    clear_prepared_cache();
-    std::lock_guard<std::mutex> lock(aux_state_mutex());
+    if (live_port() != nullptr) {
+        clear_prepared_cache();
+    } else {
+        forget_prepared_cache();  // the card that prepared them is detached and may be gone
+    }
+    std::unique_lock<std::shared_mutex> lock(aux_state_mutex());
     aux_state_map().erase(this);
 }
 
 void StepExecutor::clear_prepared_cache() const noexcept {
-    if (card_ != nullptr) {
+    if (LaunchPort* port = live_port(); port != nullptr) {
         for (auto& kv : prepared_cache_) {
-            card_->free_prepared_launch(kv.second.launch);
+            port->free_prepared_launch(kv.second.launch);
         }
     }
     prepared_cache_.clear();
     cached_kernel_epoch_ = 0ull;
-    std::lock_guard<std::mutex> lock(aux_state_mutex());
+    std::unique_lock<std::shared_mutex> lock(aux_state_mutex());
     auto& map = aux_state_map();
     if (auto it = map.find(this); it != map.end()) {
-        free_aux_chains_locked(it->second, card_);
+        free_aux_chains_locked(it->second);
     }
 }
 
-void StepExecutor::sync_card_abort_binding() const noexcept {
-    if (card_ != nullptr) {
+size_t StepExecutor::kept_chain_count() const noexcept {
+    std::unique_lock<std::shared_mutex> lock(aux_state_mutex());
+    const auto&                 map = aux_state_map();
+    const auto                  it  = map.find(this);
+    return it == map.end() ? 0u : it->second.chain_cache.size();
+}
+
+LaunchPort* StepExecutor::live_port() const noexcept {
+    if (injected_port_ != nullptr) {
+        return injected_port_;
+    }
+    return card_ != nullptr ? &card_port_ : nullptr;
+}
+
+void StepExecutor::sync_abort_binding() const noexcept {
+    if (LaunchPort* port = live_port(); port != nullptr) {
         if (abort_coord_ != nullptr) {
-            card_->set_abort(abort_coord_, abort_coord_->current_epoch());
+            port->set_abort(abort_coord_, abort_coord_->current_epoch());
         } else {
-            card_->set_abort(nullptr, 0ull);
+            port->set_abort(nullptr, 0ull);
         }
     }
 }
 
+// What was prepared outlives a detach (nullptr) and comes back with the card that prepared it: the 1214 session sets
+// its card around every step, and freeing there threw every prepared launch and chain away each step. A different
+// card drops them: freed through the attached card, else forgotten (the card that prepared them may be gone).
 void StepExecutor::set_card(DirectScalCard* card) noexcept {
     if (card != card_) {
-        clear_prepared_cache();
+        if (card != nullptr && prepared_card_ != nullptr && card != prepared_card_) {
+            if (card_ != nullptr) {
+                clear_prepared_cache();
+            } else {
+                forget_prepared_cache();
+            }
+            kept_binds_.clear();  // another card's kernel text addresses
+        }
+        if (card != nullptr) {
+            prepared_card_ = card;
+        }
         card_ = card;
+        card_port_.reset(card);
     }
-    sync_card_abort_binding();
+    sync_abort_binding();
+}
+
+void StepExecutor::forget_prepared_cache() const noexcept {
+    prepared_cache_.clear();
+    cached_kernel_epoch_ = 0ull;
+    std::unique_lock<std::shared_mutex> lock(aux_state_mutex());
+    auto& map = aux_state_map();
+    if (auto it = map.find(this); it != map.end()) {
+        for (auto& entry : it->second.chain_cache) {
+            entry.second->owner = nullptr;  // never freed through a port whose card is gone
+        }
+        free_aux_chains_locked(it->second);
+    }
+}
+
+void StepExecutor::set_prepared_launches(bool on) noexcept {
+    if (config_.use_prepared_launches == on) {
+        return;
+    }
+    clear_prepared_cache();
+    config_.use_prepared_launches = on;
+}
+
+void StepExecutor::set_reuse_step_plan(bool on) noexcept {
+    config_.reuse_step_plan = on;
+    if (!on) {
+        plan_cache_.clear();
+    }
+}
+
+namespace {
+
+// Every StepRequest field a compiled plan depends on; the step id and the abort epoch are not among them.
+uint64_t step_request_key(const StepRequest& r) noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    for (const uint32_t v : {r.decode_rows, r.prefill_chunk_tokens, r.remaining_prefill_tokens, r.max_ridge_tokens,
+                             r.active_context_len, r.max_concurrent_seqs, r.num_draft_k, r.max_layers_override}) {
+        fnv1a_mix_pod(h, v);
+    }
+    for (const bool b : {r.enable_mtp_verify, r.allow_dual_step_ab, r.force_dual_step_ab}) {
+        fnv1a_mix_pod(h, b);
+    }
+    return h;
+}
+
+// Plans kept for reuse: a few buckets times a prefill and a decode shape, then the oldest are dropped together.
+constexpr size_t kMaxReusedPlans = kPaddedRowBuckets.size() * 2u;
+
+std::atomic<uint64_t>& fallback_counter() noexcept {
+    static std::atomic<uint64_t> count{0ull};
+    return count;
+}
+
+} // namespace
+
+size_t StepExecutor::kept_tpc_binding_count() const noexcept {
+    size_t n = 0u;
+    for (const auto& kv : kept_binds_) {
+        n += kv.second.count;
+    }
+    return n;
+}
+
+const StepExecTrace* StepExecutor::plan_ref(const StepRequest& req, StepExecTrace& scratch, ReadyStamp** stamp) const {
+    *stamp = nullptr;
+    if (!config_.reuse_step_plan) {
+        scratch = compile_step_plan(req);
+        return &scratch;
+    }
+    const uint64_t key = step_request_key(req);
+    auto           it  = plan_cache_.find(key);
+    if (it == plan_cache_.end()) {
+        StepExecTrace fresh = compile_step_plan(req);
+        if (!fresh.ok) {
+            scratch = std::move(fresh);
+            return &scratch;
+        }
+        if (plan_cache_.size() >= kMaxReusedPlans) {
+            plan_cache_.clear();
+        }
+        it = plan_cache_.emplace(key, KeptPlan{std::move(fresh), ReadyStamp{}}).first;
+    }
+    *stamp = &it->second.ready;
+    return &it->second.trace;
+}
+
+uint32_t padded_row_bucket(uint32_t rows) noexcept {
+    for (const uint32_t b : kPaddedRowBuckets) {
+        if (rows <= b) {
+            return rows == 0u ? 0u : b;
+        }
+    }
+    return rows;
+}
+
+uint64_t fallback_count() noexcept {
+    return fallback_counter().load(std::memory_order_relaxed);
+}
+
+void note_fallback(const char* site, const std::string& why) noexcept {
+    const uint64_t n = fallback_counter().fetch_add(1ull, std::memory_order_relaxed) + 1ull;
+    static std::mutex                      mu;
+    static std::unordered_set<std::string> warned;
+    const std::lock_guard<std::mutex>      lock(mu);
+    try {
+        if (site != nullptr && warned.insert(site).second) {
+            std::fprintf(stderr, "[WARN] fallback %s: %s (fallback_count %llu)\n", site, why.c_str(),
+                         static_cast<unsigned long long>(n));
+        }
+    } catch (...) {
+        // The count above is what a harness asserts; a lost warning line is all an allocation failure costs.
+    }
+}
+
+uint64_t chain_evictions() noexcept {
+    return chain_eviction_counter().load(std::memory_order_relaxed);
+}
+
+uint64_t chain_prepares() noexcept {
+    return chain_prepare_counter().load(std::memory_order_relaxed);
+}
+
+uint32_t chain_evict_tier(uint32_t row_bucket) noexcept {
+    return row_bucket >= kChainEvictFirstRows ? 0u : 1u;
+}
+
+uint32_t chain_cache_cap() noexcept {
+    const char* raw = std::getenv("BANZ_CHAIN_CACHE_CAP");
+    if (raw == nullptr || raw[0] == '\0') {
+        return 0u;
+    }
+    const size_t len = std::strlen(raw);
+    if (std::strspn(raw, "0123456789") != len || len > 9u) {
+        static std::atomic<bool> warned{false};
+        if (!warned.exchange(true)) {
+            std::fprintf(stderr, "[WARN] BANZ_CHAIN_CACHE_CAP=%s is not a whole chain count; the chain cache has no cap\n",
+                         raw);
+        }
+        return 0u;
+    }
+    return static_cast<uint32_t>(std::strtoul(raw, nullptr, 10));
+}
+
+bool chain_out_of_room(const std::string& err) noexcept {
+    return err.find("scal_allocate_buffer(PreparedChain)") != std::string::npos;
+}
+
+bool chain_delta_compaction() noexcept {
+    const char* raw = std::getenv("BANZ_CHAIN_DELTA_COMPACTION");
+    return raw != nullptr && std::strcmp(raw, "1") == 0;
+}
+
+bool dual_step_active(uint32_t active_batch, bool env_on) noexcept {
+    return env_on && active_batch >= 2u;
+}
+
+void apply_dual_step_gate(StepRequest& req, uint32_t active_batch) noexcept {
+    const char* env    = std::getenv("BANZ_DSV41_DUAL_STEP");
+    const bool  on     = dual_step_active(active_batch, env != nullptr && std::strcmp(env, "1") == 0);
+    req.allow_dual_step_ab = on;
+    req.force_dual_step_ab = on;
+}
+
+void StepExecutor::set_launch_port(LaunchPort* port) noexcept {
+    if (port != injected_port_) {
+        clear_prepared_cache();
+        kept_binds_.clear();
+        injected_port_ = port;
+    }
+    sync_abort_binding();
 }
 
 void StepExecutor::set_abort_coordinator(AbortCoordinator* coord) noexcept {
     abort_coord_ = coord;
-    sync_card_abort_binding();
+    sync_abort_binding();
 }
 
 uint32_t StepExecutor::compute_aligned_tpc_grid(uint32_t raw_work_units) noexcept {
@@ -800,13 +1233,70 @@ uint32_t StepExecutor::compute_aligned_tpc_grid(uint32_t raw_work_units) noexcep
     return DualStepPlanner::align_tpc_grid_24(raw_work_units);
 }
 
+bool StepExecutor::bind_tpc_launch(const OpDispatchRecord& op, const LiveStepBuffers& bufs,
+                                   ::ge::TpcLaunchParams& params, std::string* err) {
+    if (!bufs.tpc_params_cb) {
+        if (err != nullptr) {
+            *err = "no kernel binder: set LiveStepBuffers::tpc_params_cb";
+        }
+        return false;
+    }
+    if (!bufs.tpc_params_cb(op, params, err)) {
+        return false;
+    }
+    if (!bufs.tpc_params_exact_grid) {
+        params.grid_size[0] = compute_aligned_tpc_grid(std::max(1u, params.grid_size[0]));
+    }
+    return true;
+}
+
 std::string StepExecutor::format_mme_shape_name(const ::ge::MmeShapeKey& key) {
     std::ostringstream oss;
     oss << "m" << key.m << "_k" << key.k << "_n" << key.n << "_" << mme_dtype_tag(key.dtype);
+    if (key.a_strided()) {
+        oss << "_ap" << key.a_pitch();
+    }
+    if (key.c_strided()) {
+        oss << "_cp" << key.c_pitch();
+    }
     return oss.str();
 }
 
+namespace {
+
+// Sequential dispatch indices and the estimated totals of a step's records.
+void number_records(StepExecTrace& trace) noexcept {
+    trace.total_est_hbm_bytes = 0ull;
+    trace.total_est_flops     = 0.0;
+    trace.total_est_us        = 0.0;
+    for (size_t idx = 0u; idx < trace.ops.size(); ++idx) {
+        auto& op        = trace.ops[idx];
+        op.dispatch_idx = static_cast<uint32_t>(idx);
+        trace.total_est_hbm_bytes += op.est_hbm_bytes;
+        trace.total_est_flops += op.est_flops;
+        trace.total_est_us += op.est_us;
+    }
+}
+
+} // namespace
+
+// The compiled records, then the record pass when one is set; dispatch indices and totals follow the final records.
 StepExecTrace StepExecutor::compile_step_plan(const StepRequest& req) const {
+    StepExecTrace trace = compile_records(req);
+    if (!trace.ok || !record_pass_) {
+        return trace;
+    }
+    std::string why;
+    if (!record_pass_(trace, &why)) {
+        trace.ok = false;
+        trace.errors.push_back("StepExecutor record pass: " + why);
+        return trace;
+    }
+    number_records(trace);
+    return trace;
+}
+
+StepExecTrace StepExecutor::compile_records(const StepRequest& req) const {
     StepExecTrace trace{};
     trace.step_id = req.step_id;
     trace.dry_run = (card_ == nullptr);
@@ -859,7 +1349,7 @@ StepExecTrace StepExecutor::compile_step_plan(const StepRequest& req) const {
     uint32_t raw_cached_skip = 0u;
     if (eff_levers.prefix_prefill_skip) {
         {
-            std::lock_guard<std::mutex> lock(aux_state_mutex());
+            std::unique_lock<std::shared_mutex> lock(aux_state_mutex());
             const auto& map = aux_state_map();
             if (auto it = map.find(this); it != map.end()) {
                 raw_cached_skip = it->second.cached_prefix_tokens;
@@ -897,7 +1387,7 @@ StepExecTrace StepExecutor::compile_step_plan(const StepRequest& req) const {
         prefill_chunk = dp.prefill_chunk;
     }
     if (eff_levers.prefix_prefill_skip || applied_skip > 0u) {
-        std::lock_guard<std::mutex> lock(aux_state_mutex());
+        std::unique_lock<std::shared_mutex> lock(aux_state_mutex());
         aux_state_map()[this].last_prefix_skipped = applied_skip;
     }
 
@@ -1145,26 +1635,34 @@ StepExecTrace StepExecutor::compile_step_plan(const StepRequest& req) const {
         return ping_pong_bank_sz;
     };
 
+    // The DeepSeek V4.1 1214 lowering is in model.py order, so its records keep node order (a split prefill runs lane
+    // A's layer, then lane B's), and its embedding fills each of the hc_mult stream copies, one launch a copy.
+    const bool node_order        = spec.hf_model_type == "deepseek_v41_text";
+    const auto push_hc_embedding = [&](uint8_t lane, uint32_t lane_rows) {
+        for (uint32_t c = 0u; c < hc_mult; ++c) {
+            trace.ops.push_back(make_tpc(-1, lane, 0u, 0u, lane_rows, "embedding_lookup/hc" + std::to_string(c),
+                                         "embedding_lookup_bf16", lane_rows * std::max(1u, div_ceil_u32(H, 1024u)),
+                                         static_cast<uint64_t>(lane_rows) * H * sizeof(uint16_t) * 2ull,
+                                         static_cast<double>(lane_rows) * H, 0.5));
+        }
+    };
+
     // ------------------------------------------------------------------------
     // 1) Prologue (`layer_idx = -1`)
     // ------------------------------------------------------------------------
     {
-        const uint64_t emb_bytes = static_cast<uint64_t>(total_rows) * H * sizeof(uint16_t) * 2ull;
-        trace.ops.push_back(make_tpc(
-            -1,
-            0u,
-            0u,
-            0u,
-            total_rows,
-            "embedding_lookup",
-            "embedding_lookup_bf16",
-            total_rows * std::max(1u, div_ceil_u32(H, 1024u)),
-            emb_bytes,
-            static_cast<double>(total_rows) * H,
-            0.5));
+        if (node_order) {
+            push_hc_embedding(0u, dual_ab ? trace.lane_a_rows : total_rows);
+            if (dual_ab) push_hc_embedding(1u, trace.lane_b_rows);
+        } else {
+            const uint64_t emb_bytes = static_cast<uint64_t>(total_rows) * H * sizeof(uint16_t) * 2ull;
+            trace.ops.push_back(make_tpc(-1, 0u, 0u, 0u, total_rows, "embedding_lookup", "embedding_lookup_bf16",
+                                         total_rows * std::max(1u, div_ceil_u32(H, 1024u)), emb_bytes,
+                                         static_cast<double>(total_rows) * H, 0.5));
+        }
 
         const uint32_t first_layer = all_layers[0].logical_layer_id;
-        if (config_.enable_engram_async_prefetch && spec.engram.enabled &&
+        if (!node_order && config_.enable_engram_async_prefetch && spec.engram.enabled &&
             spec.is_engram_layer(first_layer)) {
             trace.ops.push_back(make_pdma_engram(-1, first_layer, 0u, 0u, total_rows, true));
         }
@@ -1179,7 +1677,8 @@ StepExecTrace StepExecutor::compile_step_plan(const StepRequest& req) const {
                                   size_t slot_idx,
                                   uint8_t lane,
                                   uint32_t rows) -> LaneLayerBuckets {
-        LaneLayerBuckets b{};
+        LaneLayerBuckets              b{};
+        std::vector<OpDispatchRecord> in_order; // node-order lowering: records drained after each node
         const int32_t L = static_cast<int32_t>(lp.logical_layer_id);
         const uint8_t bank = static_cast<uint8_t>(slot_idx & 1u);
         const uint16_t tag_p0 = dual_ab ? make_arc_sync_tag(slot_idx, lane, 0u) : 0u;
@@ -1189,6 +1688,7 @@ StepExecTrace StepExecutor::compile_step_plan(const StepRequest& req) const {
 
         bool past_mixer_out = false;
         bool seen_mixer_in  = false;
+        bool seen_attention = false;
         bool seen_ffn_start = false;
 
         for (const auto& node : lp.ops) {
@@ -1199,6 +1699,11 @@ StepExecTrace StepExecutor::compile_step_plan(const StepRequest& req) const {
 
                 case ::ge::LayerOpKind::OpEngramPrefetchAndFuse: {
                     const auto& ep = std::get<::ge::OpEngramPayload>(node.payload);
+                    if (node_order) { // the 1214 gate (layer_graph.cpp add_dsv41_engram): rows come with the step
+                        b.post_mixer_ar_tpc.push_back(make_tpc(L, lane, tag_p0, bank, rows, node.name, ep.fuse_kernel,
+                                                               rows * hc_mult, node.hbm_bytes, node.flops, 0.5));
+                        break;
+                    }
                     if (ep.phase == ::ge::EngramPhase::PrefetchPdmaTx0) {
                         // Emitted explicitly at layer start for L+1 before attention/MoE.
                         break;
@@ -1267,7 +1772,7 @@ StepExecTrace StepExecutor::compile_step_plan(const StepRequest& req) const {
                                         bytes,
                                         flops,
                                         0.7);
-                    if (node.name == "mla_latent_norm" || np.is_qk_norm) {
+                    if (is_mixer_mid_norm(node.name) || np.is_qk_norm) {
                         b.mixer_mid_tpc.push_back(std::move(rec));
                     } else if (node.name == "post_ffn_norm") {
                         b.post_ffn_ar_tpc.push_back(std::move(rec));
@@ -1315,8 +1820,21 @@ StepExecTrace StepExecutor::compile_step_plan(const StepRequest& req) const {
                     break;
                 }
 
+                case ::ge::LayerOpKind::OpRope:
+                case ::ge::LayerOpKind::OpActQuant:
+                case ::ge::LayerOpKind::OpCompressor:
+                case ::ge::LayerOpKind::OpKvWrite:
+                case ::ge::LayerOpKind::OpIndexer: {
+                    const TpcPassCost c = tpc_pass_cost(node, rows);
+                    mixer_pass_bucket(b, seen_mixer_in, seen_attention, past_mixer_out)
+                        .push_back(make_tpc(L, lane, tag_p0, bank, rows, node.name, c.kernel, c.work_units,
+                                            c.hbm_bytes, c.flops, 0.6));
+                    break;
+                }
+
                 case ::ge::LayerOpKind::OpAttention: {
                     const auto& ap = std::get<::ge::OpAttentionPayload>(node.payload);
+                    seen_attention = true;
                     uint32_t eff_kv = ctx_len;
                     if (ap.sliding_window > 0u) {
                         eff_kv = std::min(eff_kv, ap.sliding_window);
@@ -1325,10 +1843,7 @@ StepExecTrace StepExecutor::compile_step_plan(const StepRequest& req) const {
                         eff_kv = std::min(eff_kv, ap.sparse_topk);
                     }
                     const double kv_bpp = kv_dtype_bpp(spec.kv_cache.dtype);
-                    const double kv_dim =
-                        ap.is_mla
-                            ? static_cast<double>(spec.attention.kv_lora_rank + spec.attention.qk_rope_head_dim)
-                            : static_cast<double>(2u * ap.num_kv_heads_local * ap.head_dim);
+                    const double kv_dim = static_cast<double>(ap.kv_row_elems);
                     // Honor splitkv_int4_inline & qo_side_fwht lever accounting on generic plugins.
                     const bool is_int4_kv =
                         (eff_levers.kv_mode == KvMode::Int4 || eff_levers.kv_mode == KvMode::FwhtInt4) &&
@@ -1359,9 +1874,10 @@ StepExecTrace StepExecutor::compile_step_plan(const StepRequest& req) const {
                         tpc_registry_.find("banz_splitkv_int4_inline_bf16") != nullptr;
                     const size_t nk = std::max<size_t>(1u, ap.kernels.size());
                     for (const auto& kname : ap.kernels) {
-                        const bool is_main_attn = (kname == "mla_dsa_attn_decode_bf16");
+                        const bool is_main_attn = ::ge::is_attention_decode_kernel(kname);
+                        // The inline split-KV kernel takes no sink, so only the base decode kernel swaps to it.
                         const std::string resolved_kname =
-                            (is_main_attn && want_splitkv_inline_kernel)
+                            (kname == ::ge::kAttnDecodeKernel && want_splitkv_inline_kernel)
                                 ? std::string("banz_splitkv_int4_inline_bf16")
                                 : kname;
                         const uint64_t k_bytes = is_main_attn ? (kv_bytes + act_bytes) : (act_bytes * 2ull / nk + 128ull);
@@ -1403,7 +1919,7 @@ StepExecTrace StepExecutor::compile_step_plan(const StepRequest& req) const {
                         b.mixer_in_mme.push_back(std::move(g));
                     } else if (mp.role == "mla_q_b_proj") {
                         b.mixer_mid_mme.push_back(std::move(g));
-                    } else if (mp.role == "recurrent_out_proj" || mp.role == "attn_o_proj") {
+                    } else if (is_mixer_out_role(mp.role)) {
                         past_mixer_out = true;
                         b.mixer_out_mme.push_back(std::move(g));
                     } else if (mp.role == "ffn_dense_gate_up" || mp.role == "moe_shared_gate_up") {
@@ -1439,6 +1955,11 @@ StepExecTrace StepExecutor::compile_step_plan(const StepRequest& req) const {
                 case ::ge::LayerOpKind::OpMoeDispatch: {
                     seen_ffn_start = true;
                     const auto& mp = std::get<::ge::OpMoeDispatchPayload>(node.payload);
+                    if (node_order) { // one TPC launch of its kernel (layer_graph.cpp dsv41_moe_node)
+                        b.ffn_router_tpc.push_back(make_tpc(L, lane, tag_p1, bank, rows, node.name, mp.router_kernel,
+                                                            rows, node.hbm_bytes, node.flops, 0.5));
+                        break;
+                    }
                     const uint64_t router_bytes =
                         static_cast<uint64_t>(rows) * H * 2ull +
                         static_cast<uint64_t>(H) * mp.n_routed_experts * 4ull;
@@ -1587,7 +2108,9 @@ StepExecTrace StepExecutor::compile_step_plan(const StepRequest& req) const {
                 case ::ge::LayerOpKind::OpSampleOrUnmask:
                     break;
             }
+            if (node_order) drain_buckets(b, in_order);
         }
+        if (node_order) b.pre_mixer_tpc = std::move(in_order);
         return b;
     };
 
@@ -1610,7 +2133,7 @@ StepExecTrace StepExecutor::compile_step_plan(const StepRequest& req) const {
                     L, next_layer, next_bank, prefetch_lane, prefetch_tag,
                     find_edma_bytes_for_target(next_layer)));
             }
-            if (config_.enable_engram_async_prefetch && spec.engram.enabled &&
+            if (!node_order && config_.enable_engram_async_prefetch && spec.engram.enabled &&
                 spec.is_engram_layer(next_layer) && active_layer_set.count(next_layer) > 0u) {
                 trace.ops.push_back(make_pdma_engram(
                     L, next_layer, prefetch_lane, prefetch_tag, total_rows, true));
@@ -1704,11 +2227,11 @@ StepExecTrace StepExecutor::compile_step_plan(const StepRequest& req) const {
 
     const bool is_spec_model =
         (spec.decode_loop.kind == "Speculative") || (spec.decode_loop.speculation.native_mtp_layers > 0u);
-    bool emit_mtp_verify =
-        req.enable_mtp_verify && decode_rows > 0u && (req.num_draft_k > 0u || is_spec_model);
+    bool emit_mtp_verify = // the 1214's MTP layer is not lowered yet
+        !node_order && req.enable_mtp_verify && decode_rows > 0u && (req.num_draft_k > 0u || is_spec_model);
     uint32_t selected_k = req.num_draft_k;
     if (emit_mtp_verify && eff_levers.adaptive_curve_k) {
-        std::lock_guard<std::mutex> lock(aux_state_mutex());
+        std::unique_lock<std::shared_mutex> lock(aux_state_mutex());
         auto& map = aux_state_map();
         if (auto it = map.find(this); it != map.end() && !it->second.curve_k_stats.empty()) {
             const uint32_t max_k = (req.num_draft_k > 0u) ? req.num_draft_k : 16u;
@@ -1746,15 +2269,7 @@ StepExecTrace StepExecutor::compile_step_plan(const StepRequest& req) const {
         trace.ops.push_back(std::move(mtp));
     }
 
-    // Assign sequential dispatch indices and accumulate estimated totals.
-    for (size_t idx = 0u; idx < trace.ops.size(); ++idx) {
-        auto& op = trace.ops[idx];
-        op.dispatch_idx = static_cast<uint32_t>(idx);
-        trace.total_est_hbm_bytes += op.est_hbm_bytes;
-        trace.total_est_flops     += op.est_flops;
-        trace.total_est_us        += op.est_us;
-    }
-
+    number_records(trace);
     trace.ok = trace.errors.empty();
     return trace;
 }
@@ -1838,6 +2353,192 @@ uint64_t StepExecutor::resolve_weight_va(const OpDispatchRecord& rec,
     return 0ull;
 }
 
+// ---------------------------------------------------------------------------------------------------------------------
+// Live step: pre-flight (LiveReadiness), then dispatch (LiveDispatch). Every card call goes through the step's port.
+// ---------------------------------------------------------------------------------------------------------------------
+
+namespace {
+
+// RMW BF16 add on the template's own words and on each engine descriptor: the GEMM adds into C (the residual).
+void enable_rmw_bf16_add_all(::ge::MmeDescriptorTemplate& tmpl) noexcept {
+    ::ge::MmeDescriptorTemplate::enable_rmw_bf16_add(tmpl.dwords);
+    for (auto& ed : tmpl.descs) {
+        ::ge::MmeDescriptorTemplate::enable_rmw_bf16_add(ed.dwords);
+    }
+}
+
+// Async chains are opt-in: BANZ_ASYNC_CHAIN=1 (unset or anything else keeps every chain synchronous).
+bool async_chain_on() noexcept {
+    const char* v = std::getenv("BANZ_ASYNC_CHAIN");
+    return v != nullptr && std::strcmp(v, "1") == 0;
+}
+
+bool step_family_timing_on() noexcept {
+    static const bool enabled = []() noexcept {
+        const char* v = std::getenv("BANZ_STEP_FAMILY_TIMING");
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    }();
+    return enabled;
+}
+
+uint64_t step_family_timing_target() noexcept {
+    static const uint64_t target = []() noexcept {
+        const char* v = std::getenv("BANZ_STEP_FAMILY_STEP");
+        if (v == nullptr || v[0] == '\0') {
+            return 24ull;
+        }
+        char*                    end = nullptr;
+        const unsigned long long n   = std::strtoull(v, &end, 10);
+        return end != v && end != nullptr && *end == '\0' ? static_cast<uint64_t>(n) : 24ull;
+    }();
+    return target;
+}
+
+bool claim_step_family_timing(uint64_t step_id) noexcept {
+    (void)step_id;
+    if (!step_family_timing_on()) return false;
+    static std::atomic<uint64_t> call_seq{0};
+    if (call_seq.fetch_add(1, std::memory_order_relaxed) != step_family_timing_target()) {
+        return false;
+    }
+    static std::atomic<bool> claimed{false};
+    bool                     expected = false;
+    return claimed.compare_exchange_strong(expected, true, std::memory_order_relaxed);
+}
+
+std::string step_op_family(const std::string& op_name) {
+    size_t first = 0u;
+    if (op_name.size() >= 3u && op_name[0] == 'L') {
+        size_t dot = 1u;
+        while (dot < op_name.size() && op_name[dot] >= '0' && op_name[dot] <= '9') {
+            ++dot;
+        }
+        if (dot > 1u && dot < op_name.size() && op_name[dot] == '.') {
+            first = dot + 1u;
+        }
+    }
+    std::string family = op_name.substr(first);
+    const size_t tag   = family.find('/');
+    if (tag != std::string::npos && tag + 2u < family.size() &&
+        (family[tag + 1u] == 't' || family[tag + 1u] == 'x') && family[tag + 2u] >= '0' &&
+        family[tag + 2u] <= '9') {
+        family.resize(tag + 2u);
+    }
+    return family;
+}
+
+// The most async chains a step keeps in flight before it drains them: bounds the completion group's SO sets in use.
+constexpr size_t kMaxAsyncChains = 32u;
+
+} // namespace
+
+// Pre-flight of one live plan: every referenced TPC kernel loaded, MME template cached, buffer VA set, SRAM guard kept
+// and collective bound. A missing kernel or shape is reported once.
+struct StepExecutor::LiveReadiness {
+    LiveReadiness(const StepExecutor& e, const LiveStepBuffers& b, std::vector<std::string>& out) noexcept
+        : ex(e), bufs(b), errors(out) {}
+
+    void check_step();
+    void check_op(const OpDispatchRecord& op);
+    void check_tpc(const OpDispatchRecord& op);
+    void check_mme(const OpDispatchRecord& op);
+    void check_edma(const OpDispatchRecord& op);
+
+    const StepExecutor&             ex;
+    const LiveStepBuffers&          bufs;
+    std::vector<std::string>&       errors;
+    std::unordered_set<std::string> missing_kernels;
+    std::unordered_set<std::string> unbound_kernels;
+    std::unordered_set<std::string> missing_shapes;
+};
+
+void StepExecutor::LiveReadiness::check_step() {
+    if (ex.graph_.compiled()) {
+        SpeedLevers eff_levers{};
+        std::string lever_err;
+        if (!resolve_effective_levers(&ex, ex.graph_.spec(), ex.config_, eff_levers, lever_err)) {
+            errors.push_back(lever_err);
+        }
+    }
+    // internal A R2 / P1-6: refuse EDMA SRAM ping-pong on live hardware until 2-engine gate passes.
+    if (ex.config_.enable_sram_ping_pong && !::ge::kEdmaPingPongSiliconValidated) {
+        errors.push_back("enable_sram_ping_pong=true refused on live path: ge::kEdmaPingPongSiliconValidated is false");
+    }
+    if (bufs.act_in_va == 0ull || bufs.act_out_va == 0ull) {
+        errors.push_back("Missing required activation HBM VAs (act_in_va / act_out_va)");
+    }
+}
+
+void StepExecutor::LiveReadiness::check_op(const OpDispatchRecord& op) {
+    switch (op.op_kind) {
+        case StepOpKind::TPC:
+        case StepOpKind::MTP_VERIFY: check_tpc(op); return;
+        case StepOpKind::MME: check_mme(op); return;
+        case StepOpKind::EDMA_SRAM: check_edma(op); return;
+        case StepOpKind::PDMA_ENGRAM:
+            if (op.est_hbm_bytes > 0ull && (bufs.engram_host_dev_va == 0ull || bufs.engram_dst_hbm_va == 0ull)) {
+                errors.push_back("Missing Engram PDMA VA(s) for " + op.op_name);
+            }
+            return;
+        case StepOpKind::ALLREDUCE_SHM:
+            if (!bufs.collective_cb) {
+                errors.push_back("Missing collective_cb for ALLREDUCE_SHM op: " + op.op_name);
+            }
+            return;
+        case StepOpKind::ALLREDUCE_NIC:
+            if (!bufs.collective_cb && !ex.hybrid_ar_.has_live_hccl()) {
+                errors.push_back("Missing collective_cb or attached HcclApi for ALLREDUCE_NIC op: " + op.op_name);
+            }
+            return;
+    }
+}
+
+void StepExecutor::LiveReadiness::check_tpc(const OpDispatchRecord& op) {
+    const ::ge::TpcKernelSlot* slot = ex.tpc_registry_.find(op.tpc_kernel_name);
+    if ((slot == nullptr || !slot->loaded || slot->hbm_va == 0ull) && missing_kernels.insert(op.tpc_kernel_name).second) {
+        errors.push_back("Missing or unloaded TPC kernel: " + op.tpc_kernel_name);
+    }
+    // A kernel launched without its binder's tensors reads and writes the wrong buffers (Sol recheck g3).
+    if (!bufs.tpc_params_cb && unbound_kernels.insert(op.tpc_kernel_name).second) {
+        errors.push_back("Unbound TPC kernel (set LiveStepBuffers::tpc_params_cb to a kernel binder): " +
+                         op.tpc_kernel_name);
+    }
+    if (op.op_kind != StepOpKind::MTP_VERIFY) {
+        return;
+    }
+    if (bufs.mtp_state_hbm_va == 0ull) {
+        errors.push_back("Missing 128B-aligned mtp_state_hbm_va for MTP_VERIFY");
+    } else if ((bufs.mtp_state_hbm_va % kMtpStateBytes) != 0ull) {
+        errors.push_back("mtp_state_hbm_va must be 128-byte aligned for MtpState ABI");
+    }
+}
+
+void StepExecutor::LiveReadiness::check_mme(const OpDispatchRecord& op) {
+    if (!ex.mme_cache_.lookup(op.mme_shape).has_value() && missing_shapes.insert(op.mme_shape_name).second) {
+        errors.push_back("Missing cached MME descriptor template: " + op.mme_shape_name);
+    }
+    if (resolve_weight_va(op, bufs) == 0ull) {
+        errors.push_back("Missing weight HBM VA for MME op: " + op.op_name + " (layer " + std::to_string(op.layer_idx) +
+                         ")");
+    }
+    if (op.rmw_fused && bufs.residual_va == 0ull) {
+        errors.push_back("RMW-fused MME op requires non-zero residual_va: " + op.op_name + " (layer " +
+                         std::to_string(op.layer_idx) + ")");
+    }
+}
+
+void StepExecutor::LiveReadiness::check_edma(const OpDispatchRecord& op) {
+    if (!::ge::kEdmaPingPongSiliconValidated) {
+        errors.push_back("EDMA_SRAM op refused on live path until ge::kEdmaPingPongSiliconValidated is true: " +
+                         op.op_name);
+    }
+    const SramArena& sram = ex.sram_arena_;
+    if (op.sram_va < sram.usable_base() || op.sram_va >= sram.end_addr() ||
+        (op.sram_va % ::ge::kSramAlignBytes) != 0ull) {
+        errors.push_back("EDMA SRAM VA violates 64 KiB guard or 128B alignment: " + op.op_name);
+    }
+}
+
 bool StepExecutor::validate_live_readiness(const StepExecTrace& plan,
                                            const LiveStepBuffers& bufs,
                                            std::vector<std::string>& out_errors) const {
@@ -1846,104 +2547,1079 @@ bool StepExecutor::validate_live_readiness(const StepExecTrace& plan,
         out_errors.push_back("Plan is invalid (compile_step_plan failed)");
         return false;
     }
-    if (graph_.compiled()) {
-        SpeedLevers eff_levers{};
-        std::string lever_err;
-        if (!resolve_effective_levers(this, graph_.spec(), config_, eff_levers, lever_err)) {
-            out_errors.push_back(lever_err);
-        }
-    }
-    // Audit A R2 / P1-6: refuse EDMA SRAM ping-pong on live hardware until 2-engine gate passes.
-    if (config_.enable_sram_ping_pong && !::ge::kEdmaPingPongSiliconValidated) {
-        out_errors.push_back(
-            "enable_sram_ping_pong=true refused on live path: ge::kEdmaPingPongSiliconValidated is false");
-    }
-    if (bufs.act_in_va == 0ull || bufs.act_out_va == 0ull) {
-        out_errors.push_back("Missing required activation HBM VAs (act_in_va / act_out_va)");
-    }
-
-    std::unordered_set<std::string> reported_missing_kernels;
-    std::unordered_set<std::string> reported_missing_shapes;
-
+    LiveReadiness check(*this, bufs, out_errors);
+    check.check_step();
     for (const auto& op : plan.ops) {
-        switch (op.op_kind) {
-            case StepOpKind::TPC:
-            case StepOpKind::MTP_VERIFY: {
-                const ::ge::TpcKernelSlot* slot = tpc_registry_.find(op.tpc_kernel_name);
-                if (slot == nullptr || !slot->loaded || slot->hbm_va == 0ull) {
-                    if (reported_missing_kernels.insert(op.tpc_kernel_name).second) {
-                        out_errors.push_back("Missing or unloaded TPC kernel: " + op.tpc_kernel_name);
-                    }
-                }
-                if (op.op_kind == StepOpKind::MTP_VERIFY && bufs.mtp_state_hbm_va == 0ull) {
-                    out_errors.push_back("Missing 128B-aligned mtp_state_hbm_va for MTP_VERIFY");
-                } else if (op.op_kind == StepOpKind::MTP_VERIFY && (bufs.mtp_state_hbm_va % kMtpStateBytes) != 0ull) {
-                    out_errors.push_back("mtp_state_hbm_va must be 128-byte aligned for MtpState ABI");
-                }
-                break;
-            }
-
-            case StepOpKind::MME: {
-                if (!mme_cache_.lookup(op.mme_shape).has_value()) {
-                    if (reported_missing_shapes.insert(op.mme_shape_name).second) {
-                        out_errors.push_back("Missing cached MME descriptor template: " + op.mme_shape_name);
-                    }
-                }
-                if (resolve_weight_va(op, bufs) == 0ull) {
-                    out_errors.push_back("Missing weight HBM VA for MME op: " + op.op_name +
-                                         " (layer " + std::to_string(op.layer_idx) + ")");
-                }
-                if (op.rmw_fused && bufs.residual_va == 0ull) {
-                    out_errors.push_back("RMW-fused MME op requires non-zero residual_va: " +
-                                         op.op_name + " (layer " + std::to_string(op.layer_idx) + ")");
-                }
-                break;
-            }
-
-            case StepOpKind::PDMA_ENGRAM: {
-                if (op.est_hbm_bytes > 0ull &&
-                    (bufs.engram_host_dev_va == 0ull || bufs.engram_dst_hbm_va == 0ull)) {
-                    out_errors.push_back("Missing Engram PDMA VA(s) for " + op.op_name);
-                }
-                break;
-            }
-
-            case StepOpKind::EDMA_SRAM: {
-                if (!::ge::kEdmaPingPongSiliconValidated) {
-                    out_errors.push_back(
-                        "EDMA_SRAM op refused on live path until ge::kEdmaPingPongSiliconValidated is true: " +
-                        op.op_name);
-                }
-                if (op.sram_va < sram_arena_.usable_base() || op.sram_va >= sram_arena_.end_addr() ||
-                    (op.sram_va % ::ge::kSramAlignBytes) != 0ull) {
-                    out_errors.push_back("EDMA SRAM VA violates 64 KiB guard or 128B alignment: " + op.op_name);
-                }
-                break;
-            }
-
-            case StepOpKind::ALLREDUCE_SHM: {
-                if (!bufs.collective_cb) {
-                    out_errors.push_back("Missing collective_cb for ALLREDUCE_SHM op: " + op.op_name);
-                }
-                break;
-            }
-
-            case StepOpKind::ALLREDUCE_NIC: {
-                if (!bufs.collective_cb && !hybrid_ar_.has_live_hccl()) {
-                    out_errors.push_back("Missing collective_cb or attached HcclApi for ALLREDUCE_NIC op: " +
-                                         op.op_name);
-                }
-                break;
-            }
-        }
+        check.check_op(op);
     }
-
     return out_errors.empty();
 }
 
-StepExecTrace StepExecutor::execute_live_step(const StepRequest& req,
-                                              const LiveStepBuffers& bufs) const {
-    StepExecTrace trace{};
+// One live step's dispatch through a LaunchPort: TPC launches bound (all before the first launch, or each when it
+// first launches under the caller's bind key), then chains of two or more consecutive TPC and MME ops when allowed,
+// else one prepared or staged launch per op. The first failure ends the step with its error (fail).
+// The plan's records are read in place (`src`): the executor's kept plan for execute_live_step_status, the trace's own
+// copy for execute_live_step.
+struct StepExecutor::LiveDispatch {
+    LiveDispatch(const StepExecutor& e, const StepRequest& r, const LiveStepBuffers& b, LaunchPort& p,
+                 StepExecTrace& t, bool copy) noexcept
+        : ex(e), req(r), bufs(b), port(p), trace(t), copy_ops(copy) {}
+
+    bool     plan();
+    bool     run();
+    uint64_t binder_calls() const noexcept { return bind_calls; }
+
+private:
+    const std::vector<OpDispatchRecord>& ops() const noexcept { return src->ops; }
+    bool       fail(std::string msg);
+    bool       take_plan();
+    bool       preflight();
+    ReadyStamp ready_stamp() const noexcept;
+    uint64_t   bufs_signature() const noexcept;
+    bool       aborted_before(const OpDispatchRecord& op);
+    size_t     chain_end(size_t op_pos) const;
+    bool       skipped(size_t op_pos) const;
+    size_t     skip_span(size_t op_pos) const;
+    uint32_t   block_len(size_t op_pos) const;
+    bool       syncs(size_t op_pos) const;
+    bool       after_op(size_t op_pos);
+    void       note_slow_paths() const;
+    bool       run_family_timed(std::chrono::steady_clock::time_point step_t0);
+    bool       run_chain(size_t op_pos, size_t seg_end);
+    uint64_t   segment_key(size_t op_pos, size_t seg_len) const noexcept;
+    bool       chain_fits(const PreparedChainCacheEntry& entry) const noexcept;
+    void       stamp_chain(PreparedChainCacheEntry& entry) const noexcept;
+    std::shared_ptr<PreparedChainCacheEntry> kept_chain(size_t op_pos, size_t seg_len) const;
+    bool       launch_entry(const std::shared_ptr<PreparedChainCacheEntry>& entry, size_t op_pos);
+    bool       launch_async(const std::shared_ptr<PreparedChainCacheEntry>& entry, size_t op_pos);
+    bool     flush_pending_chains();
+    bool       drain();
+    bool       abandon();
+    bool     chain_mme(const OpDispatchRecord& op, std::vector<::ge::MmeDescriptorTemplate>& owned,
+                       ::ge::ChainOpSpec& cop, uint64_t& seg_sig);
+    bool     chain_tpc(const OpDispatchRecord& op, ::ge::ChainOpSpec& cop, uint64_t& seg_sig);
+    void     set_barrier(const OpDispatchRecord& op, ::ge::ChainOpSpec& cop);
+    bool     launch_chain(size_t op_pos, size_t seg_len, uint64_t seg_sig, const std::vector<::ge::ChainOpSpec>& ops);
+    std::shared_ptr<PreparedChainCacheEntry> cached_chain(size_t op_pos, size_t seg_len, uint64_t seg_sig,
+                                                          uint64_t epoch);
+    std::shared_ptr<PreparedChainCacheEntry> prepare_entry(const std::vector<::ge::ChainOpSpec>& ops, size_t op_pos,
+                                                           uint64_t seg_sig);
+    bool     make_chain_room(const void* device);
+    void     keep_chain(size_t op_pos, size_t seg_len, const std::shared_ptr<PreparedChainCacheEntry>& entry);
+    bool     run_op(size_t op_pos);
+    bool     issue(const OpDispatchRecord& op, double& op_us);
+    bool     issue_tpc(const OpDispatchRecord& op, double& op_us);
+    bool     issue_mme(const OpDispatchRecord& op, double& op_us);
+    bool     issue_pdma(const OpDispatchRecord& op, double& op_us);
+    bool     issue_allreduce_nic(const OpDispatchRecord& op);
+    void     pick_bindings();
+    bool     bind_all();
+    bool     bind_at(size_t pos);
+    bool     tpc_params(const OpDispatchRecord& op, ::ge::TpcLaunchParams& params);
+    const ::ge::TpcLaunchParams* bound_launch(const OpDispatchRecord& op);
+    bool     mme_addrs(const OpDispatchRecord& op, uint64_t& a_va, uint64_t& out_va);
+    template <typename Prepare>
+    bool launch_prepared(const OpDispatchRecord& op, uint64_t sig, const char* prepare_name, const char* kind,
+                         Prepare&& prepare, std::optional<uint64_t> kernel_hash, ::ge::LaunchTimingUs* timing);
+    void finish(std::chrono::steady_clock::time_point step_t0);
+
+    const StepExecutor&    ex;
+    const StepRequest&     req;
+    const LiveStepBuffers& bufs;
+    LaunchPort&            port;
+    StepExecTrace&         trace;
+    const bool             copy_ops;                // execute_live_step: the trace keeps a copy of the records
+    StepExecTrace          scratch;                 // the compiled plan when none is kept
+    const StepExecTrace*   src            = nullptr;  // the records dispatched: a kept plan, scratch or the trace
+    ReadyStamp*            stamp          = nullptr;  // the kept plan's pre-flight stamp, nullptr when not kept
+    uint64_t               plan_key       = 0ull;     // step_request_key of the request
+    uint64_t               registry_epoch = 0ull;     // the registry's reload epoch at the step's start
+    SpeedLevers            levers{};
+    bool                   use_chain      = false;
+    bool                   use_async      = false;  // chains launch with no host wait (BANZ_ASYNC_CHAIN=1)
+    bool                   family_timing  = false;
+    std::vector<std::shared_ptr<PreparedChainCacheEntry>> in_flight;       // async chains not yet waited on, kept alive
+    std::vector<std::shared_ptr<PreparedChainCacheEntry>> pending_chains;  // queued for packed-CCB batch submit
+    uint8_t                prev_group     = 0xFFu;  // engine group of the chain op before the one being built
+    ::ge::ChainBarrierMode group_wait     = ::ge::ChainBarrierMode::kNone;  // wait of the barrier group's lead op
+    uint64_t               chain_launches = 0ull;
+    uint32_t               row_bucket     = 0u;     // padded_row_bucket of the step's decode rows: cache key part
+    uint32_t               cache_cap      = 0u;     // chain_cache_cap at the step's start (0: no cap)
+    bool                   delta_chains   = false;  // chain_delta_compaction at the step's start
+    std::string            err;
+    KeptBindings*          binds      = nullptr;   // the plan's kept launches under a bind key, else `local`
+    KeptBindings           local;                  // this step's launches when the caller gave no bind key
+    uint64_t               bind_calls = 0ull;      // binder calls this step
+};
+
+bool StepExecutor::LiveDispatch::fail(std::string msg) {
+    trace.ok = false;
+    trace.errors.push_back(std::move(msg));
+    return false;
+}
+
+// Steps 3 to 5 of a live step: the compiled plan and its pre-flight, the port's abort binding at the step's epoch
+// (internal A P0-4), eviction of cached launches and chains on a kernel epoch bump, the levers and the chain switch.
+bool StepExecutor::LiveDispatch::plan() {
+    if (!take_plan() || !preflight()) {
+        return false;
+    }
+    if (ex.abort_coord_ != nullptr) {
+        port.set_abort(ex.abort_coord_, req.expected_abort_epoch);
+    }
+    const uint64_t active_kernel_epoch = port.kernel_epoch();
+    if (ex.cached_kernel_epoch_ != 0ull && ex.cached_kernel_epoch_ != active_kernel_epoch) {
+        ex.clear_prepared_cache();
+    }
+    ex.cached_kernel_epoch_ = active_kernel_epoch;
+    std::string lever_err;
+    if (!resolve_effective_levers(&ex, ex.graph_.spec(), ex.config_, levers, lever_err)) {
+        return fail("StepExecutor: " + lever_err);
+    }
+    const bool want_chain = levers.chained_step_ecb || ex.config_.force_chained_launches;
+    use_chain = ex.config_.use_prepared_launches && !ex.config_.enable_layer_timing && port.has_qman_chain_sync() &&
+                want_chain;
+    use_async = use_chain && port.has_async_chain() && async_chain_on();
+    cache_cap = use_chain ? chain_cache_cap() : 0u;
+    delta_chains = use_chain && chain_delta_compaction();
+    family_timing = claim_step_family_timing(req.step_id);
+    if (family_timing) {
+        use_chain = false;
+        use_async = false;
+    } else {
+        note_slow_paths();
+    }
+    pick_bindings();
+    return true;
+}
+
+// The step's plan: the kept one read in place (copied into the trace only for execute_live_step), else compiled.
+bool StepExecutor::LiveDispatch::take_plan() {
+    src            = ex.plan_ref(req, scratch, &stamp);
+    row_bucket     = padded_row_bucket(req.decode_rows);
+    plan_key       = step_request_key(req);
+    registry_epoch = ex.tpc_registry_.reload_epoch();
+    if (copy_ops) {
+        trace = src == &scratch ? std::move(scratch) : *src;
+        src   = &trace;
+    } else {
+        trace.ok     = src->ok;
+        trace.errors = src->errors;
+    }
+    trace.step_id = req.step_id;
+    trace.dry_run = false;
+    return trace.ok;
+}
+
+// The plan's pre-flight (validate_live_readiness), skipped when its kept plan passed it under the same stamp.
+bool StepExecutor::LiveDispatch::preflight() {
+    const ReadyStamp now = ready_stamp();
+    if (now.valid && stamp != nullptr && *stamp == now) {
+        return true;
+    }
+    std::vector<std::string> preflight_errors;
+    if (!ex.validate_live_readiness(*src, bufs, preflight_errors)) {
+        trace.ok = false;
+        trace.errors.insert(trace.errors.end(), preflight_errors.begin(), preflight_errors.end());
+        return false;
+    }
+    if (stamp != nullptr) {
+        *stamp = now;
+    }
+    return true;
+}
+
+// What the pre-flight depends on beyond the plan: valid only under a bind key, whose caller vouches for the binder,
+// weights and views (LiveStepBuffers::tpc_bind_key).
+StepExecutor::ReadyStamp StepExecutor::LiveDispatch::ready_stamp() const noexcept {
+    ReadyStamp s{};
+    s.valid          = bufs.tpc_bind_key != 0ull;
+    s.bind_key       = bufs.tpc_bind_key;
+    s.kernel_epoch   = port.kernel_epoch();
+    s.registry_epoch = registry_epoch;
+    s.bufs_sig       = bufs_signature();
+    s.mme_templates  = ex.mme_cache_.size();
+    s.port           = &port;
+    return s;
+}
+
+// The buffer VAs, weight map and callbacks the pre-flight reads.
+uint64_t StepExecutor::LiveDispatch::bufs_signature() const noexcept {
+    uint64_t h = 14695981039346656037ULL;
+    for (const uint64_t v : {bufs.act_in_va, bufs.act_out_va, bufs.residual_va, bufs.engram_host_dev_va,
+                             bufs.engram_dst_hbm_va, bufs.mtp_state_hbm_va,
+                             static_cast<uint64_t>(reinterpret_cast<uintptr_t>(bufs.weights)),
+                             static_cast<uint64_t>(bufs.op_weight_vas.size())}) {
+        fnv1a_mix_pod(h, v);
+    }
+    const uint8_t set = static_cast<uint8_t>((bufs.tpc_params_cb ? 1u : 0u) | (bufs.collective_cb ? 2u : 0u) |
+                                             (ex.hybrid_ar_.has_live_hccl() ? 4u : 0u) |
+                                             (bufs.tpc_params_exact_grid ? 8u : 0u));
+    fnv1a_mix_pod(h, set);
+    return h;
+}
+
+// The slower paths this step takes than the ones it could: staged launches, or a port without chain sync while the
+// levers ask for chains (force_chained_launches chains only where the port can, so it counts nothing).
+void StepExecutor::LiveDispatch::note_slow_paths() const {
+    if (!ex.config_.use_prepared_launches) {
+        note_fallback("staged_launches", "prepared launches are off: every op is staged and launched each step");
+    } else if (levers.chained_step_ecb && !ex.config_.enable_layer_timing && !port.has_qman_chain_sync()) {
+        note_fallback("no_chain_sync", "the levers ask for chained launches but the port has no QMAN chain sync");
+    }
+    if (req.decode_rows > kPaddedRowBuckets.back()) {
+        note_fallback("row_bucket", std::to_string(req.decode_rows) + " decode rows are past the largest padded bucket");
+    }
+}
+
+// The dispatch loop (every TPC launch bound first when the caller gave no bind key): an abort check before each op or
+// chain, an op or block the hooks skip left out, then a chain segment or one op, and the hooks' read back after an op
+// they sync on. Async chains in flight are drained before a lone op, a sync point and the step's end, and waited on
+// when the step ends early.
+bool StepExecutor::LiveDispatch::run() {
+    const auto step_t0 = std::chrono::steady_clock::now();
+    if (bufs.tpc_bind_key == 0ull && !bind_all()) {
+        return false;
+    }
+    if (family_timing) {
+        return run_family_timed(step_t0);
+    }
+    static const bool cb_stats = []() {
+        const char* v = std::getenv("BANZ_CHAIN_BREAK_STATS");
+        return v && v[0] == '1' && v[1] == '\0';
+    }();
+    uint64_t n_chains = 0, n_lone = 0, n_drains = 0, n_syncs = 0, n_skips = 0, n_ops_run = 0;
+    double us_chain = 0, us_lone = 0, us_drain = 0, us_after = 0;
+    std::unordered_map<std::string, std::pair<uint64_t, double>> lone_map;
+    auto now_us = [](auto a, auto b) { return std::chrono::duration<double, std::micro>(b - a).count(); };
+    for (size_t op_pos = 0u; op_pos < ops().size(); ++op_pos) {
+        if (aborted_before(ops()[op_pos])) {
+            return abandon();
+        }
+        if (const size_t skip = skip_span(op_pos); skip > 0u) {
+            n_skips += skip;
+            op_pos += skip - 1u;
+            continue;
+        }
+        const size_t seg_end = chain_end(op_pos);
+        bool ran = false;
+        if (seg_end == op_pos) {
+            if (cb_stats) {
+                auto t0 = std::chrono::steady_clock::now();
+                bool okd = drain();
+                auto t1 = std::chrono::steady_clock::now();
+                us_drain += now_us(t0, t1); ++n_drains;
+                ran = okd && run_op(op_pos);
+                auto t2 = std::chrono::steady_clock::now();
+                double dt_l = now_us(t1, t2); us_lone += dt_l; ++n_lone; ++n_ops_run;
+                auto& lm = lone_map[ops()[op_pos].op_name]; ++lm.first; lm.second += dt_l;
+            } else {
+                ran = drain() && run_op(op_pos);
+            }
+        } else {
+            if (cb_stats) {
+                auto t0 = std::chrono::steady_clock::now();
+                ran = run_chain(op_pos, seg_end);
+                us_chain += now_us(t0, std::chrono::steady_clock::now());
+                ++n_chains; n_ops_run += (seg_end - op_pos);
+            } else {
+                ran = run_chain(op_pos, seg_end);
+            }
+            op_pos = seg_end - 1u;
+        }
+        const bool do_sync = syncs(op_pos);
+        if (!ran) return abandon();
+        if (do_sync) {
+            if (cb_stats) {
+                auto t0 = std::chrono::steady_clock::now();
+                bool okd = drain();
+                us_drain += now_us(t0, std::chrono::steady_clock::now()); ++n_drains; ++n_syncs;
+                if (!okd) return abandon();
+            } else if (!drain()) {
+                return abandon();
+            }
+        }
+        if (cb_stats) {
+            auto t0 = std::chrono::steady_clock::now();
+            bool oka = after_op(op_pos);
+            us_after += now_us(t0, std::chrono::steady_clock::now());
+            if (!oka) return abandon();
+        } else if (!after_op(op_pos)) {
+            return abandon();
+        }
+    }
+    if (cb_stats) {
+        auto t0 = std::chrono::steady_clock::now();
+        bool okd = drain();
+        auto t1 = std::chrono::steady_clock::now();
+        us_drain += now_us(t0, t1); ++n_drains;
+        if (!okd) return abandon();
+        static std::atomic<uint64_t> printed{0};
+        const uint64_t c = printed.fetch_add(1, std::memory_order_relaxed);
+        if (c < 40 || (c % 50) == 0) {
+            double tot_ms = now_us(step_t0, t1) / 1000.0;
+            std::fprintf(stderr, "[CB_STATS] c=%llu total_ops=%zu run=%llu skip=%llu chains=%llu lone=%llu drains=%llu syncs=%llu tot=%.2fms chain=%.2fms drain=%.2fms lone=%.2fms after=%.2fms\n",
+                (unsigned long long)c, ops().size(), (unsigned long long)n_ops_run, (unsigned long long)n_skips,
+                (unsigned long long)n_chains, (unsigned long long)n_lone, (unsigned long long)n_drains, (unsigned long long)n_syncs,
+                tot_ms, us_chain/1000.0, us_drain/1000.0, us_lone/1000.0, us_after/1000.0);
+            if (c == 4 || c == 26 || c == 50 || c == 100) {
+                std::vector<std::tuple<double, uint64_t, std::string>> v;
+                for (auto& [k, p] : lone_map) v.emplace_back(p.second, p.first, k);
+                std::sort(v.begin(), v.end(), [](auto& a, auto& b){ return std::get<0>(a) > std::get<0>(b); });
+                for (size_t i = 0; i < v.size() && i < 10; ++i) std::fprintf(stderr, "  [LONE c=%llu] %-28s n=%3llu %.2fms\n", (unsigned long long)c, std::get<2>(v[i]).c_str(), (unsigned long long)std::get<1>(v[i]), std::get<0>(v[i])/1000.0);
+            }
+        }
+    } else if (!drain()) {
+        return abandon();
+    }
+    finish(step_t0);
+    return true;
+}
+
+bool StepExecutor::LiveDispatch::run_family_timed(std::chrono::steady_clock::time_point step_t0) {
+    struct FamilyTiming {
+        uint64_t count    = 0ull;
+        double   total_us = 0.0;
+    };
+    std::unordered_map<std::string, FamilyTiming> families;
+    families.reserve(32u);
+    uint64_t op_count = 0ull;
+    for (size_t op_pos = 0u; op_pos < ops().size(); ++op_pos) {
+        if (aborted_before(ops()[op_pos])) {
+            return abandon();
+        }
+        if (const size_t skip = skip_span(op_pos); skip > 0u) {
+            op_pos += skip - 1u;
+            continue;
+        }
+        const auto op_t0  = std::chrono::steady_clock::now();
+        const bool ran    = drain() && run_op(op_pos);
+        const bool synced = ran && (!syncs(op_pos) || drain());
+        const bool after  = synced && after_op(op_pos);
+        const double elapsed_us =
+            std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - op_t0).count();
+        const StepOpKind kind = ops()[op_pos].op_kind;
+        const std::string family = kind == StepOpKind::ALLREDUCE_SHM ? "ALLREDUCE_SHM"
+                                 : kind == StepOpKind::ALLREDUCE_NIC ? "ALLREDUCE_NIC"
+                                                                    : step_op_family(ops()[op_pos].op_name);
+        FamilyTiming& timing = families[family];
+        timing.count += 1ull;
+        timing.total_us += elapsed_us;
+        op_count += 1ull;
+        if (!ran || !after) {
+            return abandon();
+        }
+    }
+    if (!drain()) {
+        return abandon();
+    }
+    const auto step_t1 = std::chrono::steady_clock::now();
+    finish(step_t0);
+    std::vector<std::pair<std::string, FamilyTiming>> sorted(families.begin(), families.end());
+    std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
+        return a.second.total_us != b.second.total_us ? a.second.total_us > b.second.total_us : a.first < b.first;
+    });
+    const size_t limit = std::min<size_t>(25u, sorted.size());
+    for (size_t i = 0u; i < limit; ++i) {
+        std::fprintf(stderr, "[FAM] %s count=%llu total_us=%.3f\n", sorted[i].first.c_str(),
+                     static_cast<unsigned long long>(sorted[i].second.count), sorted[i].second.total_us);
+    }
+    const double step_ms = std::chrono::duration<double, std::milli>(step_t1 - step_t0).count();
+    std::fprintf(stderr, "[FAM_TOTAL] step=%llu step_ms=%.3f ops=%llu\n",
+                 static_cast<unsigned long long>(req.step_id), step_ms,
+                 static_cast<unsigned long long>(op_count));
+    return true;
+}
+
+// One wait for every async chain in flight (the last one's completion covers the earlier ones), then their cache
+// entries are let go. True at once with none in flight, so synchronous chains never wait here.
+bool StepExecutor::LiveDispatch::flush_pending_chains() {
+    if (pending_chains.empty()) {
+        return true;
+    }
+    std::vector<const ::ge::PreparedChain*> ptrs;
+    ptrs.reserve(pending_chains.size());
+    for (const auto& e : pending_chains) ptrs.push_back(&e->chain);
+    const bool ok = port.launch_chains_batch_async(ptrs.data(), ptrs.size(), &err);
+    for (auto& e : pending_chains) in_flight.push_back(std::move(e));
+    pending_chains.clear();
+    return ok || fail("launch_chains_batch_async failed: " + err);
+}
+
+bool StepExecutor::LiveDispatch::drain() {
+    if (!flush_pending_chains()) {
+        in_flight.clear();
+        return false;
+    }
+    if (in_flight.empty()) {
+        return true;
+    }
+    const bool ok = port.wait_chain(&err);
+    in_flight.clear();
+    return ok || fail("wait_chain failed with async chains in flight: " + err);
+}
+
+// The step ends early: its async chains are still waited on before their entries go, the first error kept first.
+bool StepExecutor::LiveDispatch::abandon() {
+    pending_chains.clear();
+    if (!in_flight.empty()) {
+        std::string wait_err;
+        if (!port.wait_chain(&wait_err)) {
+            trace.errors.push_back("wait_chain failed after the step ended early: " + wait_err);
+        }
+        in_flight.clear();
+    }
+    return false;
+}
+
+bool StepExecutor::LiveDispatch::skipped(size_t op_pos) const {
+    return bufs.op_hooks.skip && bufs.op_hooks.skip(ops()[op_pos]);
+}
+
+// Ops from op_pos to the end of its skip block (StepOpHooks::block), 0 outside one, never past the plan's end.
+uint32_t StepExecutor::LiveDispatch::block_len(size_t op_pos) const {
+    if (!bufs.op_hooks.block) {
+        return 0u;
+    }
+    const size_t rest = ops().size() - op_pos;
+    return static_cast<uint32_t>(std::min<size_t>(bufs.op_hooks.block(ops()[op_pos]), rest));
+}
+
+// Ops the hooks leave out from op_pos: 0 when it runs, its whole block when skipped inside one, else 1.
+size_t StepExecutor::LiveDispatch::skip_span(size_t op_pos) const {
+    if (!skipped(op_pos)) {
+        return 0u;
+    }
+    return std::max<size_t>(1u, block_len(op_pos));
+}
+
+bool StepExecutor::LiveDispatch::syncs(size_t op_pos) const {
+    return bufs.op_hooks.sync_after && bufs.op_hooks.sync_after(ops()[op_pos]);
+}
+
+// The hooks' read back once the op at `op_pos` (a lone op or a segment's last) has completed: launches are synchronous.
+bool StepExecutor::LiveDispatch::after_op(size_t op_pos) {
+    if (!bufs.op_hooks.after || !syncs(op_pos)) {
+        return true;
+    }
+    return bufs.op_hooks.after(ops()[op_pos], &err)
+               ? true
+               : fail("op hook failed after " + ops()[op_pos].op_name + ": " + err);
+}
+
+bool StepExecutor::LiveDispatch::aborted_before(const OpDispatchRecord& op) {
+    if (ex.abort_coord_ == nullptr || !ex.abort_coord_->is_aborted(req.expected_abort_epoch)) {
+        return false;
+    }
+    trace.aborted = true;
+    trace.ok      = false;
+    trace.errors.push_back("StepExecutor: aborted mid-step before op " + op.op_name);
+    return true;
+}
+
+// One past the last op of the chain segment that starts at op_pos: two or more consecutive TPC or MME ops while
+// chains are on, ending before an op the hooks skip, right after one they sync on, and at a skip block's edge (a
+// segment that starts in a block ends with it; one outside ends before the next block). op_pos itself when the op
+// runs alone.
+size_t StepExecutor::LiveDispatch::chain_end(size_t op_pos) const {
+    if (!use_chain || !is_chainable_op_kind(ops()[op_pos].op_kind) || syncs(op_pos)) {
+        return op_pos;
+    }
+    const uint32_t own     = block_len(op_pos);
+    const size_t   limit   = own > 0u ? op_pos + own : ops().size();
+    size_t         seg_end = op_pos + 1u;
+    while (seg_end < limit && is_chainable_op_kind(ops()[seg_end].op_kind) &&
+           (own > 0u || block_len(seg_end) == 0u) && !skipped(seg_end)) {
+        ++seg_end;
+        if (syncs(seg_end - 1u)) {
+            break;
+        }
+    }
+    static const bool single_op = [](){ const char* v = std::getenv("BANZ_CHAIN_SINGLE_OP"); return v == nullptr || v[0] != '0'; }();
+    return seg_end - op_pos >= (single_op ? 1u : 2u) ? seg_end : op_pos;
+}
+
+// Under a bind key, the chain kept for this segment is launched as it is (kept_chain): no template copy, address
+// callback, binding or hash. Else the chain ops of ops [op_pos, seg_end) and the segment signature (position,
+// length, then each op's launch signature, row balance and barrier), then the cached chain's launch.
+bool StepExecutor::LiveDispatch::run_chain(size_t op_pos, size_t seg_end) {
+    const size_t seg_len = seg_end - op_pos;
+    if (bufs.tpc_bind_key != 0ull) {
+        if (const std::shared_ptr<PreparedChainCacheEntry> kept = kept_chain(op_pos, seg_len); kept != nullptr) {
+            return launch_entry(kept, op_pos);
+        }
+    }
+    std::vector<::ge::MmeDescriptorTemplate> owned_tmpls;  // chain ops point into it: reserved, never reallocated
+    owned_tmpls.reserve(seg_len);
+    std::vector<::ge::ChainOpSpec> chain_ops;
+    chain_ops.reserve(seg_len);
+    uint64_t seg_sig = 14695981039346656037ULL;
+    fnv1a_mix_pod(seg_sig, op_pos);
+    fnv1a_mix_pod(seg_sig, seg_len);
+    prev_group = 0xFFu;
+    group_wait = ::ge::ChainBarrierMode::kNone;
+    for (size_t j = op_pos; j < seg_end; ++j) {
+        const OpDispatchRecord& sop = ops()[j];
+        ::ge::ChainOpSpec       cop{};
+        cop.signal_after = true;
+        const bool built = sop.op_kind == StepOpKind::MME ? chain_mme(sop, owned_tmpls, cop, seg_sig)
+                                                          : chain_tpc(sop, cop, seg_sig);
+        if (!built) {
+            return false;
+        }
+        fnv1a_mix_pod(seg_sig, cop.wait_before);
+        if (cop.flags != 0u) {
+            fnv1a_mix_pod(seg_sig, cop.flags);  // pipelined tiles only: a serial chain hashes as it always did
+        }
+        chain_ops.push_back(std::move(cop));
+    }
+    return launch_chain(op_pos, seg_len, seg_sig, chain_ops);
+}
+
+ChainBarrier chain_barrier(const OpDispatchRecord& op, uint8_t prev_group, ::ge::ChainBarrierMode lead_wait) noexcept {
+    const bool     piped = op.tile_pipe != TilePipe::kOff && op.tile_bank != 0u && prev_group != 0xFFu;
+    const TilePipe pipe  = piped ? op.tile_pipe : TilePipe::kOff;
+    switch (pipe) {
+    case TilePipe::kExpandLead:
+        return {::ge::ChainBarrierMode::kWaitMme, false};
+    case TilePipe::kExpandSibling:
+        return {lead_wait, true};
+    case TilePipe::kMmeSibling:
+        return {::ge::ChainBarrierMode::kWaitTpc, true};
+    case TilePipe::kMmeLead:
+        return {::ge::ChainBarrierMode::kWaitTpc, false};
+    default:
+        break;
+    }
+    const ::ge::ChainBarrierMode serial = prev_group == ::ge::kScalGroupMme   ? ::ge::ChainBarrierMode::kWaitMme
+                                          : prev_group == ::ge::kScalGroupTpc ? ::ge::ChainBarrierMode::kWaitTpc
+                                                                              : ::ge::ChainBarrierMode::kNone;
+    return {serial, false};
+}
+
+// chain_barrier of `op` into `cop`; group_wait keeps the wait of the barrier group's lead.
+void StepExecutor::LiveDispatch::set_barrier(const OpDispatchRecord& op, ::ge::ChainOpSpec& cop) {
+    const ChainBarrier b = chain_barrier(op, prev_group, group_wait);
+    cop.wait_before      = b.wait;
+    if (b.same_group) {
+        cop.flags = static_cast<uint8_t>(cop.flags | ::ge::kChainOpSameGroupAsPrev);
+    } else {
+        group_wait = b.wait;
+    }
+}
+
+// An MME chain op: the cached template (RMW add when fused) kept in `owned`, A the activations, B the weight, C the
+// output or the residual. Its barrier: set_barrier.
+bool StepExecutor::LiveDispatch::chain_mme(const OpDispatchRecord& op, std::vector<::ge::MmeDescriptorTemplate>& owned,
+                                           ::ge::ChainOpSpec& cop, uint64_t& seg_sig) {
+    cop.engine_group = ::ge::kScalGroupMme;
+    set_barrier(op, cop);
+    owned.push_back(*ex.mme_cache_.lookup(op.mme_shape));
+    ::ge::MmeDescriptorTemplate& tmpl = owned.back();
+    if (op.rmw_fused) {
+        enable_rmw_bf16_add_all(tmpl);
+    }
+    const uint64_t w_va   = resolve_weight_va(op, bufs);
+    uint64_t       a_va   = 0ull;
+    uint64_t       out_va = 0ull;
+    if (!mme_addrs(op, a_va, out_va)) {
+        return false;
+    }
+    cop.mme_tmpl   = &tmpl;
+    cop.mme_addr_a = a_va;
+    cop.mme_addr_b = w_va;
+    cop.mme_addr_c = out_va;
+    fnv1a_mix_pod(seg_sig, hash_mme_launch_sig(tmpl, op.rmw_fused, a_va, w_va, out_va));
+    prev_group = ::ge::kScalGroupMme;
+    return true;
+}
+
+// A TPC chain op: its bound launch and binned row balance. Its barrier: set_barrier.
+bool StepExecutor::LiveDispatch::chain_tpc(const OpDispatchRecord& op, ::ge::ChainOpSpec& cop, uint64_t& seg_sig) {
+    const ::ge::TpcLaunchParams* launch = bound_launch(op);
+    if (launch == nullptr) {
+        return false;
+    }
+    cop.engine_group = ::ge::kScalGroupTpc;
+    set_barrier(op, cop);
+    cop.tpc         = *launch;
+    cop.row_balance = resolve_binned_row_balance(port, cop.tpc);
+    fnv1a_mix_pod(seg_sig, binds->sigs[op.dispatch_idx]);
+    fnv1a_mix_pod(seg_sig, cop.row_balance.lane);
+    fnv1a_mix_pod(seg_sig, cop.row_balance.peer_rows);
+    fnv1a_mix_pod(seg_sig, cop.row_balance.mode);
+    prev_group = ::ge::kScalGroupTpc;
+    return true;
+}
+
+// The chain cache key of a segment: padded row bucket, position and length.
+uint64_t StepExecutor::LiveDispatch::segment_key(size_t op_pos, size_t seg_len) const noexcept {
+    return (static_cast<uint64_t>(row_bucket & 0xFFu) << 56u) | (static_cast<uint64_t>(op_pos) << 24u) |
+           (static_cast<uint64_t>(seg_len) & 0xFFFFFFu);
+}
+
+// True when `entry` was prepared or last checked in full for this step's port, bind key, plan, registry reload and
+// icache mode: then the same ops bind the same launches (LiveStepBuffers::tpc_bind_key) and it may launch unchecked.
+bool StepExecutor::LiveDispatch::chain_fits(const PreparedChainCacheEntry& entry) const noexcept {
+    return entry.chain.valid() && entry.owner == &port && entry.bind_key != 0ull &&
+           entry.bind_key == bufs.tpc_bind_key && entry.plan_key == plan_key && entry.plan_epoch == ex.plan_epoch_ &&
+           entry.registry_epoch == registry_epoch && entry.cold_icache == !levers.warm_tpc_icache;
+}
+
+void StepExecutor::LiveDispatch::stamp_chain(PreparedChainCacheEntry& entry) const noexcept {
+    entry.bind_key       = bufs.tpc_bind_key;
+    entry.plan_key       = plan_key;
+    entry.plan_epoch     = ex.plan_epoch_;
+    entry.registry_epoch = registry_epoch;
+    entry.cold_icache    = !levers.warm_tpc_icache;
+}
+
+// The kept chain of a segment when it fits this step (chain_fits) under the port's current kernel epoch, else
+// nullptr: the segment is then built and checked in full, and launch_chain frees chains of an older epoch.
+std::shared_ptr<PreparedChainCacheEntry> StepExecutor::LiveDispatch::kept_chain(size_t op_pos, size_t seg_len) const {
+    std::shared_lock<std::shared_mutex> lock(aux_state_mutex());
+    const auto&                 map = aux_state_map();
+    const auto                  aux = map.find(&ex);
+    if (aux == map.end() || aux->second.chain_kernel_epoch != port.kernel_epoch()) {
+        return nullptr;
+    }
+    const auto it = aux->second.chain_cache.find(segment_key(op_pos, seg_len));
+    if (it == aux->second.chain_cache.end() || !chain_fits(*it->second)) {
+        return nullptr;
+    }
+    touch_chain_locked(*it->second);
+    return it->second;
+}
+
+// One launch of a prepared chain (async when the step allows it); the segment's head op names it in errors.
+bool StepExecutor::LiveDispatch::launch_entry(const std::shared_ptr<PreparedChainCacheEntry>& entry, size_t op_pos) {
+    if (use_async) {
+        return launch_async(entry, op_pos);
+    }
+    if (!port.launch_chain_sync(entry->chain, nullptr, &err)) {
+        return fail("launch_chain_sync failed at op " + ops()[op_pos].op_name + ": " + err);
+    }
+    chain_launches += 1ull;
+    return true;
+}
+
+// An async chain launch, its cache entry held in flight until the next drain (a cache replacement or epoch free
+// cannot free a chain the card still runs); a full run of kMaxAsyncChains is drained first.
+bool StepExecutor::LiveDispatch::launch_async(const std::shared_ptr<PreparedChainCacheEntry>& entry, size_t op_pos) {
+    static const bool batch_ccb = []() {
+        const char* v = std::getenv("BANZ_CHAIN_BATCH_CCB");
+        return v == nullptr || v[0] != '0';
+    }();
+    if (in_flight.size() + pending_chains.size() >= kMaxAsyncChains && !drain()) {
+        return false;
+    }
+    if (batch_ccb) {
+        pending_chains.push_back(entry);
+        chain_launches += 1ull;
+        if (pending_chains.size() >= 16u && !flush_pending_chains()) {
+            return false;
+        }
+        return true;
+    }
+    if (!port.launch_chain_async(entry->chain, &err)) {
+        return fail("launch_chain_async failed at op " + ops()[op_pos].op_name + ": " + err);
+    }
+    in_flight.push_back(entry);
+    chain_launches += 1ull;
+    return true;
+}
+
+// The segment's PreparedChain, cached by segment_key: prepared again after a kernel epoch bump or when the signature
+// changed (prepare_entry, which makes room when the card has none), stamped for later steps under the same bind key
+// (chain_fits), kept least recently used first out (keep_chain), then launched.
+bool StepExecutor::LiveDispatch::launch_chain(size_t op_pos, size_t seg_len, uint64_t seg_sig,
+                                              const std::vector<::ge::ChainOpSpec>& chain_ops) {
+    const uint64_t cur_epoch = port.kernel_epoch();
+    if ((!in_flight.empty() && in_flight.back()->chain.kernel_epoch != cur_epoch) ||
+        (!pending_chains.empty() && pending_chains.back()->chain.kernel_epoch != cur_epoch)) {
+        if (!drain()) return false;
+    }
+    if (false) {
+        return false;  // a kernel epoch bump frees every kept chain below: none may be in flight then
+    }
+    std::shared_ptr<PreparedChainCacheEntry> entry = cached_chain(op_pos, seg_len, seg_sig, cur_epoch);
+    if (entry == nullptr) {
+        entry = prepare_entry(chain_ops, op_pos, seg_sig);
+        if (entry == nullptr) {
+            return false;
+        }
+        keep_chain(op_pos, seg_len, entry);
+    }
+    return launch_entry(entry, op_pos);
+}
+
+// The kept chain of the segment while its signature holds, touched as just used, else nullptr: a stale one is let go
+// first (freed now unless a step holds it in flight), so its image room is free for the new one. A kernel epoch bump
+// frees every chain kept under the old epoch.
+std::shared_ptr<PreparedChainCacheEntry> StepExecutor::LiveDispatch::cached_chain(size_t op_pos, size_t seg_len,
+                                                                                  uint64_t seg_sig, uint64_t epoch) {
+    std::unique_lock<std::shared_mutex> lock(aux_state_mutex());
+    auto&                       aux = aux_state_map()[&ex];
+    if (aux.chain_kernel_epoch != 0ull && aux.chain_kernel_epoch != epoch) {
+        free_aux_chains_locked(aux);
+    }
+    aux.chain_kernel_epoch = epoch;
+    const auto it          = aux.chain_cache.find(segment_key(op_pos, seg_len));
+    if (it == aux.chain_cache.end()) {
+        return nullptr;
+    }
+    if (it->second->signature != seg_sig || !it->second->chain.valid()) {
+        aux.chain_cache.erase(it);
+        return nullptr;
+    }
+    stamp_chain(*it->second);
+    touch_chain_locked(*it->second);
+    return it->second;
+}
+
+// A new chain of the segment's ops. When the card has no chain image room left (chain_out_of_room), make_chain_room
+// frees the least recently launched chains and the prepare runs again, until it succeeds or nothing is left to free:
+// then the step fails with the card's error. Prepared outside the cache lock, so other ranks' steps never wait on it.
+std::shared_ptr<PreparedChainCacheEntry> StepExecutor::LiveDispatch::prepare_entry(
+    const std::vector<::ge::ChainOpSpec>& chain_ops, size_t op_pos, uint64_t seg_sig) {
+    ::ge::ChainBuildOptions build_opts{};
+    build_opts.in_chain_sob_reset  = true;
+    build_opts.initial_cold_icache = !levers.warm_tpc_icache;
+    build_opts.enable_qman_delta_compaction = delta_chains;
+    static const bool chain_turbo = []() {
+        const char* v = std::getenv("BANZ_CHAIN_TURBO");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (chain_turbo) {
+        build_opts.enable_tpc_shadow_preload_fix = true;
+        build_opts.enable_mme_hw_autosignal      = true;
+        build_opts.enable_qman_compaction        = true;
+    }
+    static const bool mme_b2b = []() {
+        const char* v = std::getenv("BANZ_CHAIN_MME_B2B");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (mme_b2b) {
+        build_opts.enable_mme_b2b_no_eb = true;
+    }
+    auto entry       = std::make_shared<PreparedChainCacheEntry>();
+    entry->owner     = &port;
+    entry->device    = port_device(port);
+    entry->signature = seg_sig;
+    while (!port.prepare_chain(chain_ops, entry->chain, build_opts, &err)) {
+        const std::string why = err;
+        if (!chain_out_of_room(why) || !make_chain_room(entry->device)) {
+            fail("prepare_chain failed at op " + ops()[op_pos].op_name + ": " + why);
+            return nullptr;
+        }
+    }
+    return entry;
+}
+
+// Room for one more chain on `device`: the step's async chains drained first (a chain in flight frees nothing and
+// must never be freed), then the least recently launched chains on the card that no step holds. False when the drain
+// fails or none is left to free.
+bool StepExecutor::LiveDispatch::make_chain_room(const void* device) {
+    if (!drain()) {
+        return false;
+    }
+    uint64_t freed = 0ull;
+    {
+        std::unique_lock<std::shared_mutex> lock(aux_state_mutex());
+        freed = free_oldest_chains_locked(device, port);
+    }
+    note_chain_evictions(freed);
+    return freed > 0ull;
+}
+
+// A new chain into the executor's cache, stamped and touched, then the cache trimmed to its cap (chain_cache_cap) and
+// the prepare counted (note_chain_prepared: the [STATS] line with the chains kept).
+void StepExecutor::LiveDispatch::keep_chain(size_t op_pos, size_t seg_len,
+                                            const std::shared_ptr<PreparedChainCacheEntry>& entry) {
+    uint64_t dropped = 0ull;
+    {
+        std::unique_lock<std::shared_mutex> lock(aux_state_mutex());
+        auto&                       aux = aux_state_map()[&ex];
+        stamp_chain(*entry);
+        touch_chain_locked(*entry);
+        aux.chain_cache.insert_or_assign(segment_key(op_pos, seg_len), entry);
+        dropped = trim_to_cap_locked(aux, cache_cap, entry.get());
+    }
+    note_chain_evictions(dropped);
+    note_chain_prepared();
+}
+
+// One op outside a chain, then its time into the layer timing when timing is on (the launch's own time, else wall);
+// the op's own elapsed_us only when the trace holds a copy of the records.
+bool StepExecutor::LiveDispatch::run_op(size_t op_pos) {
+    const OpDispatchRecord& op    = ops()[op_pos];
+    const bool              timed = ex.config_.enable_layer_timing;
+    const auto op_t0 = timed ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    double     op_us = 0.0;
+    if (!issue(op, op_us)) {
+        return false;
+    }
+    if (timed) {
+        if (op_us <= 0.0) {
+            op_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - op_t0).count();
+        }
+        if (copy_ops) {
+            trace.ops[op_pos].elapsed_us = op_us;
+        }
+        trace.layer_elapsed_us[op.layer_idx] += op_us;
+    }
+    return true;
+}
+
+bool StepExecutor::LiveDispatch::issue(const OpDispatchRecord& op, double& op_us) {
+    switch (op.op_kind) {
+        case StepOpKind::TPC:
+        case StepOpKind::MTP_VERIFY: return issue_tpc(op, op_us);
+        case StepOpKind::MME: return issue_mme(op, op_us);
+        case StepOpKind::PDMA_ENGRAM: return issue_pdma(op, op_us);
+        case StepOpKind::ALLREDUCE_NIC: return issue_allreduce_nic(op);
+        case StepOpKind::EDMA_SRAM:
+            if (bufs.edma_cb && !bufs.edma_cb(op, &err)) {
+                return fail("edma_cb failed for " + op.op_name + ": " + err);
+            }
+            return true;
+        case StepOpKind::ALLREDUCE_SHM:
+            if (!bufs.collective_cb(op, bufs.act_out_va, &err)) {
+                return fail("collective_cb(SHM) failed for " + op.op_name + ": " + err);
+            }
+            return true;
+    }
+    return true;
+}
+
+// The launches this step binds into: the plan's kept ones under the caller's bind key (started over when the key,
+// the kernel epoch or the plan's size changed), else a fresh set for this step alone.
+void StepExecutor::LiveDispatch::pick_bindings() {
+    const uint64_t epoch = port.kernel_epoch();
+    const size_t   n     = ops().size();
+    if (bufs.tpc_bind_key != 0ull) {
+        if (ex.kept_binds_.find(plan_key) == ex.kept_binds_.end() && ex.kept_binds_.size() >= kMaxReusedPlans) {
+            ex.kept_binds_.clear();
+        }
+        binds = &ex.kept_binds_[plan_key];
+    } else {
+        binds = &local;
+    }
+    KeptBindings& k = *binds;
+    if (binds == &local || k.bind_key != bufs.tpc_bind_key || k.kernel_epoch != epoch ||
+        k.registry_epoch != registry_epoch || k.params.size() != n) {
+        k                = KeptBindings{};
+        k.bind_key       = bufs.tpc_bind_key;
+        k.kernel_epoch   = epoch;
+        k.registry_epoch = registry_epoch;
+        k.params.resize(n);
+        k.sigs.assign(n, 0ull);
+        k.bound.assign(n, 0u);
+    }
+}
+
+// Binds every TPC launch of the step before its first launch, so a kernel the binder cannot bind ends the step with
+// nothing launched (recheck g3): the path of a caller that gives no bind key.
+bool StepExecutor::LiveDispatch::bind_all() {
+    for (size_t pos = 0u; pos < ops().size(); ++pos) {
+        const OpDispatchRecord& op  = ops()[pos];
+        const bool              tpc = op.op_kind == StepOpKind::TPC || op.op_kind == StepOpKind::MTP_VERIFY;
+        if (op.dispatch_idx != pos) {
+            return fail("StepExecutor: plan op " + op.op_name + " has dispatch index " +
+                        std::to_string(op.dispatch_idx) + " at position " + std::to_string(pos) +
+                        " (compile_step_plan numbers ops in order)");
+        }
+        if (tpc && !bind_at(pos)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// The launch at plan position `pos`, bound once: kept with its launch signature, so a later step of the same plan
+// and bind key reuses both.
+bool StepExecutor::LiveDispatch::bind_at(size_t pos) {
+    KeptBindings& k = *binds;
+    if (k.bound[pos] != 0u) {
+        return true;
+    }
+    if (!tpc_params(ops()[pos], k.params[pos])) {
+        k.params[pos] = ::ge::TpcLaunchParams{};
+        return false;
+    }
+    k.sigs[pos]  = hash_tpc_launch_sig(k.params[pos]);
+    k.bound[pos] = 1u;
+    k.count += 1u;
+    bind_calls += 1ull;
+    return true;
+}
+
+// The bound launch of `op` (bound now when it was not), or nullptr after fail when the binder refuses or the op is
+// not at its plan position (compile_step_plan numbers ops in order).
+const ::ge::TpcLaunchParams* StepExecutor::LiveDispatch::bound_launch(const OpDispatchRecord& op) {
+    const size_t pos = op.dispatch_idx;
+    if (pos >= ops().size() || &ops()[pos] != &op) {
+        fail("StepExecutor: plan op " + op.op_name + " is not at its dispatch index " + std::to_string(pos));
+        return nullptr;
+    }
+    return bind_at(pos) ? &binds->params[pos] : nullptr;
+}
+
+// A TPC launch of `op`: the kernel slot's text, VLM size and code hash, the compiled grid, then the tensors and grid
+// of bind_tpc_launch.
+bool StepExecutor::LiveDispatch::tpc_params(const OpDispatchRecord& op, ::ge::TpcLaunchParams& params) {
+    const ::ge::TpcKernelSlot* slot = ex.tpc_registry_.find(op.tpc_kernel_name);
+    params.kernel_text_hbm_va = slot->hbm_va;
+    params.small_vlm          = slot->image.small_vlm;  // internal A P1-11: honor `.tpc_metadata[4]`
+    params.code_hash          = (slot->code_hash != 0ull) ? slot->code_hash : slot->fnv1a_hash;
+    params.grid_size[0]       = op.tpc_grid_x;
+    params.box_size[0]        = 1u;
+    if (!bind_tpc_launch(op, bufs, params, &err)) {
+        return fail("tpc_params_cb failed for " + op.op_name + ": " + err);
+    }
+    return true;
+}
+
+// The MME's A and C: from mme_addrs_cb (the step's activation plan) when set; else the activations in, and for C the
+// residual for a fused RMW add or the activations out. Never act_out with RMW add on (internal A P1-4).
+bool StepExecutor::LiveDispatch::mme_addrs(const OpDispatchRecord& op, uint64_t& a_va, uint64_t& out_va) {
+    if (bufs.mme_addrs_cb) {
+        return bufs.mme_addrs_cb(op, a_va, out_va, &err) ? true
+                                                         : fail("mme_addrs_cb failed for " + op.op_name + ": " + err);
+    }
+    if (op.rmw_fused && bufs.residual_va == 0ull) {
+        return fail("rmw_fused MME op missing residual_va: " + op.op_name);
+    }
+    a_va   = bufs.act_in_va;
+    out_va = op.rmw_fused ? bufs.residual_va : bufs.act_out_va;
+    return true;
+}
+
+// The prepared path of one op: its cached PreparedLaunch for (dispatch index, kernel epoch), freed and prepared again
+// when the launch signature changed, then launched. `kernel_hash` is the TPC kernel's code hash to check; MME launches
+// check the hash their own preparation recorded.
+template <typename Prepare>
+bool StepExecutor::LiveDispatch::launch_prepared(const OpDispatchRecord& op, uint64_t sig, const char* prepare_name,
+                                                 const char* kind, Prepare&& prepare,
+                                                 std::optional<uint64_t> kernel_hash, ::ge::LaunchTimingUs* timing) {
+    const uint64_t cur_epoch = port.kernel_epoch();
+    if (cur_epoch != ex.cached_kernel_epoch_) {
+        ex.clear_prepared_cache();
+        ex.cached_kernel_epoch_ = cur_epoch;
+    }
+    const PreparedCacheKey key{op.dispatch_idx, cur_epoch, row_bucket};
+    auto&                  entry = ex.prepared_cache_[key];
+    if (!entry.launch.valid() || entry.signature != sig) {
+        port.free_prepared_launch(entry.launch);
+        if (!prepare(entry.launch)) {
+            ex.prepared_cache_.erase(key);
+            return fail(std::string(prepare_name) + " failed for " + op.op_name + ": " + err);
+        }
+        entry.signature = sig;
+    }
+    if (!port.launch_prepared_sync(entry.launch, timing, &err, kernel_hash.value_or(entry.launch.code_hash))) {
+        return fail("launch_prepared_sync(" + std::string(kind) + ") failed for " + op.op_name + ": " + err);
+    }
+    return true;
+}
+
+bool StepExecutor::LiveDispatch::issue_tpc(const OpDispatchRecord& op, double& op_us) {
+    const ::ge::TpcLaunchParams* launch = bound_launch(op);
+    if (launch == nullptr) {
+        return false;
+    }
+    const ::ge::TpcLaunchParams& params = *launch;
+    ::ge::LaunchTimingUs         lt{};
+    ::ge::LaunchTimingUs*        timing = ex.config_.enable_layer_timing ? &lt : nullptr;
+    if (ex.config_.use_prepared_launches) {
+        const auto prepare = [&](::ge::PreparedLaunch& out) {
+            return port.prepare_tpc_launch(params, out, &err, /*invalidate_icache=*/true);
+        };
+        if (!launch_prepared(op, binds->sigs[op.dispatch_idx], "prepare_tpc_launch", "TPC", prepare, params.code_hash,
+                             timing)) {
+            return false;
+        }
+    } else if (!port.launch_tpc_sync(params, timing, &err)) {
+        return fail("launch_tpc_sync failed for " + op.op_name + ": " + err);
+    }
+    if (timing != nullptr) {
+        op_us = lt.total_us;
+    }
+    return true;
+}
+
+bool StepExecutor::LiveDispatch::issue_mme(const OpDispatchRecord& op, double& op_us) {
+    ::ge::MmeDescriptorTemplate tmpl = *ex.mme_cache_.lookup(op.mme_shape);
+    if (op.rmw_fused) {
+        enable_rmw_bf16_add_all(tmpl);
+    }
+    const uint64_t w_va   = resolve_weight_va(op, bufs);
+    uint64_t       a_va   = 0ull;
+    uint64_t       out_va = 0ull;
+    if (!mme_addrs(op, a_va, out_va)) {
+        return false;
+    }
+    ::ge::LaunchTimingUs  lt{};
+    ::ge::LaunchTimingUs* timing = ex.config_.enable_layer_timing ? &lt : nullptr;
+    if (ex.config_.use_prepared_launches) {
+        const auto prepare = [&](::ge::PreparedLaunch& out) {
+            return port.prepare_mme_launch(tmpl, a_va, w_va, out_va, out, &err);
+        };
+        const uint64_t sig = hash_mme_launch_sig(tmpl, op.rmw_fused, a_va, w_va, out_va);
+        if (!launch_prepared(op, sig, "prepare_mme_launch", "MME", prepare, std::nullopt, timing)) {
+            return false;
+        }
+    } else if (!port.launch_mme_sync(tmpl, a_va, w_va, out_va, timing, &err)) {
+        return fail("launch_mme_sync failed for " + op.op_name + ": " + err);
+    }
+    if (timing != nullptr) {
+        op_us = lt.total_us;
+    }
+    return true;
+}
+
+bool StepExecutor::LiveDispatch::issue_pdma(const OpDispatchRecord& op, double& op_us) {
+    if (op.est_hbm_bytes == 0ull) {
+        return true;
+    }
+    const bool timed   = ex.config_.enable_layer_timing;
+    double     pdma_us = 0.0;
+    if (!port.memcpy_h2d(bufs.engram_dst_hbm_va, bufs.engram_host_dev_va, op.est_hbm_bytes,
+                         timed ? &pdma_us : nullptr, &err)) {
+        return fail("memcpy_h2d failed for " + op.op_name + ": " + err);
+    }
+    if (timed) {
+        op_us = pdma_us;
+    }
+    return true;
+}
+
+bool StepExecutor::LiveDispatch::issue_allreduce_nic(const OpDispatchRecord& op) {
+    if (bufs.collective_cb) {
+        if (!bufs.collective_cb(op, bufs.act_out_va, &err)) {
+            return fail("collective_cb(NIC) failed for " + op.op_name + ": " + err);
+        }
+        return true;
+    }
+    const size_t numel = static_cast<size_t>(op.rows) * static_cast<size_t>(ex.graph_.spec().hidden_size);
+    if (!ex.hybrid_ar_.execute_live_nic_bf16(bufs.act_out_va, bufs.act_out_va, numel, bufs.hccl_stream, &err)) {
+        return fail("execute_live_nic_bf16 failed for " + op.op_name + ": " + err);
+    }
+    return true;
+}
+
+void StepExecutor::LiveDispatch::finish(std::chrono::steady_clock::time_point step_t0) {
+    if (chain_launches > 0ull) {
+        std::unique_lock<std::shared_mutex> lock(aux_state_mutex());
+        aux_state_map()[&ex].last_chain_launches = chain_launches;
+    }
+    const auto step_t1     = std::chrono::steady_clock::now();
+    trace.total_elapsed_us = std::chrono::duration<double, std::micro>(step_t1 - step_t0).count();
+    trace.ok               = true;
+}
+
+void StepExecutor::run_live_step(const StepRequest& req, const LiveStepBuffers& bufs, StepExecTrace& trace,
+                                 bool copy_ops) const {
     trace.step_id = req.step_id;
     trace.dry_run = false;
 
@@ -1952,408 +3628,45 @@ StepExecTrace StepExecutor::execute_live_step(const StepRequest& req,
         trace.aborted = true;
         trace.ok      = false;
         trace.errors.push_back("StepExecutor: aborted before live dispatch (abort_epoch mismatch)");
-        return trace;
+        return;
     }
 
     // 2) Fail-closed card readiness & poison check.
-    if (card_ == nullptr || !card_->is_open() || card_->poisoned()) {
+    LaunchPort* const port = live_port();
+    if (port == nullptr || !port->is_open() || port->poisoned()) {
         trace.ok = false;
         trace.errors.push_back(
-            (card_ != nullptr && card_->poisoned())
+            (port != nullptr && port->poisoned())
                 ? "StepExecutor: DirectScalCard is poisoned (requires close() + reopen/reset)"
                 : "StepExecutor: DirectScalCard is null or not open");
-        return trace;
+        return;
     }
 
-    // 3) Compile step plan.
-    trace = compile_step_plan(req);
-    trace.dry_run = false;
-    if (!trace.ok) {
-        return trace;
+    // 3) to 5): plan, pre-flight, levers, then the Direct-SCAL dispatch loop (chains or one launch per op).
+    LiveDispatch dispatch(*this, req, bufs, *port, trace, copy_ops);
+    if (dispatch.plan()) {
+        dispatch.run();
     }
+    last_tpc_binds_ = dispatch.binder_calls();
+}
 
-    // 4) Atomic pre-flight validation of every kernel, MME template, buffer VA, and SRAM guard.
-    std::vector<std::string> preflight_errors;
-    if (!validate_live_readiness(trace, bufs, preflight_errors)) {
-        trace.ok = false;
-        trace.errors.insert(trace.errors.end(), preflight_errors.begin(), preflight_errors.end());
-        return trace;
-    }
-
-    // Ensure DirectScalCard polls our attached AbortCoordinator at `expected_abort_epoch` (Audit A P0-4).
-    if (abort_coord_ != nullptr) {
-        card_->set_abort(abort_coord_, req.expected_abort_epoch);
-    }
-
-    // Evict stale cached PreparedLaunches & PreparedChains immediately on kernel epoch bump.
-    const uint64_t active_kernel_epoch = card_->kernel_epoch();
-    if (cached_kernel_epoch_ != 0ull && cached_kernel_epoch_ != active_kernel_epoch) {
-        clear_prepared_cache();
-    }
-    cached_kernel_epoch_ = active_kernel_epoch;
-
-    SpeedLevers eff_levers{};
-    {
-        std::string lever_err;
-        if (!resolve_effective_levers(this, graph_.spec(), config_, eff_levers, lever_err)) {
-            trace.ok = false;
-            trace.errors.push_back("StepExecutor: " + lever_err);
-            return trace;
-        }
-    }
-    const bool use_prepared_chain =
-        config_.use_prepared_launches && !config_.enable_layer_timing &&
-        card_->has_qman_chain_sync() && eff_levers.chained_step_ecb;
-    uint64_t chain_launches_this_step = 0ull;
-
-    // 5) Direct-SCAL dispatch loop (PreparedChain multi-op HW SOB+Monitor+FENCE when enabled &
-    //    supported by DirectScalCard::has_qman_chain_sync(), otherwise per-op PreparedLaunch/sync).
-    const auto step_t0 = std::chrono::steady_clock::now();
-    std::string err;
-
-    for (size_t op_pos = 0u; op_pos < trace.ops.size(); ++op_pos) {
-        auto& op = trace.ops[op_pos];
-        if (abort_coord_ != nullptr && abort_coord_->is_aborted(req.expected_abort_epoch)) {
-            trace.aborted = true;
-            trace.ok      = false;
-            trace.errors.push_back("StepExecutor: aborted mid-step before op " + op.op_name);
-            return trace;
-        }
-
-        // Fast multi-op PreparedChain path across contiguous TPC/MME segments (len >= 2).
-        if (use_prepared_chain && is_chainable_op_kind(op.op_kind)) {
-            size_t seg_end = op_pos + 1u;
-            while (seg_end < trace.ops.size() && is_chainable_op_kind(trace.ops[seg_end].op_kind)) {
-                ++seg_end;
-            }
-            if (seg_end - op_pos >= 2u) {
-                std::vector<::ge::MmeDescriptorTemplate> owned_tmpls;
-                owned_tmpls.reserve(seg_end - op_pos);
-                std::vector<::ge::ChainOpSpec> chain_ops;
-                chain_ops.reserve(seg_end - op_pos);
-                uint64_t seg_sig = 14695981039346656037ULL;
-                const size_t seg_len = seg_end - op_pos;
-                fnv1a_mix_pod(seg_sig, op_pos);
-                fnv1a_mix_pod(seg_sig, seg_len);
-
-                uint8_t prev_grp = 0xFFu;
-                for (size_t j = op_pos; j < seg_end; ++j) {
-                    const auto& sop = trace.ops[j];
-                    ::ge::ChainOpSpec cop{};
-                    cop.signal_after = true;
-                    if (sop.op_kind == StepOpKind::MME) {
-                        cop.engine_group = ::ge::kScalGroupMme;
-                        cop.wait_before = (prev_grp == ::ge::kScalGroupTpc)
-                                              ? ::ge::ChainBarrierMode::kWaitTpc
-                                              : ::ge::ChainBarrierMode::kNone;
-                        auto tmpl_opt = mme_cache_.lookup(sop.mme_shape);
-                        owned_tmpls.push_back(*tmpl_opt);
-                        auto& tmpl = owned_tmpls.back();
-                        if (sop.rmw_fused) {
-                            ::ge::MmeDescriptorTemplate::enable_rmw_bf16_add(tmpl.dwords);
-                            for (auto& ed : tmpl.descs) {
-                                ::ge::MmeDescriptorTemplate::enable_rmw_bf16_add(ed.dwords);
-                            }
-                        }
-                        const uint64_t w_va = resolve_weight_va(sop, bufs);
-                        if (sop.rmw_fused && bufs.residual_va == 0ull) {
-                            trace.ok = false;
-                            trace.errors.push_back("rmw_fused MME op missing residual_va: " + sop.op_name);
-                            return trace;
-                        }
-                        const uint64_t out_va = sop.rmw_fused ? bufs.residual_va : bufs.act_out_va;
-                        cop.mme_tmpl   = &tmpl;
-                        cop.mme_addr_a = bufs.act_in_va;
-                        cop.mme_addr_b = w_va;
-                        cop.mme_addr_c = out_va;
-                        const uint64_t osig = hash_mme_launch_sig(tmpl, sop.rmw_fused, bufs.act_in_va, w_va, out_va);
-                        fnv1a_mix_pod(seg_sig, osig);
-                        prev_grp = ::ge::kScalGroupMme;
-                    } else {
-                        cop.engine_group = ::ge::kScalGroupTpc;
-                        cop.wait_before = (prev_grp == ::ge::kScalGroupMme)
-                                              ? ::ge::ChainBarrierMode::kWaitMme
-                                              : ::ge::ChainBarrierMode::kNone;
-                        const ::ge::TpcKernelSlot* slot = tpc_registry_.find(sop.tpc_kernel_name);
-                        cop.tpc.kernel_text_hbm_va = slot->hbm_va;
-                        cop.tpc.small_vlm          = slot->image.small_vlm;
-                        cop.tpc.code_hash          = (slot->code_hash != 0ull) ? slot->code_hash : slot->fnv1a_hash;
-                        cop.tpc.grid_size[0]       = sop.tpc_grid_x;
-                        cop.tpc.box_size[0]        = 1u;
-                        if (bufs.tpc_params_cb) {
-                            if (!bufs.tpc_params_cb(sop, cop.tpc, &err)) {
-                                trace.ok = false;
-                                trace.errors.push_back("tpc_params_cb failed for " + sop.op_name + ": " + err);
-                                return trace;
-                            }
-                            cop.tpc.grid_size[0] = compute_aligned_tpc_grid(std::max(1u, cop.tpc.grid_size[0]));
-                        } else {
-                            const uint32_t dim0 = graph_.spec().hidden_size;
-                            const uint32_t dim1 = std::max(1u, sop.rows);
-                            cop.tpc.tensors.push_back(
-                                ::ge::make_tpc_tensor_2d(bufs.act_in_va, ::ge::kTpcDtBf16, dim0, dim1, false));
-                            cop.tpc.tensors.push_back(
-                                ::ge::make_tpc_tensor_2d(bufs.act_out_va, ::ge::kTpcDtBf16, dim0, dim1, false));
-                        }
-                        cop.row_balance = resolve_binned_row_balance(*card_, cop.tpc);
-                        const uint64_t osig = hash_tpc_launch_sig(cop.tpc);
-                        fnv1a_mix_pod(seg_sig, osig);
-                        fnv1a_mix_pod(seg_sig, cop.row_balance.lane);
-                        fnv1a_mix_pod(seg_sig, cop.row_balance.peer_rows);
-                        fnv1a_mix_pod(seg_sig, cop.row_balance.mode);
-                        prev_grp = ::ge::kScalGroupTpc;
-                    }
-                    fnv1a_mix_pod(seg_sig, cop.wait_before);
-                    chain_ops.push_back(std::move(cop));
-                }
-
-                const uint64_t seg_key = (static_cast<uint64_t>(op_pos) << 32u) | static_cast<uint64_t>(seg_len);
-                const uint64_t cur_epoch = card_->kernel_epoch();
-                ::ge::ChainBuildOptions build_opts{};
-                build_opts.in_chain_sob_reset  = true;
-                build_opts.initial_cold_icache = !eff_levers.warm_tpc_icache;
-
-                std::shared_ptr<PreparedChainCacheEntry> launch_entry;
-                {
-                    std::lock_guard<std::mutex> lock(aux_state_mutex());
-                    auto& aux = aux_state_map()[this];
-                    if (aux.chain_kernel_epoch != 0ull && aux.chain_kernel_epoch != cur_epoch) {
-                        free_aux_chains_locked(aux, card_);
-                    }
-                    aux.chain_kernel_epoch = cur_epoch;
-                    auto it = aux.chain_cache.find(seg_key);
-                    if (it == aux.chain_cache.end() || it->second->signature != seg_sig ||
-                        !it->second->chain.valid()) {
-                        auto replacement = std::make_shared<PreparedChainCacheEntry>();
-                        replacement->owner = card_;
-                        if (!card_->prepare_chain(chain_ops, replacement->chain, build_opts, &err)) {
-                            trace.ok = false;
-                            trace.errors.push_back("prepare_chain failed at op " + op.op_name + ": " + err);
-                            return trace;
-                        }
-                        replacement->signature = seg_sig;
-                        it = aux.chain_cache.insert_or_assign(seg_key, std::move(replacement)).first;
-                    }
-                    launch_entry = it->second;
-                }
-                if (!card_->launch_chain_sync(launch_entry->chain, nullptr, &err)) {
-                    trace.ok = false;
-                    trace.errors.push_back("launch_chain_sync failed at op " + op.op_name + ": " + err);
-                    return trace;
-                }
-                chain_launches_this_step += 1ull;
-                op_pos = seg_end - 1u;
-                continue;
-            }
-        }
-
-        double op_us = 0.0;
-        const auto op_t0 = config_.enable_layer_timing ? std::chrono::steady_clock::now()
-                                                       : std::chrono::steady_clock::time_point{};
-
-        switch (op.op_kind) {
-            case StepOpKind::TPC:
-            case StepOpKind::MTP_VERIFY: {
-                const ::ge::TpcKernelSlot* slot = tpc_registry_.find(op.tpc_kernel_name);
-                ::ge::TpcLaunchParams params{};
-                params.kernel_text_hbm_va = slot->hbm_va;
-                params.small_vlm          = slot->image.small_vlm; // Audit A P1-11: honor `.tpc_metadata[4]`
-                params.code_hash          = (slot->code_hash != 0ull) ? slot->code_hash : slot->fnv1a_hash;
-                params.grid_size[0]       = op.tpc_grid_x;
-                params.box_size[0]        = 1u;
-
-                if (bufs.tpc_params_cb) {
-                    if (!bufs.tpc_params_cb(op, params, &err)) {
-                        trace.ok = false;
-                        trace.errors.push_back("tpc_params_cb failed for " + op.op_name + ": " + err);
-                        return trace;
-                    }
-                    // Enforce strict 24-TPC alignment invariant even on callback-provided grids.
-                    params.grid_size[0] = compute_aligned_tpc_grid(std::max(1u, params.grid_size[0]));
-                } else {
-                    const uint32_t dim0 = graph_.spec().hidden_size;
-                    const uint32_t dim1 = std::max(1u, op.rows);
-                    params.tensors.push_back(
-                        ::ge::make_tpc_tensor_2d(bufs.act_in_va, ::ge::kTpcDtBf16, dim0, dim1, false));
-                    params.tensors.push_back(
-                        ::ge::make_tpc_tensor_2d(bufs.act_out_va, ::ge::kTpcDtBf16, dim0, dim1, false));
-                }
-
-                ::ge::LaunchTimingUs lt{};
-                if (config_.use_prepared_launches) {
-                    const uint64_t cur_epoch = card_->kernel_epoch();
-                    if (cur_epoch != cached_kernel_epoch_) {
-                        clear_prepared_cache();
-                        cached_kernel_epoch_ = cur_epoch;
-                    }
-                    const PreparedCacheKey key{op.dispatch_idx, cur_epoch};
-                    const uint64_t sig = hash_tpc_launch_sig(params);
-                    auto& entry = prepared_cache_[key];
-                    if (!entry.launch.valid() || entry.signature != sig) {
-                        card_->free_prepared_launch(entry.launch);
-                        if (!card_->prepare_tpc_launch(params, entry.launch, &err, /*invalidate_icache=*/true)) {
-                            prepared_cache_.erase(key);
-                            trace.ok = false;
-                            trace.errors.push_back("prepare_tpc_launch failed for " + op.op_name + ": " + err);
-                            return trace;
-                        }
-                        entry.signature = sig;
-                    }
-                    if (!card_->launch_prepared_sync(
-                            entry.launch, config_.enable_layer_timing ? &lt : nullptr, &err, params.code_hash)) {
-                        trace.ok = false;
-                        trace.errors.push_back("launch_prepared_sync(TPC) failed for " + op.op_name + ": " + err);
-                        return trace;
-                    }
-                } else if (!card_->launch_tpc_sync(params, config_.enable_layer_timing ? &lt : nullptr, &err)) {
-                    trace.ok = false;
-                    trace.errors.push_back("launch_tpc_sync failed for " + op.op_name + ": " + err);
-                    return trace;
-                }
-                if (config_.enable_layer_timing) {
-                    op_us = lt.total_us;
-                }
-                break;
-            }
-
-            case StepOpKind::MME: {
-                auto tmpl_opt = mme_cache_.lookup(op.mme_shape);
-                ::ge::MmeDescriptorTemplate tmpl = *tmpl_opt;
-                if (op.rmw_fused) {
-                    ::ge::MmeDescriptorTemplate::enable_rmw_bf16_add(tmpl.dwords);
-                    for (auto& ed : tmpl.descs) {
-                        ::ge::MmeDescriptorTemplate::enable_rmw_bf16_add(ed.dwords);
-                    }
-                }
-                const uint64_t w_va = resolve_weight_va(op, bufs);
-                // Audit A P1-4: never silently fall back to act_out_va with RMW ADD enabled!
-                if (op.rmw_fused && bufs.residual_va == 0ull) {
-                    trace.ok = false;
-                    trace.errors.push_back("rmw_fused MME op missing residual_va: " + op.op_name);
-                    return trace;
-                }
-                const uint64_t out_va = op.rmw_fused ? bufs.residual_va : bufs.act_out_va;
-
-                ::ge::LaunchTimingUs lt{};
-                if (config_.use_prepared_launches) {
-                    const uint64_t cur_epoch = card_->kernel_epoch();
-                    if (cur_epoch != cached_kernel_epoch_) {
-                        clear_prepared_cache();
-                        cached_kernel_epoch_ = cur_epoch;
-                    }
-                    const PreparedCacheKey key{op.dispatch_idx, cur_epoch};
-                    const uint64_t sig = hash_mme_launch_sig(tmpl, op.rmw_fused, bufs.act_in_va, w_va, out_va);
-                    auto& entry = prepared_cache_[key];
-                    if (!entry.launch.valid() || entry.signature != sig) {
-                        card_->free_prepared_launch(entry.launch);
-                        if (!card_->prepare_mme_launch(
-                                tmpl, bufs.act_in_va, w_va, out_va, entry.launch, &err)) {
-                            prepared_cache_.erase(key);
-                            trace.ok = false;
-                            trace.errors.push_back("prepare_mme_launch failed for " + op.op_name + ": " + err);
-                            return trace;
-                        }
-                        entry.signature = sig;
-                    }
-                    if (!card_->launch_prepared_sync(
-                            entry.launch,
-                            config_.enable_layer_timing ? &lt : nullptr,
-                            &err,
-                            entry.launch.code_hash)) {
-                        trace.ok = false;
-                        trace.errors.push_back("launch_prepared_sync(MME) failed for " + op.op_name + ": " + err);
-                        return trace;
-                    }
-                } else if (!card_->launch_mme_sync(
-                        tmpl, bufs.act_in_va, w_va, out_va,
-                        config_.enable_layer_timing ? &lt : nullptr, &err)) {
-                    trace.ok = false;
-                    trace.errors.push_back("launch_mme_sync failed for " + op.op_name + ": " + err);
-                    return trace;
-                }
-                if (config_.enable_layer_timing) {
-                    op_us = lt.total_us;
-                }
-                break;
-            }
-
-            case StepOpKind::PDMA_ENGRAM: {
-                if (op.est_hbm_bytes > 0ull) {
-                    double pdma_us = 0.0;
-                    if (!card_->memcpy_h2d(bufs.engram_dst_hbm_va,
-                                           bufs.engram_host_dev_va,
-                                           op.est_hbm_bytes,
-                                           config_.enable_layer_timing ? &pdma_us : nullptr,
-                                           &err)) {
-                        trace.ok = false;
-                        trace.errors.push_back("memcpy_h2d failed for " + op.op_name + ": " + err);
-                        return trace;
-                    }
-                    if (config_.enable_layer_timing) {
-                        op_us = pdma_us;
-                    }
-                }
-                break;
-            }
-
-            case StepOpKind::EDMA_SRAM: {
-                if (bufs.edma_cb && !bufs.edma_cb(op, &err)) {
-                    trace.ok = false;
-                    trace.errors.push_back("edma_cb failed for " + op.op_name + ": " + err);
-                    return trace;
-                }
-                break;
-            }
-
-            case StepOpKind::ALLREDUCE_SHM: {
-                if (!bufs.collective_cb(op, bufs.act_out_va, &err)) {
-                    trace.ok = false;
-                    trace.errors.push_back("collective_cb(SHM) failed for " + op.op_name + ": " + err);
-                    return trace;
-                }
-                break;
-            }
-
-            case StepOpKind::ALLREDUCE_NIC: {
-                if (bufs.collective_cb) {
-                    if (!bufs.collective_cb(op, bufs.act_out_va, &err)) {
-                        trace.ok = false;
-                        trace.errors.push_back("collective_cb(NIC) failed for " + op.op_name + ": " + err);
-                        return trace;
-                    }
-                } else {
-                    const size_t numel =
-                        static_cast<size_t>(op.rows) * static_cast<size_t>(graph_.spec().hidden_size);
-                    if (!hybrid_ar_.execute_live_nic_bf16(
-                            bufs.act_out_va, bufs.act_out_va, numel, bufs.hccl_stream, &err)) {
-                        trace.ok = false;
-                        trace.errors.push_back("execute_live_nic_bf16 failed for " + op.op_name + ": " + err);
-                        return trace;
-                    }
-                }
-                break;
-            }
-        }
-
-        if (config_.enable_layer_timing) {
-            if (op_us <= 0.0) {
-                const auto op_t1 = std::chrono::steady_clock::now();
-                op_us = std::chrono::duration<double, std::micro>(op_t1 - op_t0).count();
-            }
-            op.elapsed_us = op_us;
-            trace.layer_elapsed_us[op.layer_idx] += op_us;
-        }
-    }
-
-    if (chain_launches_this_step > 0ull) {
-        std::lock_guard<std::mutex> lock(aux_state_mutex());
-        aux_state_map()[this].last_chain_launches = chain_launches_this_step;
-    }
-
-    const auto step_t1 = std::chrono::steady_clock::now();
-    trace.total_elapsed_us = std::chrono::duration<double, std::micro>(step_t1 - step_t0).count();
-    trace.ok = true;
+StepExecTrace StepExecutor::execute_live_step(const StepRequest& req, const LiveStepBuffers& bufs) const {
+    StepExecTrace trace{};
+    run_live_step(req, bufs, trace, true);
     return trace;
+}
+
+bool StepExecutor::execute_live_step_status(const StepRequest& req, const LiveStepBuffers& bufs,
+                                            LiveStepStatus* out) const {
+    StepExecTrace trace{};  // the step's outcome only: the records stay in the kept plan
+    run_live_step(req, bufs, trace, false);
+    if (out != nullptr) {
+        out->ok         = trace.ok;
+        out->aborted    = trace.aborted;
+        out->error      = trace.errors.empty() ? std::string() : trace.errors.front();
+        out->elapsed_us = trace.total_elapsed_us;
+    }
+    return trace.ok;
 }
 
 RooflineSummary StepExecutor::compute_roofline_summary(const StepExecTrace& trace,

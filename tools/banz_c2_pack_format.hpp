@@ -1751,7 +1751,7 @@ inline bool repack_bnzw_file_to_c2(const RepackOptions& opt,
                 }
             }
 
-            // Verify source CRC32 on all 6 MoE tensors before repacking (Audit W22 P1-1: never launder
+            // Verify source CRC32 on all 6 MoE tensors before repacking (internal W22 P1-1: never launder
             // corrupted source bytes into freshly signed C2 CRCs!).
             {
                 std::atomic<uint32_t> bad_j{eb};

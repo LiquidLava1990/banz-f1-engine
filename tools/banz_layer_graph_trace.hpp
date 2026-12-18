@@ -2,7 +2,7 @@
 // Banz F1: typed layer graph (ge::LayerPlan) -> hbmsched::ModelTrace bridge
 // (`tools/banz_layer_graph_trace.hpp`).
 //
-// Audit F2 asks for ONE authoritative graph with the analyzer as a view of it. This header makes
+// internal F2 asks for ONE authoritative graph with the analyzer as a view of it. This header makes
 // the compiler passes consume the schema-driven `ge::LayerGraph` plan directly (spec-only path,
 // no runner, no hand template): every LayerOpNode expands into the chain ops its payload names,
 // with weight IDs, stable value IDs and roles taken from the payload kind (not from code names).
@@ -96,6 +96,12 @@ inline OpRecord mme(const std::string& name, const ge::MmeShapeKey& s, uint32_t 
     return o;
 }
 
+// The role of one attention-side TPC kernel: what the chain trace infers from its name, else kAttention.
+inline OpRole attention_tpc_role(const std::string& kernel) {
+    const OpRole role = chaintrace::infer_role(kernel, Engine::kTpc);
+    return role == OpRole::kOther ? OpRole::kAttention : role;
+}
+
 inline uint64_t name_id(const std::string& n, uint32_t layer) {
     uint64_t h = 1469598103934665603ULL;
     for (char c : n) { h ^= uint64_t(uint8_t(c)); h *= 1099511628211ULL; }
@@ -175,13 +181,21 @@ inline ModelTrace trace_from_layer_plans(const std::vector<ge::LayerPlan>& plans
                     const auto& p = std::get<ge::OpAttentionPayload>(node.payload);
                     uint32_t sub = 0;
                     for (const auto& k : p.kernels) {
-                        OpRole role = chaintrace::infer_role(k, Engine::kTpc);
-                        if (role == OpRole::kOther) role = OpRole::kAttention;
-                        em.push(detail::tpc(k, role, 16, std::max<uint32_t>(1u, p.num_q_heads_local)), node.node_id, sub++);
+                        em.push(detail::tpc(k, detail::attention_tpc_role(k), 16,
+                                            std::max<uint32_t>(1u, p.num_q_heads_local)), node.node_id, sub++);
                     }
                     if (p.kernels.empty()) em.push(detail::tpc(node.name, OpRole::kAttention, 16, 16), node.node_id, 0);
                     break;
                 }
+                case ge::LayerOpKind::OpRope:
+                case ge::LayerOpKind::OpActQuant:
+                case ge::LayerOpKind::OpCompressor:
+                case ge::LayerOpKind::OpKvWrite:
+                case ge::LayerOpKind::OpIndexer:
+                    for (const auto& k : node.referenced_kernels()) {
+                        em.push(detail::tpc(k, detail::attention_tpc_role(k), 16, 16), node.node_id, 0);
+                    }
+                    break;
                 case ge::LayerOpKind::OpMoeDispatch: {
                     const auto& p = std::get<ge::OpMoeDispatchPayload>(node.payload);
                     // Routing samples the global population. Only locally owned

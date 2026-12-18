@@ -40,6 +40,7 @@ inline constexpr uint8_t  kPdmaReductionOpAdd        = 0u;                      
 inline constexpr uint8_t  kPdmaReductionDtypeBf16    = 0x6u;                         // Silicon Win #13: BF16
 inline constexpr size_t   kAvx512Bf16SliceAlignElems = 16u;                          // 16 BF16 = 1 ZMM FP32
 inline constexpr size_t   kCacheLineBf16AlignElems   = 32u;                          // 32 BF16 = 64B cache line
+inline constexpr int      kHcclDtypeFloat32          = 7;                            // HCCL hcclFloat32
 
 // ============================================================================
 // Route Selection & Hardware Descriptor Metadata
@@ -250,6 +251,13 @@ public:
 
     // Fail-closed wrapper for live Scale-Up RoCEv2 NIC BF16 AllReduce via `HcclApi`.
     bool execute_live_nic_bf16(uint64_t send_dev_va,
+                               uint64_t recv_dev_va,
+                               size_t numel,
+                               void* stream_handle,
+                               std::string* err_msg = nullptr) const;
+
+    // Fail-closed wrapper for live Scale-Up RoCEv2 NIC FP32 AllReduce via HcclApi.
+    bool execute_live_nic_fp32(uint64_t send_dev_va,
                                uint64_t recv_dev_va,
                                size_t numel,
                                void* stream_handle,

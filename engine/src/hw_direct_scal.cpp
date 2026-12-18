@@ -161,7 +161,7 @@ extern "C" void banz_device_snapshot(unsigned module, unsigned batch, unsigned s
 namespace {
 
 // SCAL's reserved long-SO monitor workaround SOB on DCORE0 (`sos_pool_long_monitor_wa`,
-// index 8184 = 0xFC107FE0). Must NEVER be used as our TPC dummy completion sink (Audit A P0-3).
+// index 8184 = 0xFC107FE0). Must NEVER be used as our TPC dummy completion sink (internal A P0-3).
 inline constexpr uint32_t kForbiddenLongMonWaSobLbw = 0xFC107FE0u;
 inline constexpr unsigned kScalHighPriorityStream   = 1u; // scal.h:32
 inline constexpr unsigned kScalLowPriorityStream    = 2u; // scal.h:33
@@ -173,6 +173,17 @@ struct ScalBufferInfoAbi {
     void*    host_address;
     uint64_t device_address;
 };
+
+// Host-pool chain images are written through the host mapping SCAL gives the buffer.
+bool copy_to_host_chain_buffer(void* host_address, const std::vector<uint8_t>& img, std::string* err_msg) {
+    if (!host_address) {
+        if (err_msg) *err_msg = "PreparedChain host_shared buffer has null host_address";
+        return false;
+    }
+    std::memcpy(host_address, img.data(), img.size());
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    return true;
+}
 
 struct ScalStreamInfoAbi {
     const char* name;
@@ -406,7 +417,7 @@ inline uint64_t fnv1a_64_bytes(const uint8_t* p, size_t n) noexcept {
 
 std::atomic<uint64_t> g_next_scal_instance_id{1ULL};
 
-// Audit P2-3: Fail-closed single-thread ownership guard for shared `ecb_host_` / HBM sync
+// internal P2-3: Fail-closed single-thread ownership guard for shared `ecb_host_` / HBM sync
 // staging buffer (`stage_hbm_image`, `launch_tpc_sync`, `launch_mme_sync`).
 // Active in all build modes (including `-DNDEBUG`); steady-state cost is one atomic load + cmp.
 bool check_ecb_owner_thread(std::atomic<std::thread::id>& slot,
@@ -437,23 +448,59 @@ bool check_ecb_owner_thread(std::atomic<std::thread::id>& slot,
 
 } // namespace
 
+namespace {
+
+constexpr uint32_t kOwnerReservedModule = 6u; // Card 6: the owner's live trading card
+
+bool is_allowlist_space(char c) {
+    return c == ',' || c == ' ' || c == '\t' || c == '\r' || c == '\n';
+}
+
+// Strict unsigned decimal module id up to 63 (no sign, hex or trailing characters).
+bool parse_module_id(const std::string& tok, uint32_t& id) {
+    if (tok.empty() || !std::all_of(tok.begin(), tok.end(), [](char c) { return c >= '0' && c <= '9'; })) {
+        return false;
+    }
+    errno = 0;
+    char* p_end = nullptr;
+    const unsigned long val = std::strtoul(tok.c_str(), &p_end, 10);
+    if (errno != 0 || p_end != tok.c_str() + tok.size() || val > 63UL) return false;
+    id = static_cast<uint32_t>(val);
+    return true;
+}
+
+// True when the comma separated allow list names `module_id`; `parsed_any` reports whether any id was valid.
+bool allowlist_names(const std::string& s, uint32_t module_id, bool& parsed_any) {
+    size_t pos = 0u;
+    while (pos < s.size()) {
+        while (pos < s.size() && is_allowlist_space(s[pos])) ++pos;
+        if (pos >= s.size()) break;
+        size_t end = s.find(',', pos);
+        if (end == std::string::npos) end = s.size();
+        std::string tok = s.substr(pos, end - pos);
+        pos = end + 1u;
+        while (!tok.empty() && is_allowlist_space(tok.back())) tok.pop_back();
+        uint32_t id = 0u;
+        if (!parse_module_id(tok, id)) continue;
+        parsed_any = true;
+        if (id == module_id) return true;
+    }
+    return false;
+}
+
+} // namespace
+
 bool DirectScalCard::is_module_allowed(uint32_t module_id,
                                        const char* allowlist_override,
                                        std::string* reason) {
-    if (module_id == 6u && !allowlist_override) {
-        const char* allow_m6 = std::getenv("BANZ_ALLOW_MODULE_6");
-        if (!allow_m6 || std::strcmp(allow_m6, "1") != 0) {
-            if (reason) {
-                *reason = "Module 6 is reserved unless BANZ_ALLOW_MODULE_6=1";
-            }
-            return false;
-        }
+    // Module 6 is refused before any device open whatever the allow list or the environment says; there is no
+    // override (BANZ_ALLOW_MODULE_6 is not read).
+    if (module_id == kOwnerReservedModule) {
+        if (reason) *reason = "Module 6 (Card 6 / live trading) is reserved for the owner: always refused, no override";
+        return false;
     }
-    const char* raw_env = allowlist_override;
-    if (!raw_env) {
-        raw_env = std::getenv("BANZ_ALLOWED_MODULES");
-    }
-    const char* spec = raw_env ? raw_env : kDefaultAllowedModules;
+    const char* raw_env = allowlist_override ? allowlist_override : std::getenv("BANZ_ALLOWED_MODULES");
+    const char* spec    = raw_env ? raw_env : kDefaultAllowedModules;
     if (spec[0] == '\0') {
         if (reason) {
             *reason = "Module " + std::to_string(module_id) +
@@ -461,45 +508,9 @@ bool DirectScalCard::is_module_allowed(uint32_t module_id,
         }
         return false;
     }
-
     const std::string s(spec);
-    size_t pos = 0u;
-    bool parsed_any = false;
-    while (pos < s.size()) {
-        while (pos < s.size() && (s[pos] == ',' || s[pos] == ' ' || s[pos] == '\t' ||
-                                  s[pos] == '\r' || s[pos] == '\n')) {
-            ++pos;
-        }
-        if (pos >= s.size()) break;
-        size_t end = s.find(',', pos);
-        if (end == std::string::npos) end = s.size();
-        std::string tok = s.substr(pos, end - pos);
-        pos = end + 1u;
-        while (!tok.empty() && (tok.back() == ' ' || tok.back() == '\t' ||
-                                tok.back() == '\r' || tok.back() == '\n')) {
-            tok.pop_back();
-        }
-        if (tok.empty()) continue;
-        // Strict unsigned decimal parse (reject '-', '+', hex, or trailing garbage).
-        bool all_digits = true;
-        for (char c : tok) {
-            if (c < '0' || c > '9') {
-                all_digits = false;
-                break;
-            }
-        }
-        if (!all_digits) continue;
-        errno = 0;
-        char* p_end = nullptr;
-        const unsigned long val = std::strtoul(tok.c_str(), &p_end, 10);
-        if (errno == 0 && p_end == tok.c_str() + tok.size() && val <= 63UL) {
-            parsed_any = true;
-            if (static_cast<uint32_t>(val) == module_id) {
-                return true;
-            }
-        }
-    }
-
+    bool              parsed_any = false;
+    if (allowlist_names(s, module_id, parsed_any)) return true;
     if (reason) {
         *reason = "Refusing to open Gaudi module " + std::to_string(module_id) +
                   ": not in BANZ_ALLOWED_MODULES=\"" + s + "\"" +
@@ -809,7 +820,7 @@ TpcBinningInfo probe_tpc_binning_info(int compute_fd, uint32_t module_id) noexce
 bool DirectScalCard::open(uint32_t module_id, std::string* err_msg) {
     close();
 
-    // Audit A P1-11: fail-closed Node B guard BEFORE touching libhl-thunk or `/dev/accel*`.
+    // internal A P1-11: fail-closed Node B guard BEFORE touching libhl-thunk or `/dev/accel*`.
     if (!is_module_allowed(module_id, nullptr, err_msg)) {
         return false;
     }
@@ -830,7 +841,7 @@ bool DirectScalCard::open(uint32_t module_id, std::string* err_msg) {
         return false;
     }
 
-    // Audit A P0-2: query live SRAM base address & raw hardware SRAM size from driver.
+    // internal A P0-2: query live SRAM base address & raw hardware SRAM size from driver.
     HlThunkHwIpInfoAbi hw_ip{};
     auto fn_hw_ip = reinterpret_cast<FnHltHwIpInfo>(hlt_api_.hlthunk_get_hw_ip_info);
     if (!fn_hw_ip || fn_hw_ip(fd_, &hw_ip) != 0 || hw_ip.sram_base_address == 0ULL || hw_ip.sram_size == 0u) {
@@ -859,6 +870,8 @@ bool DirectScalCard::open(uint32_t module_id, std::string* err_msg) {
         return false;
     }
     scal_instance_id_ = g_next_scal_instance_id.fetch_add(1ULL, std::memory_order_relaxed);
+    const char* pool_off = std::getenv("BANZ_LAUNCH_POOL");
+    launch_pool_.set_limit((pool_off && pool_off[0] == '0') ? 0ULL : kLaunchPoolMaxBytes);
     owner_thread_.store(std::this_thread::get_id(), std::memory_order_release);
 
     sram_size_bytes_ = reinterpret_cast<FnScalSramSize>(scal_api_.scal_get_sram_size)(scal_);
@@ -871,7 +884,7 @@ bool DirectScalCard::open(uint32_t module_id, std::string* err_msg) {
         return false;
     }
 
-    // Audit A P0-3: reserve the last SOB from SCAL's `compute_gp_sos` pool instead of
+    // internal A P0-3: reserve the last SOB from SCAL's `compute_gp_sos` pool instead of
     // hardcoding SCAL's `sos_pool_long_monitor_wa` SOB 8184 (0xFC107FE0).
     {
         auto fn_so_pool      = reinterpret_cast<FnScalGetByName>(scal_api_.scal_get_so_pool_handle_by_name);
@@ -910,7 +923,7 @@ bool DirectScalCard::open(uint32_t module_id, std::string* err_msg) {
     hbm_shared_pool_ = nullptr;
     (void)fn_pool(scal_, "hbm_shared", &hbm_shared_pool_);
 
-    // Audit A P1-2: dynamically query completion counts for ALL 4 compute clusters
+    // internal A P1-2: dynamically query completion counts for ALL 4 compute clusters
     // (`compute_tpc`, `mme`, `compute_edma`, `rotator`) so binned cards never hang.
     auto fn_cluster      = reinterpret_cast<FnScalGetByName>(scal_api_.scal_get_cluster_handle_by_name);
     auto fn_cluster_info = reinterpret_cast<FnScalClusterInfo>(scal_api_.scal_cluster_get_info);
@@ -1021,6 +1034,8 @@ void DirectScalCard::close() noexcept {
 #ifdef BANZ_DEVICE_TIMELINE
     if (module_id()<8) timelines[module_id()].dump(*this);
 #endif
+    (void)trim_launch_buffers();
+    drop_chain_slabs();
     if (scal_api_.scal_free_buffer) {
         auto fn_free = reinterpret_cast<FnScalFreeBuf>(scal_api_.scal_free_buffer);
         if (scratch_buf_)    { fn_free(scratch_buf_);    scratch_buf_ = nullptr; }
@@ -1046,6 +1061,7 @@ void DirectScalCard::close() noexcept {
     hbm_pool_ = nullptr;
     hbm_shared_pool_ = nullptr;
     compute_ = StreamCtx{};
+    async_chain_target_ = 0ULL;
     pdma_tx_ = StreamCtx{};
     pdma_rx_ = StreamCtx{};
     sram_base_addr_   = 0ULL;
@@ -1155,7 +1171,8 @@ bool DirectScalCard::submit_stream_ccb(StreamCtx& ctx,
                                        const std::vector<uint8_t>& pkt,
                                        uint64_t* out_target,
                                        double* submit_us,
-                                       std::string* err_msg) {
+                                       std::string* err_msg,
+                                       uint64_t cg_inc) {
     BANZ_TRACE_SPAN("scal_submit",pkt.size());
     if (!check_not_poisoned(err_msg)) return false;
     if (!is_open() || pkt.empty()) return false;
@@ -1166,7 +1183,7 @@ bool DirectScalCard::submit_stream_ccb(StreamCtx& ctx,
         return false;
     }
 
-    // Audit A P1-1: enforce CCB consumer credit check so outstanding bytes never wrap
+    // internal A P1-1: enforce CCB consumer credit check so outstanding bytes never wrap
     // `(pi % ccb_size) / sub_align` back to 0 (which firmware treats as an empty ring).
     while (!ctx.inflight.empty() &&
            !native_ring_fits(ctx.ccb_pi, ctx.inflight.front().second, ctx.ccb_size,
@@ -1192,7 +1209,7 @@ bool DirectScalCard::submit_stream_ccb(StreamCtx& ctx,
         if (err_msg) *err_msg = "scal_stream_submit failed rc=" + std::to_string(rc);
         return false;
     }
-    ++ctx.cg_target;
+    ctx.cg_target += (cg_inc == 0ULL ? 1ULL : cg_inc);
     ctx.inflight.emplace_back(ctx.cg_target, ctx.ccb_pi - static_cast<uint32_t>(pkt.size()));
     if (out_target) *out_target = ctx.cg_target;
     return true;
@@ -1248,7 +1265,7 @@ bool DirectScalCard::wait_stream_cg(StreamCtx& ctx, uint64_t target, double time
         }
         cpu_relax();
         if ((++spins & 0xFFFu) == 0u) {
-            // Audit A P0-4: poll cross-rank AbortCoordinator inside spin-wait loop.
+            // internal A P0-4: poll cross-rank AbortCoordinator inside spin-wait loop.
             if (abort_ && abort_->is_aborted(abort_epoch_)) {
                 poisoned_.store(true, std::memory_order_release);
                 if (err_msg) *err_msg = "peer abort detected during CG wait (card poisoned)";
@@ -1421,7 +1438,7 @@ bool DirectScalCard::build_tpc_image(const TpcLaunchParams& params,
         if (err_msg) *err_msg = "Invalid TpcLaunchParams";
         return false;
     }
-    // Audit A R3: rate_limit_rst_token == 0 deadlocks Gaudi 2 TPC!
+    // internal A R3: rate_limit_rst_token == 0 deadlocks Gaudi 2 TPC!
     if (params.wr_rate_limit_rst_token == 0u || params.rd_rate_limit_rst_token == 0u) {
         if (err_msg) {
             *err_msg = "Invalid TpcLaunchParams: wr/rd rate_limit_rst_token must be non-zero (0 deadlocks TPC)";
@@ -1509,7 +1526,7 @@ bool DirectScalCard::build_tpc_image(const TpcLaunchParams& params,
         }
     }
 
-    // Audit A P0-3: route unconsumed TPC completion write (add +0) to our OWNED `compute_gp_sos` SOB.
+    // internal A P0-3: route unconsumed TPC completion write (add +0) to our OWNED `compute_gp_sos` SOB.
     grp_tmp.clear();
     append_qman_wreg32(grp_tmp, kRegTpcSyncObjMessage, 0x80000000u, /*swtc=*/false);
     append_qman_wreg32(grp_tmp, kRegTpcSyncObjAddr,    tpc_sink_sob_lbw_, /*swtc=*/false);
@@ -1524,7 +1541,7 @@ bool DirectScalCard::build_tpc_image(const TpcLaunchParams& params,
     append_qman_wreg32(grp_tmp, kRegTpcNonTensorBase, nt_words[0], /*swtc=*/false);
     append_qman_wreg_bulk(grp_tmp, static_cast<uint16_t>(kRegTpcNonTensorBase + 4u), nt_words + 1, /*num_qwords=*/26u, /*swtc=*/false);
 
-    // H1 Tier 1 #4 / Audit A S3: invalidate D/L/T caches always (bits 1..3 = 0x0E);
+    // H1 Tier 1 #4 / internal A S3: invalidate D/L/T caches always (bits 1..3 = 0x0E);
     // set bit 0 (`icache_invalidate`) ONLY on cold kernel switch or after `invalidate_tpc_icache()`.
     const uint32_t cmd_in_grp = static_cast<uint32_t>(grp_tmp.size());
     QmanPacketWreg32 cmd_pkt{};
@@ -1749,7 +1766,7 @@ bool DirectScalCard::build_mme_image(const MmeDescriptorTemplate& tmpl,
         MmeDescriptorTemplate tmp = tmpl;
         tmp.dwords = raw_dw;
         std::array<uint32_t, kGaudi2MmeDescDwords> patched{};
-        // Audit A P1-3: propagate per-activation base deltas and reject storeEn1=1 without Cout1!
+        // internal A P1-3: propagate per-activation base deltas and reject storeEn1=1 without Cout1!
         if (!tmp.patch_into(addr_a, addr_b, addr_c, /*sob_addr=*/0u, patched,
                             addr_cout1, da, db, dc, dc1)) {
             if (err_msg) {
@@ -1971,14 +1988,13 @@ bool DirectScalCard::prepare_tpc_launch(const TpcLaunchParams& params,
         return false;
     }
 
-    auto fn_alloc_buf = reinterpret_cast<FnScalAllocBuf>(scal_api_.scal_allocate_buffer);
     auto fn_buf_info  = reinterpret_cast<FnScalBufInfo>(scal_api_.scal_buffer_get_info);
     auto fn_free_buf  = reinterpret_cast<FnScalFreeBuf>(scal_api_.scal_free_buffer);
     void* target_pool = hbm_shared_pool_ ? hbm_shared_pool_ : host_pool_;
     const bool use_hbm = (hbm_shared_pool_ != nullptr);
 
-    void* buf = nullptr;
-    if (fn_alloc_buf(target_pool, img.size(), &buf) != 0 || !buf) {
+    void* buf = alloc_launch_buffer(target_pool, img.size());
+    if (!buf) {
         if (err_msg) *err_msg = "scal_allocate_buffer(PreparedLaunch TPC) failed";
         return false;
     }
@@ -2052,14 +2068,13 @@ bool DirectScalCard::prepare_mme_launch(const MmeDescriptorTemplate& tmpl,
         return false;
     }
 
-    auto fn_alloc_buf = reinterpret_cast<FnScalAllocBuf>(scal_api_.scal_allocate_buffer);
     auto fn_buf_info  = reinterpret_cast<FnScalBufInfo>(scal_api_.scal_buffer_get_info);
     auto fn_free_buf  = reinterpret_cast<FnScalFreeBuf>(scal_api_.scal_free_buffer);
     void* target_pool = hbm_shared_pool_ ? hbm_shared_pool_ : host_pool_;
     const bool use_hbm = (hbm_shared_pool_ != nullptr);
 
-    void* buf = nullptr;
-    if (fn_alloc_buf(target_pool, img.size(), &buf) != 0 || !buf) {
+    void* buf = alloc_launch_buffer(target_pool, img.size());
+    if (!buf) {
         if (err_msg) *err_msg = "scal_allocate_buffer(PreparedLaunch MME) failed";
         return false;
     }
@@ -2107,12 +2122,32 @@ bool DirectScalCard::prepare_mme_launch(const MmeDescriptorTemplate& tmpl,
     return true;
 }
 
+// Launch images come from the pool of freed ones first; SCAL is asked only on a miss, and once more after the pool
+// gave everything back, so kept buffers can never be the reason an allocation fails.
+void* DirectScalCard::alloc_launch_buffer(void* scal_pool, uint64_t bytes) noexcept {
+    if (void* kept = launch_pool_.take(bytes)) return kept;
+    auto fn_alloc = reinterpret_cast<FnScalAllocBuf>(scal_api_.scal_allocate_buffer);
+    void* buf = nullptr;
+    if (fn_alloc(scal_pool, LaunchBufferPool::class_bytes(bytes), &buf) == 0 && buf) return buf;
+    if (trim_launch_buffers() == 0ULL) return nullptr;
+    buf = nullptr;
+    return (fn_alloc(scal_pool, LaunchBufferPool::class_bytes(bytes), &buf) == 0) ? buf : nullptr;
+}
+
+uint64_t DirectScalCard::trim_launch_buffers() noexcept {
+    if (!scal_ || !scal_api_.scal_free_buffer) return 0ULL;
+    auto fn_free = reinterpret_cast<FnScalFreeBuf>(scal_api_.scal_free_buffer);
+    return launch_pool_.drain([fn_free](void* buf) noexcept { fn_free(buf); });
+}
+
 void DirectScalCard::free_prepared_launch(PreparedLaunch& pl) noexcept {
-    // Audit A R4: skip `scal_free_buffer` if owning `scal_` instance was already closed/reopened.
+    // internal A R4: skip `scal_free_buffer` if owning `scal_` instance was already closed/reopened.
     if (pl.hbm_scal_buf && scal_api_.scal_free_buffer &&
         pl.owner_scal != nullptr && pl.owner_scal == scal_ &&
         pl.owner_instance_id != 0ULL && pl.owner_instance_id == scal_instance_id_) {
-        reinterpret_cast<FnScalFreeBuf>(scal_api_.scal_free_buffer)(pl.hbm_scal_buf);
+        if (!launch_pool_.put(pl.hbm_scal_buf, pl.image_bytes)) {
+            reinterpret_cast<FnScalFreeBuf>(scal_api_.scal_free_buffer)(pl.hbm_scal_buf);
+        }
     }
     pl = PreparedLaunch{};
 }
@@ -2126,7 +2161,7 @@ bool DirectScalCard::validate_and_select_prepared_chunks(const PreparedLaunch& p
         if (err_msg) *err_msg = "PreparedLaunch is invalid";
         return false;
     }
-    // Audit P2-2: Never skip owner check when `pl.owner_scal == nullptr` (matches
+    // internal P2-2: Never skip owner check when `pl.owner_scal == nullptr` (matches
     // `enqueue_chain_impl` verbatim). On any open card (`scal_ != nullptr`, `scal_instance_id_ != 0`),
     // an unowned `owner_scal == nullptr` or zero `owner_instance_id` always fails closed.
     if (pl.owner_scal != scal_ || pl.owner_instance_id != scal_instance_id_) {
@@ -2199,7 +2234,7 @@ bool DirectScalCard::enqueue_prepared(CommandStreamBuilder& ccb,
         if (err_msg) *err_msg = "CommandStreamBuilder error enqueuing PreparedLaunch";
         return false;
     }
-    // Audit A R1: keep recipe_base0 & TPC ISA trackers coherent after enqueuing a PreparedLaunch
+    // internal A R1: keep recipe_base0 & TPC ISA trackers coherent after enqueuing a PreparedLaunch
     // so a subsequent normal launch can NEVER skip `UPDATE_RECIPE_BASE_V2` and run a stale ECB!
     if (last_base) *last_base = pl.exec_dev_va;
     if (pl.engine_group == kScalGroupTpc && pl.tpc_kernel_va != 0ULL) {
@@ -2233,7 +2268,7 @@ bool DirectScalCard::build_sync_launch_ccb(uint8_t engine_group,
     const uint8_t all_grps[4] = {kScalGroupMme, kScalGroupTpc, kScalGroupEdma, kScalGroupRtr};
     const uint16_t all_target = compute_all_barrier_target();
     out_ccb.set_command_alignment(compute_.cmd_align);
-    // Pass-7 P0-1 (Audit): ALWAYS emit `UPDATE_RECIPE_BASE_V2` unconditionally on standalone
+    // Pass-7 P0-1 (internal #43): ALWAYS emit `UPDATE_RECIPE_BASE_V2` unconditionally on standalone
     // synchronous launches. External/async paths (runner raw `compute1` `scal_stream_submit`
     // streams and custom `submit_compute_ccb` callers: FlashAttn, WY, MoE, `PreparedChain`) move
     // the hardware recipe_base0 register without updating `last_recipe_base0_*_`; emitting 32B
@@ -2337,7 +2372,7 @@ bool DirectScalCard::launch_tpc_sync(const TpcLaunchParams& params,
     std::memcpy(ecb_host_, img.data(), img.size());
     __atomic_thread_fence(__ATOMIC_RELEASE);
 
-    // Audit A P0-1: honest timer starts BEFORE the synchronous `memcpy_h2d` staging PDMA!
+    // internal A P0-1: honest timer starts BEFORE the synchronous `memcpy_h2d` staging PDMA!
     const auto t0 = std::chrono::steady_clock::now();
     double stage_us = 0.0;
 
@@ -2349,7 +2384,7 @@ bool DirectScalCard::launch_tpc_sync(const TpcLaunchParams& params,
         exec_core_addr = ecb_hbm_core_addr_;
     }
 
-    // Pass-7 P0-1 (Audit): unconditionally emit `UPDATE_RECIPE_BASE_V2` via `build_sync_launch_ccb`.
+    // Pass-7 P0-1 (internal #43): unconditionally emit `UPDATE_RECIPE_BASE_V2` via `build_sync_launch_ccb`.
     CommandStreamBuilder ccb;
     if (!build_sync_launch_ccb(kScalGroupTpc,
                                exec_dev_va,
@@ -2412,7 +2447,7 @@ bool DirectScalCard::launch_mme_sync(const MmeDescriptorTemplate& tmpl,
     std::memcpy(ecb_host_, img.data(), img.size());
     __atomic_thread_fence(__ATOMIC_RELEASE);
 
-    // Audit A P0-1: honest timer starts BEFORE the synchronous `memcpy_h2d` staging PDMA!
+    // internal A P0-1: honest timer starts BEFORE the synchronous `memcpy_h2d` staging PDMA!
     const auto t0 = std::chrono::steady_clock::now();
     double stage_us = 0.0;
 
@@ -2424,7 +2459,7 @@ bool DirectScalCard::launch_mme_sync(const MmeDescriptorTemplate& tmpl,
         exec_core_addr = ecb_hbm_core_addr_;
     }
 
-    // Pass-7 P0-1 (Audit): unconditionally emit `UPDATE_RECIPE_BASE_V2` via `build_sync_launch_ccb`.
+    // Pass-7 P0-1 (internal #43): unconditionally emit `UPDATE_RECIPE_BASE_V2` via `build_sync_launch_ccb`.
     CommandStreamBuilder ccb;
     if (!build_sync_launch_ccb(kScalGroupMme,
                                exec_dev_va,
@@ -2522,7 +2557,7 @@ bool DirectScalCard::ensure_chain_sync_ready(std::string* err_msg) {
         st.mme_fence_addr[j] = kG2Dcore0MmeQmBase + dc * kG2DcoreStride + kG2QmCpFence3Rdata4;
     }
 
-    // Guard against co-residence with Intel HCL 1.24.2 (Audit P1-3): HCL claims all 3 arch stream
+    // Guard against co-residence with Intel HCL 1.24.2 (internal P1-3): HCL claims all 3 arch stream
     // pools (numberOfArchsStreams=3), including network_gp_sos_2 and network_gp_monitors_2.
     // FastArShm does not load or initialize HCL streams and is unaffected.
     const char* allow_hcl_env = std::getenv("BANZ_ALLOW_PCHAIN_WITH_HCL");
@@ -2554,7 +2589,7 @@ bool DirectScalCard::ensure_chain_sync_ready(std::string* err_msg) {
     // (Gaudi 2 SM monitors can only observe SOBs within the same DCORE Sync Manager).
     // Note: in default.json, compute_gp_sos is on sm=0 while compute_gp_monitors is on sm=3;
     // network_gp_sos_2 + network_gp_monitors_2 share sm=1 (unused by compute0 and FastArShm).
-    // No fallback to network_gp_*_1 (Audit P1-3).
+    // No fallback to network_gp_*_1 (internal P1-3).
     const struct { const char* so; const char* mon; } kPoolPairs[] = {
         {"network_gp_sos_2", "network_gp_monitors_2"},
     };
@@ -2616,7 +2651,7 @@ bool DirectScalCard::ensure_chain_sync_ready(std::string* err_msg) {
         st.mon_mme[j] = static_cast<uint16_t>(mon_start + st.num_tpc + j);
     }
 
-    // Two-pass hardware hygiene & pre-configuration (Audit P1-2):
+    // Two-pass hardware hygiene & pre-configuration (internal P1-2):
     // Pass 1: Zero owned SOBs and force-disarm any stale armed owned monitors from a prior
     // timed-out/reopened session by directing their payload to a benign atomic +0 on tpc_sobs[0]
     // and arming GREQ >= 0 (fires immediately and disarms), then drain via barrier + CG wait.
@@ -2746,7 +2781,7 @@ TpcChainBoxAssignment assign_chain_tpc_engines(const ChainOpSpec& op,
     const bool explicit_start = (op.flags & kChainOpExplicitTpcStart) != 0u;
     if (explicit_start) {
         if (static_cast<uint32_t>(op.tpc_start_engine) >= n_tpc) {
-            // Fail closed (Audit P1-1): never wrap an out-of-range explicit start engine silently.
+            // Fail closed (internal P1-1): never wrap an out-of-range explicit start engine silently.
             out.active_engines = 0u;
             out.engine_mask    = 0u;
             out.out_of_range   = true;
@@ -2757,7 +2792,7 @@ TpcChainBoxAssignment assign_chain_tpc_engines(const ChainOpSpec& op,
         io_group_cursor  = (out.start_engine + out.active_engines) % n_tpc;
     } else if (rotate_single_box_tpc && explicit_same_grp && out.total_boxes == 1u) {
         // Rotate ONLY explicitly tagged independent same-group siblings (`kChainOpSameGroupAsPrev`)
-        // when `rotate_single_box_tpc` is enabled (Audit P0-1).
+        // when `rotate_single_box_tpc` is enabled (internal P0-1).
         out.start_engine = io_group_cursor % n_tpc;
         out.rotated      = (out.start_engine != 0u);
         io_group_cursor  = (out.start_engine + 1u) % n_tpc;
@@ -3075,7 +3110,7 @@ bool verify_chain_mme_op9_ecb_image_per_eng(const std::vector<uint8_t>& mme_img,
                 }
                 const uint32_t ctrl_ca = read_u32_le(mme_img.data() + base + pos + 4u);
                 if ((w0 & (kBanzMoeW0SwtcBit | kBanzMoeW0YieldBit)) != 0u) {
-                    return fail("verify_chain_mme_op9_ecb_image: forbidden mid-chain SWTC/YIELD on op9 (Audit P2-11)");
+                    return fail("verify_chain_mme_op9_ecb_image: forbidden mid-chain SWTC/YIELD on op9 (internal P2-11)");
                 }
                 const uint32_t cpu_idx = (w0 >> 8) & 0xFFu;
                 if (cpu_idx != e) {
@@ -3510,7 +3545,7 @@ bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
     uint32_t mme_eb_deferred_cnt = 0u;
     std::vector<std::array<uint16_t, kTotalSobSlots>> mme_waited(n_mme);
     for (auto& a : mme_waited) a.fill(0u);
-    // Dedicated MME Engine ARC-level TPC SOB watermark (`op9` firmware WAIT_SOB only, Audit P1-1).
+    // Dedicated MME Engine ARC-level TPC SOB watermark (`op9` firmware WAIT_SOB only, internal P1-1).
     // Strictly separate from `mme_waited` (QMAN CQ-level MON_ARM+FENCE3), because QMAN CQ fences
     // do not block the Engine ARC CPU from executing `op9` and reading `s_topk_ids_shared[L]`.
     std::vector<std::array<uint16_t, ChainSyncConfig::kNumTpcSobs>> arc_waited(n_mme);
@@ -5626,43 +5661,6 @@ bool DirectScalCard::prepare_chain(const std::vector<ChainOpSpec>& ops,
         return false;
     }
 
-    auto alloc_and_stage = [&](const std::vector<uint8_t>& img,
-                               void*& out_buf, uint64_t& out_va, uint32_t& out_ca) -> bool {
-        auto fn_alloc_buf = reinterpret_cast<FnScalAllocBuf>(scal_api_.scal_allocate_buffer);
-        auto fn_buf_info  = reinterpret_cast<FnScalBufInfo>(scal_api_.scal_buffer_get_info);
-        auto fn_free_buf  = reinterpret_cast<FnScalFreeBuf>(scal_api_.scal_free_buffer);
-        void* pool = hbm_shared_pool_ ? hbm_shared_pool_ : host_pool_;
-        void* buf = nullptr;
-        if (fn_alloc_buf(pool, img.size(), &buf) != 0 || !buf) {
-            if (err_msg) *err_msg = "scal_allocate_buffer(PreparedChain) failed";
-            return false;
-        }
-        ScalBufferInfoAbi info{};
-        if (fn_buf_info(buf, &info) != 0 || info.device_address == 0ULL) {
-            fn_free_buf(buf);
-            if (err_msg) *err_msg = "scal_buffer_get_info(PreparedChain) failed";
-            return false;
-        }
-        if (hbm_shared_pool_) {
-            if (!stage_hbm_image(info.device_address, img.data(), img.size(), err_msg)) {
-                fn_free_buf(buf);
-                return false;
-            }
-        } else {
-            if (!info.host_address) {
-                fn_free_buf(buf);
-                if (err_msg) *err_msg = "PreparedChain host_shared buffer has null host_address";
-                return false;
-            }
-            std::memcpy(info.host_address, img.data(), img.size());
-            __atomic_thread_fence(__ATOMIC_RELEASE);
-        }
-        out_buf = buf;
-        out_va  = info.device_address;
-        out_ca  = info.core_address;
-        return true;
-    };
-
     out.owner_scal         = scal_;
     out.owner_instance_id  = scal_instance_id_;
     out.kernel_epoch       = kernel_epoch_;
@@ -5681,7 +5679,8 @@ bool DirectScalCard::prepare_chain(const std::vector<ChainOpSpec>& ops,
         out.tpc_stat_chunks    = compiled.tpc_stat_chunks;
         out.tpc_eng_off_chunks = compiled.tpc_eng_off_chunks;
         out.tpc_single_static  = compiled.tpc_single_static;
-        if (!alloc_and_stage(compiled.tpc_img, out.tpc_scal_buf, out.tpc_exec_dev_va, out.tpc_dyn_core_addr)) {
+        if (!stage_chain_image(compiled.tpc_img, out.tpc_scal_buf, out.tpc_slab_block, out.tpc_exec_dev_va,
+                               out.tpc_dyn_core_addr, err_msg)) {
             free_prepared_chain(out);
             return false;
         }
@@ -5691,7 +5690,8 @@ bool DirectScalCard::prepare_chain(const std::vector<ChainOpSpec>& ops,
         out.mme_stat_chunks    = compiled.mme_stat_chunks;
         out.mme_eng_off_chunks = compiled.mme_eng_off_chunks;
         out.mme_single_static  = compiled.mme_single_static;
-        if (!alloc_and_stage(compiled.mme_img, out.mme_scal_buf, out.mme_exec_dev_va, out.mme_dyn_core_addr)) {
+        if (!stage_chain_image(compiled.mme_img, out.mme_scal_buf, out.mme_slab_block, out.mme_exec_dev_va,
+                               out.mme_dyn_core_addr, err_msg)) {
             free_prepared_chain(out);
             return false;
         }
@@ -5701,14 +5701,109 @@ bool DirectScalCard::prepare_chain(const std::vector<ChainOpSpec>& ops,
 }
 
 void DirectScalCard::free_prepared_chain(PreparedChain& ch) noexcept {
-    if (scal_api_.scal_free_buffer &&
-        ch.owner_scal != nullptr && ch.owner_scal == scal_ &&
+    if (ch.owner_scal != nullptr && ch.owner_scal == scal_ &&
         ch.owner_instance_id != 0ULL && ch.owner_instance_id == scal_instance_id_) {
-        auto fn_free = reinterpret_cast<FnScalFreeBuf>(scal_api_.scal_free_buffer);
-        if (ch.tpc_scal_buf) fn_free(ch.tpc_scal_buf);
-        if (ch.mme_scal_buf) fn_free(ch.mme_scal_buf);
+        release_chain_image(ch.tpc_scal_buf, ch.tpc_slab_block);
+        release_chain_image(ch.mme_scal_buf, ch.mme_slab_block);
     }
     ch = PreparedChain{};
+}
+
+// A chain image goes to a chain slab first (no SCAL call), else to its own SCAL buffer as before.
+bool DirectScalCard::stage_chain_image(const std::vector<uint8_t>& img, void*& out_buf,
+                                       ChainSlabAllocator::Block& out_block, uint64_t& out_va, uint32_t& out_ca,
+                                       std::string* err_msg) {
+    if (hbm_shared_pool_) {
+        const SlabStage slab = stage_chain_image_in_slab(img, out_block, out_va, out_ca, err_msg);
+        if (slab != SlabStage::kNoRoom) return slab == SlabStage::kPlaced;
+    }
+    auto fn_alloc_buf = reinterpret_cast<FnScalAllocBuf>(scal_api_.scal_allocate_buffer);
+    auto fn_buf_info  = reinterpret_cast<FnScalBufInfo>(scal_api_.scal_buffer_get_info);
+    auto fn_free_buf  = reinterpret_cast<FnScalFreeBuf>(scal_api_.scal_free_buffer);
+    void* pool = hbm_shared_pool_ ? hbm_shared_pool_ : host_pool_;
+    void* buf = nullptr;
+    if ((fn_alloc_buf(pool, img.size(), &buf) != 0 || !buf) &&
+        (trim_launch_buffers() == 0ULL || fn_alloc_buf(pool, img.size(), &buf) != 0 || !buf)) {
+        if (err_msg) *err_msg = "scal_allocate_buffer(PreparedChain) failed";
+        return false;
+    }
+    ScalBufferInfoAbi info{};
+    if (fn_buf_info(buf, &info) != 0 || info.device_address == 0ULL) {
+        fn_free_buf(buf);
+        if (err_msg) *err_msg = "scal_buffer_get_info(PreparedChain) failed";
+        return false;
+    }
+    const bool staged = hbm_shared_pool_ ? stage_hbm_image(info.device_address, img.data(), img.size(), err_msg)
+                                         : copy_to_host_chain_buffer(info.host_address, img, err_msg);
+    if (!staged) {
+        fn_free_buf(buf);
+        return false;
+    }
+    out_buf = buf;
+    out_va  = info.device_address;
+    out_ca  = info.core_address;
+    return true;
+}
+
+DirectScalCard::SlabStage DirectScalCard::stage_chain_image_in_slab(const std::vector<uint8_t>& img,
+                                                                    ChainSlabAllocator::Block& out_block,
+                                                                    uint64_t& out_va, uint32_t& out_ca,
+                                                                    std::string* err_msg) {
+    const ChainSlabAllocator::Block block = chain_slab_.allocate(img.size());
+    if (!block.valid()) return SlabStage::kNoRoom;
+    const uint64_t va = chain_slab_.dev_va(block);
+    if (!stage_hbm_image(va, img.data(), img.size(), err_msg)) {
+        (void)chain_slab_.release(block);
+        return SlabStage::kFailed;
+    }
+    out_block = block;
+    out_va    = va;
+    out_ca    = chain_slab_.core_addr(block);
+    return SlabStage::kPlaced;
+}
+
+void DirectScalCard::release_chain_image(void* buf, const ChainSlabAllocator::Block& block) noexcept {
+    if (block.valid()) {
+        (void)chain_slab_.release(block);
+        return;
+    }
+    if (buf && scal_api_.scal_free_buffer) reinterpret_cast<FnScalFreeBuf>(scal_api_.scal_free_buffer)(buf);
+}
+
+bool DirectScalCard::reserve_chain_slabs(uint64_t total_bytes, uint64_t max_slab_bytes, std::string* err_msg) {
+    if (total_bytes == 0ULL) return true;
+    if (!scal_ || !hbm_shared_pool_ || max_slab_bytes < ChainSlabAllocator::kAlignBytes) {
+        if (err_msg) *err_msg = "reserve_chain_slabs needs an open card with an hbm_shared pool and slabs of 128 bytes or more";
+        return false;
+    }
+    auto fn_alloc_buf = reinterpret_cast<FnScalAllocBuf>(scal_api_.scal_allocate_buffer);
+    auto fn_buf_info  = reinterpret_cast<FnScalBufInfo>(scal_api_.scal_buffer_get_info);
+    auto fn_free_buf  = reinterpret_cast<FnScalFreeBuf>(scal_api_.scal_free_buffer);
+    for (uint64_t reserved = 0ULL; reserved < total_bytes;) {
+        const uint64_t want = std::min(max_slab_bytes, total_bytes - reserved);
+        void* buf = nullptr;
+        if (fn_alloc_buf(hbm_shared_pool_, want, &buf) != 0 || !buf) {
+            if (err_msg) *err_msg = "reserve_chain_slabs: hbm_shared could not give " + std::to_string(want) +
+                                    " bytes after " + std::to_string(reserved) + "; lower the chain slab size";
+            return false;
+        }
+        ScalBufferInfoAbi info{};
+        if (fn_buf_info(buf, &info) != 0 ||
+            !chain_slab_.add_slab(ChainSlabAllocator::Slab{buf, info.device_address, info.core_address, want})) {
+            fn_free_buf(buf);
+            if (err_msg) *err_msg = "reserve_chain_slabs: SCAL buffer info missing or slab refused";
+            return false;
+        }
+        reserved += want;
+    }
+    return true;
+}
+
+void DirectScalCard::drop_chain_slabs() noexcept {
+    const std::vector<void*> slabs = chain_slab_.take_slabs();
+    if (!scal_ || !scal_api_.scal_free_buffer) return;
+    auto fn_free = reinterpret_cast<FnScalFreeBuf>(scal_api_.scal_free_buffer);
+    for (void* buf : slabs) fn_free(buf);
 }
 
 bool DirectScalCard::enqueue_chain_impl(CommandStreamBuilder& ccb,
@@ -5720,7 +5815,7 @@ bool DirectScalCard::enqueue_chain_impl(CommandStreamBuilder& ccb,
         if (err_msg) *err_msg = "PreparedChain is invalid";
         return false;
     }
-    // Audit P1-4: Forbid unguarded scheduler LBW_WRITE SOB zeroing in async/pipelined enqueue_chain.
+    // internal P1-4: Forbid unguarded scheduler LBW_WRITE SOB zeroing in async/pipelined enqueue_chain.
     if (!ch.in_chain_sob_reset && !allow_host_sob_reset) {
         if (err_msg) {
             *err_msg = "enqueue_chain requires in_chain_sob_reset=true for async/pipelined safety; "
@@ -5788,11 +5883,114 @@ bool DirectScalCard::finalize_chain_sync_ccb(CommandStreamBuilder& ccb,
     ccb.emit_dispatch_barrier(all_grps, 4u);
     ccb.pad_to_256();
     if (ccb.has_error()) {
-        // Audit P1-1: clear unsubmitted chain recipe_base0 trackers on finalization error.
+        // internal #44a P1-1: clear unsubmitted chain recipe_base0 trackers on finalization error.
         reset_recipe_base_trackers();
         if (err_msg) *err_msg = "CommandStreamBuilder error finalizing PreparedChain CCB";
         return false;
     }
+    return true;
+}
+
+// ALLOC_BARRIER_V2 over every group, the chain, then DISPATCH_BARRIER padded to 256 B. Pass-7 P0-1: the chain always
+// emits UPDATE_RECIPE_BASE_V2 (trackers reset first); P1-1: trackers reset again on every failure, so an unsubmitted
+// base never lingers.
+bool DirectScalCard::build_chain_ccb(const PreparedChain& ch,
+                                     bool allow_host_sob_reset,
+                                     CommandStreamBuilder& ccb,
+                                     std::string* err_msg) {
+    const uint8_t all_grps[4] = {kScalGroupMme, kScalGroupTpc, kScalGroupEdma, kScalGroupRtr};
+    ccb.set_command_alignment(compute_.cmd_align);
+    ccb.emit_alloc_barrier_v2(static_cast<uint8_t>(compute_.cg_index),
+                              compute_all_barrier_target(), all_grps, 4u, true, true, 1u);
+    reset_recipe_base_trackers();
+    if (!enqueue_chain_impl(ccb, ch, allow_host_sob_reset, err_msg)) {
+        reset_recipe_base_trackers();
+        return false;
+    }
+    return finalize_chain_sync_ccb(ccb, err_msg);
+}
+
+// One CCB a chain, never several barriers packed in one: the hardware completion group then moves by one a submit,
+// as `compute_.cg_target` does. No host SOB reset (enqueue_chain's fail-closed rule): chains in flight share the pool.
+bool DirectScalCard::launch_chain_async(const PreparedChain& ch, std::string* err_msg) {
+    if (!check_not_poisoned(err_msg)) return false;
+    if (!is_open() || !has_async_chain()) {
+        if (err_msg) {
+            *err_msg = !is_open() ? "DirectScalCard is not open"
+                                  : "launch_chain_async needs chain sync and a force-ordered compute0 completion group";
+        }
+        return false;
+    }
+    CommandStreamBuilder ccb;
+    if (!build_chain_ccb(ch, /*allow_host_sob_reset=*/false, ccb, err_msg)) {
+        return false;
+    }
+    uint64_t target = 0ULL;
+    if (!submit_stream_ccb(compute_, ccb.bytes(), &target, nullptr, err_msg)) {
+        reset_recipe_base_trackers();
+        return false;
+    }
+    async_chain_target_ = target;
+    return true;
+}
+
+bool DirectScalCard::launch_chains_batch_async(const PreparedChain* const* chains, size_t count,
+                                               std::string* err_msg) {
+    if (count == 0u) return true;
+    if (count == 1u) return launch_chain_async(*chains[0], err_msg);
+    if (!check_not_poisoned(err_msg)) return false;
+    if (!is_open() || !has_async_chain()) {
+        if (err_msg) {
+            *err_msg = !is_open() ? "DirectScalCard is not open"
+                                  : "launch_chains_batch_async needs chain sync and a force-ordered compute0 completion group";
+        }
+        return false;
+    }
+    const size_t max_pkt = (compute_.ccb_size > compute_.sub_align * 2u)
+                               ? static_cast<size_t>(compute_.ccb_size - compute_.sub_align * 2u)
+                               : static_cast<size_t>(compute_.sub_align);
+    const uint8_t all_grps[4] = {kScalGroupMme, kScalGroupTpc, kScalGroupEdma, kScalGroupRtr};
+    size_t idx = 0u;
+    while (idx < count) {
+        CommandStreamBuilder ccb;
+        ccb.set_command_alignment(compute_.cmd_align);
+        uint64_t packed = 0ULL;
+        while (idx < count) {
+            // Reserve ~512 bytes headroom per chain before pad_to_256 so we never exceed max_pkt.
+            if (packed > 0ULL && ccb.bytes().size() + 512u > max_pkt) break;
+            const PreparedChain& ch = *chains[idx];
+            ccb.emit_alloc_barrier_v2(static_cast<uint8_t>(compute_.cg_index),
+                                      compute_all_barrier_target(), all_grps, 4u, true, true, 1u);
+            reset_recipe_base_trackers();
+            if (!enqueue_chain_impl(ccb, ch, /*allow_host_sob_reset=*/false, err_msg)) {
+                reset_recipe_base_trackers();
+                return false;
+            }
+            ccb.emit_dispatch_barrier(all_grps, 4u);
+            ++packed;
+            ++idx;
+        }
+        ccb.pad_to_256();
+        if (ccb.has_error()) {
+            reset_recipe_base_trackers();
+            if (err_msg) *err_msg = "CommandStreamBuilder error finalizing batched PreparedChain CCB";
+            return false;
+        }
+        uint64_t target = 0ULL;
+        if (!submit_stream_ccb(compute_, ccb.bytes(), &target, nullptr, err_msg, packed)) {
+            reset_recipe_base_trackers();
+            return false;
+        }
+        async_chain_target_ = target;
+    }
+    return true;
+}
+
+// A failed wait leaves the target set: the card is poisoned then, and close() clears both.
+bool DirectScalCard::wait_chain(std::string* err_msg, double timeout_ms) {
+    if (async_chain_target_ == 0ULL) return true;
+    if (!wait_compute_cg(async_chain_target_, timeout_ms, err_msg)) return false;
+    async_chain_target_ = 0ULL;
     return true;
 }
 
@@ -5805,25 +6003,14 @@ bool DirectScalCard::launch_chain_sync(const PreparedChain& ch,
         if (err_msg) *err_msg = "DirectScalCard is not open";
         return false;
     }
-    // Drain any prior async compute0 CCB before emitting scheduler LBW_WRITE SOB zeroes (Audit P1-4).
+    // Drain any prior async compute0 CCB before emitting scheduler LBW_WRITE SOB zeroes (internal P1-4).
     if (ch.valid() && !ch.in_chain_sob_reset && !compute_.inflight.empty()) {
         if (!wait_compute_cg(compute_.inflight.back().first, timeout_ms, err_msg)) {
             return false;
         }
     }
-    const uint8_t all_grps[4] = {kScalGroupMme, kScalGroupTpc, kScalGroupEdma, kScalGroupRtr};
     CommandStreamBuilder ccb;
-    ccb.set_command_alignment(compute_.cmd_align);
-    ccb.emit_alloc_barrier_v2(static_cast<uint8_t>(compute_.cg_index),
-                              compute_all_barrier_target(), all_grps, 4u, true, true, 1u);
-    // Pass-7 P0-1: standalone sync chain launch also unconditionally emits UPDATE_RECIPE_BASE_V2.
-    // Audit P1-1: reset trackers on every failure return so unsubmitted bases never linger.
-    reset_recipe_base_trackers();
-    if (!enqueue_chain_impl(ccb, ch, /*allow_host_sob_reset=*/true, err_msg)) {
-        reset_recipe_base_trackers();
-        return false;
-    }
-    if (!finalize_chain_sync_ccb(ccb, err_msg)) {
+    if (!build_chain_ccb(ch, /*allow_host_sob_reset=*/true, ccb, err_msg)) {
         return false;
     }
     const auto t0 = std::chrono::steady_clock::now();

@@ -108,6 +108,7 @@ DTYPE_BYTES: dict[str, int] = {
     "F32": 4, "I32": 4, "U32": 4,
     "F16": 2, "BF16": 2, "I16": 2, "U16": 2,
     "F8_E4M3": 1, "F8_E4M3FNUZ": 1, "F8_E5M2": 1, "I8": 1, "U8": 1, "BOOL": 1,
+    "F8_E8M0": 1,  # exponent-only block scales of FP4 experts (DeepSeek V4.1)
 }
 
 # P0-9: Fused [gate(I); up(I)] patterns requiring per-half contiguous `[gate_r | up_r]` sharding.
@@ -1850,6 +1851,8 @@ def _transform_shape_and_axis(
         if len(shape) == 2:
             new_axis = (1 - toc_axis) if toc_axis in (0, 1) else toc_axis
             return [shape[1], shape[0]], [global_shape[1], global_shape[0]], new_axis
+    elif tmode == "dsv41_fp4_to_e4m3":  # dsv41 hook: one E4M3 code per FP4 value doubles the last dim
+        return shape[:-1] + [shape[-1] * 2], global_shape[:-1] + [global_shape[-1] * 2], toc_axis
     return shape, global_shape, toc_axis
 
 
@@ -1864,6 +1867,9 @@ def _apply_transpose_array(np: Any, arr: Any, tmode: str | None) -> Any:
             return np.ascontiguousarray(arr.reshape(arr.shape[0], arr.shape[2]).T)
         if arr.ndim == 2:
             return np.ascontiguousarray(arr.T)
+    elif tmode == "dsv41_fp4_to_e4m3":  # dsv41 hook: lossless, byte-invertible FP4 -> E4M3 expand
+        import dsv41_fp4  # dsv41
+        return dsv41_fp4.fp4_bytes_to_e4m3(arr)
     return arr
 
 
@@ -2290,6 +2296,9 @@ def pack_single_rank(
                             w_u16 = np.frombuffer(w_buf, dtype=np.dtype("<u2")).reshape(p_local[0])
                             _, sc_f32, _ = quantize_bf16_to_g2_fp8_143_block128(w_u16, DENSE_FP8_BLOCK)
                             arr = sc_f32
+                    elif tmode == "dsv41_fp8_block_to_bf16":  # dsv41 hook: wo_a as convert.py's exact BF16
+                        import banz_dsv41_pack  # dsv41
+                        arr = banz_dsv41_pack.dequant_local(open_files, item, raw_shape, raw_nbytes, rank, world_size)
                     elif item.get("upcast_f32"):
                         raw_buf = _read_local_slice_bytes(open_files, item, raw_nbytes, rank, world_size)
                         u16 = np.frombuffer(raw_buf, dtype=np.dtype("<u2")).reshape(raw_shape)
@@ -3649,6 +3658,36 @@ def run_self_test(work_dir: Path) -> int:
     return 0
 
 
+def load_spec_file(spec_path: str | Path) -> dict[str, Any]:
+    """dsv41 hook: a forged spec is read with its layouts doc (models/layouts/<name>); others are read as they are."""
+    import banz_forge_layouts  # dsv41
+    return banz_forge_layouts.load_spec(Path(spec_path))
+
+
+def plan_for_spec(spec: Any, tensors: list[dict[str, Any]], policy: Any, world_size: int, ep: bool) -> Any:
+    """dsv41 hook: DeepSeek V4.1 specs plan through banz_dsv41_pack; every other spec is unchanged."""
+    if isinstance(spec, dict) and "deepseek_v41" in spec:
+        import banz_dsv41_pack  # dsv41
+        return banz_dsv41_pack.build_dsv41_plan(tensors, spec, world_size, ep)
+    return build_sharding_plan(tensors, policy, world_size, ep=ep)
+
+
+def engram_for_spec(out_dir: Path, host_tensors: list[dict[str, Any]], spec: Any) -> dict[str, Any]:
+    """dsv41 hook: DeepSeek V4.1 packs link the one shared host table instead of writing a copy per pack."""
+    if isinstance(spec, dict) and "deepseek_v41" in spec:
+        import banz_dsv41_pack  # dsv41
+        return banz_dsv41_pack.link_shared_engram(out_dir, host_tensors, spec)
+    return pack_engram_host_table(out_dir, host_tensors, spec)
+
+
+def sidecar_for_spec(out_dir: Path, dropped: list[dict[str, Any]], spec: Any) -> None:
+    """dsv41 hook: DeepSeek V4.1 packs write the excluded vision encoder to the vision/ sidecar B8 uploads."""
+    if isinstance(spec, dict) and "deepseek_v41" in spec:
+        import dsv41_vision_sidecar  # dsv41
+        print(f"[dsv41] vision/ sidecar: {dsv41_vision_sidecar.write_vision_sidecar(out_dir, dropped, spec)}")
+    return None
+
+
 def execute_pack(
     model_dir: Path,
     out_dir: Path,
@@ -3669,8 +3708,11 @@ def execute_pack(
     t0 = time.monotonic()
     spec: dict[str, Any] | None = None
     if spec_path:
-        spec = json.loads(Path(spec_path).read_text(encoding="utf-8"))
+        spec = load_spec_file(spec_path)
     effective_ep = resolve_ep_flag(spec, ep)
+    if isinstance(spec, dict) and "deepseek_v41" in spec:  # dsv41 hook: other models' transforms do not apply
+        import banz_dsv41_pack  # dsv41
+        banz_dsv41_pack.refuse_foreign_transforms(spec, ocp_to_g2_fp8=ocp_to_g2_fp8, pretranspose_moe_n_fast=pretranspose_moe_n_fast, quant_dense_fp8=quant_dense_fp8, quant_lm_head=quant_lm_head, upcast_gdn_params=upcast_gdn_params)
 
     cfg, tensors = scan_model(model_dir)
     if max_layers >= 0:
@@ -3680,7 +3722,7 @@ def execute_pack(
     tensors, dropped = filter_excluded_tensors(tensors, exclude_pats)
 
     policy = ShardingPolicy(spec, extra_engram_patterns, cfg=cfg)
-    hbm_plan, host_tensors = build_sharding_plan(tensors, policy, tp, ep=effective_ep)
+    hbm_plan, host_tensors = plan_for_spec(spec, tensors, policy, tp, effective_ep)
     hbm_plan, xform_meta = apply_pack_transforms(
         hbm_plan,
         world_size=tp,
@@ -3693,7 +3735,8 @@ def execute_pack(
     )
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    engram_meta = pack_engram_host_table(out_dir, host_tensors, spec)
+    engram_meta = engram_for_spec(out_dir, host_tensors, spec)
+    sidecar_for_spec(out_dir, dropped, spec)
     diffusion_meta = extract_diffusion_meta(spec, cfg)
     model_id = str((spec or {}).get("model_id", model_dir.name))
 
@@ -3946,7 +3989,7 @@ def main() -> int:
         print(f"ERROR: model dir not found: {model_dir}", file=sys.stderr)
         return 1
 
-    spec = json.loads(Path(args.spec).read_text(encoding="utf-8")) if args.spec else None
+    spec = load_spec_file(args.spec) if args.spec else None
     ep_override = True if args.ep else (False if args.no_ep else None)
     effective_ep = resolve_ep_flag(spec, ep_override)
 
@@ -3954,7 +3997,7 @@ def main() -> int:
     exclude_pats = resolve_exclude_patterns(spec, exclude_vision=args.exclude_vision, extra_exclude_patterns=args.exclude_pattern)
     tensors, dropped = filter_excluded_tensors(raw_tensors, exclude_pats)
     policy = ShardingPolicy(spec, args.engram_pattern, cfg=cfg)
-    hbm_plan, host_tensors = build_sharding_plan(tensors, policy, args.tp, ep=effective_ep)
+    hbm_plan, host_tensors = plan_for_spec(spec, tensors, policy, args.tp, effective_ep)
 
     total_bytes = sum(t["src_nbytes"] for t in tensors)
     rank_bytes = 0
@@ -3992,6 +4035,9 @@ def main() -> int:
         else:
             rank_bytes += align_up(item["src_nbytes"], ALIGN)
             rep_cnt += 1
+    if isinstance(spec, dict) and "deepseek_v41" in spec:  # dsv41 hook: the bytes written (BF16 wo_a, E4M3 experts)
+        import banz_dsv41_pack  # dsv41
+        rank_bytes = max(banz_dsv41_pack.rank_totals(hbm_plan, args.tp))
 
     mode_label = f"EP{args.tp}+TP{args.tp}" if effective_ep else f"TP{args.tp}"
     print(f"BANZ_PACK model={model_dir.name} arch={cfg.get('model_type', cfg.get('architectures', ['?']))}")

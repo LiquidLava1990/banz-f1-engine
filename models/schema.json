@@ -88,6 +88,30 @@
             "attention_bias": { "type": "boolean", "default": false },
             "attention_output_gate": { "type": "boolean", "default": false },
             "sliding_window_size": { "type": "integer", "minimum": 0 },
+            "o_groups": { "type": "integer", "minimum": 1, "default": 1 },
+            "o_lora_rank": { "type": "integer", "minimum": 0, "default": 0 },
+            "o_act_quant": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["dtype", "block_size", "scale_fmt"],
+              "properties": {
+                "dtype": { "type": "string", "enum": ["fp8_e4m3"] },
+                "block_size": { "type": "integer", "minimum": 1 },
+                "scale_fmt": { "type": "string", "enum": ["ue8m0", "fp32"] }
+              }
+            },
+            "attn_sink": { "type": "boolean", "default": false },
+            "latent_kv": { "type": "boolean", "default": false },
+            "kv_act_quant": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["dtype", "block_size", "scale_fmt"],
+              "properties": {
+                "dtype": { "type": "string", "enum": ["fp8_e4m3"] },
+                "block_size": { "type": "integer", "minimum": 1 },
+                "scale_fmt": { "type": "string", "enum": ["ue8m0", "fp32"] }
+              }
+            },
             "attn_logit_softcap": { "type": "number", "minimum": 0 },
             "rope": {
               "type": "object",
@@ -96,7 +120,26 @@
                 "theta": { "type": "number" },
                 "rotary_dim": { "type": "integer", "minimum": 0 },
                 "partial_rotary_factor": { "type": "number", "minimum": 0, "maximum": 1 },
-                "interleaved": { "type": "boolean", "default": false }
+                "interleaved": { "type": "boolean", "default": false },
+                "output_inverse": { "type": "boolean", "default": false },
+                "sparse_layers": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "theta": { "type": "number", "minimum": 0 },
+                    "yarn": {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["factor", "original_seq_len", "beta_fast", "beta_slow"],
+                      "properties": {
+                        "factor": { "type": "number", "minimum": 1 },
+                        "original_seq_len": { "type": "integer", "minimum": 1 },
+                        "beta_fast": { "type": "number", "minimum": 0 },
+                        "beta_slow": { "type": "number", "minimum": 0 }
+                      }
+                    }
+                  }
+                }
               }
             },
             "sparse_indexer": {
@@ -119,7 +162,10 @@
                 "index_share_for_mtp_iteration": { "type": "boolean", "default": false },
                 "local_blocks": { "type": "integer", "minimum": 0 },
                 "init_blocks": { "type": "integer", "minimum": 0 },
-                "score_type": { "type": "string", "enum": ["relu_dot", "max", "mean"] }
+                "score_type": { "type": "string", "enum": ["relu_dot", "max", "mean"] },
+                "candidate_source_layer": { "type": "integer", "minimum": 0 },
+                "candidate_topk_blocks": { "type": "integer", "minimum": 0 },
+                "candidate_block_size": { "type": "integer", "minimum": 1 }
               }
             },
             "block_diffusion_mask": {
@@ -172,7 +218,7 @@
                 "moe_intermediate_size": { "type": "integer", "minimum": 64 },
                 "moe_latent_size": { "type": "integer", "minimum": 1 },
                 "shared_intermediate_size": { "type": "integer", "minimum": 0 },
-                "scoring_func": { "type": "string", "enum": ["sigmoid", "softmax"] },
+                "scoring_func": { "type": "string", "enum": ["sigmoid", "softmax", "sqrtsoftplus"] },
                 "norm_topk_prob": { "type": "boolean", "default": true },
                 "use_routing_bias": { "type": "boolean", "default": false },
                 "routed_scaling_factor": { "type": "number", "default": 1.0 },
@@ -263,6 +309,7 @@
         "attention_layers": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
         "sliding_attention_layers": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
         "sparse_attention_layers": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
+        "index_source_layers": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
         "recurrent_layers": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
         "ffn_dense_layers": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
         "ffn_moe_layers": { "type": "array", "items": { "type": "integer", "minimum": 0 } },
@@ -479,6 +526,29 @@
         "expert_parallel_moe": { "type": "string", "enum": ["off", "ep2", "ep4", "ep8"], "default": "off" },
         "batched_drafter_oncard": { "type": "boolean", "default": true },
         "hugepages_dma": { "type": "boolean", "default": false }
+      }
+    },
+    "autotune": {
+      "type": "object",
+      "description": "Optional load-time self-tuning (port plan V11-01, engine/include/banz/autotune_cache.hpp, SPEED_LEVERS.md section 11). Off unless BANZ_AUTOTUNE=cache|calibrate. Only lossless knobs: exact knobs (slots, pools, enqueue-ahead) and gated-shape knobs that pick only among gated_candidates that passed the C840 bit-exact gate. mode=fixed pins every knob at its value.",
+      "additionalProperties": false,
+      "properties": {
+        "mode": { "type": "string", "enum": ["auto", "fixed"], "default": "auto" },
+        "knobs": {
+          "type": "object",
+          "description": "Knob names are kKnobRegistry in engine/include/banz/autotune_cache.hpp (tools/test_banz_forge_run.py keeps this list equal to it).",
+          "propertyNames": {
+            "enum": ["read_slice_rows", "dual_step_tokens", "draft_k", "ar_roce_min_bytes", "ar_two_shot_min_bytes",
+                     "moe_mme_min_rows", "enqueue_ahead", "chain_slab_mib", "max_seqs", "context_tokens"]
+          },
+          "additionalProperties": {
+            "type": "object",
+            "properties": {
+              "value": { "type": "integer", "description": "Value used when no cache applies (default: the engine's own)." },
+              "gated_candidates": { "type": "array", "items": { "type": "integer" }, "description": "Shapes that passed C840; the only values Tier 1 may pick." }
+            }
+          }
+        }
       }
     }
   }

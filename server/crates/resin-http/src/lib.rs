@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
 mod anthropic;
+pub mod context_slot;
+pub mod media_passthrough;
 mod metrics;
 mod metrics_encoder;
 mod openai;
@@ -13,13 +15,14 @@ use std::{
         Arc,
         atomic::{AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
     Json, Router,
     extract::DefaultBodyLimit,
     http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use resin_core::logprobs::DEFAULT_MAX_TOP_LOGPROBS;
@@ -29,6 +32,8 @@ use tokio::sync::{mpsc, oneshot};
 pub use metrics::{
     MetricsEndpoint, MetricsPublishError, decode_metrics, encode_metrics, metrics_text,
 };
+pub use context_slot::ContextLimit;
+pub use media_passthrough::ImageLimits;
 pub use metrics_encoder::{MetricsEncodeError, MetricsEncoder};
 pub use protocol::{
     ConversationRequest, FIRST_USER_PREFIX_BYTES_KEY, FinishReason, GeneratedTokenLogprob,
@@ -67,6 +72,18 @@ pub struct RouteConfig {
 
     /// Maximum context length configured on the hosting engine.
     pub context_length: u32,
+
+    /// Pass images through to the engine (`media_passthrough`); off keeps text notes.
+    pub image_passthrough: bool,
+
+    /// Count, byte and pixel limits for passed-through images.
+    pub image_limits: ImageLimits,
+
+    /// Other model names accepted as the served model (switchover aliases).
+    pub model_aliases: Vec<String>,
+
+    /// Prompt limit with an optional long-context slot; `None` admits every prompt.
+    pub context_limit: Option<ContextLimit>,
 }
 
 impl Default for RouteConfig {
@@ -80,6 +97,10 @@ impl Default for RouteConfig {
             max_top_logprobs: DEFAULT_MAX_TOP_LOGPROBS,
             input_modalities: vec!["text".into()],
             context_length: 32768,
+            image_passthrough: false,
+            image_limits: ImageLimits::default(),
+            model_aliases: Vec::new(),
+            context_limit: None,
         }
     }
 }
@@ -95,6 +116,11 @@ struct AppState {
     max_top_logprobs: u32,
     input_modalities: Arc<[String]>,
     context_length: u32,
+    image_passthrough: bool,
+    image_limits: ImageLimits,
+    model_aliases: Arc<[String]>,
+    context_limit: Option<ContextLimit>,
+    long_slot: Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Request fields echoed by response serializers. The engine owns the prompt.
@@ -116,16 +142,66 @@ fn request_error(status: StatusCode, message: impl Into<String>, kind: &str) -> 
     (status, Json(protocol::json_error(message, kind)))
 }
 
+/// Number replies from this server's start time in nanoseconds, so no id repeats one from before a
+/// restart or from another card's server. Counting from 1 made clients merge unrelated replies.
+fn first_reply_number() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(1, |since| since.as_nanos() as u64)
+}
+
 impl AppState {
+    /// Passthrough on: fetches and checks every image (400 on any limit); off: nothing to do.
+    async fn pass_images(&self, messages: &mut [Value]) -> RequestResult<()> {
+        if !self.image_passthrough {
+            return Ok(());
+        }
+        media_passthrough::resolve_images(messages, &self.image_limits)
+            .await
+            .map_err(openai::invalid_request)
+    }
+
+    fn serves_model(&self, model: &str) -> bool {
+        model == self.model.as_ref() || self.model_aliases.iter().any(|alias| alias == model)
+    }
+
     fn request_id(&self, prefix: &str) -> String {
         let sequence = self.next_id.fetch_add(1, Ordering::Relaxed);
         format!("{prefix}_{sequence:016x}")
+    }
+
+    /// Context admission (`context_slot`): `Ok(None)` normal, `Ok(Some(guard))` on the long slot.
+    async fn admit_context(&self, request: &ConversationRequest, openai: bool) -> Result<Option<context_slot::SlotGuard>, Response> {
+        let (Some(limit), Some(counter)) = (self.context_limit.as_ref(), self.token_counter.as_ref()) else {
+            return Ok(None);
+        };
+        let bytes: usize = request.messages.iter().chain(&request.tools).map(|v| v.to_string().len()).sum();
+        if context_slot::surely_within(limit, bytes) {
+            return Ok(None);
+        }
+        let (reply, result) = oneshot::channel();
+        counter(request.clone(), reply);
+        let tokens = match result.await {
+            Ok(Ok(tokens)) => tokens,
+            Ok(Err(message)) => return Err(openai::invalid_request(message).into_response()),
+            Err(_) => return Err(openai::invalid_request("token counting stopped").into_response()),
+        };
+        context_slot::admit(limit, &self.long_slot, tokens, openai)
     }
 
     fn enqueue(
         &self,
         request: ConversationRequest,
         error_kind: &str,
+    ) -> RequestResult<(ResponseMetadata, mpsc::Receiver<GenerationEvent>)> {
+        self.enqueue_with_slot(request, error_kind, None)
+    }
+
+    fn enqueue_with_slot(
+        &self,
+        request: ConversationRequest,
+        error_kind: &str,
+        context_slot: Option<context_slot::SlotGuard>,
     ) -> RequestResult<(ResponseMetadata, mpsc::Receiver<GenerationEvent>)> {
         let metadata = ResponseMetadata {
             id: request.id.clone(),
@@ -142,6 +218,7 @@ impl AppState {
             request,
             events,
             enqueued_at: Instant::now(),
+            context_slot,
         }) {
             Ok(()) => Ok((metadata, receiver)),
             Err(mpsc::error::TrySendError::Full(_)) => Err(request_error(
@@ -169,12 +246,17 @@ pub fn router(
         jobs,
         token_counter,
         model: model.into(),
-        next_id: Arc::new(AtomicU64::new(1)),
+        next_id: Arc::new(AtomicU64::new(first_reply_number())),
         routed_dp_size: routes.routed_dp_size,
         enable_priority_scheduling: routes.enable_priority_scheduling,
         max_top_logprobs: routes.max_top_logprobs,
         input_modalities: routes.input_modalities.into(),
         context_length: routes.context_length,
+        image_passthrough: routes.image_passthrough,
+        image_limits: routes.image_limits,
+        model_aliases: routes.model_aliases.into(),
+        context_limit: routes.context_limit,
+        long_slot: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let mut router = Router::new().route("/health", get(openai::health));
     if let Some(metrics) = metrics {

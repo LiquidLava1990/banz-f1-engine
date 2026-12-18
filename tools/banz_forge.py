@@ -51,6 +51,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import functools
+import importlib
 import json
 import math
 import os
@@ -60,6 +62,7 @@ import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
+forge_layouts = importlib.import_module("banz_forge_layouts")  # own module beside this file; BANZ_FORGE_LAYOUTS=0 is V1
 
 # Default repository paths (resolved relative to this script)
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -95,11 +98,11 @@ MME_BATCH_ROWS_P7: Tuple[int, ...] = (
 )
 SHORTLIST_VOCAB_SIZE: int = 32768
 CANONICAL_KV_BLOCK_TOKENS: int = 128
-# 101 mapped kernels and 4 diagnostic companions, plus 7 standalone kernels.
-ELF_CATALOG_TOTAL: int = 106
+# 124 mapped kernels, 4 diagnostic companions and 2 runner variants in kernels/src, plus 7 standalone kernels.
+ELF_CATALOG_TOTAL: int = 130
 ELF_CATALOG_TOTAL_W16: int = 85
 ELF_CATALOG_TOTAL_W20: int = 98
-ELF_CATALOG_TOTAL_W23: int = 113
+ELF_CATALOG_TOTAL_W23: int = 137
 DEFAULT_TPC_KERNELS_DIR = REPO_ROOT / "tpc_kernels"
 
 # Standalone Direct-SCAL TPC-C kernels in tpc_kernels/.
@@ -149,6 +152,10 @@ OP_TO_KERNEL: Dict[str, Tuple[str, str]] = {
     "swiglu_or_geglu": ("swiglu_bf16.c", "Fused SiLU / SwiGLU / SwiGLUOAI / GeGLU"),
     "rope": ("rope_tail_bf16.c", "Rotary positional embedding"),
     "attn_decode_paged": ("mla_dsa_attn_decode_bf16.c", "Paged MLA/DSA/GQA/BlockDiff decode attention"),
+    "attn_decode_sink": ("mla_dsa_attn_decode_sink_bf16.c",
+                         "attn_decode_paged plus the per-head attention sink (dimensions.attention.attn_sink)"),
+    "fp8_fake_quant_b32": ("fp8_fake_quant_b32_bf16.c",
+                           "FP8 E4M3 fake quant, block 32, ue8m0 scales (model.py act_quant; o_act_quant)"),
     "attn_online_finalize": ("attn_online_finalize_bf16.c", "Online softmax finalize -> BF16"),
     "attn_output_gate": ("sigmoid_mul_bf16.c", "Per-head sigmoid attention output gate (GQA/QSA)"),
     "int4_kv_quant": ("banz_int4_kv_quant_bf16.c", "Symmetric INT4 paged KV quantization"),
@@ -171,6 +178,8 @@ OP_TO_KERNEL: Dict[str, Tuple[str, str]] = {
     "argmax_finish": ("argmax_finish_i32.c", "On-card argmax final reduction"),
     # --- Promoted Wave 1..6 specialized attention & KV kernels ---
     "mme_prefill_flash_attn": ("banz_mme_prefill_flash_bf16.c", "Causal tiled MME FlashAttention prefill (exact BF16)"),
+    "mme_prefill_flash_sink": ("banz_mme_prefill_flash_sink_bf16.c",
+                               "mme_prefill_flash_attn merge_finalize (mode 3) plus the attention sink"),
     "mme_attn_tile": ("banz_mme_attn_tile_bf16.c", "Card-5 tiled SRAM INT4-unpack + MME long-context attention"),
     "mme_dsa_softmax": ("banz_mme_dsa_softmax_bf16.c", "Bitmask-sparse Mode-2 online softmax for MME DSA prefill (Wave 5)"),
     "splitkv_int4_attn": ("banz_splitkv_int4_attn_bf16.c", "Inline INT4 Split-KV decode attention"),
@@ -226,6 +235,7 @@ OP_TO_KERNEL: Dict[str, Tuple[str, str]] = {
     "mtp_verify_advance": ("mtp_verify_advance_bf16.c", "On-card speculative MTP/DFlash2 verify & position advance"),
     # --- Promoted Wave 1..6 collective & sampler kernels ---
     "roce_reduce_bf16": ("banz_roce_reduce_bf16.c", "Deterministic fixed-order FP32 RNE RoCEv2 AllReduce kernel"),
+    "fp32_sum4_ordered": ("banz_fp32_sum4_ordered.c", "Exact rank-order 4-rank FP32 sum kernel (no reassociation)"),
     "batched_sampler_penalty": ("batched_sampler_penalty_bf16.c", "Batched repetition/presence penalty sampler kernel"),
     "vocab_seen_bitset": ("vocab_seen_bitset_update.c", "Batched vocab seen bitset updater"),
     # --- Wave 23 LUT-free TPC-C super-kernels (ELFs #86..#91 in `kernels/src/`) ---
@@ -255,6 +265,36 @@ OP_TO_KERNEL: Dict[str, Tuple[str, str]] = {
     "int4_weight_unpack": ("banz_int4_weight_unpack_sram.c", "Experimental INT4 SRAM weight unpack (policy-off default)"),
     "fp6_weight_unpack": ("banz_fp6_unpack_bf16.c", "Experimental FP6 E3M2 / INT6 weight unpack (policy-off default)"),
     "fp4_to_fp8_unpack": ("fp4_to_fp8_unpack_sram.c", "Experimental FP4 -> FP8_143 SRAM weight unpack (policy-off default)"),
+    # --- DeepSeek V4.1 1214 kernels (B11, step 4 and P1), exact to model.py; lowered for the 1214 except the engram
+    # gate, the argmax partials, the sparse dispatch, the routed GEMV and the FP4 expand oracle ---
+    "dsv4_swiglu_q32": ("banz_dsv4_swiglu_q32_bf16.c",
+                        "SwiGLU with the route weight before w2 and its per-32 ue8m0 FP8 input grid"),
+    "dsv4_hc_norm_q32": ("banz_dsv4_hc_norm_q32_bf16.c",
+                         "mHC pre mix plus RMSNorm rounded once, and the per-32 ue8m0 FP8 input of the next linear"),
+    "dsv4_router": ("banz_dsv4_router_f32.c", "FP32 router top-k with a bias per row class (text or image)"),
+    "dsv4_engram_gate": ("banz_dsv4_engram_gate_bf16.c", "Engram gate over the 4 hc streams after wkv"),
+    "dsv4_moe_combine": ("banz_dsv4_moe_combine_f32.c", "FP32 MoE combine, the shared expert added after the all-reduce"),
+    "dsv4_argmax_part": ("banz_dsv4_argmax_part_f32.c", "FP32 argmax partials over this rank's vocab shard"),
+    "dsv4_hc_mixes": ("banz_dsv4_hc_mixes_f32.c", "FP32 mHC mixes and mean square of the 4 hc streams (hc_fn stays FP32)"),
+    "dsv4_moe_slots": ("banz_dsv4_moe_slots_f32.c", "Dense local expert route weights and combine slot rows of one EP rank"),
+    "dsv4_fp8b32_expand": ("banz_dsv4_fp8b32_expand_bf16.c",
+                           "FP8 E4M3 weight tile times its E8M0 32 x 32 scales, expanded exactly to BF16 in SRAM for an MME"),
+    "dsv4_moe_dispatch": ("banz_dsv4_moe_dispatch_i32.c", "Token sorted sparse top-k dispatch rows of one EP rank"),
+    "dsv4_fp4_rgemv": ("banz_dsv4_fp4_rgemv_bf16.c", "Decode FP4 E2M1 routed expert GEMV over the dispatch rows"),
+    "dsv4_fp4b32_expand": ("banz_dsv4_fp4b32_expand_bf16.c",
+                           "FP4 E2M1 expert tile times its E8M0 scales, expanded exactly to BF16 (test oracle only)"),
+    "dsv4_fp4_fake_quant": ("banz_dsv4_fp4_fake_quant_bf16.c",
+                            "FP4 E2M1 block fake quant of BF16 rows: E8M0 per 32 (indexer), E4M3 per 16 (compressed KV)"),
+    "dsv41_csa_pool": ("banz_dsv41_csa_pool_f32.c",
+                       "Compressor pool: FP32 softmax of a group's scores over its kv rows, B12's tail rows per slot"),
+    "dsv41_kv_write": ("banz_dsv41_kv_write_bf16.c",
+                       "KV write: BF16 rows bit for bit into the window ring or completed groups' compressed rows"),
+    "dsv41_idx_score": ("banz_dsv41_idx_score_bf16.c",
+                        "Indexer K1: per rank relu(q.k) scores of FP4 index keys, weighted head sum, BF16 slots"),
+    "dsv41_idx_select": ("banz_dsv41_idx_select_bf16.c",
+                         "Indexer K2: CUDA order top-k threshold by radix passes, bitmaps of the picked slots"),
+    "dsv41_idx_emit": ("banz_dsv41_idx_emit_i32.c",
+                       "Indexer K3: the picks in position order into the mode 3 list or the candidate blocks"),
 }
 
 # Shipped diagnostic/NO-GO companion `.c` sources retained in `kernels/src/` for regression
@@ -264,6 +304,20 @@ NOGO_COMPANION_KERNELS: Dict[str, str] = {
     "banz_mme_prefill_flash_sm1p_bf16.c": "mme_prefill_flash_sm1p=off (single-pass softmax companion; exact 2-pass BF16 FA is prod)",
     "banz_prmoe_f8mac_dedup_t8.c": "prmoe_f8mac_dedup_t8=off (proven -5.16%..-10.35% regression at T=8/16)",
     "banz_prmoe_f8mac_reg2_t8.c": "prmoe_f8mac_reg2_t8 / prmoe_reg2_t8=off (proven -3.59%..-10.1% regression across B=8/16)",
+}
+
+# Runner-only builds of a mapped op kernel: same op and answers, a faster build one runner loads by name.
+# File -> (parent kernel file in OP_TO_KERNEL, description). Not an op of their own, so specs never require them.
+RUNNER_VARIANT_KERNELS: Dict[str, Tuple[str, str]] = {
+    "banz_splitkv_int4_attn_glm_bf16.c": (
+        "banz_splitkv_int4_attn_bf16.c",
+        "GLM-only split-KV INT4 attention build (D=512, shared latent K==V, 4 token turbo run); "
+        "banz_glm53_runner loads it when BANZ_GLM_SKV_TURBO is on",
+    ),
+    "banz_mme_flash_stage_i4_bf16.c": (
+        "banz_mme_prefill_flash_bf16.c",
+        "Fast paged swizzled INT4 to BF16 K/V stage (D=512) for the tiled prefill attention; banz_glm53_runner only",
+    ),
 }
 
 # Queued standalone `.c` kernels: EMPTY since `gdn_recurrent.c` and `sigmoid_mul_bf16.c`
@@ -299,7 +353,7 @@ CANONICAL_LEVERS_76: FrozenSet[str] = frozenset({
 
 # Wave-16/18/20 experimental levers (default OFF until silicon-verified; gated by --allow-experimental).
 # Note: `device_penalty_mask` (Qwen4) and `dsa_ecb_ptr_swap` (GLM-5.3 / DSA) were silicon-promoted Safe in Wave 18.
-# `wave_mme_arc_op9` opts into audit-cleared custom MME ARC fw_v1.2a ABI v4 single-CCB unbroken op9 + ELFs #84/#85.
+# `wave_mme_arc_op9` opts into internal-cleared custom MME ARC fw_v1.2a ABI v4 single-CCB unbroken op9 + ELFs #84/#85.
 WAVE16_EXPERIMENTAL_LEVERS: FrozenSet[str] = frozenset({
     "edma_sram_prefetch",
     "wave_mme_arc_op9",
@@ -316,7 +370,7 @@ CANONICAL_EXPERIMENTAL_LEVERS: FrozenSet[str] = frozenset({
     "sub4_weight_unpack", "two_lane_directwave",
 }) | WAVE16_EXPERIMENTAL_LEVERS
 
-# Keys present in Qwen4 `set_kv` that unconditionally `return false` ([Audit N-5]).
+# Keys present in Qwen4 `set_kv` that unconditionally `return false` ([internal #41b N-5]).
 ALWAYS_REJECTED_QWEN4_LEVERS: FrozenSet[str] = frozenset({
     "flash_exp2_poly", "mme_attn_fast_f8",
 })
@@ -357,6 +411,9 @@ ACCEPTED_LEVERS_QWEN4_TP1: FrozenSet[str] = CANONICAL_LEVERS_76 | frozenset({
     "slim_splitkv_short", "slim_swiglu", "spec_sampled_verify", "sram_hot_pin",
     "sram_scratch", "swz_f8", "system_prefix_checkpoint", "verify_sched_overlap",
     "warm_icache", "wave_mme_arc_op9", "wave_mme_fp8_moe", "wy_chunk_size", "wy_min_t", "wy_prefill",
+    # v1.10 serving levers (tools/banz_qwen4_runner.cpp EngineLevers::set_kv)
+    "chain_slab_mib", "df2_yield_to_prefix", "fair_mixed_steps", "mixed_piggyback_tokens",
+    "prefill_shortest_first", "wy_pool_headroom_mib",
 })
 
 ACCEPTED_LEVERS_QWEN4_TP: FrozenSet[str] = CANONICAL_LEVERS_76 | frozenset({
@@ -416,6 +473,19 @@ ACCEPTED_LEVERS_GLM53: FrozenSet[str] = CANONICAL_LEVERS_76 | frozenset({
     "wy_chunk_size", "wy_prewarm",
 })
 
+# The spec-driven runner takes the canonical registry levers (`--lever k=v`, `--allow-experimental`).
+ACCEPTED_LEVERS_UNIFIED: FrozenSet[str] = CANONICAL_LEVERS_76 | CANONICAL_EXPERIMENTAL_LEVERS
+
+RUNNER_BIN_DIR = "/mnt/fastmodels/banz-f1/build/bin"
+UNIFIED_RUNNER_NAME = "banz_unified_runner"
+# Dedicated runners compile their model's dims in, so each one routes only the model it was built for:
+# (binary, reference spec in models/, needs the MLA or KDA family, lowest TP, highest TP).
+DEDICATED_RUNNERS: Tuple[Tuple[str, str, bool, int, int], ...] = (
+    ("banz_glm53_runner", "glm53_flash.json", True, 1, 8),
+    ("banz_qwen4_runner", "qwen4_35b_a3b.json", False, 1, 1),
+    ("banz_qwen4_tp_runner", "qwen4_35b_a3b.json", False, 2, 8),
+)
+
 # Silicon-measured NO-GO / keep-OFF levers locked OFF across every forged profile and wrapper.
 PROVEN_NOGO_LEVERS: Dict[str, Dict[str, Any]] = {
     "dynamic_edma_wd_ctxt": {
@@ -440,12 +510,12 @@ PROVEN_NOGO_LEVERS: Dict[str, Dict[str, Any]] = {
     },
     "prmoe_f8mac_grp": {
         "value": False, "scope": "runner_shared", "tier": "nogo",
-        "receipt": "W5_QWEN4_CARD4_SILICON_RECEIPT.md & Review Audit #2A P1-1",
+        "receipt": "W5_QWEN4_CARD4_SILICON_RECEIPT.md & internal Audit #2A P1-1",
         "reason": "+0.05..+0.09 ms slower + failed self-consistency (fd=186) on Qwen4; unattached/slower on GLM.",
     },
     "prmoe_grp8_decode": {
         "value": False, "scope": "canonical", "tier": "nogo",
-        "receipt": "W5_QWEN4_CARD4_SILICON_RECEIPT.md & Review Audit #2A P1-1",
+        "receipt": "W5_QWEN4_CARD4_SILICON_RECEIPT.md & internal Audit #2A P1-1",
         "reason": "Canonical mirror of prmoe_f8mac_grp; keep OFF until grouped flags=0x20 kernel passes gate.",
     },
     "prmoe_f8mac_reg2_t8": {
@@ -475,7 +545,7 @@ PROVEN_NOGO_LEVERS: Dict[str, Dict[str, Any]] = {
     },
     "mme_attn_fast_f8": {
         "value": False, "scope": "runner_q_shared", "tier": "nogo",
-        "receipt": "AUDIT_VET_P7_QWEN4.md",
+        "receipt": "OPUS_VET_P7_QWEN4.md",
         "reason": "Rejected fail-closed in runner set_kv.",
     },
     "mme_prefill_flash_sm1p": {
@@ -520,7 +590,7 @@ PROVEN_NOGO_LEVERS: Dict[str, Dict[str, Any]] = {
     },
     "swz_f8": {
         "value": False, "scope": "runner_q_shared", "tier": "nogo",
-        "receipt": "AUDIT_VET_P7_PERF_INQUISITOR.md (P0-2)",
+        "receipt": "OPUS_VET_P7_PERF_INQUISITOR.md (P0-2)",
         "reason": "Corrupts decode when prepared_chain=off (cos=0.721); loses 98.0 vs 109.1 t/s even when on.",
     },
     "mme_prefill_flash_fp8": {
@@ -530,12 +600,12 @@ PROVEN_NOGO_LEVERS: Dict[str, Dict[str, Any]] = {
     },
     "sub4_weight_unpack": {
         "value": "off", "scope": "canonical", "tier": "policy_lock",
-        "receipt": "AUDIT_VET_P5_HUB_AND_REG.md (P1-1)",
+        "receipt": "OPUS_VET_P5_HUB_AND_REG.md (P1-1)",
         "reason": "Permanent full-FP8 weight policy lock (experimental; requires explicit opt-in).",
     },
     "fp6_weight_unpack": {
         "value": "off", "scope": "canonical", "tier": "policy_lock",
-        "receipt": "AUDIT_VET_P5_HUB_AND_REG.md (P1-1)",
+        "receipt": "OPUS_VET_P5_HUB_AND_REG.md (P1-1)",
         "reason": "Permanent full-FP8 weight policy lock (experimental; requires explicit opt-in).",
     },
     "mhc_sink_norm_f8": {
@@ -950,7 +1020,7 @@ def build_model_spec(
 
     arch_family = detect_arch_family(root_cfg, text_cfg)
     has_vision = isinstance(root_cfg.get("vision_config"), dict)
-    quant_summary, expert_wt_dtype = _detect_quantization(root_cfg, text_cfg, weight_keys)
+    quant_summary, expert_wt_dtype = forge_layouts.expert_dtype_overlay(root_cfg, text_cfg, _detect_quantization(root_cfg, text_cfg, weight_keys))
     engram_cfg = _detect_engram(root_cfg, text_cfg, weight_keys)
     block_diff_cfg = _detect_block_diffusion(root_cfg, text_cfg)
 
@@ -1282,7 +1352,7 @@ def build_model_spec(
         n_shared = int(text_cfg.get("n_shared_experts", 0) or 0)
         shared_inter = int(text_cfg.get("shared_intermediate_size", moe_inter if n_shared > 0 else 0))
         scoring_func = str(text_cfg.get("scoring_func", "sigmoid" if arch_family in ("glm5_next", "deepseek_v3", "deepseek_v4", "minimax") else "softmax")).lower()
-        if scoring_func not in ("sigmoid", "softmax"):
+        if scoring_func not in ("sigmoid", "softmax") + forge_layouts.router_score_funcs():
             scoring_func = "softmax"
         use_bias = bool(
             text_cfg.get("use_routing_bias", False)
@@ -1606,6 +1676,8 @@ def build_model_spec(
         },
         "decode_loop": decode_loop,
     }
+    spec = forge_layouts.apply(spec, root_cfg, text_cfg, weight_index, hf_dir, build_tp_topology)
+    is_mla, supported_tp, default_tp = forge_layouts.lever_inputs(spec, is_mla)
     # Auto-embed pure architecture-driven Wave-6 lever profile (strict_production() safe).
     rec_profile = recommend_lever_profile(spec, tp=default_tp)
     spec["levers"] = dict(rec_profile["levers"])
@@ -1811,6 +1883,11 @@ def required_ops_for_spec(spec: Dict[str, Any]) -> List[str]:
         _add("mme_attn_tile")
     if attn.get("attention_output_gate", False):
         _add("attn_output_gate")
+    if attn.get("attn_sink", False):
+        _add("attn_decode_sink")
+        _add("mme_prefill_flash_sink")
+    if attn.get("o_act_quant"):
+        _add("fp8_fake_quant_b32")
 
     sparse_idx = attn.get("sparse_indexer", {})
     if sparse_idx.get("enabled", False) or "Attention(DSA)" in prims.get("token_mixer", []):
@@ -1924,12 +2001,13 @@ def required_ops_for_spec(spec: Dict[str, Any]) -> List[str]:
 
 
 def get_75_elf_inventory(kernels_dir: Path = DEFAULT_KERNELS_DIR) -> Dict[str, Any]:
-    """Audit `kernels/src/*.c` + `*.h` against `OP_TO_KERNEL` and `NOGO_COMPANION_KERNELS`."""
+    """Audit `kernels/src/*.c` + `*.h` against `OP_TO_KERNEL`, NO-GO companions and runner variants."""
     c_files = sorted(p.name for p in kernels_dir.glob("*.c") if p.is_file()) if kernels_dir.is_dir() else []
     h_files = sorted(p.name for p in kernels_dir.glob("*.h") if p.is_file()) if kernels_dir.is_dir() else []
     c_set = set(c_files)
     mapped_files = {kf for kf, _ in OP_TO_KERNEL.values()}
     nogo_files = set(NOGO_COMPANION_KERNELS.keys())
+    variant_files = set(RUNNER_VARIANT_KERNELS.keys())
     return {
         "kernels_dir": str(kernels_dir),
         "expected_elf_total": ELF_CATALOG_TOTAL,
@@ -1939,7 +2017,8 @@ def get_75_elf_inventory(kernels_dir: Path = DEFAULT_KERNELS_DIR) -> Dict[str, A
         "mapped_on_disk_count": len(mapped_files & c_set),
         "mapped_not_on_disk": sorted(mapped_files - c_set),
         "nogo_companion_on_disk_count": len(nogo_files & c_set),
-        "unaccounted_c_files": sorted(c_set - mapped_files - nogo_files),
+        "runner_variant_on_disk_count": len(variant_files & c_set),
+        "unaccounted_c_files": sorted(c_set - mapped_files - nogo_files - variant_files),
         "pending_prereq_count": len(PENDING_KERNEL_PREREQS),
     }
 
@@ -1958,7 +2037,8 @@ def get_85_elf_inventory(
     complete_85 = (
         total_on_disk == ELF_CATALOG_TOTAL_W23
         and len(base["unaccounted_c_files"]) == 0
-        and (int(base["mapped_on_disk_count"]) + int(base["nogo_companion_on_disk_count"]) == ELF_CATALOG_TOTAL)
+        and (int(base["mapped_on_disk_count"]) + int(base["nogo_companion_on_disk_count"])
+             + int(base["runner_variant_on_disk_count"]) == ELF_CATALOG_TOTAL)
         and len(w16_mapped - tk_set) == 0
         and len(tk_set - w16_mapped) == 0
     )
@@ -2005,6 +2085,7 @@ def compute_kernel_gap_diff(spec: Dict[str, Any], kernels_dir: Path = DEFAULT_KE
         else:
             missing.append(entry)
 
+    card_gap = _card_gap_summary(spec)
     return {
         "kernels_dir": str(kernels_dir),
         "elf_catalog_total": ELF_CATALOG_TOTAL,
@@ -2013,11 +2094,21 @@ def compute_kernel_gap_diff(spec: Dict[str, Any], kernels_dir: Path = DEFAULT_KE
         "covered_count": len(covered),
         "pending_count": len(pending),
         "missing_count": len(missing),
+        # Coarse: a kernel source file exists for every op family. Says nothing about running on cards.
         "ready_for_day1": len(missing) == 0 and len(pending) == 0,
+        "card_ready": bool(card_gap.get("card_ready")),
+        "card_gap": card_gap,
         "covered": covered,
         "pending": pending,
         "missing": missing,
     }
+
+
+def _card_gap_summary(spec: Dict[str, Any]) -> Dict[str, Any]:
+    """Hook (B7): the honest card answer from tools/banz_card_gap.py (runner, dropped fields, binders, features)."""
+    import banz_card_gap  # local import: banz_card_gap reads this module's runner table
+
+    return banz_card_gap.card_gap_summary(spec, sys.modules[__name__])
 
 
 # ---------------------------------------------------------------------------
@@ -2655,7 +2746,7 @@ def build_turbo_plan(
     H = int(arch["hidden_size"])
     V = int(arch["vocab_size"])
 
-    rep_layers, rep_labels = _pick_representative_2_layers(spec)
+    rep_layers, rep_labels = forge_layouts.representative_layers(spec) or _pick_representative_2_layers(spec)
 
     # Estimate 2-layer synthetic HBM footprint per rank (weights + KV + activation scratch)
     sched = spec.get("layer_schedule", {})
@@ -2685,14 +2776,14 @@ def build_turbo_plan(
 
     extrap_mult = round(n_layers / 2.0, 3)
 
-    tier2 = _extract_tier2_shards(weight_index, layers_to_load=(0, 1))
+    tier2 = forge_layouts.tier2_shards(spec, weight_index) or _extract_tier2_shards(weight_index, layers_to_load=(0, 1))
 
     tier3_checklist = [
         "1. Keep `rank{r}.bnzw` weight arena pinned in HBM (zero re-stream across code/kernel iterations).",
         "2. Recompile modified TPC-C `.c` -> `.o` via CPU-only `tpc-clang -march=gaudi2 -O2` (<0.8s per kernel).",
         "3. Refresh `.bzf1` MME cache offline via `banz_dump_mme` only if GEMM shapes changed (<2.0s CPU-only).",
         "4. Hot-swap TPC ELF bytes into SRAM/HBM code arena and rebuild Direct-SCAL Host-ECB packet ring (<200ms).",
-        "5. Re-run deterministic greedy token parity + p50/p99 decode latency check on Node A (modules 4,5,6,7).",
+        f"5. Re-run deterministic greedy token parity + p50/p99 decode latency check on {forge_layouts.tier3_target(spec, tp) or 'Node A (modules 4,5,6,7)'}.",
     ]
 
     return {
@@ -2704,7 +2795,7 @@ def build_turbo_plan(
             "representative_layers": rep_layers,
             "representative_labels": rep_labels,
             "estimated_hbm_per_rank_gib": tier1_total_gib_per_rank,
-            "full_model_hbm_per_rank_gib": round((full_wt_bytes / tp) / (1024.0 ** 3), 2),
+            "full_model_hbm_per_rank_gib": forge_layouts.rank_gib(spec, tp) or round((full_wt_bytes / tp) / (1024.0 ** 3), 2),
             "extrapolation_multiplier": extrap_mult,
             "extrapolation_formula": f"full_step_ms ~= (two_layer_step_ms * {extrap_mult:.3f}) + embed_lmhead_ms",
         },
@@ -3410,18 +3501,39 @@ def _fmt_lever_cli_val(val: Any) -> str:
     return _sanitize_comment_token(val)
 
 
-def _select_runner_binary_hint(is_mla: bool, is_kda: bool, tp: int) -> str:
-    """Select closest existing Banz F1 runner binary path purely from architecture & TP degree."""
-    if is_mla or is_kda:
-        return "/mnt/fastmodels/banz-f1/build/bin/banz_glm53_runner"
-    if tp <= 1:
-        return "/mnt/fastmodels/banz-f1/build/bin/banz_qwen4_runner"
-    return "/mnt/fastmodels/banz-f1/build/bin/banz_qwen4_tp_runner"
+def _spec_identity(spec: Dict[str, Any]) -> Tuple[int, int, int]:
+    """(hidden size, layer count, vocab size): the dims a dedicated runner has compiled in."""
+    arch = spec.get("architecture") or {}
+    return (int(arch.get("hidden_size", 0) or 0), int(arch.get("num_hidden_layers", 0) or 0),
+            int(arch.get("vocab_size", 0) or 0))
+
+
+@functools.lru_cache(maxsize=None)
+def _reference_identity(spec_file: str) -> Tuple[int, int, int]:
+    """Identity of a dedicated runner's reference spec; (0, 0, 0) when the file is missing or unreadable."""
+    path = Path(__file__).resolve().parent.parent / "models" / spec_file
+    try:
+        return _spec_identity(json.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError):
+        return (0, 0, 0)
+
+
+def _select_runner_binary_hint(spec: Dict[str, Any], is_mla: bool, is_kda: bool, tp: int) -> str:
+    """A dedicated runner only for the exact model it was built for; every other model gets the spec runner."""
+    attn_family = bool(is_mla or is_kda)
+    identity = _spec_identity(spec)
+    for name, ref_file, needs_attn_family, lowest_tp, highest_tp in DEDICATED_RUNNERS:
+        if (needs_attn_family == attn_family and lowest_tp <= tp <= highest_tp
+                and identity == _reference_identity(ref_file)):
+            return f"{RUNNER_BIN_DIR}/{name}"
+    return f"{RUNNER_BIN_DIR}/{UNIFIED_RUNNER_NAME}"
 
 
 def _accepted_levers_for_runner(runner_bin: str) -> FrozenSet[str]:
     """Return the exact accepted `--lever` key set for a target Banz F1 runner binary."""
     base = Path(runner_bin).name
+    if base == UNIFIED_RUNNER_NAME:
+        return ACCEPTED_LEVERS_UNIFIED
     if base == "banz_glm53_runner":
         return ACCEPTED_LEVERS_GLM53
     if base == "banz_qwen4_tp_runner":
@@ -4167,9 +4279,9 @@ def recommend_lever_profile(
 
     # Filter every emitted runner bag against the EXACT accepted `set_kv`/`parse_kv` table
     # of its target runner binary (prevents startup aborts on unknown or disabled levers!).
-    tp1_runner_bin = _select_runner_binary_hint(is_mla, is_kda, 1)
-    tp4_runner_bin = _select_runner_binary_hint(is_mla, is_kda, max(2, eff_tp))
-    runner_bin = _select_runner_binary_hint(is_mla, is_kda, eff_tp)
+    tp1_runner_bin = _select_runner_binary_hint(spec, is_mla, is_kda, 1)
+    tp4_runner_bin = _select_runner_binary_hint(spec, is_mla, is_kda, max(2, eff_tp))
+    runner_bin = _select_runner_binary_hint(spec, is_mla, is_kda, eff_tp)
     tp1_runner = _filter_runner_levers(tp1_runner, _accepted_levers_for_runner(tp1_runner_bin))
     tp4_runner = _filter_runner_levers(tp4_runner, _accepted_levers_for_runner(tp4_runner_bin))
     active_runner = dict(tp1_runner if eff_tp == 1 else tp4_runner)
@@ -4207,6 +4319,9 @@ def recommend_lever_profile(
         "BANZ_HORIZ_MME_FUSION": "1",
         "BANZ_GROUP_EQUAL_WAITS": "1",
         "BANZ_INLINE_FIRST_BOX": "1",
+        "BANZ_CHAIN_SINGLE_OP": "1",
+        "BANZ_CHAIN_TURBO": "1",
+        "BANZ_CHAIN_DELTA_COMPACTION": "1",
     }
     if is_mhc and eff_tp == 1:
         env_locks["BANZ_QWEN4_HC_WDOWN_SPLIT2"] = "1"
@@ -4398,6 +4513,27 @@ def recommend_lever_profile(
     return plan
 
 
+def _unified_runner_cmd_args(slug: str, tp: int, plan: Dict[str, Any]) -> List[str]:
+    """Flags `banz_unified_runner` takes (no `--modules`: cards come from HABANA_VISIBLE_MODULES).
+
+    The spec runner plans and validates a model on its cards; serving waits on the spec executor front (F-4),
+    so this wrapper is a plan and pack check, never a server (`banz_forge.py card-gap` lists what is missing).
+    """
+    args = [
+        f"  --tp {tp}",
+        f"  --model-spec /mnt/fastmodels/banz-f1/models/{slug}.json",
+        f"  --pack-dir /mnt/fastmodels/banz-packs/{slug}_tp{tp}",
+        f"  --mme-cache {plan['mme_plan_hint']}",
+        "  --tpc-dir /mnt/fastmodels/banz-f1/build/tpc_elfs",
+        '  --context-len "${KV_TOKS}"',
+        '  --max-seqs "${MAX_SEQS}"',
+        "  --validate-pack",
+    ]
+    if plan.get("requires_allow_experimental"):
+        args.append("  --allow-experimental")
+    return args
+
+
 def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
     """Render a ready-to-run Apache-2.0 POSIX bash runner wrapper script (pure LF)."""
     slug = _slugify_model_id(str(plan.get("slug") or plan.get("model_id") or "model"))
@@ -4421,6 +4557,7 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
             # TP4/TP8: require explicit BANZ_<MODEL>_MODULES while Module 6 is reserved
             # (never auto-select Node B 0,1,2,3 or a truncated 7-module TP8 list).
             default_mods = ""
+    default_mods = forge_layouts.default_modules(spec, tp) or default_mods
 
     # P1-1: Strictly sanitize all spec-derived fields placed in shell comments (`[A-Za-z0-9._-]`).
     safe_model_id = _sanitize_comment_token(plan.get("model_id", slug))
@@ -4434,8 +4571,9 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
         str(d).lower()
         for d in (((spec.get("decode_loop") or {}).get("speculation") or {}).get("supported_drafters") or [])
     }
-    emit_dflash2_dir = (safe_drafter == "dflash2") or (
-        traits.get("decode_loop_kind") == "Speculative" and "dflash2" in spec_drafters
+    emit_dflash2_dir = runner_name != UNIFIED_RUNNER_NAME and (
+        (safe_drafter == "dflash2")
+        or (traits.get("decode_loop_kind") == "Speculative" and "dflash2" in spec_drafters)
     )
 
     lines: List[str] = [
@@ -4452,6 +4590,9 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
         'export BANZ_HORIZ_MME_FUSION="${BANZ_HORIZ_MME_FUSION:-1}"',
         'export BANZ_GROUP_EQUAL_WAITS="${BANZ_GROUP_EQUAL_WAITS:-1}"',
         'export BANZ_INLINE_FIRST_BOX="${BANZ_INLINE_FIRST_BOX:-1}"',
+        'export BANZ_CHAIN_SINGLE_OP="${BANZ_CHAIN_SINGLE_OP:-1}"',
+        'export BANZ_CHAIN_TURBO="${BANZ_CHAIN_TURBO:-1}"',
+        'export BANZ_CHAIN_DELTA_COMPACTION="${BANZ_CHAIN_DELTA_COMPACTION:-1}"',
         "# NO-GO env lock: keep host 4-way striped sampler (BANZ_GLM53_DEVICE_SAMPLER=1 proven slower).",
         "unset BANZ_GLM53_DEVICE_SAMPLER || true",
         "",
@@ -4577,6 +4718,8 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
                 f'MAX_SEQS="${{BANZ_{upper_slug}_MAX_SEQS:-16}}"',
                 f'MAX_SPEC_SEQS="${{BANZ_{upper_slug}_MAX_SPEC_SEQS:-16}}"',
             ])
+            if runner_name == UNIFIED_RUNNER_NAME:
+                lines.append('export HABANA_VISIBLE_MODULES="${MOD}"')
         else:
             lines.extend([
                 "# Default avoids Module 6 unless BANZ_ALLOW_MODULE_6=1. Set BANZ_<MODEL>_MODULES explicitly for TP4/TP8.",
@@ -4640,6 +4783,8 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
             "  --prefill-chunk 0",
             '  --max-batch "${MAX_BATCH}"',
         ])
+    elif runner_name == UNIFIED_RUNNER_NAME:
+        cmd_args.extend(_unified_runner_cmd_args(slug, tp, plan))
     elif runner_name == "banz_qwen4_tp_runner":
         cmd_args.extend([
             f"  --tp {tp}",
@@ -4719,7 +4864,7 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
     for item in cmd_args:
         lines.append(f"{item} \\")
     lines.append('  "$@"')
-    return "\n".join(lines) + "\n"
+    return forge_layouts.finish_wrapper("\n".join(lines) + "\n", spec)
 
 
 def print_lever_plan_report(plan: Dict[str, Any]) -> None:
@@ -4785,6 +4930,10 @@ def print_inspect_report(spec: Dict[str, Any], arch_family: str, gap: Dict[str, 
         print(f"  [PENDING] {item['op']:<22s} -> {item['kernel']:<32s} ({item.get('note', item['description'])})")
     for item in gap["missing"]:
         print(f"  [MISSING] {item['op']:<22s} -> {item['kernel']:<32s} ({item['description']})")
+    if "card_gap" in gap:
+        import banz_card_gap  # hook (B7): the kernel list above is coarse, this is the card answer
+
+        print("\n".join(banz_card_gap.format_card_gap(gap["card_gap"])))
 
 
 def print_mme_report(plan: Dict[str, Any]) -> None:
@@ -5753,7 +5902,7 @@ def run_self_test(kernels_dir: Path = DEFAULT_KERNELS_DIR, schema_path: Path = D
     apl = q4_plan["auto_profile_lookup"]
     has_lightning_src = (kernels_dir / "banz_lightning_attn_bf16.c").is_file()
     expected_c_src = ELF_CATALOG_TOTAL - int(not has_lightning_src)
-    expected_mapped = expected_c_src - len(NOGO_COMPANION_KERNELS)
+    expected_mapped = expected_c_src - len(NOGO_COMPANION_KERNELS) - len(RUNNER_VARIANT_KERNELS)
     mm_lit_spec, mm_lit_fam = build_model_spec(
         "/synth/minimax-m3-1-flash",
         {
@@ -5955,6 +6104,17 @@ def run_self_test(kernels_dir: Path = DEFAULT_KERNELS_DIR, schema_path: Path = D
 # Main CLI Entrypoint
 # ---------------------------------------------------------------------------
 
+def _add_b7_subcommands(sub: Any) -> Dict[str, Any]:
+    """Hook (B7): `card-gap` (tools/banz_card_gap.py) and `run` (tools/banz_forge_run.py).
+    Returns command name -> handler(args, forge)."""
+    import banz_card_gap
+    import banz_forge_run
+
+    banz_card_gap.add_card_gap_parser(sub)
+    banz_forge_run.add_run_parser(sub)
+    return {"card-gap": banz_card_gap.run_card_gap_cli, "run": banz_forge_run.run_cli}
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     parser = argparse.ArgumentParser(
         prog="banz_forge.py",
@@ -6061,11 +6221,15 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p_fp4.add_argument("--no-validate", action="store_true", help="Skip round-trip SRAM FP8 validation during packing")
     p_fp4.add_argument("--max-tensors", type=int, default=0, help="Optional cap on number of packed 2D tensors (0=all)")
     p_fp4.add_argument("--json", action="store_true", help="Print machine-readable JSON manifest to stdout")
+    b7_commands = _add_b7_subcommands(sub)
 
     args = parser.parse_args(argv)
 
     if args.self_test:
         return run_self_test(kernels_dir=args.kernels_dir, schema_path=args.schema)
+
+    if args.command in b7_commands:
+        return b7_commands[args.command](args, sys.modules[__name__])
 
     if args.command == "inspect":
         ssh_host, model_dir = parse_remote_spec(args.hf_model_dir, args.ssh)
@@ -6087,7 +6251,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.out is not None:
             args.out.parent.mkdir(parents=True, exist_ok=True)
             with args.out.open("w", encoding="utf-8", newline="\n") as fh:
-                fh.write(json.dumps(spec, indent=2) + "\n")
+                fh.write(json.dumps(forge_layouts.split_to_layouts_file(spec, args.out), indent=2) + "\n")
 
         if args.json:
             payload: Dict[str, Any] = {"spec": spec, "arch_family": arch_family, "schema_errors": errs, "kernel_gap": gap}
@@ -6165,7 +6329,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return rc
 
     if args.command == "lever-plan":
-        spec = json.loads(args.spec_json.read_text(encoding="utf-8"))
+        spec = forge_layouts.load_spec(args.spec_json)
         errs = validate_spec_against_schema(spec, schema_path=args.schema)
         if errs:
             print(f"ERROR: {args.spec_json} failed schema validation ({len(errs)} error(s)):", file=sys.stderr)
@@ -6200,7 +6364,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         return 0
 
     if args.command == "turbo-plan":
-        spec = json.loads(args.spec_json.read_text(encoding="utf-8"))
+        spec = forge_layouts.load_spec(args.spec_json)
         tp = args.tp if args.tp is not None else int(spec.get("sharding", {}).get("default_tp", 4))
         hf_hint = args.hf_dir or spec.get("hf_reference", {}).get("checkpoint_hint")
         widx = None

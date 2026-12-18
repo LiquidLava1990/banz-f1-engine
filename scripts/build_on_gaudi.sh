@@ -55,6 +55,8 @@ docker run --rm --cpuset-cpus="$CPUSET" --cpuset-mems=1 --cpus=8 --user "$UID_GI
       echo "[TPC_ELF_FAIL] No TPC kernel sources found under kernels/src/ or tpc_kernels/" >&2
       exit 1
     fi
+    # Pinned builds of kernels whose source change waits for a card A/B (kernels/elf_pins/PINS.tsv).
+    bash scripts/tpc_elf_pins.sh "$PWD" build/tpc_elfs
     echo "TOTAL_TPC_ELFS=$count"
   '
 

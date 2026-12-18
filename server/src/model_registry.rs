@@ -55,6 +55,19 @@ pub fn canonical_model_id(raw: &str) -> String {
     }
 }
 
+/// Old model names a server keeps accepting after a switchover: (old name, served model id).
+pub const SERVED_NAME_ALIASES: &[(&str, &str)] = &[("glm53_flash", "deepseek_v4.1_flash_1214")];
+
+/// Request names accepted besides `served_model_id` (a plain TP4 serve with no router alias).
+pub fn served_name_aliases(served_model_id: &str) -> Vec<String> {
+    let served = canonical_model_id(served_model_id);
+    SERVED_NAME_ALIASES
+        .iter()
+        .filter(|(_, target)| canonical_model_id(target) == served)
+        .map(|(alias, _)| (*alias).to_owned())
+        .collect()
+}
+
 /// Sparse-attention indexer metadata preserved from `dimensions.attention.sparse_indexer` (`P1-24`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SparseIndexerConfig {
@@ -1783,6 +1796,13 @@ impl ModelRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn glm53_flash_name_is_served_by_the_1214_only() {
+        assert_eq!(served_name_aliases("deepseek_v4.1_flash_1214"), ["glm53_flash"]);
+        assert!(served_name_aliases("glm53_flash").is_empty());
+        assert!(served_name_aliases("qwen4_35b_a3b").is_empty());
+    }
 
     #[test]
     fn all_builtin_presets_validate_and_roundtrip_json() {

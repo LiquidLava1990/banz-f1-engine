@@ -42,6 +42,7 @@ if str(TOOLS_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_DIR))
 
 import banz_forge as bf  # noqa: E402
+from shipped_models import SHIPPED_MODEL_SPECS  # noqa: E402
 import check_default_profile as cdp  # noqa: E402
 import check_model_parity as cmp  # noqa: E402
 
@@ -227,18 +228,25 @@ def _parse_rs_lever_names(rs_path: Path) -> List[str]:
 def test_75_elf_inventory_and_empty_pending() -> None:
     assert bf.PENDING_KERNEL_PREREQS == {}, "Both gdn_recurrent.c and sigmoid_mul_bf16.c exist on disk"
     inv = bf.get_75_elf_inventory(KERNELS_DIR)
+    # A new kernel source must be cataloged (op, NO-GO companion or runner variant): name it before any count.
+    assert inv["unaccounted_c_files"] == [], f"Uncataloged kernels in kernels/src: {inv['unaccounted_c_files']}"
     has_lightning = (KERNELS_DIR / "banz_lightning_attn_bf16.c").is_file()
-    expected_total = 106 if has_lightning else 105
-    expected_mapped = 102 if has_lightning else 101
+    expected_total = 130 if has_lightning else 129
+    expected_mapped = 124 if has_lightning else 123
     expected_missing = ["mamba_ssd_recurrent.c"] if has_lightning else ["banz_lightning_attn_bf16.c", "mamba_ssd_recurrent.c"]
-    assert inv["expected_elf_total"] == 106
+    assert inv["expected_elf_total"] == 130 == bf.ELF_CATALOG_TOTAL
     assert inv["c_source_count"] == expected_total
     assert inv["h_header_count"] == 3
     assert inv["mapped_on_disk_count"] == expected_mapped
     assert inv["nogo_companion_on_disk_count"] == 4
-    assert inv["mapped_on_disk_count"] + inv["nogo_companion_on_disk_count"] == expected_total
-    assert inv["unaccounted_c_files"] == []
+    assert inv["runner_variant_on_disk_count"] == 2
+    assert (inv["mapped_on_disk_count"] + inv["nogo_companion_on_disk_count"]
+            + inv["runner_variant_on_disk_count"]) == expected_total
     assert inv["mapped_not_on_disk"] == expected_missing
+    mapped_kernel_files = {kf for kf, _ in bf.OP_TO_KERNEL.values()}
+    for variant, (parent, _) in bf.RUNNER_VARIANT_KERNELS.items():
+        assert parent in mapped_kernel_files, f"runner variant {variant} names an unmapped parent {parent}"
+        assert variant not in mapped_kernel_files and variant not in bf.NOGO_COMPANION_KERNELS
 
     glm_spec = json.loads((MODELS_DIR / "glm53_flash.json").read_text(encoding="utf-8"))
     q4_spec = json.loads((MODELS_DIR / "qwen4_35b_a3b.json").read_text(encoding="utf-8"))
@@ -254,6 +262,7 @@ def test_75_elf_inventory_and_empty_pending() -> None:
         "banz_mme_prefill_flash_bf16.c",
         "banz_mme_dsa_softmax_bf16.c",
         "banz_roce_reduce_bf16.c",
+        "banz_fp32_sum4_ordered.c",
         "banz_int4_kv_quant_idx_bf16.c",
         "banz_int4_kv_dequant_idx_bf16.c",
         "banz_qwen4_gdn_mega_bf16.c",
@@ -268,6 +277,21 @@ def test_75_elf_inventory_and_empty_pending() -> None:
         "banz_decode_slim_splitkv_bf16.c",
         "gdn_recurrent.c",
         "sigmoid_mul_bf16.c",
+        "banz_dsv4_swiglu_q32_bf16.c",
+        "banz_dsv4_hc_norm_q32_bf16.c",
+        "banz_dsv4_router_f32.c",
+        "banz_dsv4_engram_gate_bf16.c",
+        "banz_dsv4_moe_combine_f32.c",
+        "banz_dsv4_argmax_part_f32.c",
+        "banz_dsv4_hc_mixes_f32.c",
+        "banz_dsv4_moe_slots_f32.c",
+        "banz_dsv4_fp8b32_expand_bf16.c",
+        "banz_dsv4_moe_dispatch_i32.c",
+        "banz_dsv4_fp4_rgemv_bf16.c",
+        "banz_dsv4_fp4b32_expand_bf16.c",
+        "banz_dsv4_fp4_fake_quant_bf16.c",
+        "banz_dsv41_csa_pool_f32.c",
+        "banz_dsv41_kv_write_bf16.c",
     }
     mapped_files = {kf for kf, _ in bf.OP_TO_KERNEL.values()}
     assert must_have_files.issubset(mapped_files)
@@ -279,7 +303,7 @@ def test_decode_kernel_overrides() -> None:
     inventory = bf.get_85_elf_inventory(KERNELS_DIR)
     assert inventory["wave16_unaccounted"] == []
     assert inventory["wave16_missing"] == []
-    assert inventory["total_c_source_count"] == 113
+    assert inventory["total_c_source_count"] == 137 == bf.ELF_CATALOG_TOTAL_W23
     for model, scope, ops in (
         ("glm53_flash", "tp4_runner_levers", {"kda_mega"}),
         ("qwen4_35b_a3b", "tp1_runner_levers",
@@ -353,7 +377,10 @@ def test_canonical_levers_strict_production_all_families() -> None:
             assert lv["qo_side_fwht"] is True
             assert lv["dense_fp8_143"] is True
             assert lv["lm_head_fp8_143"] is plan["lm_head_fp8_143"]
-            assert plan["runner_levers"]["lm_head_fp8"] is plan["lm_head_fp8_143"]
+            if "lm_head_fp8" in bf._accepted_levers_for_runner(plan["runner_binary_hint"]):
+                assert plan["runner_levers"]["lm_head_fp8"] is plan["lm_head_fp8_143"]
+            else:  # the spec runner takes only canonical keys, so the runner alias is filtered out
+                assert "lm_head_fp8" not in plan["runner_levers"]
             assert lv["sub4_weight_unpack"] == "off"
             assert lv["fp6_weight_unpack"] == "off"
             assert lv["preserve_thinking"] is True
@@ -560,7 +587,8 @@ def test_dense_diffusion_mtp_and_unseen_mamba_families() -> None:
     assert p_dense["levers"]["prmoe_fp8_act"] is False
     assert p_dense["levers"]["mme_grouped_moe_prefill"] is False
     assert p_dense["levers"]["prompt_lookup_spec"] is True
-    assert p_dense["tp1_runner_levers"]["c5_tok_major_vec_sc"] is False  # h_kv=8 != 2
+    # h_kv=8 != 2: off on a dedicated runner, filtered out on the spec runner
+    assert p_dense["tp1_runner_levers"].get("c5_tok_major_vec_sc", False) is False
     assert p_dense["kernel_gap_summary"]["missing_count"] == 0
 
     # Block-Diffusion Gemma
@@ -576,13 +604,16 @@ def test_dense_diffusion_mtp_and_unseen_mamba_families() -> None:
     assert p_mtp_tp2["levers"]["drafter_mode"] == "mtp"
     assert p_mtp_tp2["levers"]["adaptive_spec_depth"] is True
     assert p_mtp_tp4["levers"]["adaptive_spec_depth"] is False
-    assert p_mtp_tp4["tp4_runner_levers"]["mtp_draft_k"] == 2
+    if "mtp_draft_k" in bf._accepted_levers_for_runner(p_mtp_tp4["runner_binary_hint"]):
+        assert p_mtp_tp4["tp4_runner_levers"]["mtp_draft_k"] == 2
+    else:  # the spec runner reads the draft depth from the spec, not a runner key
+        assert "mtp_draft_k" not in p_mtp_tp4["tp4_runner_levers"]
     assert p_mtp_tp4["kernel_gap_summary"]["missing_count"] == 0
 
     # Unseen Mamba SSM + GQA + MoE (targets banz_qwen4_tp_runner -> GLM-only `fast_conv_commit` filtered out!)
     p_mamba = bf.recommend_lever_profile(specs["unseen_hybrid_mamba_gqa_moe"], tp=4, kernels_dir=KERNELS_DIR)
     assert p_mamba["arch_traits"]["recurrent_kind"] == "MAMBA"
-    assert p_mamba["tp4_runner_levers"]["wy_prefill"] is False
+    assert p_mamba["tp4_runner_levers"].get("wy_prefill", False) is False  # off, or filtered on the spec runner
     assert "fast_conv_commit" not in p_mamba["tp4_runner_levers"]
     assert p_mamba["kernel_map"]["recurrent_mamba"] == "mamba_ssd_recurrent.c"
     assert p_mamba["kernel_gap_summary"]["missing_count"] == 1
@@ -694,7 +725,7 @@ def test_auto_profile_lookup_schema_v1_compliance() -> None:
 
 def test_shipped_models_schema_and_lever_plan() -> None:
     shipped = sorted(p for p in MODELS_DIR.glob("*.json") if p.name != "schema.json")
-    assert len(shipped) == 8
+    assert [p.name for p in shipped] == sorted(SHIPPED_MODEL_SPECS)
     for sp in shipped:
         spec = json.loads(sp.read_text(encoding="utf-8"))
         errs = bf.validate_spec_against_schema(spec, SCHEMA_PATH)
@@ -837,12 +868,13 @@ def test_speed_levers_md_complete_coverage_and_hygiene() -> None:
         | _kvs("banz_qwen4_tp_runner.cpp")
         | {"kda_wy_shared_tmpl", "kda_wy_f32_io", "kda_wy_f32_aux", "kda_wy_delta_hilo"}
     )
-    assert len(grand) == 308
     missing = sorted(
         k for k in grand
         if not re.search(rf"(?<![a-zA-Z0-9_]){re.escape(k)}(?![a-zA-Z0-9_])", md_text)
     )
+    # Name undocumented levers first, then the count that pins the catalog size.
     assert missing == [], f"Levers missing from SPEED_LEVERS.md: {missing}"
+    assert len(grand) == 314
     assert "BANZ_GLM53_DEVICE_SAMPLER" in md_text
 
     # Strict hygiene across all 3 owned files: pure LF (cr=0), zero em/en dashes, Apache-2.0 SPDX
@@ -855,18 +887,31 @@ def test_speed_levers_md_complete_coverage_and_hygiene() -> None:
         assert "SPDX-License-Identifier: Apache-2.0" in txt[:256], f"Missing SPDX header in {path}"
 
 
-def test_banz_forge_stdlib_only_imports() -> None:
-    tree = ast.parse(FORGE_PY.read_text(encoding="utf-8"), filename=str(FORGE_PY))
-    stdlib = set(sys.stdlib_module_names)
+def _top_level_imports(path: Path) -> set[str]:
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     found: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
-            for alias in node.names:
-                found.add(alias.name.split(".")[0])
+            found.update(alias.name.split(".")[0] for alias in node.names)
         elif isinstance(node, ast.ImportFrom) and node.module:
             found.add(node.module.split(".")[0])
-    non_stdlib = sorted(m for m in found if m not in stdlib)
-    assert non_stdlib == [], f"Non-stdlib imports detected in tools/banz_forge.py: {non_stdlib}"
+    return found
+
+
+def test_banz_forge_stdlib_only_imports() -> None:
+    """The forge and every sibling tools/ module it imports (B7 hook modules) use the standard library only."""
+    stdlib = set(sys.stdlib_module_names)
+    todo, seen, non_stdlib = [FORGE_PY], set(), []
+    while todo:
+        path = todo.pop()
+        seen.add(path)
+        for mod in sorted(_top_level_imports(path) - stdlib):
+            local = TOOLS_DIR / f"{mod}.py"
+            if not local.is_file():
+                non_stdlib.append(f"{path.name}: {mod}")
+            elif local not in seen:
+                todo.append(local)
+    assert non_stdlib == [], f"Non-stdlib imports detected under tools/banz_forge.py: {non_stdlib}"
 
 
 def _extract_runner_accepted_keys(cpp_path: Path, canon: set[str]) -> set[str]:
@@ -884,6 +929,15 @@ def _extract_runner_accepted_keys(cpp_path: Path, canon: set[str]) -> set[str]:
     return ((direct | canon) if delegates else direct) - disabled
 
 
+def _extract_unified_runner_keys(cpp_path: Path, canon: set[str]) -> set[str]:
+    """The spec runner takes the canonical registry plus the Wave 16 keys its `apply_wave16_kv` filter names."""
+    txt = cpp_path.read_text(encoding="utf-8", errors="replace")
+    start = txt.find("auto apply_wave16_kv")
+    assert start >= 0, "apply_wave16_kv not found in tools/banz_unified_runner.cpp"
+    head = txt[start:txt.find("handled = true;", start)]
+    return canon | set(re.findall(r'k\s*!=\s*"([a-z0-9_]+)"', head))
+
+
 def test_exact_cpp_parse_kv_and_cli_flags_cross_check() -> None:
     """P1-2: Cross-check EVERY emitted runner bag, --lever key, and CLI flag against real C++ source."""
     cat = cmp.parse_speed_lever_catalog(CPP_LEVERS)
@@ -895,23 +949,28 @@ def test_exact_cpp_parse_kv_and_cli_flags_cross_check() -> None:
     q1_cpp = TOOLS_DIR / "banz_qwen4_runner.cpp"
     qtp_cpp = TOOLS_DIR / "banz_qwen4_tp_runner.cpp"
     glm_cpp = TOOLS_DIR / "banz_glm53_runner.cpp"
+    uni_cpp = TOOLS_DIR / "banz_unified_runner.cpp"
 
     real_acc = {
         "banz_qwen4_runner": _extract_runner_accepted_keys(q1_cpp, real_canon),
         "banz_qwen4_tp_runner": _extract_runner_accepted_keys(qtp_cpp, real_canon),
         "banz_glm53_runner": _extract_runner_accepted_keys(glm_cpp, real_canon),
+        bf.UNIFIED_RUNNER_NAME: _extract_unified_runner_keys(uni_cpp, real_canon),
     }
     assert bf.ACCEPTED_LEVERS_QWEN4_TP1 == real_acc["banz_qwen4_runner"]
     assert bf.ACCEPTED_LEVERS_QWEN4_TP == real_acc["banz_qwen4_tp_runner"]
     assert bf.ACCEPTED_LEVERS_GLM53 == real_acc["banz_glm53_runner"]
+    # Every model without a dedicated runner routes to the spec runner: the forge may only emit keys it takes.
+    assert real_canon <= bf.ACCEPTED_LEVERS_UNIFIED <= real_acc[bf.UNIFIED_RUNNER_NAME]
 
     cpp_texts = {
         "banz_qwen4_runner": q1_cpp.read_text(encoding="utf-8", errors="replace"),
         "banz_qwen4_tp_runner": qtp_cpp.read_text(encoding="utf-8", errors="replace"),
         "banz_glm53_runner": glm_cpp.read_text(encoding="utf-8", errors="replace"),
+        bf.UNIFIED_RUNNER_NAME: uni_cpp.read_text(encoding="utf-8", errors="replace"),
     }
 
-    # Explicit Audit P1-2 regression exclusion checks
+    # Explicit internal P1-2 regression exclusion checks
     assert {"prmoe_1box", "device_route_sort", "prmoe_reg2_t8", "mme_moe_lossy_oracle_verified",
             "mme_attn_fast_f8", "flash_exp2_poly"}.isdisjoint(real_acc["banz_qwen4_runner"])
     assert {"cross_layer_mme_tpc_overlap", "h2d_coalesce", "roce_zero_copy_post",
@@ -1111,3 +1170,22 @@ def test_wave29_v18_batched_sparse_dsa_and_fw_v17_wrapper() -> None:
     assert 'BANZ_GLM_DSA_DEV_CHAIN="${BANZ_GLM_DSA_DEV_CHAIN:-1}"' in wrapper
     assert 'BANZ_GLM_SKV_SPLITS_B16="${BANZ_GLM_SKV_SPLITS_B16:-3}"' in wrapper
     assert "zero-sync cached sparse DSA chain" in plan["wave16_lever_plan"]["wave_mme_arc_op9"]["reason"]
+
+
+def _glm53_spec() -> Dict[str, Any]:
+    return json.loads((MODELS_DIR / "glm53_flash.json").read_text(encoding="utf-8"))
+
+
+def test_runner_hint_matches_model_identity_not_family() -> None:
+    """F-5 (dsv41-tp4.md): a dedicated runner has its model's dims compiled in, so only that model routes to it."""
+    glm = _glm53_spec()
+    assert Path(bf._select_runner_binary_hint(glm, True, True, 4)).name == "banz_glm53_runner"
+
+    other_mla = copy.deepcopy(glm)
+    other_mla["architecture"].update({"hidden_size": 5120, "num_hidden_layers": 40, "vocab_size": 129280})
+    assert Path(bf._select_runner_binary_hint(other_mla, True, False, 4)).name == "banz_unified_runner"
+    plan = bf.recommend_lever_profile(other_mla, tp=4, kernels_dir=KERNELS_DIR)
+    assert Path(plan["runner_binary_hint"]).name == "banz_unified_runner"
+    accepted = bf._accepted_levers_for_runner(plan["runner_binary_hint"])
+    assert accepted == bf.ACCEPTED_LEVERS_UNIFIED
+    assert set(plan["runner_levers"]) <= accepted

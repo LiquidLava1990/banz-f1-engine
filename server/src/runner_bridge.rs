@@ -445,6 +445,12 @@ pub struct RunnerGenerateRequest {
     /// Optional per-request runtime patch name/header selector (omitted when `None`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub patch: Option<String>,
+    /// DeepSeek V4.1 image hand-off file (`dsv41_vision::stage_bytes`), sent only with images.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vision_stage: Option<String>,
+    /// Per position types (-1 text, 0 image start, 1 image, 2 row end, 3 image end), only with images.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub token_types: Vec<i8>,
 }
 
 impl Default for RunnerGenerateRequest {
@@ -478,6 +484,8 @@ impl Default for RunnerGenerateRequest {
             levers: Value::Null,
             steer: None,
             patch: None,
+            vision_stage: None,
+            token_types: Vec::new(),
         }
     }
 }
@@ -672,6 +680,8 @@ pub struct RunnerBridgeSnapshot {
     pub tokens_streamed: u64,
     pub restarts: u64,
     pub watchdog_kills: u64,
+    /// Runner restarts forced because the runner reported its card or compute stream poisoned.
+    pub poison_restarts: u64,
     pub pings_sent: u64,
     pub pongs_received: u64,
 }
@@ -709,6 +719,9 @@ struct RunnerMetrics {
     tokens_streamed: AtomicU64,
     restarts: AtomicU64,
     watchdog_kills: AtomicU64,
+    poison_restarts: AtomicU64,
+    /// Child generation + 1 of the last poison restart (0 = none): one restart per poisoned child.
+    poison_restart_gen: AtomicU64,
     pings_sent: AtomicU64,
     pongs_received: AtomicU64,
     stdin_coalesced_batches: AtomicU64,
@@ -755,6 +768,8 @@ impl RunnerMetrics {
             tokens_streamed: AtomicU64::new(0),
             restarts: AtomicU64::new(0),
             watchdog_kills: AtomicU64::new(0),
+            poison_restarts: AtomicU64::new(0),
+            poison_restart_gen: AtomicU64::new(0),
             pings_sent: AtomicU64::new(0),
             pongs_received: AtomicU64::new(0),
             stdin_coalesced_batches: AtomicU64::new(0),
@@ -866,6 +881,7 @@ impl RunnerMetrics {
             tokens_streamed: self.tokens_streamed.load(Ordering::Relaxed),
             restarts: self.restarts.load(Ordering::Relaxed),
             watchdog_kills: self.watchdog_kills.load(Ordering::Relaxed),
+            poison_restarts: self.poison_restarts.load(Ordering::Relaxed),
             pings_sent: self.pings_sent.load(Ordering::Relaxed),
             pongs_received: self.pongs_received.load(Ordering::Relaxed),
         }
@@ -1225,6 +1241,32 @@ impl SharedState {
                 "runner stdin closed unexpectedly".to_owned()
             }
         })
+    }
+
+    /// R194: a poisoned card fails every request until its runner process restarts. Kill the
+    /// child once per generation (off the stdout reader thread) and let `supervisor_loop`
+    /// respawn it under the usual backoff and `max_restarts` budget.
+    fn restart_poisoned_runner(self: &Arc<Self>, child_gen: u64, msg: &str) {
+        if self.metrics.restarts.load(Ordering::Acquire) != child_gen {
+            return; // a stale frame from a child that is already gone
+        }
+        let marker = child_gen.saturating_add(1);
+        if self.metrics.poison_restart_gen.swap(marker, Ordering::AcqRel) == marker {
+            return; // this child is already being restarted
+        }
+        self.metrics.poison_restarts.fetch_add(1, Ordering::Relaxed);
+        eprintln!("[warn] runner reported a poisoned card ({msg}); restarting runner gen {child_gen}");
+        let shared = Arc::clone(self);
+        let spawned = thread::Builder::new()
+            .name("banz-poison-restart".to_owned())
+            .spawn(move || {
+                if shared.metrics.restarts.load(Ordering::Acquire) == child_gen {
+                    shared.force_kill_current_child();
+                }
+            });
+        if let Err(e) = spawned {
+            eprintln!("[warn] could not start the poison restart thread: {e}");
+        }
     }
 
     fn force_kill_current_child(&self) {
@@ -2633,7 +2675,26 @@ fn normalize_runner_token_event(
     }
 }
 
+/// Phrases the Qwen and GLM runners use when a CG timeout or failed submit poisoned the card or
+/// its compute stream. That state is sticky: only a new runner process clears it (R194).
+const RUNNER_POISON_MARKERS: [&str; 5] = [
+    "(restart runner)",
+    "card poisoned",
+    "card is poisoned",
+    "card closed or poisoned",
+    "context poisoned",
+];
+
+/// True when a runner error says its card or compute stream is poisoned for good.
+fn is_runner_poison_error(msg: &str) -> bool {
+    RUNNER_POISON_MARKERS.iter().any(|m| msg.contains(m))
+}
+
 fn handle_idless_runner_error(shared: &Arc<SharedState>, msg: &str, is_fatal: bool) {
+    if is_runner_poison_error(msg) {
+        let child_gen = shared.metrics.restarts.load(Ordering::Acquire);
+        shared.restart_poisoned_runner(child_gen, msg);
+    }
     let is_v2 = shared.metrics.continuous_batching.load(Ordering::Acquire);
     if is_v2 && !is_fatal {
         // P1-4: On NDJSON v2, non-fatal id-less errors (e.g. evict_slot for unknown checkpoint_id)
@@ -2665,8 +2726,10 @@ fn deliver_resolved_token_event(
     child_gen: u64,
     now_ms: u64,
 ) {
+    if let Some(err) = ev.error.as_deref().filter(|e| is_runner_poison_error(e)) {
+        shared.restart_poisoned_runner(child_gen, err);
+    }
     let terminal = ev.done || ev.error.is_some();
-    let is_err = ev.error.is_some();
     let ev_id = ev.id;
     let late_ck_id = if terminal {
         extract_event_checkpoint_id(&ev)
@@ -2693,50 +2756,62 @@ fn deliver_resolved_token_event(
     }
     // P0-1 / P6-26: NEVER block the shared stdout reader thread!
     if terminal {
-        let err_preview: Option<String> = if is_err {
-            ev.error
-                .as_deref()
-                .map(|s| s.chars().take(256).collect())
-        } else {
-            None
-        };
-        let (delivered, used_slot) = deliver_terminal_event(tx, terminal_tx, ev);
-        if used_slot {
-            shared
-                .metrics
-                .terminal_slot_deliveries
-                .fetch_add(1, Ordering::Relaxed);
+        deliver_terminal_outcome(shared, ev, (tx, terminal_tx), late_ck_id, child_gen);
+        return;
+    }
+    match tx.try_send(ev) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(_)) => {
+            shared.cancel_stalled_consumer(ev_id, &overflowed, true);
         }
-        if delivered {
-            if is_err {
-                shared
-                    .metrics
-                    .requests_failed
-                    .fetch_add(1, Ordering::Relaxed);
-                if let Some(msg) = err_preview {
-                    eprintln!("[warn] runner request failed (req_id={ev_id}): {msg}");
-                }
-            } else {
-                shared
-                    .metrics
-                    .requests_completed
-                    .fetch_add(1, Ordering::Relaxed);
-            }
-        } else if let Some(ck_id) = late_ck_id {
+        Err(mpsc::error::TrySendError::Closed(_)) => {
+            shared.cancel_stalled_consumer(ev_id, &overflowed, false);
+        }
+    }
+}
+
+/// Delivers a `done`/`error` frame and books it as completed or failed.
+fn deliver_terminal_outcome(
+    shared: &Arc<SharedState>,
+    ev: RunnerTokenEvent,
+    (tx, terminal_tx): (
+        mpsc::Sender<RunnerTokenEvent>,
+        Option<oneshot::Sender<RunnerTokenEvent>>,
+    ),
+    late_ck_id: Option<u64>,
+    child_gen: u64,
+) {
+    let ev_id = ev.id;
+    let err_preview: Option<String> = ev
+        .error
+        .as_deref()
+        .map(|s| s.chars().take(256).collect());
+    let (delivered, used_slot) = deliver_terminal_event(tx, terminal_tx, ev);
+    if used_slot {
+        shared
+            .metrics
+            .terminal_slot_deliveries
+            .fetch_add(1, Ordering::Relaxed);
+    }
+    if !delivered {
+        if let Some(ck_id) = late_ck_id {
             // P1-N1: Consumer dropped handle during the nanosecond between map.remove and try_send.
             shared.try_evict_late_checkpoint_for_gen(ck_id, child_gen);
         }
-    } else {
-        match tx.try_send(ev) {
-            Ok(()) => {}
-            Err(mpsc::error::TrySendError::Full(_)) => {
-                shared.cancel_stalled_consumer(ev_id, &overflowed, true);
-            }
-            Err(mpsc::error::TrySendError::Closed(_)) => {
-                shared.cancel_stalled_consumer(ev_id, &overflowed, false);
-            }
-        }
+        return;
     }
+    let Some(msg) = err_preview else {
+        shared
+            .metrics
+            .requests_completed
+            .fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    shared
+        .metrics
+        .requests_failed
+        .fetch_add(1, Ordering::Relaxed);
+    eprintln!("[warn] runner request failed (req_id={ev_id}): {msg}");
 }
 
 fn dispatch_single_token_event(
@@ -3732,6 +3807,8 @@ pub struct StreamingTagParser {
     after_tool: bool,
     active_tool: Option<ActiveToolCall>,
     next_tool_index: usize,
+    /// DeepSeek V4.1 DSML call blocks rewritten to JSON `<tool_call>` text (`enable_dsml`).
+    dsml: Option<crate::dsv41_dsml::DsmlTranslator>,
 }
 
 impl StreamingTagParser {
@@ -3753,6 +3830,7 @@ impl StreamingTagParser {
             after_tool: false,
             active_tool: None,
             next_tool_index: 0,
+            dsml: None,
         }
     }
 
@@ -3938,7 +4016,18 @@ impl StreamingTagParser {
         }
     }
 
+    /// Reads DeepSeek V4.1 DSML tool call blocks (see `dsv41_dsml`).
+    pub fn enable_dsml(&mut self) {
+        self.dsml = Some(crate::dsv41_dsml::DsmlTranslator::default());
+    }
+
     pub fn push(&mut self, piece: &str) -> Vec<ParsedStreamDelta> {
+        if let Some(mut dsml) = self.dsml.take() {
+            let translated = dsml.push(piece);
+            let out = self.push(&translated);
+            self.dsml = Some(dsml);
+            return out;
+        }
         let mut out = self.flush_pending_thinking();
         if piece.is_empty() {
             return out;
@@ -4561,6 +4650,12 @@ impl StreamingTagParser {
     }
 
     pub fn finish(&mut self) -> Vec<ParsedStreamDelta> {
+        if let Some(mut dsml) = self.dsml.take() {
+            let rest = dsml.finish();
+            let mut out = self.push(&rest);
+            out.extend(self.finish());
+            return out;
+        }
         let mut out = self.flush_pending_thinking();
         let tail = std::mem::take(&mut self.buf);
         match self.mode.unwrap_or(TagMode::Text) {
@@ -4983,6 +5078,144 @@ for raw in sys.stdin:
         );
         assert!(bridge.snapshot().watchdog_kills >= 1);
         bridge.shutdown();
+    }
+
+    /// Mock runner for the poison tests: prompt 666 poisons the process for good (like a card
+    /// whose compute stream timed out); 555 fails one request without poisoning; anything else
+    /// answers `ok` unless the process is poisoned. A respawned process starts clean.
+    const POISON_MOCK_RUNNER: &str = r#"
+import json, sys
+print(json.dumps({"event": "ready", "model": "mock-poison"}), flush=True)
+poisoned = False
+for raw in sys.stdin:
+    raw = raw.strip()
+    if not raw:
+        continue
+    msg = json.loads(raw)
+    cmd = msg.get("cmd")
+    if cmd == "ping":
+        print(json.dumps({"event": "pong", "seq": msg.get("seq", 0)}), flush=True)
+    elif cmd == "shutdown":
+        sys.exit(0)
+    elif cmd == "generate":
+        rid = msg["id"]
+        ids = msg.get("prompt_ids")
+        if ids == [666]:
+            poisoned = True
+        if poisoned:
+            err = "device compute stream poisoned after CG timeout (restart runner)"
+            print(json.dumps({"id": rid, "error": err, "done": True}), flush=True)
+        elif ids == [555]:
+            print(json.dumps({"id": rid, "error": "prompt exceeds max_seq", "done": True}), flush=True)
+        else:
+            print(json.dumps({"id": rid, "tok": 5, "text": "ok", "done": True}), flush=True)
+"#;
+
+    fn poison_mock_bridge() -> RunnerBridge {
+        let mut cfg = RunnerBridgeConfig::new(
+            "python3",
+            vec!["-u".into(), "-c".into(), POISON_MOCK_RUNNER.into()],
+        );
+        cfg.heartbeat_interval = Duration::from_millis(50);
+        cfg.startup_timeout = Duration::from_millis(5_000);
+        cfg.watchdog_timeout = Duration::from_millis(5_000);
+        cfg.prefill_watchdog_timeout = None;
+        cfg.restart_backoff_base = Duration::from_millis(20);
+        cfg.max_restarts = Some(3);
+        RunnerBridge::spawn(cfg).expect("spawn poison mock runner")
+    }
+
+    fn poison_mock_request(ids: Vec<u32>) -> RunnerGenerateRequest {
+        RunnerGenerateRequest {
+            cmd: "generate".into(),
+            prompt_ids: ids,
+            max_tokens: 8,
+            top_p: 1.0,
+            reasoning_effort: "high".into(),
+            levers: Value::Null,
+            ..RunnerGenerateRequest::default()
+        }
+    }
+
+    async fn wait_ready(bridge: &RunnerBridge) {
+        for _ in 0..150 {
+            if bridge.is_ready() {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("mock runner never reached ready");
+    }
+
+    async fn first_event(bridge: &RunnerBridge, ids: Vec<u32>) -> RunnerTokenEvent {
+        let mut stream = bridge.submit(poison_mock_request(ids)).await.expect("submit");
+        tokio::time::timeout(Duration::from_secs(3), stream.recv())
+            .await
+            .expect("runner must answer within 3 s")
+            .expect("runner must send an event")
+    }
+
+    #[tokio::test]
+    async fn poisoned_runner_is_restarted_and_serves_again() {
+        // R194: a card poisoned after a CG timeout fails every request until the runner process
+        // restarts. The bridge must restart it on the first poison error, not wait for a human.
+        let bridge = poison_mock_bridge();
+        wait_ready(&bridge).await;
+        let poisoned = first_event(&bridge, vec![666]).await;
+        assert!(
+            poisoned.error.as_deref().is_some_and(|e| e.contains("poisoned")),
+            "unexpected first event: {:?}",
+            poisoned.error
+        );
+
+        let mut restarted = false;
+        for _ in 0..150 {
+            if bridge.snapshot().restarts >= 1 && bridge.is_ready() {
+                restarted = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(restarted, "poisoned runner was not restarted within 3 s");
+        let healed = first_event(&bridge, vec![1]).await;
+        assert_eq!(healed.text.as_deref(), Some("ok"), "error after restart: {:?}", healed.error);
+        assert_eq!(bridge.snapshot().restarts, 1, "one poison must cost exactly one restart");
+        assert_eq!(bridge.snapshot().poison_restarts, 1);
+        bridge.shutdown();
+    }
+
+    #[tokio::test]
+    async fn ordinary_runner_error_does_not_restart_runner() {
+        let bridge = poison_mock_bridge();
+        wait_ready(&bridge).await;
+        let failed = first_event(&bridge, vec![555]).await;
+        assert_eq!(failed.error.as_deref(), Some("prompt exceeds max_seq"));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(bridge.snapshot().restarts, 0, "a plain request error must not restart");
+        assert_eq!(bridge.snapshot().poison_restarts, 0);
+        let fine = first_event(&bridge, vec![1]).await;
+        assert_eq!(fine.text.as_deref(), Some("ok"));
+        bridge.shutdown();
+    }
+
+    #[test]
+    fn poison_error_matcher_is_narrow() {
+        for hit in [
+            "device compute stream poisoned after CG timeout (restart runner)",
+            "compute1 submit_and_wait timed out (card poisoned)",
+            "forward_tokens refused: card is poisoned",
+            "card closed or poisoned",
+        ] {
+            assert!(is_runner_poison_error(hit), "should match: {hit}");
+        }
+        for miss in [
+            "prompt exceeds max_seq",
+            "runner mutex poisoned",
+            "engine mutex poisoned",
+            "SharedM64 fallback poisoned sm64 cache key",
+        ] {
+            assert!(!is_runner_poison_error(miss), "should not match: {miss}");
+        }
     }
 
     #[tokio::test]

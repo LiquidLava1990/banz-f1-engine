@@ -303,7 +303,7 @@
     "preserve_thinking": true,
     "opt_in_notes": {
       "fp8_hw": "Fixes P6-34 nfast CLI flag gap; mirrors canonical prmoe_fp8_act=true.",
-      "swz_f8": "Disabled (P0-2, AUDIT_VET_P7_PERF_INQUISITOR.md): swz_f8 corrupts decode with prepared_chain=off (cos=0.721) and loses to prmoe_f8mac even with prepared_chain=on (98.0 vs 105.9-109.11 t/s; max_err 36,079 vs 1.425).",
+      "swz_f8": "Disabled (P0-2, OPUS_VET_P7_PERF_INQUISITOR.md): swz_f8 corrupts decode with prepared_chain=off (cos=0.721) and loses to prmoe_f8mac even with prepared_chain=on (98.0 vs 105.9-109.11 t/s; max_err 36,079 vs 1.425).",
       "prmoe_f8mac": "Enabled exact native FP8 MAC per-route MoE GEMV default (105.9-109.11 t/s exact B=1, max_err=1.425).",
       "roce_deterministic": "Enabled deterministic fixed-order RoCEv2 + FP32 RNE reduce (Wave 2 #8: T=4K +5.2%, 0 rank diffs).",
       "mme_prefill_flash_attn": "Enabled in runner_levers (exact BF16 default; 2.4x faster than FP8 FA). Omitted from canonical levers until promoted Experimental->Safe in speed_levers.{cpp,rs}.",

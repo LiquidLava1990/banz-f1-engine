@@ -28,10 +28,46 @@ inline uint64_t align_up_u64(uint64_t v, uint64_t a) noexcept {
 // Clean-room C ABI signature matching Intel HCCL `hcclAllReduce`.
 //   hcclResult_t hcclAllReduce(const void* sendbuff, void* recvbuff, size_t count,
 //                              int datatype, int reduceOp, void* comm, void* stream);
-// Enum values from Intel Apache-2.0 `hccl_types.h`: hcclBfloat16 = 8, hcclSum = 0.
+// Existing BF16 binding value and reduction operation remain unchanged.
 using FnHcclAllReduce = int (*)(const void*, void*, size_t, int, int, void*, void*);
 inline constexpr int kHcclDtypeBfloat16 = 8;
 inline constexpr int kHcclReduceSum     = 0;
+
+bool execute_hccl_allreduce(const HcclApi* api,
+                            void* comm,
+                            uint64_t send_dev_va,
+                            uint64_t recv_dev_va,
+                            size_t numel,
+                            int dtype,
+                            void* stream_handle,
+                            const char* operation,
+                            std::string* err_msg) {
+    if (numel == 0u) return true;
+    if (api == nullptr || !api->all_resolved() || comm == nullptr) {
+        set_err(err_msg, std::string(operation) + ": HcclApi or communicator not attached");
+        return false;
+    }
+    if (send_dev_va == 0ull || recv_dev_va == 0ull) {
+        set_err(err_msg, std::string(operation) + ": invalid send/recv device VA");
+        return false;
+    }
+    static_assert(sizeof(FnHcclAllReduce) == sizeof(void*),
+                  "POSIX LP64 function pointer size must match void* for dlsym binding");
+    FnHcclAllReduce fn = nullptr;
+    std::memcpy(&fn, &api->hcclAllReduce, sizeof(fn));
+    if (fn == nullptr) {
+        set_err(err_msg, std::string(operation) + ": hcclAllReduce symbol missing");
+        return false;
+    }
+    const int rc = fn(reinterpret_cast<const void*>(static_cast<uintptr_t>(send_dev_va)),
+                      reinterpret_cast<void*>(static_cast<uintptr_t>(recv_dev_va)),
+                      numel, dtype, kHcclReduceSum, comm, stream_handle);
+    if (rc != 0) {
+        set_err(err_msg, std::string(operation) + ": hcclAllReduce failed rc=" + std::to_string(rc));
+        return false;
+    }
+    return true;
+}
 
 double estimate_serial_shm_us(uint32_t world_size,
                               uint64_t bytes_per_rank,
@@ -665,37 +701,19 @@ bool HybridAllReduce::execute_live_nic_bf16(uint64_t send_dev_va,
                                             size_t numel,
                                             void* stream_handle,
                                             std::string* err_msg) const {
-    if (numel == 0u) {
-        return true;
-    }
-    if (!has_live_hccl()) {
-        set_err(err_msg, "HybridAllReduce::execute_live_nic_bf16: HcclApi or communicator not attached");
-        return false;
-    }
-    if (send_dev_va == 0ull || recv_dev_va == 0ull) {
-        set_err(err_msg, "HybridAllReduce::execute_live_nic_bf16: invalid send/recv device VA");
-        return false;
-    }
-    static_assert(sizeof(FnHcclAllReduce) == sizeof(void*),
-                  "POSIX LP64 function pointer size must match void* for dlsym binding");
-    FnHcclAllReduce fn = nullptr;
-    std::memcpy(&fn, &hccl_api_->hcclAllReduce, sizeof(fn));
-    if (fn == nullptr) {
-        set_err(err_msg, "HybridAllReduce::execute_live_nic_bf16: hcclAllReduce symbol missing");
-        return false;
-    }
-    const int rc = fn(reinterpret_cast<const void*>(static_cast<uintptr_t>(send_dev_va)),
-                      reinterpret_cast<void*>(static_cast<uintptr_t>(recv_dev_va)),
-                      numel,
-                      kHcclDtypeBfloat16,
-                      kHcclReduceSum,
-                      hccl_comm_,
-                      stream_handle);
-    if (rc != 0) {
-        set_err(err_msg, "HybridAllReduce::execute_live_nic_bf16: hcclAllReduce failed rc=" + std::to_string(rc));
-        return false;
-    }
-    return true;
+    return execute_hccl_allreduce(hccl_api_, hccl_comm_, send_dev_va, recv_dev_va, numel,
+                                  kHcclDtypeBfloat16, stream_handle,
+                                  "HybridAllReduce::execute_live_nic_bf16", err_msg);
+}
+
+bool HybridAllReduce::execute_live_nic_fp32(uint64_t send_dev_va,
+                                            uint64_t recv_dev_va,
+                                            size_t numel,
+                                            void* stream_handle,
+                                            std::string* err_msg) const {
+    return execute_hccl_allreduce(hccl_api_, hccl_comm_, send_dev_va, recv_dev_va, numel,
+                                  kHcclDtypeFloat32, stream_handle,
+                                  "HybridAllReduce::execute_live_nic_fp32", err_msg);
 }
 
 } // namespace banz

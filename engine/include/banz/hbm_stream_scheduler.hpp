@@ -272,7 +272,7 @@ struct SimBreakdown {
     double write_bytes      = 0.0; // Modeled HBM write bytes W (state rewrites, outputs, appends)
     double bus_pct          = 0.0; // (R + W) / step / peak: bus feasibility, not the requested metric
     double prefetched_bytes = 0.0;
-    double e2e_pct          = 0.0; // Read %: R / step / peak (roofline metric; writes never in the numerator)
+    double e2e_pct          = 0.0; // Read %: R / step / peak (internal metric; writes never in the numerator)
     uint32_t ops            = 0u;
     uint32_t barriers       = 0u;
 };

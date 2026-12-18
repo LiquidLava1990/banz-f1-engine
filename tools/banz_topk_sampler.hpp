@@ -649,154 +649,118 @@ inline double splitmix64_uniform(uint64_t seed, uint64_t step_idx) noexcept {
     return (static_cast<double>(x >> 11) + 0.5) * (1.0 / 9007199254740992.0);
 }
 
-// Fast exact zero-allocation seeded sampler over merged top-K (`<= 64`) candidates.
-// Matches the exact probability distribution, tie-breaking, and deterministic SplitMix64 draw of
-// `banz_glm53_p3::sample_logits_host_bf16` over the top-K probability mass!
-inline TopkSampleOutcome sample_from_topk64(const TopkCandidate* cands,
-                                            uint32_t num_cands,
-                                            const TopkSamplingParams& sp,
-                                            uint64_t step_idx = 0ULL) noexcept {
-    TopkSampleOutcome res{};
-    if (!cands || num_cands == 0u) {
-        res.score_nan = true;
-        return res;
-    }
-    const uint32_t n_in = std::min(num_cands, kMaxTopK);
+// The steps of the seeded top-K sampler, shared by the draw (`sample_from_topk64`) and by the distribution the draw
+// follows (`topk64_distribution`, used by speculative verification), so both see the same filters and float weights.
+namespace topk64_detail {
+
+inline constexpr float kExpUnderflowCut = -87.0f;
+
+struct Scored {
+    int32_t id;
+    float   z;
+    float   w;
+};
+
+struct ScoredSet {
+    Scored   items[kMaxTopK];
+    uint32_t n_valid   = 0u;
+    float    z_max     = -std::numeric_limits<float>::infinity();
+    int32_t  best_id   = -1;
+    bool     any_valid = false;
+    bool     saw_nan   = false;
+
+    bool usable() const noexcept { return any_valid && n_valid > 0u && best_id >= 0; }
+};
+
+// Softcap, then temperature, on each candidate; keeps the finite ones and the best (lowest id on ties).
+inline void score_candidates(const TopkCandidate* cands, uint32_t n_in, const TopkSamplingParams& sp,
+                             ScoredSet& s) noexcept {
     const float neg_inf = -std::numeric_limits<float>::infinity();
-    const float inv_t   = sp.effective_inv_temp();
+    const float inv_t = sp.effective_inv_temp();
     const bool scale_inv = (inv_t > 0.0f && inv_t != 1.0f);
     const bool use_softcap = std::isfinite(sp.final_softcap) && sp.final_softcap > 0.0f;
     const float inv_softcap = use_softcap ? (1.0f / sp.final_softcap) : 0.0f;
-
-    struct Entry {
-        int32_t id;
-        float   z;
-        float   w;
-    };
-    Entry items[kMaxTopK];
-    uint32_t n_valid = 0u;
-    float z_max = neg_inf;
-    int32_t best_id = -1;
-    bool any_valid = false;
-    bool saw_nan = false;
-
     for (uint32_t i = 0u; i < n_in; ++i) {
         if (cands[i].token_id < 0) continue;
         float val = bf16_to_f32(cands[i].bf16_bits);
         if (std::isnan(val)) {
-            saw_nan = true;
+            s.saw_nan = true;
             continue;
         }
         if (val == neg_inf) continue;
-        if (use_softcap) {
-            val = sp.final_softcap * std::tanh(val * inv_softcap);
-        }
-        if (scale_inv) {
-            val *= inv_t;
-        }
+        if (use_softcap) val = sp.final_softcap * std::tanh(val * inv_softcap);
+        if (scale_inv) val *= inv_t;
         if (std::isnan(val) || val == neg_inf) {
-            saw_nan = saw_nan || std::isnan(val);
+            s.saw_nan = s.saw_nan || std::isnan(val);
             continue;
         }
-        items[n_valid++] = Entry{cands[i].token_id, val, 0.0f};
-        if (!any_valid || val > z_max || (val == z_max && cands[i].token_id < best_id)) {
-            z_max = val;
-            best_id = cands[i].token_id;
-            any_valid = true;
+        s.items[s.n_valid++] = Scored{cands[i].token_id, val, 0.0f};
+        if (!s.any_valid || val > s.z_max || (val == s.z_max && cands[i].token_id < s.best_id)) {
+            s.z_max = val;
+            s.best_id = cands[i].token_id;
+            s.any_valid = true;
         }
     }
+}
 
-    res.valid_candidates = n_valid;
-    if (!any_valid || n_valid == 0u || best_id < 0) {
-        res.token_id  = -1;
-        res.prob      = 0.0;
-        res.logprob   = 0.0;
-        res.score_nan = true;
-        return res;
-    }
+inline bool uses_top_k(const ScoredSet& s, const TopkSamplingParams& sp) noexcept {
+    return (sp.top_k > 0) && (static_cast<uint32_t>(sp.top_k) < s.n_valid);
+}
 
-    constexpr float kExpUnderflowCut = -87.0f;
+inline bool uses_top_p(const TopkSamplingParams& sp) noexcept {
+    return std::isfinite(sp.top_p) && sp.top_p > 0.0f && sp.top_p < 1.0f;
+}
 
-    // Greedy path (inv_t <= 0): lowest-id tie-break, exact softmax probability over valid candidates.
-    if (inv_t <= 0.0f) {
-        double sum_e = 0.0;
-        if (std::isfinite(z_max)) {
-            for (uint32_t i = 0u; i < n_valid; ++i) {
-                const float d = items[i].z - z_max;
-                if (d >= kExpUnderflowCut) sum_e += static_cast<double>(std::exp(d));
-            }
-        }
-        res.token_id  = best_id;
-        res.prob      = (sum_e > 0.0 && std::isfinite(sum_e)) ? (1.0 / sum_e) : 1.0;
-        res.logprob   = (res.prob > 0.0) ? std::log(res.prob) : 0.0;
-        res.score_nan = saw_nan && !std::isfinite(z_max);
-        return res;
-    }
-
-    const double u = splitmix64_uniform(sp.seed, step_idx);
-    const bool top_finite = std::isfinite(z_max);
-    const bool use_min_p  = top_finite && std::isfinite(sp.min_p) && sp.min_p > 0.0f;
-    const float mp_thresh = use_min_p ? (z_max + std::log(std::min(sp.min_p, 1.0f))) : neg_inf;
-    const bool use_top_k  = (sp.top_k > 0) && (static_cast<uint32_t>(sp.top_k) < n_valid);
-    const bool use_top_p  = std::isfinite(sp.top_p) && sp.top_p > 0.0f && sp.top_p < 1.0f;
-
-    // 1) Apply min_p filter.
-    uint32_t n_kept = 0u;
+// min_p, then (z desc, id asc) order, then top_k with symmetric tie inclusion; returns the kept count.
+inline uint32_t filter_candidates(ScoredSet& s, const TopkSamplingParams& sp) noexcept {
+    const bool use_min_p = std::isfinite(s.z_max) && std::isfinite(sp.min_p) && sp.min_p > 0.0f;
+    uint32_t n_kept = s.n_valid;
     if (use_min_p) {
-        for (uint32_t i = 0u; i < n_valid; ++i) {
-            if (items[i].z >= mp_thresh) items[n_kept++] = items[i];
+        const float mp_thresh = s.z_max + std::log(std::min(sp.min_p, 1.0f));
+        n_kept = 0u;
+        for (uint32_t i = 0u; i < s.n_valid; ++i) {
+            if (s.items[i].z >= mp_thresh) s.items[n_kept++] = s.items[i];
         }
-    } else {
-        n_kept = n_valid;
     }
-    if (n_kept == 0u) {
-        res.token_id = best_id;
-        res.prob     = 1.0;
-        res.logprob  = 0.0;
-        return res;
-    }
-
-    // 2) Sort descending by (z desc, id asc) for exact top_k (symmetric ties) & top_p.
-    std::sort(items, items + n_kept, [](const Entry& a, const Entry& b) noexcept {
+    if (n_kept == 0u) return 0u;
+    std::sort(s.items, s.items + n_kept, [](const Scored& a, const Scored& b) noexcept {
         return (a.z != b.z) ? (a.z > b.z) : (a.id < b.id);
     });
-
-    if (use_top_k && static_cast<uint32_t>(sp.top_k) < n_kept) {
-        const float tau_k = items[static_cast<uint32_t>(sp.top_k) - 1u].z;
+    if (uses_top_k(s, sp) && static_cast<uint32_t>(sp.top_k) < n_kept) {
+        const float tau_k = s.items[static_cast<uint32_t>(sp.top_k) - 1u].z;
         uint32_t cut_k = static_cast<uint32_t>(sp.top_k);
-        while (cut_k < n_kept && items[cut_k].z >= tau_k) {
-            ++cut_k; // Symmetric tie inclusion matching `sample_logits_host_bf16`
-        }
+        while (cut_k < n_kept && s.items[cut_k].z >= tau_k) ++cut_k; // matches `sample_logits_host_bf16`
         n_kept = cut_k;
     }
+    return n_kept;
+}
 
-    // 3) Compute float expf weights relative to kept max.
-    const float top_z = items[0].z;
+// Float expf weights relative to the kept max (ties only when the max is not finite); returns their sum.
+inline double weigh_candidates(ScoredSet& s, uint32_t n_kept) noexcept {
+    const float top_z = s.items[0].z;
     const bool kept_finite = std::isfinite(top_z);
     double sum_w = 0.0;
-    if (kept_finite) {
-        for (uint32_t i = 0u; i < n_kept; ++i) {
-            const float d = items[i].z - top_z;
-            const float wi = (d >= kExpUnderflowCut) ? std::exp(d) : 0.0f;
-            items[i].w = wi;
-            sum_w += static_cast<double>(wi);
-        }
-    } else {
-        for (uint32_t i = 0u; i < n_kept; ++i) {
-            const float wi = (items[i].z == top_z) ? 1.0f : 0.0f;
-            items[i].w = wi;
-            sum_w += static_cast<double>(wi);
-        }
+    for (uint32_t i = 0u; i < n_kept; ++i) {
+        const float d = s.items[i].z - top_z;
+        const float wi = kept_finite ? ((d >= kExpUnderflowCut) ? std::exp(d) : 0.0f)
+                                     : ((s.items[i].z == top_z) ? 1.0f : 0.0f);
+        s.items[i].w = wi;
+        sum_w += static_cast<double>(wi);
     }
+    return sum_w;
+}
 
-    // 4) Apply exact top_p nucleus cutoff when active.
+// The top_p cut over the weighted candidates; returns the count drawn from and sets their weight sum. Without top_k
+// and top_p the candidates go to ascending id order, the CDF walk order of `sample_logits_host_bf16` (Fast Path A).
+inline uint32_t nucleus_cut(ScoredSet& s, uint32_t n_kept, double sum_w, const TopkSamplingParams& sp,
+                            double& cut_sum_w) noexcept {
     uint32_t cut = n_kept;
-    double cut_sum_w = sum_w;
-    if (use_top_p && sum_w > 0.0) {
+    cut_sum_w = sum_w;
+    if (uses_top_p(sp) && sum_w > 0.0) {
         const double need_mass = static_cast<double>(sp.top_p) * sum_w;
         double cum = 0.0;
         for (uint32_t i = 0u; i < n_kept; ++i) {
-            cum += static_cast<double>(items[i].w);
+            cum += static_cast<double>(s.items[i].w);
             if (cum >= need_mass) {
                 cut = i + 1u;
                 break;
@@ -804,39 +768,107 @@ inline TopkSampleOutcome sample_from_topk64(const TopkCandidate* cands,
         }
         cut = std::max(1u, cut);
         cut_sum_w = 0.0;
-        for (uint32_t i = 0u; i < cut; ++i) cut_sum_w += static_cast<double>(items[i].w);
-    } else if (!use_top_k && !use_top_p) {
-        // Match `sample_logits_host_bf16` Fast Path A ascending token_id CDF walk order!
-        std::sort(items, items + cut, [](const Entry& a, const Entry& b) noexcept {
-            return a.id < b.id;
-        });
+        for (uint32_t i = 0u; i < cut; ++i) cut_sum_w += static_cast<double>(s.items[i].w);
+    } else if (!uses_top_k(s, sp) && !uses_top_p(sp)) {
+        std::sort(s.items, s.items + cut, [](const Scored& a, const Scored& b) noexcept { return a.id < b.id; });
     }
+    return cut;
+}
 
-    // 5) Draw from normalized CDF.
+inline TopkSampleOutcome outcome_of(int32_t token_id, double prob, uint32_t n_valid, bool score_nan) noexcept {
+    TopkSampleOutcome res{};
+    res.token_id = token_id;
+    res.prob = prob;
+    res.logprob = (prob > 0.0) ? std::log(prob) : 0.0;
+    res.score_nan = score_nan;
+    res.valid_candidates = n_valid;
+    return res;
+}
+
+// Greedy (temperature 0): the best candidate, with its exact softmax probability over the valid candidates.
+inline TopkSampleOutcome greedy_outcome(const ScoredSet& s) noexcept {
+    double sum_e = 0.0;
+    if (std::isfinite(s.z_max)) {
+        for (uint32_t i = 0u; i < s.n_valid; ++i) {
+            const float d = s.items[i].z - s.z_max;
+            if (d >= kExpUnderflowCut) sum_e += static_cast<double>(std::exp(d));
+        }
+    }
+    const double prob = (sum_e > 0.0 && std::isfinite(sum_e)) ? (1.0 / sum_e) : 1.0;
+    return outcome_of(s.best_id, prob, s.n_valid, s.saw_nan && !std::isfinite(s.z_max));
+}
+
+// Draw with `u` from the first `cut` candidates: the weighted CDF, or uniform when every weight is 0.
+inline TopkSampleOutcome draw_outcome(const ScoredSet& s, uint32_t cut, double cut_sum_w, double u) noexcept {
     if (cut_sum_w > 0.0) {
         const double target = u * cut_sum_w;
         double acc = 0.0;
         uint32_t pick_idx = cut - 1u;
         for (uint32_t i = 0u; i < cut; ++i) {
-            if (items[i].w > 0.0f) {
-                acc += static_cast<double>(items[i].w);
+            if (s.items[i].w > 0.0f) {
+                acc += static_cast<double>(s.items[i].w);
                 pick_idx = i;
                 if (acc >= target) break;
             }
         }
-        res.token_id  = items[pick_idx].id;
-        res.prob      = static_cast<double>(items[pick_idx].w) / cut_sum_w;
-        res.logprob   = (res.prob > 0.0) ? std::log(res.prob) : 0.0;
-        res.score_nan = !std::isfinite(res.prob);
-        return res;
+        const double prob = static_cast<double>(s.items[pick_idx].w) / cut_sum_w;
+        return outcome_of(s.items[pick_idx].id, prob, s.n_valid, !std::isfinite(prob));
     }
-
     const uint32_t idx = std::min(cut - 1u, static_cast<uint32_t>(u * static_cast<double>(cut)));
-    res.token_id  = items[idx].id;
-    res.prob      = 1.0 / static_cast<double>(cut);
-    res.logprob   = (res.prob > 0.0) ? std::log(res.prob) : 0.0;
-    res.score_nan = !std::isfinite(res.prob);
-    return res;
+    const double prob = 1.0 / static_cast<double>(cut);
+    return outcome_of(s.items[idx].id, prob, s.n_valid, !std::isfinite(prob));
+}
+
+} // namespace topk64_detail
+
+// Fast exact zero-allocation seeded sampler over merged top-K (`<= 64`) candidates.
+// Matches the exact probability distribution, tie-breaking, and deterministic SplitMix64 draw of
+// `banz_glm53_p3::sample_logits_host_bf16` over the top-K probability mass!
+inline TopkSampleOutcome sample_from_topk64(const TopkCandidate* cands,
+                                            uint32_t num_cands,
+                                            const TopkSamplingParams& sp,
+                                            uint64_t step_idx = 0ULL) noexcept {
+    namespace d = topk64_detail;
+    if (!cands || num_cands == 0u) return d::outcome_of(-1, 1.0, 0u, true);
+    d::ScoredSet s;
+    d::score_candidates(cands, std::min(num_cands, kMaxTopK), sp, s);
+    if (!s.usable()) return d::outcome_of(-1, 0.0, s.n_valid, true);
+    if (sp.effective_inv_temp() <= 0.0f) return d::greedy_outcome(s);
+    const double u = splitmix64_uniform(sp.seed, step_idx);
+    const uint32_t n_kept = d::filter_candidates(s, sp);
+    if (n_kept == 0u) return d::outcome_of(s.best_id, 1.0, s.n_valid, false);
+    double cut_sum_w = 0.0;
+    const uint32_t cut = d::nucleus_cut(s, n_kept, d::weigh_candidates(s, n_kept), sp, cut_sum_w);
+    return d::draw_outcome(s, cut, cut_sum_w, u);
+}
+
+// The distribution `sample_from_topk64` draws from (same filters, same float weights) as ids and probabilities, for
+// speculative verification. A greedy or fully filtered row is its best token with probability 1. Returns the count
+// written (at most `kMaxTopK`), 0 when no candidate is valid.
+inline uint32_t topk64_distribution(const TopkCandidate* cands,
+                                    uint32_t num_cands,
+                                    const TopkSamplingParams& sp,
+                                    int32_t* out_ids,
+                                    double* out_probs) noexcept {
+    namespace d = topk64_detail;
+    if (!cands || num_cands == 0u || !out_ids || !out_probs) return 0u;
+    d::ScoredSet s;
+    d::score_candidates(cands, std::min(num_cands, kMaxTopK), sp, s);
+    if (!s.usable()) return 0u;
+    const uint32_t n_kept = (sp.effective_inv_temp() > 0.0f) ? d::filter_candidates(s, sp) : 0u;
+    if (n_kept == 0u) {
+        out_ids[0] = s.best_id;
+        out_probs[0] = 1.0;
+        return 1u;
+    }
+    double cut_sum_w = 0.0;
+    const uint32_t cut = d::nucleus_cut(s, n_kept, d::weigh_candidates(s, n_kept), sp, cut_sum_w);
+    for (uint32_t i = 0u; i < cut; ++i) {
+        out_ids[i] = s.items[i].id;
+        out_probs[i] = (cut_sum_w > 0.0) ? static_cast<double>(s.items[i].w) / cut_sum_w
+                                         : 1.0 / static_cast<double>(cut);
+    }
+    return cut;
 }
 
 // Convenience single-call API for Stage B runner integration (`banz_glm53_runner.cpp` /
@@ -851,6 +883,20 @@ inline TopkSampleOutcome merge_and_sample_topk64(const TopkCandidateSource* sour
     const uint32_t k = std::clamp(merge_k, 1u, kMaxTopK);
     const uint32_t n_valid = merge_topk64_sources(sources, num_sources, merged, k);
     return sample_from_topk64(merged, n_valid, sp, step_idx);
+}
+
+// The distribution `merge_and_sample_topk64` draws from for the same sources and parameters (ids and probabilities,
+// count returned), so a speculative verify can accept a guessed token with its exact probability.
+inline uint32_t merge_and_distribution_topk64(const TopkCandidateSource* sources,
+                                              size_t num_sources,
+                                              const TopkSamplingParams& sp,
+                                              int32_t* out_ids,
+                                              double* out_probs,
+                                              uint32_t merge_k = kDefaultTopK) noexcept {
+    TopkCandidate merged[kMaxTopK];
+    const uint32_t k = std::clamp(merge_k, 1u, kMaxTopK);
+    const uint32_t n_valid = merge_topk64_sources(sources, num_sources, merged, k);
+    return topk64_distribution(merged, n_valid, sp, out_ids, out_probs);
 }
 
 } // namespace banz_topk

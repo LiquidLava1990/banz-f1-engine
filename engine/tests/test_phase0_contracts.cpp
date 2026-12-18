@@ -1,6 +1,7 @@
 #include "banz/c_abi.h"
 #include "banz/contracts.hpp"
 #include "banz/fast_ar_shm.hpp"
+#include "banz/hw_direct_scal.hpp"
 #include "banz/kv_int4.hpp"
 #include "banz/mme_cache.hpp"
 #include "banz/scal_packets.hpp"
@@ -10,6 +11,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #define REQUIRE(cond) do { \
@@ -249,7 +251,27 @@ static void test_async_c_abi_and_adaptive_k() {
     std::printf("[PASS] C ABI Depth-2 Async + Adaptive K(B) C16 TP8 + (1+K) CoW guard (%s)\n", ge_engine_version());
 }
 
+// DirectScalCard::open asks is_module_allowed before it touches libhl-thunk or /dev/accel. Module 6 (the owner's
+// trading card) is refused there whatever the allow list or BANZ_ALLOW_MODULE_6 says; nothing here opens a card.
+static void test_module_6_is_never_allowed() {
+    std::string why;
+    ::setenv("BANZ_ALLOW_MODULE_6", "1", 1);
+    REQUIRE(!ge::DirectScalCard::is_module_allowed(6u, nullptr, &why));
+    REQUIRE(why.find("Module 6") != std::string::npos);
+    REQUIRE(!ge::DirectScalCard::is_module_allowed(6u, "4,5,6,7", &why));
+    REQUIRE(!ge::DirectScalCard::is_module_allowed(6u, "0,1,2,3,4,5,6,7", &why));
+    ::unsetenv("BANZ_ALLOW_MODULE_6");
+    REQUIRE(!ge::DirectScalCard::is_module_allowed(6u, nullptr, &why));
+    REQUIRE(!ge::DirectScalCard::is_module_allowed(6u, "6", &why));
+    REQUIRE(ge::DirectScalCard::is_module_allowed(5u, "4,5,6,7", &why));
+    REQUIRE(ge::DirectScalCard::is_module_allowed(7u, " 4, 7 ", &why));
+    REQUIRE(!ge::DirectScalCard::is_module_allowed(1u, "4,5,7", &why));
+    REQUIRE(!ge::DirectScalCard::is_module_allowed(4u, "", &why));
+    REQUIRE(!ge::DirectScalCard::is_module_allowed(4u, "+4,0x4,4a", &why));
+}
+
 int main() {
+    test_module_6_is_never_allowed();
     test_sram_arena();
     test_fast_ar_shm_tp4_and_tp8();
     test_int4_kv_and_preempt_swap();

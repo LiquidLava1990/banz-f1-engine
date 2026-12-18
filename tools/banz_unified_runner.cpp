@@ -23,6 +23,7 @@
 //   - Full canonical Speed Levers registry integration (`--list-levers`, `--lever k=v`).
 
 #include "banz/bnzw_loader.hpp"
+#include "banz/compile_report.hpp"
 #include "banz/contracts.hpp"
 #include "banz/layer_graph.hpp"
 #include "banz/mme_cache.hpp"
@@ -33,6 +34,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <charconv>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -93,19 +95,26 @@ static inline bool contains_u32(const std::vector<uint32_t>& v, uint32_t x) noex
     return std::find(v.begin(), v.end(), x) != v.end();
 }
 
-static inline bool check_unified_module_safety_guard(
-    uint32_t module_id,
-    const char* allow_mod6_env,
-    std::string* out_err) {
-    if (module_id == 6u) {
-        if (!allow_mod6_env || std::strcmp(allow_mod6_env, "1") != 0) {
-            if (out_err) {
-                *out_err = "Module 6 (Card 6 / live trading) is blocked unless BANZ_ALLOW_MODULE_6=1";
-            }
-            return false;
-        }
+// Module 6 (Card 6 / live trading) belongs to the owner: refused unconditionally, before any device open, with no
+// environment override (BANZ_ALLOW_MODULE_6 is not read).
+static inline bool check_unified_module_safety_guard(uint32_t module_id, std::string* out_err) {
+    if (module_id != 6u) return true;
+    if (out_err) *out_err = "Module 6 (Card 6 / live trading) is reserved for the owner: always refused, no override";
+    return false;
+}
+
+// Selftest helper: module 6 stays refused with BANZ_ALLOW_MODULE_6=1 set (the variable is restored afterwards).
+static bool card6_refused_even_with_env(std::string& err) {
+    const char*       prev  = std::getenv("BANZ_ALLOW_MODULE_6");
+    const std::string saved = prev ? prev : "";
+    ::setenv("BANZ_ALLOW_MODULE_6", "1", 1);
+    const bool refused = !check_unified_module_safety_guard(6u, &err) && err.find("no override") != std::string::npos;
+    if (prev) {
+        ::setenv("BANZ_ALLOW_MODULE_6", saved.c_str(), 1);
+    } else {
+        ::unsetenv("BANZ_ALLOW_MODULE_6");
     }
-    return true;
+    return refused;
 }
 
 static inline std::string json_escape(std::string_view s) {
@@ -1348,7 +1357,7 @@ struct Fp4WeightPlan {
 struct Wave16LeverPlan {
     bool        device_topk_sample          = true;   // Safe default ON for all models (banz_topk64_bf16.o)
     bool        device_penalty_mask         = true;   // [Wave 18 Promoted] Safe default ON for all models (banz_apply_penalties_bf16.o; fails closed to host if ELF absent)
-    bool        device_penalty_mask_explicit = false; // [Audit W16 P2-21] True if user explicitly passed `device_penalty_mask=...`
+    bool        device_penalty_mask_explicit = false; // [internal W16 P2-21] True if user explicitly passed `device_penalty_mask=...`
     bool        wave_mme_fp8_moe            = false;  // Opt-in experimental default OFF (Path A single_ccb_sched_fence for FP8/FP4 MoE)
     bool        wave_mme_arc_op9            = false;  // [Wave 25] Opt-in experimental default OFF (fw_v1.3 ABI v5 Compact v5 + op9_dedup + v5_dyn_patch)
     bool        dsa_ecb_ptr_swap            = false;  // [Wave 18 Promoted] Enabled by default when dsa_swap_eligible (MLA/DSA sparse models)
@@ -2689,7 +2698,7 @@ static void attach_wave16_elfs(ExecutionPlan& plan) {
         }
     };
     const bool has_tpc_dir = !plan.cfg.tpc_dir.empty();
-    // [Audit W16 P2-21] Never claim an ELF exists on disk when `tpc_dir` is empty!
+    // [internal W16 P2-21] Never claim an ELF exists on disk when `tpc_dir` is empty!
     const bool tk_exists = has_tpc_dir &&
                            fs::exists(fs::path(plan.cfg.tpc_dir) / "banz_topk64_bf16.o");
     const bool pen_exists = has_tpc_dir &&
@@ -3643,12 +3652,10 @@ static int cmd_selftest(const std::string& tpc_dir, bool as_json) {
                                    !build_execution_plan(s, cfg_bad_edma, p_bad_edma) && !p_bad_edma.levers_ok &&
                                    !build_execution_plan(s, cfg_bad_b2b, p_bad_b2b) && !p_bad_b2b.levers_ok;
 
-        // Card 6 safety guard (BANZ_ALLOW_MODULE_6) check
+        // Card 6 safety guard: module 6 is refused whatever BANZ_ALLOW_MODULE_6 says; other modules pass
         std::string m6err;
-        const bool ok_card6 = !check_unified_module_safety_guard(6u, "", &m6err) &&
-                              !check_unified_module_safety_guard(6u, "0", &m6err) &&
-                              check_unified_module_safety_guard(6u, "1", &m6err) &&
-                              check_unified_module_safety_guard(5u, "", &m6err);
+        const bool ok_card6 = card6_refused_even_with_env(m6err) && check_unified_module_safety_guard(5u, &m6err);
+        record("module6_refused_no_override", ok_card6, m6err);
 
         // Experimental levers succeed with --allow-experimental; safe levers toggle freely
         RunnerConfig cfg_exp = cfg_def;
@@ -3713,6 +3720,8 @@ static void print_usage(const char* argv0) {
         << "  --model-spec <path.json>         Load models/<m>.json or tools/synth_presets/<p>.json\n"
         << "  --validate-pack <dir|file.bnzw>  Validate BNZW v2 pack integrity (and 100% bind if --model-spec given)\n"
         << "  --list-levers                    List all canonical speed levers from libbanz_f1.so\n"
+        << "  --engine-compile-json            Engine compile front report for --model-spec (one JSON document;\n"
+        << "                                   exit 0 pass, 1 compile gate failed, 2 spec unreadable)\n"
         << "Options:\n"
         << "  --variant <preset_id>            Select sibling variant inside synth_presets/*.json\n"
         << "  --plan-json | --json             Emit structured JSON execution plan / report\n"
@@ -3726,79 +3735,113 @@ static void print_usage(const char* argv0) {
         << "  --max-seqs <N>                   Concurrent sequences for KV/CoW sizing (default 8)\n"
         << "  --drafter <mode>                 Override speculative drafter (off|mtp|dflash2|dspine2|prompt_lookup)\n"
         << "  --lever <k=v>                    Apply speed lever override (repeatable)\n"
-        << "  --allow-experimental             Allow experimental speed levers\n";
+        << "  --allow-experimental             Allow experimental speed levers\n"
+        << "  --rank <N>                       Rank to compile for --engine-compile-json (default 0)\n"
+        << "  --rows <N>                       Decode rows to compile for --engine-compile-json (default 32)\n"
+        << "  --strict-spec                    Fail the engine compile on any spec key it does not read\n";
 }
 
-} // namespace banz_unified
-
-int main(int argc, char** argv) {
-    using namespace banz_unified;
-
-    bool        mode_selftest      = false;
-    bool        mode_list_levers   = false;
-    bool        emit_json          = false;
-    std::string model_spec_path;
-    std::string variant_id;
-    std::string validate_pack_path;
+struct CliOptions {
+    bool         selftest       = false;
+    bool         list_levers    = false;
+    bool         emit_json      = false;
+    bool         engine_compile = false;
+    bool         strict_spec    = false;
+    uint32_t     rank           = 0u;
+    uint32_t     rows           = 32u;
+    std::string  model_spec_path;
+    std::string  variant_id;
+    std::string  validate_pack_path;
     RunnerConfig cfg{};
+};
 
+// The whole token as an unsigned decimal that fits 32 bits: no sign, space, hex or trailing characters. Throws
+// (parse_cli turns that into usage exit 2) instead of narrowing a wider value.
+static uint32_t to_u32(const std::string& v) {
+    uint32_t    out = 0u;
+    const char* end = v.data() + v.size();
+    const auto  r   = std::from_chars(v.data(), end, out, 10);
+    if (v.empty() || std::isdigit(static_cast<unsigned char>(v.front())) == 0 || r.ec != std::errc() || r.ptr != end) {
+        throw std::runtime_error("'" + v + "' is not an unsigned 32-bit decimal (0..4294967295)");
+    }
+    return out;
+}
+
+static void apply_topology(const std::string& name, RunnerConfig& cfg) {
+    static const std::map<std::string, std::pair<uint32_t, uint32_t>> kTopologies = {
+        {"tp1", {1u, 1u}}, {"tp2", {2u, 1u}}, {"tp4", {4u, 1u}}, {"tp8", {8u, 1u}}, {"dp4", {1u, 4u}}};
+    const std::string topo = to_lower_ascii(name);
+    const auto it = kTopologies.find(topo);
+    if (it == kTopologies.end()) throw std::runtime_error("unknown --topology '" + topo + "'");
+    cfg.tp = it->second.first;
+    cfg.dp = it->second.second;
+}
+
+using SwitchSetter = void (*)(CliOptions&);
+using ValueSetter  = void (*)(CliOptions&, const std::string&);
+
+static const std::map<std::string, SwitchSetter>& switch_setters() {
+    static const std::map<std::string, SwitchSetter> kSetters = {
+        {"--selftest", [](CliOptions& o) { o.selftest = true; }},
+        {"--list-levers", [](CliOptions& o) { o.list_levers = true; }},
+        {"--plan-json", [](CliOptions& o) { o.emit_json = true; }},
+        {"--json", [](CliOptions& o) { o.emit_json = true; }},
+        {"--engine-compile-json", [](CliOptions& o) { o.engine_compile = true; }},
+        {"--strict-spec", [](CliOptions& o) { o.strict_spec = true; }},
+        {"--allow-experimental", [](CliOptions& o) { o.cfg.allow_experimental = true; }},
+    };
+    return kSetters;
+}
+
+static const std::map<std::string, ValueSetter>& value_setters() {
+    static const std::map<std::string, ValueSetter> kSetters = {
+        {"--model-spec", [](CliOptions& o, const std::string& v) { o.model_spec_path = v; }},
+        {"--variant", [](CliOptions& o, const std::string& v) { o.variant_id = v; }},
+        {"--validate-pack", [](CliOptions& o, const std::string& v) { o.validate_pack_path = v; }},
+        {"--tpc-dir", [](CliOptions& o, const std::string& v) { o.cfg.tpc_dir = v; }},
+        {"--pack-dir", [](CliOptions& o, const std::string& v) { o.cfg.pack_dir = v; }},
+        {"--mme-cache", [](CliOptions& o, const std::string& v) { o.cfg.mme_cache_path = v; }},
+        {"--tp", [](CliOptions& o, const std::string& v) { o.cfg.tp = to_u32(v); }},
+        {"--dp", [](CliOptions& o, const std::string& v) { o.cfg.dp = to_u32(v); }},
+        {"--topology", [](CliOptions& o, const std::string& v) { apply_topology(v, o.cfg); }},
+        {"--context-len", [](CliOptions& o, const std::string& v) { o.cfg.context_len = to_u32(v); }},
+        {"--max-seqs", [](CliOptions& o, const std::string& v) { o.cfg.max_seqs = to_u32(v); }},
+        {"--drafter", [](CliOptions& o, const std::string& v) { o.cfg.drafter_override = v; }},
+        {"--lever", [](CliOptions& o, const std::string& v) { o.cfg.lever_overrides.push_back(v); }},
+        {"--rank", [](CliOptions& o, const std::string& v) { o.rank = to_u32(v); }},
+        {"--rows", [](CliOptions& o, const std::string& v) { o.rows = to_u32(v); }},
+    };
+    return kSetters;
+}
+
+// Applies one flag and consumes its value; false for an unknown flag. Throws on a missing or bad value.
+static bool apply_flag(const std::string& arg, int argc, char** argv, int& i, CliOptions& o) {
+    if (const auto s = switch_setters().find(arg); s != switch_setters().end()) {
+        s->second(o);
+        return true;
+    }
+    const auto v = value_setters().find(arg);
+    if (v == value_setters().end()) return false;
+    if (i + 1 >= argc) throw std::runtime_error("Missing value for " + arg);
+    const std::string value = argv[++i];
+    try {
+        v->second(o, value);
+    } catch (const std::exception& e) {
+        throw std::runtime_error(arg + ": " + e.what());
+    }
+    return true;
+}
+
+// Parses argv into `o`; returns -1 to go on, else the exit code to stop with (0 for --help, 2 for a usage error).
+static int parse_cli(int argc, char** argv, CliOptions& o) {
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
-        auto need_val = [&](const char* flag) -> std::string {
-            if (i + 1 >= argc) {
-                throw std::runtime_error(std::string("Missing value for ") + flag);
-            }
-            return argv[++i];
-        };
-
+        if (arg == "-h" || arg == "--help") {
+            print_usage(argv[0]);
+            return 0;
+        }
         try {
-            if (arg == "-h" || arg == "--help") {
-                print_usage(argv[0]);
-                return 0;
-            } else if (arg == "--selftest") {
-                mode_selftest = true;
-            } else if (arg == "--list-levers") {
-                mode_list_levers = true;
-            } else if (arg == "--plan-json" || arg == "--json") {
-                emit_json = true;
-            } else if (arg == "--model-spec") {
-                model_spec_path = need_val("--model-spec");
-            } else if (arg == "--variant") {
-                variant_id = need_val("--variant");
-            } else if (arg == "--validate-pack") {
-                validate_pack_path = need_val("--validate-pack");
-            } else if (arg == "--tpc-dir") {
-                cfg.tpc_dir = need_val("--tpc-dir");
-            } else if (arg == "--pack-dir") {
-                cfg.pack_dir = need_val("--pack-dir");
-            } else if (arg == "--mme-cache") {
-                cfg.mme_cache_path = need_val("--mme-cache");
-            } else if (arg == "--tp") {
-                cfg.tp = static_cast<uint32_t>(std::stoul(need_val("--tp")));
-            } else if (arg == "--dp") {
-                cfg.dp = static_cast<uint32_t>(std::stoul(need_val("--dp")));
-            } else if (arg == "--topology") {
-                const std::string topo = to_lower_ascii(need_val("--topology"));
-                if (topo == "tp1")      { cfg.tp = 1u; cfg.dp = 1u; }
-                else if (topo == "tp2") { cfg.tp = 2u; cfg.dp = 1u; }
-                else if (topo == "tp4") { cfg.tp = 4u; cfg.dp = 1u; }
-                else if (topo == "tp8") { cfg.tp = 8u; cfg.dp = 1u; }
-                else if (topo == "dp4") { cfg.tp = 1u; cfg.dp = 4u; }
-                else {
-                    std::cerr << "ERROR: unknown --topology '" << topo << "'\n";
-                    return 2;
-                }
-            } else if (arg == "--context-len") {
-                cfg.context_len = static_cast<uint32_t>(std::stoul(need_val("--context-len")));
-            } else if (arg == "--max-seqs") {
-                cfg.max_seqs = static_cast<uint32_t>(std::stoul(need_val("--max-seqs")));
-            } else if (arg == "--drafter") {
-                cfg.drafter_override = need_val("--drafter");
-            } else if (arg == "--lever") {
-                cfg.lever_overrides.push_back(need_val("--lever"));
-            } else if (arg == "--allow-experimental") {
-                cfg.allow_experimental = true;
-            } else {
+            if (!apply_flag(arg, argc, argv, i, o)) {
                 std::cerr << "ERROR: unrecognized argument '" << arg << "'\n";
                 print_usage(argv[0]);
                 return 2;
@@ -3808,53 +3851,76 @@ int main(int argc, char** argv) {
             return 2;
         }
     }
+    return -1;
+}
 
-    if (mode_list_levers) {
-        return cmd_list_levers(emit_json);
+static void print_plan_text(const UnifiedModelSpec& spec, const ExecutionPlan& plan) {
+    std::cout << "Banz Unified Runner Plan: " << spec.model_id
+              << " [" << plan.topology_label << ", " << plan.layers.size() << "L] -> "
+              << (plan.overall_pass ? "PASS" : "FAIL") << "\n"
+              << "  HBM/rank: weights=" << fmt_f64(bytes_to_gib(plan.hbm.weights_bytes), 3) << " GiB"
+              << " kv=" << fmt_f64(bytes_to_gib(plan.hbm.kv_cache_bytes), 3) << " GiB"
+              << " rec=" << fmt_f64(bytes_to_gib(plan.hbm.recurrent_state_bytes), 3) << " GiB"
+              << " dsa=" << fmt_f64(bytes_to_gib(plan.hbm.dsa_arena_bytes), 3) << " GiB"
+              << " free=" << fmt_f64(bytes_to_gib(plan.hbm.free_headroom_bytes), 3) << " GiB"
+              << " (max_kv_tok/rank=" << plan.hbm.max_kv_tokens_per_rank << ")\n"
+              << "  ELFs: " << plan.elf_validation.passed_count << "/" << plan.required_elfs.size()
+              << (plan.elf_validation.checked ? " validated" : " planned") << "\n"
+              << "  Pack: " << plan.pack.mode << " (" << fmt_f64(plan.pack.binding_pct, 2) << "% bound)\n"
+              << "  MME:  prefill=" << plan.mme.prefill_shape_count
+              << " decode=" << plan.mme.decode_shape_count
+              << " unique=" << plan.mme.unique_shape_count << "\n";
+    for (const auto& f : plan.failures) {
+        std::cout << "  FAILURE: " << f << "\n";
     }
-    if (mode_selftest) {
-        return cmd_selftest(cfg.tpc_dir, emit_json);
-    }
-    if (!validate_pack_path.empty()) {
-        return cmd_validate_pack(validate_pack_path, model_spec_path, variant_id, cfg, emit_json);
-    }
-    if (model_spec_path.empty()) {
-        print_usage(argv[0]);
-        return 2;
-    }
+}
 
+static int cmd_plan(const CliOptions& o) {
     UnifiedModelSpec spec{};
     std::string err;
-    if (!load_unified_spec(model_spec_path, variant_id, spec, &err)) {
+    if (!load_unified_spec(o.model_spec_path, o.variant_id, spec, &err)) {
         std::cerr << "ERROR: " << err << "\n";
         return 2;
     }
-
     ExecutionPlan plan{};
-    build_execution_plan(spec, cfg, plan);
-
-    if (emit_json) {
+    build_execution_plan(spec, o.cfg, plan);
+    if (o.emit_json) {
         std::cout << emit_plan_json(plan);
     } else {
-        std::cout << "Banz Unified Runner Plan: " << spec.model_id
-                  << " [" << plan.topology_label << ", " << plan.layers.size() << "L] -> "
-                  << (plan.overall_pass ? "PASS" : "FAIL") << "\n"
-                  << "  HBM/rank: weights=" << fmt_f64(bytes_to_gib(plan.hbm.weights_bytes), 3) << " GiB"
-                  << " kv=" << fmt_f64(bytes_to_gib(plan.hbm.kv_cache_bytes), 3) << " GiB"
-                  << " rec=" << fmt_f64(bytes_to_gib(plan.hbm.recurrent_state_bytes), 3) << " GiB"
-                  << " dsa=" << fmt_f64(bytes_to_gib(plan.hbm.dsa_arena_bytes), 3) << " GiB"
-                  << " free=" << fmt_f64(bytes_to_gib(plan.hbm.free_headroom_bytes), 3) << " GiB"
-                  << " (max_kv_tok/rank=" << plan.hbm.max_kv_tokens_per_rank << ")\n"
-                  << "  ELFs: " << plan.elf_validation.passed_count << "/" << plan.required_elfs.size()
-                  << (plan.elf_validation.checked ? " validated" : " planned") << "\n"
-                  << "  Pack: " << plan.pack.mode << " (" << fmt_f64(plan.pack.binding_pct, 2) << "% bound)\n"
-                  << "  MME:  prefill=" << plan.mme.prefill_shape_count
-                  << " decode=" << plan.mme.decode_shape_count
-                  << " unique=" << plan.mme.unique_shape_count << "\n";
-        for (const auto& f : plan.failures) {
-            std::cout << "  FAILURE: " << f << "\n";
-        }
+        print_plan_text(spec, plan);
     }
-
     return plan.overall_pass ? 0 : 1;
+}
+
+// Engine compile front report (plan dsv41-tp4 4a, E2): CPU only, one JSON document on stdout.
+static int cmd_engine_compile(const CliOptions& o) {
+    banz::CompileReportRequest req{};
+    req.spec_path   = o.model_spec_path;
+    req.tp          = o.cfg.tp;
+    req.rank        = o.rank;
+    req.batch_rows  = o.rows;
+    req.context_len = o.cfg.context_len;
+    req.strict_spec = o.strict_spec;
+    const banz::CompileReportResult res = banz::build_compile_report(req);
+    std::cout << res.json << "\n";
+    return res.exit_code;
+}
+
+} // namespace banz_unified
+
+int main(int argc, char** argv) {
+    using namespace banz_unified;
+    CliOptions o{};
+    if (const int stop = parse_cli(argc, argv, o); stop >= 0) return stop;
+    if (o.list_levers) return cmd_list_levers(o.emit_json);
+    if (o.selftest) return cmd_selftest(o.cfg.tpc_dir, o.emit_json);
+    if (o.engine_compile) return cmd_engine_compile(o);
+    if (!o.validate_pack_path.empty()) {
+        return cmd_validate_pack(o.validate_pack_path, o.model_spec_path, o.variant_id, o.cfg, o.emit_json);
+    }
+    if (o.model_spec_path.empty()) {
+        print_usage(argv[0]);
+        return 2;
+    }
+    return cmd_plan(o);
 }

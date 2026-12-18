@@ -209,6 +209,16 @@ enum {
 };
 static volatile __local__ int g_cfg[CFG_COUNT];
 
+#if defined(SKV_GLM_TURBO)
+#define SKV_CFG_MODE    1
+#define SKV_CFG_SC_KIND 0
+#define SKV_CFG_SWZ     SKV_FLAG_SWIZZLED
+#else
+#define SKV_CFG_MODE    g_cfg[CFG_MODE]
+#define SKV_CFG_SC_KIND g_cfg[CFG_SC_KIND]
+#define SKV_CFG_SWZ     (g_cfg[CFG_FLAGS] & SKV_FLAG_SWIZZLED)
+#endif
+
 static inline float64 skv_neg_inf_f32(void) {
   return (float64)(uint64)0xFF800000u;
 }
@@ -742,9 +752,187 @@ static inline __attribute__((unused)) float128 skv_fast_m0_d256_4h_swz_g256(tens
   return ml;
 }
 
+#if defined(SKV_GLM_TURBO)
+// Sparse absorbed MLA for long chats: 4 query heads share one latent K==V row of 512 INT4 values, one FP32 scale per
+// 256. Selected tokens come in runs of 4 (one pool). Packed INT4 is used as 16 * q (a left shift alone puts it in a
+// signed byte), so the scales carry 1/16 and every product stays exact. All loops are unrolled enough to keep the
+// vector slot busy; packed rows, weights and the 32 FP32 sums live in VLM.
+static __local__ char256 g_t_i8[2 * 4];      // [tile][token]
+static __local__ float64 g_t_w[2 * 4 * 4];   // [tile][token][head], scaled softmax weights
+static __local__ float64 g_t_d[4];           // [token], 4 head logits, one per dual group
+static __local__ float   g_t_s[2 * 4];       // [tile][token]
+static __local__ int     g_t_pos;
+
+#define SKV_T_MOVDG(V, A, B, C, D, M, I) v_f32_mov_dual_group_all_b((V), 0xFFFFFFFFu, A, B, C, D, M, (I))
+
+// Eight 128 lane products for one token and one 256 value tile: 4 heads, both halves.
+#define SKV_T_QK(P, KB, TL)                                                         \
+  P##0 = v_bf16_mac_acc32_b(g_q_bf[0 * SKV_MAX_BF128 + 2 * (TL) + 0], KB.v1, z128); \
+  P##1 = v_bf16_mac_acc32_b(g_q_bf[1 * SKV_MAX_BF128 + 2 * (TL) + 0], KB.v1, z128); \
+  P##2 = v_bf16_mac_acc32_b(g_q_bf[2 * SKV_MAX_BF128 + 2 * (TL) + 0], KB.v1, z128); \
+  P##3 = v_bf16_mac_acc32_b(g_q_bf[3 * SKV_MAX_BF128 + 2 * (TL) + 0], KB.v1, z128); \
+  P##0 = v_bf16_mac_acc32_b(g_q_bf[0 * SKV_MAX_BF128 + 2 * (TL) + 1], KB.v2, P##0); \
+  P##1 = v_bf16_mac_acc32_b(g_q_bf[1 * SKV_MAX_BF128 + 2 * (TL) + 1], KB.v2, P##1); \
+  P##2 = v_bf16_mac_acc32_b(g_q_bf[2 * SKV_MAX_BF128 + 2 * (TL) + 1], KB.v2, P##2); \
+  P##3 = v_bf16_mac_acc32_b(g_q_bf[3 * SKV_MAX_BF128 + 2 * (TL) + 1], KB.v2, P##3)
+
+static inline float128 skv_turbo_run(tensor k_packed, tensor k_scales, tensor block_table, tensor idx_table,
+                                     uint64 g8, uint64 grp_bit, uchar256 m4, uchar256 m2, uchar256 m1,
+                                     float64 m_st, float64 l_st) {
+  const float64 zf = (float64)0.0f;
+  const float128 z128 = {zf, zf};
+  const int b_loc = g_cfg[CFG_B_CUR];
+  const int kv_h = g_cfg[CFG_KV_H0];
+  const int last = g_cfg[CFG_WORK_END] - 3;
+  const int bsh = g_cfg[CFG_BLK_SH];
+  const int bmask = g_cfg[CFG_BLK_TOKS] - 1;
+  const int nblks = g_cfg[CFG_NUM_BLKS];
+  const int lim = s_i32_min(g_cfg[CFG_SEQ_LEN], g_cfg[CFG_MAX_BLKS] << bsh) - 3;
+  const int wlo = g_cfg[CFG_WIN_LO];
+  const int sparse = (g_cfg[CFG_EFF_KS] > 0) ? 1 : 0;
+  const float scale_16 = g_scale_s * 0.0625f;
+  int pos = g_t_pos;
+
+  #pragma clang loop unroll(disable)
+  while (pos < last) {
+    int t0 = pos;
+    int odd = 0;
+    if (sparse != 0) {
+      t0 = s_i32_ld_g(gen_addr((int5){pos + 0, b_loc, 0, 0, 0}, idx_table));
+      const int t1 = s_i32_ld_g(gen_addr((int5){pos + 1, b_loc, 0, 0, 0}, idx_table));
+      const int t2 = s_i32_ld_g(gen_addr((int5){pos + 2, b_loc, 0, 0, 0}, idx_table));
+      const int t3 = s_i32_ld_g(gen_addr((int5){pos + 3, b_loc, 0, 0, 0}, idx_table));
+      odd = (t1 - t0 - 1) | (t2 - t0 - 2) | (t3 - t0 - 3) | (int)(t0 < wlo);
+    }
+    const int sl = t0 & bmask;
+    odd |= (int)(t0 >= lim) | (int)(sl + 3 > bmask);
+    if (odd != 0) {
+      break;
+    }
+    const int pb = s_i32_ld_g(gen_addr((int5){t0 >> bsh, b_loc, 0, 0, 0}, block_table));
+    pos += 4;
+    if (pb < 0 || pb >= nblks) {
+      continue;
+    }
+
+    // Logits: two tokens at a time hide the 4 cycle latency.
+    #pragma clang loop unroll(disable)
+    for (int tk = 0; tk < 4; tk += 2) {
+      const char256 a0 = (char256)(skv_ld_kv_u8(k_packed, 0, sl + tk, kv_h, pb, 1) << (unsigned char)4);
+      const char256 a1 = (char256)(skv_ld_kv_u8(k_packed, 128, sl + tk, kv_h, pb, 1) << (unsigned char)4);
+      const char256 b0 = (char256)(skv_ld_kv_u8(k_packed, 0, sl + tk + 1, kv_h, pb, 1) << (unsigned char)4);
+      const char256 b1 = (char256)(skv_ld_kv_u8(k_packed, 128, sl + tk + 1, kv_h, pb, 1) << (unsigned char)4);
+      const float sa0 = s_f32_ld_g(gen_addr((int5){0, sl + tk, kv_h, pb, 0}, k_scales));
+      const float sa1 = s_f32_ld_g(gen_addr((int5){1, sl + tk, kv_h, pb, 0}, k_scales));
+      const float sb0 = s_f32_ld_g(gen_addr((int5){0, sl + tk + 1, kv_h, pb, 0}, k_scales));
+      const float sb1 = s_f32_ld_g(gen_addr((int5){1, sl + tk + 1, kv_h, pb, 0}, k_scales));
+      g_t_i8[0 + tk] = a0; g_t_i8[4 + tk] = a1; g_t_i8[0 + tk + 1] = b0; g_t_i8[4 + tk + 1] = b1;
+      g_t_s[0 + tk] = sa0; g_t_s[4 + tk] = sa1; g_t_s[0 + tk + 1] = sb0; g_t_s[4 + tk + 1] = sb1;
+      const float ca0 = sa0 * scale_16, ca1 = sa1 * scale_16, cb0 = sb0 * scale_16, cb1 = sb1 * scale_16;
+
+      float128 p0, p1, p2, p3, r0, r1, r2, r3;
+      const bfloat256 ka0 = v_convert_i8_to_bf16_all_b(a0, 0);
+      const bfloat256 kb0 = v_convert_i8_to_bf16_all_b(b0, 0);
+      SKV_T_QK(p, ka0, 0);
+      SKV_T_QK(r, kb0, 0);
+      float64 d0 = (p0.v1 + p0.v2) * ca0, d1 = (p1.v1 + p1.v2) * ca0, d2 = (p2.v1 + p2.v2) * ca0, d3 = (p3.v1 + p3.v2) * ca0;
+      float64 e0 = (r0.v1 + r0.v2) * cb0, e1 = (r1.v1 + r1.v2) * cb0, e2 = (r2.v1 + r2.v2) * cb0, e3 = (r3.v1 + r3.v2) * cb0;
+      const bfloat256 ka1 = v_convert_i8_to_bf16_all_b(a1, 0);
+      const bfloat256 kb1 = v_convert_i8_to_bf16_all_b(b1, 0);
+      SKV_T_QK(p, ka1, 1);
+      SKV_T_QK(r, kb1, 1);
+      d0 = v_f32_mac_b(p0.v1 + p0.v2, ca1, d0, 0); d1 = v_f32_mac_b(p1.v1 + p1.v2, ca1, d1, 0);
+      d2 = v_f32_mac_b(p2.v1 + p2.v2, ca1, d2, 0); d3 = v_f32_mac_b(p3.v1 + p3.v2, ca1, d3, 0);
+      e0 = v_f32_mac_b(r0.v1 + r0.v2, cb1, e0, 0); e1 = v_f32_mac_b(r1.v1 + r1.v2, cb1, e1, 0);
+      e2 = v_f32_mac_b(r2.v1 + r2.v2, cb1, e2, 0); e3 = v_f32_mac_b(r3.v1 + r3.v2, cb1, e3, 0);
+
+      // 4 heads x 64 lanes -> one value per head, two tokens interleaved.
+      const float64 p01 = SKV_T_MOVDG(d1, 0, 0, 0, 1, MkWrA(0, 0, 3, 3), d0) + SKV_T_MOVDG(d0, 2, 3, 0, 0, MkWrA(3, 3, 0, 0), d1);
+      const float64 q01 = SKV_T_MOVDG(e1, 0, 0, 0, 1, MkWrA(0, 0, 3, 3), e0) + SKV_T_MOVDG(e0, 2, 3, 0, 0, MkWrA(3, 3, 0, 0), e1);
+      const float64 p23 = SKV_T_MOVDG(d3, 0, 0, 0, 1, MkWrA(0, 0, 3, 3), d2) + SKV_T_MOVDG(d2, 2, 3, 0, 0, MkWrA(3, 3, 0, 0), d3);
+      const float64 q23 = SKV_T_MOVDG(e3, 0, 0, 0, 1, MkWrA(0, 0, 3, 3), e2) + SKV_T_MOVDG(e2, 2, 3, 0, 0, MkWrA(3, 3, 0, 0), e3);
+      float64 u0 = SKV_T_MOVDG(p01, 0, 2, 0, 0, MkWrA(3, 3, 0, 0), 0), u1 = SKV_T_MOVDG(q01, 0, 2, 0, 0, MkWrA(3, 3, 0, 0), 0);
+      float64 w0 = SKV_T_MOVDG(p01, 1, 3, 0, 0, MkWrA(3, 3, 0, 0), 0), w1 = SKV_T_MOVDG(q01, 1, 3, 0, 0, MkWrA(3, 3, 0, 0), 0);
+      u0 = SKV_T_MOVDG(p23, 0, 0, 0, 2, MkWrA(0, 0, 3, 3), u0); u1 = SKV_T_MOVDG(q23, 0, 0, 0, 2, MkWrA(0, 0, 3, 3), u1);
+      w0 = SKV_T_MOVDG(p23, 0, 0, 1, 3, MkWrA(0, 0, 3, 3), w0); w1 = SKV_T_MOVDG(q23, 0, 0, 1, 3, MkWrA(0, 0, 3, 3), w1);
+      u0 = u0 + w0; u1 = u1 + w1;
+      u0 = u0 + v_f32_mov_group_b(u0, 0xFFFFFFFFu, SKV_SW_SWAP_GRP, 0); u1 = u1 + v_f32_mov_group_b(u1, 0xFFFFFFFFu, SKV_SW_SWAP_GRP, 0);
+      u0 = u0 + v_f32_shuffle_b(u0, m4, 0, 0); u1 = u1 + v_f32_shuffle_b(u1, m4, 0, 0);
+      u0 = u0 + v_f32_shuffle_b(u0, m2, 0, 0); u1 = u1 + v_f32_shuffle_b(u1, m2, 0, 0);
+      u0 = u0 + v_f32_shuffle_b(u0, m1, 0, 0); u1 = u1 + v_f32_shuffle_b(u1, m1, 0, 0);
+      g_t_d[tk] = u0; g_t_d[tk + 1] = u1;
+    }
+
+    // Online softmax over the 4 tokens and the running state (one packed exp, as in the general path).
+    const float64 d0 = g_t_d[0], d1 = g_t_d[1], d2 = g_t_d[2], d3 = g_t_d[3];
+    const float64 mb = v_f32_max_b(v_f32_max_b(d0, d1), v_f32_max_b(d2, d3));
+    const float64 m_new = v_f32_sel_grt_f32_b(l_st, zf, v_f32_max_b(m_st, mb), mb);
+    const float64 m_safe = v_f32_sel_grt_f32_b(l_st, zf, m_st, m_new);
+    float64 earg = v_f32_sel_grt_f32_b(l_st, zf, m_safe - m_new, -100.0f);
+    earg = v_f32_sel_eq_u32_b(g8, 1u, d0 - m_new, earg);
+    earg = v_f32_sel_eq_u32_b(g8, 2u, d1 - m_new, earg);
+    earg = v_f32_sel_eq_u32_b(g8, 3u, d2 - m_new, earg);
+    earg = v_f32_sel_eq_u32_b(g8, 4u, d3 - m_new, earg);
+    const float64 eall = skv_exp_nonpos_f32(earg);
+    const uint64 sh = (0x80u | grp_bit) * 0x01010101u;
+    const float64 ap = v_f32_sel_grt_f32_b(l_st, zf, v_f32_shuffle_b(eall, (uchar256)sh, 0, eall), zf);
+    const float64 wt0 = v_f32_shuffle_b(eall, (uchar256)(sh + 0x01010101u), 0, eall);
+    const float64 wt1 = v_f32_shuffle_b(eall, (uchar256)(sh + 0x02020202u), 0, eall);
+    const float64 wt2 = v_f32_shuffle_b(eall, (uchar256)(sh + 0x03030303u), 0, eall);
+    const float64 wt3 = v_f32_shuffle_b(eall, (uchar256)(sh + 0x04040404u), 0, eall);
+    l_st = v_f32_mac_b(l_st, ap, (wt0 + wt1) + (wt2 + wt3), 0);
+    m_st = m_new;
+    const float64 ap0 = SKV_BCAST_DG(ap, 0), ap1 = SKV_BCAST_DG(ap, 1), ap2 = SKV_BCAST_DG(ap, 2), ap3 = SKV_BCAST_DG(ap, 3);
+
+    #pragma clang loop unroll(disable)
+    for (int tl = 0; tl < 2; ++tl) {
+      const int wb = tl << 4;
+      const float64 x0 = wt0 * (g_t_s[(tl << 2) + 0] * 0.0625f), x1 = wt1 * (g_t_s[(tl << 2) + 1] * 0.0625f);
+      const float64 x2 = wt2 * (g_t_s[(tl << 2) + 2] * 0.0625f), x3 = wt3 * (g_t_s[(tl << 2) + 3] * 0.0625f);
+      g_t_w[wb + 0] = SKV_BCAST_DG(x0, 0); g_t_w[wb + 1] = SKV_BCAST_DG(x0, 1); g_t_w[wb + 2] = SKV_BCAST_DG(x0, 2); g_t_w[wb + 3] = SKV_BCAST_DG(x0, 3);
+      g_t_w[wb + 4] = SKV_BCAST_DG(x1, 0); g_t_w[wb + 5] = SKV_BCAST_DG(x1, 1); g_t_w[wb + 6] = SKV_BCAST_DG(x1, 2); g_t_w[wb + 7] = SKV_BCAST_DG(x1, 3);
+      g_t_w[wb + 8] = SKV_BCAST_DG(x2, 0); g_t_w[wb + 9] = SKV_BCAST_DG(x2, 1); g_t_w[wb + 10] = SKV_BCAST_DG(x2, 2); g_t_w[wb + 11] = SKV_BCAST_DG(x2, 3);
+      g_t_w[wb + 12] = SKV_BCAST_DG(x3, 0); g_t_w[wb + 13] = SKV_BCAST_DG(x3, 1); g_t_w[wb + 14] = SKV_BCAST_DG(x3, 2); g_t_w[wb + 15] = SKV_BCAST_DG(x3, 3);
+    }
+
+    // Values: 8 independent sums per half tile, 4 tokens each.
+    #pragma clang loop unroll(disable)
+    for (int tl = 0; tl < 2; ++tl) {
+     const int wb = tl << 4;
+     #pragma clang loop unroll(full)
+     for (int hi = 0; hi < 2; ++hi) {
+      const int ob = (tl << 2) + (hi << 1);
+      float64 o00 = g_o_acc[0 * SKV_MAX_F32 + ob] * ap0, o01 = g_o_acc[0 * SKV_MAX_F32 + ob + 1] * ap0;
+      float64 o10 = g_o_acc[1 * SKV_MAX_F32 + ob] * ap1, o11 = g_o_acc[1 * SKV_MAX_F32 + ob + 1] * ap1;
+      float64 o20 = g_o_acc[2 * SKV_MAX_F32 + ob] * ap2, o21 = g_o_acc[2 * SKV_MAX_F32 + ob + 1] * ap2;
+      float64 o30 = g_o_acc[3 * SKV_MAX_F32 + ob] * ap3, o31 = g_o_acc[3 * SKV_MAX_F32 + ob + 1] * ap3;
+      #pragma clang loop unroll(full)
+      for (int tk = 0; tk < 4; ++tk) {
+        const bfloat256 vb = v_convert_i8_to_bf16_all_b(g_t_i8[(tl << 2) + tk], 0);
+        const float128 vf = v_convert_bf16_to_f32_all_b(hi == 0 ? vb.v1 : vb.v2);
+        const float64 h0 = g_t_w[wb + (tk << 2) + 0], h1 = g_t_w[wb + (tk << 2) + 1];
+        const float64 h2 = g_t_w[wb + (tk << 2) + 2], h3 = g_t_w[wb + (tk << 2) + 3];
+        o00 = v_f32_mac_b(h0, vf.v1, o00, 0); o01 = v_f32_mac_b(h0, vf.v2, o01, 0);
+        o10 = v_f32_mac_b(h1, vf.v1, o10, 0); o11 = v_f32_mac_b(h1, vf.v2, o11, 0);
+        o20 = v_f32_mac_b(h2, vf.v1, o20, 0); o21 = v_f32_mac_b(h2, vf.v2, o21, 0);
+        o30 = v_f32_mac_b(h3, vf.v1, o30, 0); o31 = v_f32_mac_b(h3, vf.v2, o31, 0);
+      }
+      g_o_acc[0 * SKV_MAX_F32 + ob] = o00; g_o_acc[0 * SKV_MAX_F32 + ob + 1] = o01;
+      g_o_acc[1 * SKV_MAX_F32 + ob] = o10; g_o_acc[1 * SKV_MAX_F32 + ob + 1] = o11;
+      g_o_acc[2 * SKV_MAX_F32 + ob] = o20; g_o_acc[2 * SKV_MAX_F32 + ob + 1] = o21;
+      g_o_acc[3 * SKV_MAX_F32 + ob] = o30; g_o_acc[3 * SKV_MAX_F32 + ob + 1] = o31;
+     }
+    }
+  }
+  g_t_pos = pos;
+  const float128 ml = {m_st, l_st};
+  return ml;
+}
+#endif  // SKV_GLM_TURBO
+
 // Four-token sparse absorbed-MLA path. The eight packed D=512 tiles and their
 // scales stay in VRFs from QK through PV, so shared K==V is never staged in VLM.
-static inline float128 skv_fast_m1_sparse_d512_4h_q4(tensor k_packed,
+static inline __attribute__((unused)) float128 skv_fast_m1_sparse_d512_4h_q4(tensor k_packed,
                                                        tensor k_scales,
                                                        int sl,
                                                        int kv_h,
@@ -913,9 +1101,15 @@ void main(tensor q,
     return;
   }
 
+#if defined(SKV_GLM_TURBO)
+  if (mode != 1 || (flags & SKV_FLAG_SWIZZLED) == 0 || SKV_DIM(q, 0) != 512 || (group_size != 256 && SKV_DIM(k_scales, 0) != 2)) {
+    goto bad_cfg;
+  }
+#else
   if (mode != 0 && mode != 1) {
     goto bad_cfg;
   }
+#endif
 
   const int d_head           = SKV_DIM(q, 0);
   const int h_q              = SKV_DIM(q, 1);
@@ -1124,6 +1318,19 @@ void main(tensor q,
 
         #pragma clang loop unroll(disable)
         while (cur_pos < g_cfg[CFG_WORK_END]) {
+#if defined(SKV_GLM_TURBO)
+          if (blk_rem == 0 && g_cfg[CFG_POW2_BLK] != 0 && g_cfg[CFG_N_GRP] == 4) {
+            g_t_pos = cur_pos;
+            const float128 ml_run = skv_turbo_run(k_packed, k_scales, block_table, idx_table, g8, grp_bit, m4, m2, m1, m_st, l_st);
+            m_st = ml_run.v1;
+            l_st = ml_run.v2;
+            cur_pos = g_t_pos;
+            if (cur_pos >= g_cfg[CFG_WORK_END]) {
+              continue;
+            }
+          }
+          const int ran_sparse_q4 = 0;
+#else
           int ran_sparse_q4 = 0;
           if (g_cfg[CFG_MODE] == 1 && g_cfg[CFG_NTILES] == 2 &&
               g_cfg[CFG_SC_KIND] <= 1 &&
@@ -1162,6 +1369,7 @@ void main(tensor q,
               }
             }
           }
+#endif
           if (ran_sparse_q4 != 0) {
             continue;
           }
@@ -1243,10 +1451,10 @@ void main(tensor q,
           float64 dt0 = zero_f;
           {
             const int nt     = g_cfg[CFG_NTILES];
-            const int sk     = g_cfg[CFG_SC_KIND];
-            const int swz    = g_cfg[CFG_FLAGS] & SKV_FLAG_SWIZZLED;
+            const int sk     = SKV_CFG_SC_KIND;
+            const int swz    = SKV_CFG_SWZ;
             const int use_l0 = g_cfg[CFG_FLAGS] & SKV_FLAG_L0_CACHE;
-            const int is_mla = g_cfg[CFG_MODE];
+            const int is_mla = SKV_CFG_MODE;
             const int kv_h0  = g_cfg[CFG_KV_H0];
             const int n_grp  = g_cfg[CFG_N_GRP];
             const int t_sl   = g_tok_sl[0];
@@ -1291,10 +1499,10 @@ void main(tensor q,
 
           {
             const int nt     = g_cfg[CFG_NTILES];
-            const int sk     = g_cfg[CFG_SC_KIND];
-            const int swz    = g_cfg[CFG_FLAGS] & SKV_FLAG_SWIZZLED;
+            const int sk     = SKV_CFG_SC_KIND;
+            const int swz    = SKV_CFG_SWZ;
             const int use_l0 = g_cfg[CFG_FLAGS] & SKV_FLAG_L0_CACHE;
-            const int is_mla = g_cfg[CFG_MODE];
+            const int is_mla = SKV_CFG_MODE;
             const int kv_h0  = g_cfg[CFG_KV_H0];
             const int n_grp  = g_cfg[CFG_N_GRP];
             const int t_sl   = g_tok_sl[0];

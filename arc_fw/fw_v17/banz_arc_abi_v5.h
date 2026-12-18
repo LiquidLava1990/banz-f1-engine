@@ -143,7 +143,7 @@
 #define BANZ_V5_MAX_TIER_QMAN_BYTES   2048u
 #define BANZ_V5_MAX_ROW_STRIDE        0x01000000u  /* 16 MiB max per-row stride */
 
-/* Hard firmware validation bounds (Audit P0-4, P0-5, P0-6). */
+/* Hard firmware validation bounds (Sol P0-4, P0-5, P0-6). */
 #define BANZ_ARC_MAX_EXPERTS          1024u
 #define BANZ_ARC_MAX_SLOTS            256u
 #define BANZ_ARC_MAX_SOB_DCORE        3u

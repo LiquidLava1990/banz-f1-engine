@@ -1,0 +1,1087 @@
+// SPDX-License-Identifier: Apache-2.0
+// banz_dsv41_serve: the DeepSeek V4.1 1214 runner's request loop, card free so CPU tests drive
+// it with a fake stepper. Supports protocol v1 (FIFO, one request at a time, max_slots == 1)
+// and protocol v2 (continuous batching with enqueue/cancel and chunked prefill via BatchLoop).
+// Parsing and frames reuse banz_glm53_p3_helpers.hpp; sampling reuses banz_topk_sampler.hpp.
+// The 1214's effort lives in its rendered prompt, so the runner ignores reasoning_effort.
+#pragma once
+
+#include "banz_dsv41_batch_sched.hpp"
+#include "banz_dsv41_mtp.hpp"
+#include "banz_glm53_p3_helpers.hpp"
+#include "banz_topk_sampler.hpp"
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cmath>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <mutex>
+#include <numeric>
+#include <optional>
+#include <span>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace banz::dsv41::serve {
+
+namespace p3  = banz_glm53_p3;
+namespace mtp = banz::dsv41::mtp;
+
+constexpr int32_t  kEosId        = 1;      // <|end of sentence|>, config.json eos_token_id
+constexpr int32_t  kThinkOpen     = 128821; // <think>
+constexpr int32_t  kThinkClose    = 128822; // </think>
+constexpr uint32_t kMaxPositions  = 512u;   // default top-k bound when the indexer is off
+constexpr uint32_t kSampleTopK    = 64u;    // the sampler's candidate set (banz_topk)
+constexpr const char* kModelName  = "deepseek_v4.1_flash_1214";
+
+using Clock = std::chrono::steady_clock;
+
+// One step of every rank: on the cards (the runner's crew) or a fake (the CPU test).
+class Stepper {
+public:
+    virtual ~Stepper() = default;
+    // A new sequence: fresh KV, compressor tails and n-gram history on every rank.
+    virtual bool reset(std::string& err) = 0;
+    // Token `token` at position `p`; with `want` the gathered FP32 logits of the whole vocab into `logits`.
+    virtual bool step(int32_t p, int32_t token, bool want, std::vector<float>& logits, std::string& err) = 0;
+    // Per-slot reset hook (defaults to reset() for single-slot Steppers).
+    virtual bool reset_slot(uint32_t slot_id, std::string& err) {
+        (void)slot_id;
+        return reset(err);
+    }
+    // Per-slot step hook (defaults to step() for single-slot Steppers).
+    virtual bool step_slot(uint32_t slot_id, int32_t p, int32_t token, bool want, std::vector<float>& logits,
+                           std::string& err) {
+        (void)slot_id;
+        return step(p, token, want, logits, err);
+    }
+    // The least free HBM of any rank; every terminal frame reports it (the server's admission reads it).
+    virtual uint64_t free_hbm_bytes() const = 0;
+};
+
+struct BatchRow {
+    uint32_t slot_id     = 0u;
+    int32_t  position    = 0;
+    int32_t  token       = 0;
+    bool     want_logits = false;
+};
+
+// Multi-row step interface consumed by BatchLoop (protocol v2).
+class BatchStepper {
+public:
+    virtual ~BatchStepper() = default;
+    virtual bool reset_slot(uint32_t slot_id, std::string& err) = 0;
+    virtual bool step_batch(const std::vector<BatchRow>& rows,
+                            uint32_t padded_bucket,
+                            bool zero_overhead_sync,
+                            std::vector<std::vector<float>>& logits_out,
+                            std::string& err) = 0;
+    virtual uint64_t free_hbm_bytes() const = 0;
+    // The deepest speculative verify a slot takes back (session::max_verify_depth); 0: no verify (the default).
+    virtual uint32_t max_verify_depth() const { return 0u; }
+    // Chat slot `slot_id` back at `committed` positions after a verify, `tail` its last kept tokens (the n-gram look
+    // back, FedTail); a stepper with no verify refuses it.
+    virtual bool rollback_slot(uint32_t slot_id, std::span<const int32_t> tail, uint64_t committed, std::string& err) {
+        (void)slot_id;
+        (void)tail;
+        (void)committed;
+        return (err = "this stepper takes no speculative verify", false);
+    }
+};
+
+// ---- DSpark / MTP speculative decode (BANZ_DSV41_NEXTN, greedy requests only, opt in) ----
+
+// The tokens a slot fed last, at most kTailTokens (the engram n-gram look back, max_ngram - 1), and how many it fed.
+inline constexpr size_t kTailTokens = 7u;
+
+struct FedTail {
+    std::vector<int32_t> tokens;  // the latest last
+    uint64_t             fed = 0u;
+
+    void push(int32_t token) {
+        tokens.push_back(token);
+        if (tokens.size() > kTailTokens) tokens.erase(tokens.begin());
+        ++fed;
+    }
+    void reset(const std::vector<int32_t>& prompt) {
+        const size_t keep = std::min(prompt.size(), kTailTokens);
+        tokens.assign(prompt.end() - std::ptrdiff_t(keep), prompt.end());
+        fed = prompt.size();
+    }
+};
+
+// Where drafts come from: the on-card DSpark stages (Wave 13) or a test's fake.
+class DraftSource {
+public:
+    virtual ~DraftSource() = default;
+    // Up to `depth` drafts following `anchor`, the token chat slot `slot` feeds at position `p`.
+    virtual bool draft(uint32_t slot, int32_t p, int32_t anchor, uint32_t depth, std::vector<int32_t>& out,
+                       std::string& err) = 0;
+    // A verify kept `kept` fed rows of slot `slot` from position `p` (the anchor's): their hidden tap rows commit.
+    virtual bool commit(uint32_t slot, int32_t p, uint32_t kept, std::string& err) = 0;
+};
+
+struct SpecStats {
+    uint64_t drafted  = 0u;
+    uint64_t accepted = 0u;
+    uint64_t verifies = 0u;
+};
+
+inline std::string format_mtp_stats(const SpecStats& s) {
+    return "[STATS] mtp accepted=" + std::to_string(s.accepted) + " drafted=" + std::to_string(s.drafted) +
+           " verifies=" + std::to_string(s.verifies);
+}
+
+// One slot's verify in a step: its anchor at `position`, the drafts after it (rows first_row .. first_row + drafts)
+// and, once verified, how many drafts the target kept.
+struct SpecLane {
+    uint32_t             slot      = 0u;
+    int32_t              position  = 0;
+    int32_t              anchor    = 0;
+    std::vector<int32_t> drafts;
+    size_t               first_row = 0u;
+    uint32_t             accepted  = 0u;
+};
+
+// The greedy verify of DSpark drafts over a BatchStepper: a slot's anchor and drafts in one step_batch, every row's
+// logits, mtp::verify_draft_greedy, the kept prefix emitted, the rejected rows taken back (rollback_slot) and the kept
+// rows committed to the drafter. Exact: every emitted token is the target's own greedy pick of a row whose fed history
+// is the kept sequence, so the output is token for token the plain greedy decode's.
+class SpecDecoder {
+public:
+    SpecDecoder(BatchStepper& stepper, DraftSource& draft, mtp::MtpConfig cfg)
+        : stepper_(stepper), draft_(draft), cfg_(cfg) {}
+
+    bool             on() const noexcept { return cfg_.mode != mtp::MtpMode::Off; }
+    const SpecStats& stats() const noexcept { return stats_; }
+
+    // Drafts for a greedy request among `active` decoding slots with room for `room` more fed rows past its anchor.
+    uint32_t depth(uint32_t active, uint32_t room, const p3::SamplingParams& sp) const {
+        if (!on() || sp.temperature > 1e-6f) return 0u;
+        static const uint32_t max_slots = []() -> uint32_t {
+            const char* v = std::getenv("BANZ_DSV41_MTP_MAX_SLOTS");
+            if (v == nullptr || v[0] == '\0') return 0u;
+            char* end = nullptr;
+            const unsigned long n = std::strtoul(v, &end, 10);
+            return (end != v && *end == '\0') ? static_cast<uint32_t>(n) : 0u;
+        }();
+        if (max_slots > 0u && active > max_slots) return 0u;
+        return std::min({mtp::choose_draft_depth(cfg_, active), stepper_.max_verify_depth(), room});
+    }
+
+    // `lane`'s drafts (at most `depth`) and its rows appended to `rows`: the anchor, then every draft, all wanting
+    // logits at consecutive positions.
+    bool propose(SpecLane& lane, uint32_t depth, std::vector<BatchRow>& rows, std::string& err) {
+        lane.drafts.clear();
+        if (depth > 0u && !draft_.draft(lane.slot, lane.position, lane.anchor, depth, lane.drafts, err)) return false;
+        if (lane.drafts.size() > depth) lane.drafts.resize(depth);
+        lane.first_row = rows.size();
+        rows.push_back(BatchRow{lane.slot, lane.position, lane.anchor, true});
+        for (size_t i = 0; i < lane.drafts.size(); ++i) {
+            rows.push_back(BatchRow{lane.slot, lane.position + int32_t(i + 1u), lane.drafts[i], true});
+        }
+        return true;
+    }
+
+    // The drafts the target keeps (lane.accepted) from the lane's rows of `logits` (a whole vocab a row).
+    bool accept(SpecLane& lane, const std::vector<std::vector<float>>& logits, std::string& err) {
+        const size_t rows = lane.drafts.size() + 1u;
+        if (lane.first_row + rows > logits.size() || logits[lane.first_row].empty()) {
+            return (err = "verify of slot " + std::to_string(lane.slot) + ": rows past the step's logits", false);
+        }
+        const size_t vocab = logits[lane.first_row].size();
+        scratch_.resize(rows * vocab);
+        for (size_t i = 0; i < rows; ++i) {
+            const std::vector<float>& row = logits[lane.first_row + i];
+            if (row.size() != vocab) return (err = "verify rows of unequal vocab", false);
+            std::copy(row.begin(), row.end(), scratch_.begin() + std::ptrdiff_t(i * vocab));
+        }
+        const mtp::VerifyResult v = mtp::verify_draft_greedy(lane.drafts, scratch_, uint32_t(vocab));
+        if (v.bonus_token < 0) return (err = "verify of slot " + std::to_string(lane.slot) + ": non-finite logits", false);
+        lane.accepted = v.num_accepted;
+        stats_.drafted += lane.drafts.size();
+        stats_.accepted += v.num_accepted;
+        stats_.verifies += 1u;
+        return true;
+    }
+
+    // After the lane's tokens were emitted and `tail` holds its kept fed tokens: the rejected rows taken back, then
+    // the kept rows committed to the drafter.
+    bool settle(const SpecLane& lane, const FedTail& tail, std::string& err) {
+        const bool rejected = lane.accepted < lane.drafts.size();
+        if (rejected && !stepper_.rollback_slot(lane.slot, tail.tokens, tail.fed, err)) return false;
+        return draft_.commit(lane.slot, lane.position, lane.accepted + 1u, err);
+    }
+
+    // One slot's verify step (protocol v1): propose, step_batch, accept, `tail` advanced over the kept tokens, settle.
+    // `logits` gets every row's logits.
+    bool verify(SpecLane& lane, uint32_t depth, FedTail& tail, std::vector<std::vector<float>>& logits,
+                std::string& err) {
+        std::vector<BatchRow> rows;
+        if (!propose(lane, depth, rows, err) || !stepper_.step_batch(rows, 0u, false, logits, err) ||
+            !accept(lane, logits, err)) {
+            return false;
+        }
+        tail.push(lane.anchor);
+        for (uint32_t i = 0; i < lane.accepted; ++i) tail.push(lane.drafts[i]);
+        return settle(lane, tail, err);
+    }
+
+private:
+    BatchStepper&      stepper_;
+    DraftSource&       draft_;
+    mtp::MtpConfig     cfg_;
+    SpecStats          stats_{};
+    std::vector<float> scratch_;
+};
+
+// Sequential adapter over a single-row Stepper until the multi-row driver step is wired.
+class SerialBatchStepper final : public BatchStepper {
+public:
+    explicit SerialBatchStepper(Stepper& inner) : inner_(inner) {}
+
+    bool reset_slot(uint32_t slot_id, std::string& err) override { return inner_.reset_slot(slot_id, err); }
+
+    bool step_batch(const std::vector<BatchRow>& rows,
+                    uint32_t padded_bucket,
+                    bool zero_overhead_sync,
+                    std::vector<std::vector<float>>& logits_out,
+                    std::string& err) override {
+        (void)padded_bucket;
+        (void)zero_overhead_sync;
+        logits_out.resize(rows.size());
+        // TODO: batched driver call once m>1 step is wired
+        for (size_t i = 0u; i < rows.size(); ++i) {
+            const BatchRow& r = rows[i];
+            if (!r.want_logits) logits_out[i].clear();
+            if (!inner_.step_slot(r.slot_id, r.position, r.token, r.want_logits, logits_out[i], err)) return false;
+        }
+        return true;
+    }
+
+    uint64_t free_hbm_bytes() const override { return inner_.free_hbm_bytes(); }
+
+private:
+    Stepper& inner_;
+};
+
+// The frame writer: one JSONL line a call through `sink`, whole lines only (the stdin thread answers pings while the
+// request loop streams).
+class Wire {
+public:
+    using Sink = std::function<void(const std::string&)>;
+    explicit Wire(Sink sink) : sink_(std::move(sink)) {}
+    void put(const std::string& line) {
+        const std::lock_guard<std::mutex> lock(mu_);
+        sink_(line);
+    }
+
+private:
+    Sink       sink_;
+    std::mutex mu_;
+};
+
+// The runner's ready line: exact protocol v1 frame when `max_slots == 1 && !proto_v2`,
+// otherwise protocol v2 announcing `max_slots` and continuous-batching capabilities.
+inline std::string format_ready(uint32_t tp, uint32_t max_slots = 1u, bool proto_v2 = false) {
+    const uint32_t slots = sched::clamp_slots(max_slots);
+    const bool     v2    = proto_v2 || slots > 1u;
+    std::string    out   = std::string("{\"event\":\"ready\",\"model\":\"") + kModelName +
+                      "\",\"tp\":" + std::to_string(tp) + ",\"protocol_version\":" + (v2 ? "2" : "1") +
+                      ",\"max_slots\":" + std::to_string(slots);
+    if (v2) {
+        const char* cb = slots > 1u ? "true" : "false";
+        out += std::string(",\"continuous_batching\":") + cb +
+               ",\"chunked_prefill\":true,\"prefix_checkpoints\":false,\"queued_progress\":" + cb;
+    }
+    out += "}";
+    return out;
+}
+
+// `raw` with every reasoning_effort string value as null. The 1214's effort lives in its rendered prompt and its
+// server sends names GLM's parser refuses (low, off); null is that parser's own "keep the current effort".
+inline std::string without_effort(std::string_view raw) {
+    const std::string key = "\"reasoning_effort\"";
+    std::string       line(raw);
+    for (size_t k = line.find(key); k != std::string::npos; k = line.find(key, k + key.size())) {
+        size_t v = line.find_first_not_of(" \t", k + key.size());
+        if (v == std::string::npos || line[v] != ':') continue;
+        v                = line.find_first_not_of(" \t", v + 1);
+        const size_t end = v == std::string::npos || line[v] != '"' ? std::string::npos : line.find('"', v + 1);
+        if (end == std::string::npos || line.find('\\', v + 1) < end) continue;
+        line.replace(v, end - v + 1, "null");
+    }
+    return line;
+}
+
+// Commands from the server: pings answered at once, cancels recorded in a bounded set,
+// generate (and enqueue when allow_v2 is true) queued in order, shutdown or EOF closing it.
+class Inbox {
+public:
+    explicit Inbox(Wire& wire, bool allow_v2 = false) : wire_(wire), allow_v2_(allow_v2) {}
+
+    void line(std::string_view raw) {
+        if (raw.find_first_not_of(" \t\r\n") == std::string_view::npos) return;
+        p3::StdioCmd cmd{};
+        std::string  err;
+        if (!p3::parse_stdio_jsonl_line(without_effort(raw), cmd, &err)) {
+            if (cmd.id != 0ULL) {
+                wire_.put(p3::format_error_jsonl(cmd.id, err, cmd.gen.is_v2_enqueue));
+            } else {
+                wire_.put(p3::format_cmd_error_jsonl(err, cmd.cmd_seq, cmd.has_cmd_seq, false));
+            }
+            return;
+        }
+        take(cmd);
+    }
+
+    void close() {
+        const std::lock_guard<std::mutex> lock(mu_);
+        closed_.store(true);
+        cv_.notify_all();
+    }
+
+    bool closed() const noexcept { return closed_.load(); }
+
+    // The next request in order; false once closed (requests still queued then are dropped).
+    bool next(p3::StdioGenerateReq& out) {
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_.wait(lock, [this] { return closed_.load() || !queue_.empty(); });
+        if (closed_.load()) return false;
+        out = std::move(queue_.front());
+        queue_.pop_front();
+        return true;
+    }
+
+    bool try_next(p3::StdioGenerateReq& out) {
+        const std::lock_guard<std::mutex> lock(mu_);
+        if (closed_.load() || queue_.empty()) return false;
+        out = std::move(queue_.front());
+        queue_.pop_front();
+        return true;
+    }
+
+    // Blocks only when `has_active` is false; returns false once closed.
+    bool wait_activity(bool has_active) {
+        if (has_active) return !closed_.load();
+        std::unique_lock<std::mutex> lock(mu_);
+        cv_.wait(lock, [this] { return closed_.load() || !queue_.empty() || !cancel_events_.empty(); });
+        return !closed_.load();
+    }
+
+    bool cancelled(uint64_t id) const {
+        if (closed_.load()) return true;
+        const std::lock_guard<std::mutex> lock(mu_);
+        return cancels_.contains(id);
+    }
+
+    std::vector<uint64_t> drain_cancels() {
+        const std::lock_guard<std::mutex> lock(mu_);
+        std::vector<uint64_t>             out(cancel_events_.begin(), cancel_events_.end());
+        cancel_events_.clear();
+        return out;
+    }
+
+    void clear_cancel(uint64_t id) {
+        const std::lock_guard<std::mutex> lock(mu_);
+        cancels_.erase(id);
+    }
+
+private:
+    void take(p3::StdioCmd& cmd) {
+        using K = p3::StdioCmdKind;
+        if (cmd.kind == K::Ping) return wire_.put(p3::format_pong_jsonl(cmd.seq));
+        if (cmd.kind == K::Shutdown) return close();
+        if (cmd.kind == K::Cancel) {
+            const std::lock_guard<std::mutex> lock(mu_);
+            cancels_.insert(cmd.id);
+            cancel_events_.push_back(cmd.id);
+            cv_.notify_all();
+            return;
+        }
+        if (cmd.kind == K::EvictSlot || cmd.kind == K::EvictIdleSlot) {
+            return wire_.put(p3::format_cmd_error_jsonl("prefix checkpoints not enabled", cmd.cmd_seq, cmd.has_cmd_seq));
+        }
+        if (cmd.kind == K::Enqueue && !allow_v2_) {
+            return wire_.put(p3::format_cmd_error_jsonl("the 1214 runner serves protocol v1", cmd.cmd_seq, cmd.has_cmd_seq));
+        }
+        if (cmd.kind != K::Generate && cmd.kind != K::Enqueue) {
+            const char* msg = allow_v2_ ? "unsupported command" : "the 1214 runner serves protocol v1";
+            return wire_.put(p3::format_cmd_error_jsonl(msg, cmd.cmd_seq, cmd.has_cmd_seq));
+        }
+        const std::lock_guard<std::mutex> lock(mu_);
+        queue_.push_back(std::move(cmd.gen));
+        cv_.notify_all();
+    }
+
+    Wire&                            wire_;
+    bool                             allow_v2_ = false;
+    mutable std::mutex               mu_;
+    std::condition_variable          cv_;
+    std::deque<p3::StdioGenerateReq> queue_;
+    p3::BoundedCancelSet             cancels_{4096u};
+    std::deque<uint64_t>             cancel_events_;
+    std::atomic<bool>                closed_{false};
+};
+
+// A sampled token with its probability under the sampler (greedy: the softmax of the whole vocab).
+struct Pick {
+    int32_t token   = -1;
+    double  prob    = 1.0;
+    double  logprob = 0.0;
+};
+
+// The `k` best ids of `logits`, best first, the lower id on ties.
+inline std::vector<int32_t> best_ids(const std::vector<float>& logits, size_t k) {
+    std::vector<int32_t> ids(logits.size());
+    std::iota(ids.begin(), ids.end(), 0);
+    k = std::min(k, ids.size());
+    std::partial_sort(ids.begin(), ids.begin() + std::ptrdiff_t(k), ids.end(), [&](int32_t a, int32_t b) {
+        return logits[size_t(a)] > logits[size_t(b)] || (logits[size_t(a)] == logits[size_t(b)] && a < b);
+    });
+    ids.resize(k);
+    return ids;
+}
+
+// Greedy: the first maximum (model.py argmax), its probability the softmax over the whole vocab.
+inline Pick greedy(const std::vector<float>& logits) {
+    const auto  it  = std::max_element(logits.begin(), logits.end());
+    const float top = *it;
+    double      sum = 0.0;
+    for (const float v : logits) sum += std::exp(double(v) - double(top));
+    Pick p;
+    p.token   = int32_t(it - logits.begin());
+    p.logprob = -std::log(sum);
+    p.prob    = std::exp(p.logprob);
+    return p;
+}
+
+// The request's sampler at decode step `step`: greedy at temperature 0, else banz_topk's seeded draw over the 64
+// best (BF16 logits). A token of -1 means non-finite logits.
+inline Pick sample(const std::vector<float>& logits, const p3::SamplingParams& sp, uint64_t step) {
+    if (logits.empty() || !std::isfinite(*std::max_element(logits.begin(), logits.end()))) return Pick{};
+    if (!(sp.temperature > 1e-6f)) return greedy(logits);
+    std::vector<banz_topk::TopkCandidate> cands;
+    for (const int32_t id : best_ids(logits, kSampleTopK)) {
+        cands.push_back({banz_topk::f32_to_bf16_rne(logits[size_t(id)]), id});
+    }
+    banz_topk::TopkSamplingParams tp;
+    tp.temperature = sp.temperature;
+    tp.top_k       = sp.top_k;
+    tp.top_p       = sp.top_p;
+    tp.min_p       = sp.min_p;
+    tp.seed        = sp.seed;
+    const banz_topk::TopkSampleOutcome o = banz_topk::sample_from_topk64(cands.data(), uint32_t(cands.size()), tp, step);
+    return o.token_id < 0 || o.score_nan ? Pick{} : Pick{o.token_id, o.prob, o.logprob};
+}
+
+// Why a request cannot run (empty when it can).
+inline std::string refusal(const p3::StdioGenerateReq& req, uint32_t max_positions, size_t vocab) {
+    if (req.prompt_ids.empty()) return "empty prompt";
+    if (req.max_tokens == 0u) return "max_tokens 0";
+    if (req.prompt_ids.size() >= max_positions) {
+        std::string msg = "prompt of " + std::to_string(req.prompt_ids.size()) +
+                          " tokens: the 1214 runner serves prompts below " + std::to_string(max_positions) + " tokens";
+        if (max_positions <= kMaxPositions) msg += " until the indexer lands (P9)";
+        return msg;
+    }
+    for (const int32_t id : req.prompt_ids) {
+        if (id < 0 || size_t(id) >= vocab) return "token id " + std::to_string(id) + " outside the vocab";
+    }
+    return {};
+}
+
+inline double elapsed_ms(Clock::time_point from, Clock::time_point to) noexcept {
+    return std::chrono::duration<double, std::milli>(to - from).count();
+}
+
+struct RequestTiming {
+    uint64_t id         = 0u;
+    double   prefill_ms = 0.0;
+    double   decode_ms  = 0.0;
+    double   step_ms    = 0.0;
+};
+
+// Updates TTFT on the first generated token and running decode rate on subsequent tokens.
+inline void record_token_timing(p3::StdioStats& stats, Clock::time_point start) {
+    const double ms = std::chrono::duration<double, std::milli>(Clock::now() - start).count();
+    if (stats.output_tokens++ == 0u) {
+        stats.ttft_ms = ms;
+        return;
+    }
+    const double decode_ms = ms - stats.ttft_ms;
+    stats.step_ms          = decode_ms / double(stats.output_tokens - 1u);
+    stats.decode_tok_s     = stats.step_ms > 0.0 ? 1000.0 / stats.step_ms : 0.0;
+}
+
+// Protocol v1 loop: one request to its terminal frame. serve() returns false only when the stepper failed.
+class Loop {
+public:
+    Loop(Stepper& stepper, Wire& wire, const Inbox& inbox, size_t vocab, uint32_t max_positions = kMaxPositions)
+        : stepper_(stepper), wire_(wire), inbox_(inbox), vocab_(vocab), max_positions_(max_positions) {}
+
+    bool                 has_timing() const noexcept { return has_timing_; }
+    const RequestTiming& last_timing() const noexcept { return last_timing_; }
+    // DSpark verify for greedy requests (nullptr: off, the decode exactly as before).
+    void                 set_speculation(SpecDecoder* spec) noexcept { spec_ = spec; }
+
+    bool serve(const p3::StdioGenerateReq& req) {
+        has_timing_           = false;
+        last_timing_          = RequestTiming{};
+        prefill_done_         = false;
+        const std::string why = refusal(req, max_positions_, vocab_);
+        if (!why.empty()) {
+            wire_.put(p3::format_error_jsonl(req.id, why));
+            return true;
+        }
+        start_                = Clock::now();
+        stats_                = p3::StdioStats{};
+        stats_.prompt_tokens  = req.prompt_ids.size();
+        stats_.free_hbm_bytes = stepper_.free_hbm_bytes();
+        stats_.free_hbm_gib   = double(stats_.free_hbm_bytes) / double(1ull << 30);
+        std::vector<float> logits;
+        std::string        err;
+        const Outcome      o = prefill(req, logits, err);
+        if (o == Outcome::Failed) return fail(req, err);
+        if (o == Outcome::Cancelled) return finish(req, std::nullopt, false, "cancelled");
+        prefill_end_  = Clock::now();
+        prefill_done_ = true;
+        return decode(req, logits);
+    }
+
+private:
+    enum class Outcome : uint8_t { Done, Cancelled, Failed };
+
+    Outcome prefill(const p3::StdioGenerateReq& req, std::vector<float>& logits, std::string& err) {
+        if (!stepper_.reset(err)) return Outcome::Failed;
+        const size_t n = req.prompt_ids.size();
+        for (size_t i = 0; i < n; ++i) {
+            if (inbox_.cancelled(req.id)) return Outcome::Cancelled;
+            if (!stepper_.step(int32_t(i), req.prompt_ids[i], i + 1 == n, logits, err)) return Outcome::Failed;
+            wire_.put(p3::format_progress_jsonl(req.id, i + 1));
+        }
+        return Outcome::Done;
+    }
+
+    enum class Next : uint8_t { Go, Done, Failed };
+
+    static Next ended(bool ok) noexcept { return ok ? Next::Done : Next::Failed; }
+
+    // Sampled token `k` of the row at position `p`: the request ended (stop, length, cancelled, a non-finite row) or
+    // the token's frame sent.
+    Next emit(const p3::StdioGenerateReq& req, const Pick& k, int32_t p, bool& thinking) {
+        if (k.token < 0) return ended(fail(req, "non-finite logits at position " + std::to_string(p)));
+        record_token_timing(stats_, start_);
+        const bool was = thinking;
+        thinking       = k.token == kThinkOpen || (thinking && k.token != kThinkClose);
+        if (k.token == kEosId) return ended(finish(req, std::nullopt, was, "stop"));
+        if (stats_.output_tokens >= req.max_tokens || uint32_t(p) + 1u >= max_positions_) {
+            return ended(finish(req, k.token, was, "length"));
+        }
+        if (inbox_.cancelled(req.id)) return ended(finish(req, std::nullopt, was, "cancelled"));
+        wire_.put(p3::format_token_jsonl(req.id, k.token, "", was, k.prob, k.logprob, false));
+        return Next::Go;
+    }
+
+    bool decode(const p3::StdioGenerateReq& req, std::vector<float>& logits) {
+        if (spec_ != nullptr && spec_->on()) return decode_spec(req, logits);
+        bool    thinking = req.prompt_ids.back() == kThinkOpen;
+        int32_t p        = int32_t(req.prompt_ids.size()) - 1;
+        for (;;) {
+            const Pick k = sample(logits, req.sampling, stats_.output_tokens);
+            const Next n = emit(req, k, p, thinking);
+            if (n != Next::Go) return n == Next::Done;
+            std::string err;
+            if (!stepper_.step(++p, k.token, true, logits, err)) return fail(req, err);
+        }
+    }
+
+    // Greedy decode with DSpark verify: each pick of `picks` came from the row at `row` + i; the last one is the
+    // anchor fed next, at `row` + picks.
+    bool decode_spec(const p3::StdioGenerateReq& req, std::vector<float>& logits) {
+        bool              thinking = req.prompt_ids.back() == kThinkOpen;
+        int32_t           row      = int32_t(req.prompt_ids.size()) - 1;
+        FedTail           tail;
+        std::vector<Pick> picks{sample(logits, req.sampling, stats_.output_tokens)};
+        tail.reset(req.prompt_ids);
+        for (;;) {
+            for (size_t i = 0; i < picks.size(); ++i) {
+                const Next n = emit(req, picks[i], row + int32_t(i), thinking);
+                if (n != Next::Go) return n == Next::Done;
+            }
+            row += int32_t(picks.size());
+            std::string err;
+            if (!advance(req, row, tail, logits, picks, err)) return fail(req, err);
+        }
+    }
+
+    // The anchor (picks.back()) fed at `q`, with drafts when there is room: `picks` gets the target's picks of every
+    // kept row.
+    bool advance(const p3::StdioGenerateReq& req, int32_t q, FedTail& tail, std::vector<float>& logits,
+                 std::vector<Pick>& picks, std::string& err) {
+        const int32_t  anchor = picks.back().token;
+        const uint32_t depth  = spec_->depth(1u, draft_room(req, q), req.sampling);
+        picks.clear();
+        if (depth == 0u) {
+            if (!stepper_.step(q, anchor, true, logits, err)) return false;
+            tail.push(anchor);
+            picks.push_back(sample(logits, req.sampling, stats_.output_tokens));
+            return true;
+        }
+        SpecLane                        lane{0u, q, anchor, {}, 0u, 0u};
+        std::vector<std::vector<float>> rows;
+        if (!spec_->verify(lane, depth, tail, rows, err)) return false;
+        for (uint32_t i = 0; i <= lane.accepted; ++i) {
+            picks.push_back(sample(rows[i], req.sampling, stats_.output_tokens + i));
+        }
+        return true;
+    }
+
+    // Drafts that fit after an anchor fed at `q`: every draft row below max_positions, and the verify's tokens (its
+    // kept drafts and the target's next pick) within max_tokens.
+    uint32_t draft_room(const p3::StdioGenerateReq& req, int32_t q) const {
+        const uint64_t left  = req.max_tokens > stats_.output_tokens ? req.max_tokens - stats_.output_tokens : 0u;
+        const uint64_t ahead = max_positions_ > uint32_t(q) + 1u ? max_positions_ - uint32_t(q) - 1u : 0u;
+        return uint32_t(std::min<uint64_t>(left > 0u ? left - 1u : 0u, ahead));  // ahead < max_positions_
+    }
+
+    bool finish(const p3::StdioGenerateReq& req, std::optional<int32_t> tok, bool thinking, const std::string& why) {
+        const auto   now = Clock::now();
+        const double pms = prefill_done_ ? elapsed_ms(start_, prefill_end_) : elapsed_ms(start_, now);
+        const double dms = prefill_done_ ? elapsed_ms(prefill_end_, now) : 0.0;
+        last_timing_     = RequestTiming{req.id, pms, dms, stats_.step_ms};
+        has_timing_      = true;
+        wire_.put(p3::format_terminal_jsonl(req.id, tok, thinking, why, stats_));
+        return true;
+    }
+
+    bool fail(const p3::StdioGenerateReq& req, const std::string& err) {
+        wire_.put(p3::format_error_jsonl(req.id, "the 1214 runner's step failed: " + err));
+        return false;
+    }
+
+    Stepper&          stepper_;
+    Wire&             wire_;
+    const Inbox&      inbox_;
+    size_t            vocab_;
+    uint32_t          max_positions_;
+    Clock::time_point start_{};
+    Clock::time_point prefill_end_{};
+    bool              prefill_done_ = false;
+    bool              has_timing_   = false;
+    RequestTiming     last_timing_{};
+    p3::StdioStats    stats_{};
+    SpecDecoder*      spec_ = nullptr;
+};
+
+// Protocol v2 continuous batching loop: interleaves decode and chunked prefill across up to 32 slots.
+class BatchLoop {
+public:
+    BatchLoop(BatchStepper& stepper, Wire& wire, Inbox& inbox, size_t vocab, sched::SchedConfig cfg)
+        : stepper_(stepper),
+          wire_(wire),
+          inbox_(inbox),
+          vocab_(vocab),
+          sched_(cfg),
+          active_(sched_.max_slots()),
+          last_hb_(Clock::now()) {}
+
+    void     set_queued_heartbeat_ms(uint32_t ms) noexcept { hb_interval_ms_ = ms; }
+    void     set_prefill_batch_size(uint32_t max_rows) noexcept { prefill_batch_size_ = max_rows; }
+    uint32_t prefill_batch_size() const noexcept { return prefill_batch_size_; }
+    void set_on_complete(std::function<void()> cb) { on_complete_ = std::move(cb); }
+    // DSpark verify for greedy decode slots (nullptr: off, every step exactly as before).
+    void set_speculation(SpecDecoder* spec) noexcept { spec_ = spec; }
+    void set_on_timing(std::function<void(const RequestTiming&)> cb) { on_timing_ = std::move(cb); }
+
+    bool run() {
+        while (inbox_.wait_activity(!sched_.empty() || !pending_.empty())) {
+            if (!tick()) return false;
+        }
+        return true;
+    }
+
+    // Executes one scheduler iteration (cancel handling, admission, one interleaved batch step).
+    bool tick() {
+        process_cancels();
+        admit_pending();
+        const sched::StepPlan plan = sched_.plan_step();
+        last_plan_                 = plan;
+        if (plan.empty()) {
+            emit_queued_heartbeats(false);
+            return true;
+        }
+        std::string err;
+        if (!reset_new_prefills(plan, err)) return fail_all(err);
+        std::vector<BatchRow>           rows;
+        std::vector<size_t>             pf_logit_idx;
+        if (!build_rows(plan, rows, pf_logit_idx, err)) return fail_all(err);
+        std::vector<std::vector<float>> logits;
+        if (!dispatch_batch(plan, rows, logits, err)) return fail_all(err);
+        if (!apply_decode_outputs(logits)) return false;
+        if (!apply_prefill_outputs(plan, logits, pf_logit_idx)) return false;
+        emit_queued_heartbeats(false);
+        ++steps_;
+        return true;
+    }
+
+    const sched::BatchScheduler& scheduler() const noexcept { return sched_; }
+    const sched::StepPlan&       last_plan() const noexcept { return last_plan_; }
+    size_t                       pending_count() const noexcept { return pending_.size(); }
+    uint64_t                     steps() const noexcept { return steps_; }
+    uint64_t                     completed() const noexcept { return completed_; }
+
+private:
+    struct ActiveReq {
+        p3::StdioGenerateReq req{};
+        p3::StdioStats       stats{};
+        Clock::time_point    start{};
+        Clock::time_point    prefill_end{};
+        bool                 prefill_done  = false;
+        bool                 thinking      = false;
+        int32_t              pending_token = -1;
+        bool                 v2_frame      = false;
+        FedTail              tail{};  // kept only with speculation on
+    };
+
+    void emit_cancel(uint64_t id, bool v2, bool thinking, const p3::StdioStats& st) {
+        if (v2) {
+            wire_.put(p3::format_cancelled_jsonl(id));
+        } else {
+            wire_.put(p3::format_terminal_jsonl(id, std::nullopt, thinking, "cancelled", st, "", false));
+        }
+    }
+
+    void process_cancels() {
+        for (const uint64_t id : inbox_.drain_cancels()) {
+            if (cancel_pending(id) || cancel_active(id)) inbox_.clear_cancel(id);
+        }
+    }
+
+    bool cancel_pending(uint64_t id) {
+        for (auto it = pending_.begin(); it != pending_.end(); ++it) {
+            if (it->id != id) continue;
+            p3::StdioStats st{};
+            st.prompt_tokens = it->prompt_ids.size();
+            emit_cancel(it->id, it->is_v2_enqueue, false, st);
+            pending_.erase(it);
+            return true;
+        }
+        return false;
+    }
+
+    bool cancel_active(uint64_t id) {
+        uint32_t sid = 0u;
+        if (!sched_.cancel(id, &sid)) return false;
+        const ActiveReq& ar = active_[sid];
+        emit_cancel(ar.req.id, ar.v2_frame, ar.thinking, ar.stats);
+        active_[sid] = ActiveReq{};
+        sched_.release(sid);
+        return true;
+    }
+
+    void admit_pending() {
+        p3::StdioGenerateReq incoming;
+        bool                 had_incoming = false;
+        while (inbox_.try_next(incoming)) {
+            pending_.push_back(std::move(incoming));
+            had_incoming = true;
+        }
+        bool blocked_new = false;
+        while (!pending_.empty()) {
+            p3::StdioGenerateReq& r = pending_.front();
+            if (inbox_.cancelled(r.id)) {
+                p3::StdioStats st{};
+                st.prompt_tokens = r.prompt_ids.size();
+                emit_cancel(r.id, r.is_v2_enqueue, false, st);
+                inbox_.clear_cancel(r.id);
+                pending_.pop_front();
+                continue;
+            }
+            const std::string why = refusal(r, sched_.max_positions(), vocab_);
+            if (!why.empty()) {
+                wire_.put(p3::format_error_jsonl(r.id, why, r.is_v2_enqueue));
+                pending_.pop_front();
+                continue;
+            }
+            if (sched_.free_count() == 0u) {
+                blocked_new = had_incoming;
+                break;
+            }
+            admit_one(std::move(r));
+            pending_.pop_front();
+        }
+        if (blocked_new) emit_queued_heartbeats(true);
+    }
+
+    void admit_one(p3::StdioGenerateReq req) {
+        uint32_t                 sid = 0u;
+        const sched::AdmitStatus st  = sched_.admit(req.id, uint32_t(req.prompt_ids.size()), req.max_tokens,
+                                                   req.prefill_budget_tokens, req.slot_affinity, &sid);
+        if (st != sched::AdmitStatus::kOk) {
+            wire_.put(p3::format_error_jsonl(req.id, "request admission rejected", req.is_v2_enqueue));
+            return;
+        }
+        ActiveReq ar{};
+        ar.v2_frame             = req.is_v2_enqueue;
+        ar.start                = Clock::now();
+        ar.stats.prompt_tokens  = req.prompt_ids.size();
+        ar.stats.free_hbm_bytes = stepper_.free_hbm_bytes();
+        ar.stats.free_hbm_gib   = double(ar.stats.free_hbm_bytes) / double(1ull << 30);
+        ar.stats.slot_id        = int32_t(sid);
+        ar.thinking             = req.prompt_ids.back() == kThinkOpen;
+        ar.req                  = std::move(req);
+        active_[sid]            = std::move(ar);
+    }
+
+    bool reset_new_prefills(const sched::StepPlan& plan, std::string& err) {
+        for (const sched::ScheduledPrefill& pf : plan.prefills) {
+            if (pf.needs_reset && !stepper_.reset_slot(pf.slot_id, err)) return false;
+        }
+        return true;
+    }
+
+    // Drafts that fit after slot `sid`'s anchor at `position` (Loop::draft_room over the scheduler's counts).
+    uint32_t draft_room(uint32_t sid, int32_t position) const {
+        const sched::SlotInfo& s     = sched_.slot(sid);
+        const uint64_t         left  = s.max_tokens > s.output_tokens ? s.max_tokens - s.output_tokens : 0u;
+        const uint32_t         max_p = sched_.max_positions();
+        const uint64_t         ahead = max_p > uint32_t(position) + 1u ? max_p - uint32_t(position) - 1u : 0u;
+        return uint32_t(std::min<uint64_t>(left > 0u ? left - 1u : 0u, ahead));
+    }
+
+    // Each decode slot's lane (lanes_): its anchor row, then its drafts when speculation is on and there is room.
+    bool decode_rows(const sched::StepPlan& plan, std::vector<BatchRow>& rows, std::string& err) {
+        lanes_.clear();
+        const uint32_t active = uint32_t(plan.decodes.size());
+        for (const sched::ScheduledDecode& d : plan.decodes) {
+            const ActiveReq& ar = active_[d.slot_id];
+            SpecLane         lane{d.slot_id, d.position, ar.pending_token, {}, rows.size(), 0u};
+            const uint32_t   room  = spec_ == nullptr ? 0u : draft_room(d.slot_id, d.position);
+            const uint32_t   depth = spec_ == nullptr ? 0u : spec_->depth(active, room, ar.req.sampling);
+            if (depth == 0u) {
+                rows.push_back(BatchRow{d.slot_id, d.position, lane.anchor, true});
+            } else if (!spec_->propose(lane, depth, rows, err)) {
+                return false;
+            }
+            lanes_.push_back(std::move(lane));
+        }
+        return true;
+    }
+
+    bool build_rows(const sched::StepPlan& plan, std::vector<BatchRow>& rows, std::vector<size_t>& pf_logit_idx,
+                    std::string& err) {
+        rows.reserve(plan.decodes.size() + plan.scheduled_prefill_tokens);
+        if (!decode_rows(plan, rows, err)) return false;
+        pf_logit_idx.assign(plan.prefills.size(), size_t(-1));
+        for (size_t i = 0u; i < plan.prefills.size(); ++i) {
+            const sched::ScheduledPrefill& pf = plan.prefills[i];
+            const ActiveReq&               ar = active_[pf.slot_id];
+            for (uint32_t k = 0u; k < pf.chunk_len; ++k) {
+                const uint32_t off  = pf.start_offset + k;
+                const bool     want = pf.is_final_chunk && (k + 1u == pf.chunk_len);
+                if (want) pf_logit_idx[i] = rows.size();
+                rows.push_back(BatchRow{pf.slot_id, int32_t(off), ar.req.prompt_ids[off], want});
+            }
+        }
+        return true;
+    }
+
+    bool dispatch_batch(const sched::StepPlan& plan,
+                        const std::vector<BatchRow>& rows,
+                        std::vector<std::vector<float>>& logits,
+                        std::string& err) {
+        size_t n_dec = 0u;  // the decode rows: every lane's anchor and drafts
+        for (const SpecLane& l : lanes_) n_dec += 1u + l.drafts.size();
+        const size_t n_pf = rows.size() - n_dec;
+        if (prefill_batch_size_ == 0u || n_pf <= size_t(prefill_batch_size_)) {
+            return stepper_.step_batch(rows, plan.padded_decode_bucket, plan.zos.zero_overhead_sync, logits, err);
+        }
+        logits.assign(rows.size(), {});
+        size_t pos = 0u;
+        while (pos < rows.size()) {
+            const size_t take = (pos == 0u) ? (n_dec + size_t(prefill_batch_size_)) : size_t(prefill_batch_size_);
+            const size_t end  = std::min(rows.size(), pos + take);
+            std::vector<BatchRow> chunk(rows.begin() + std::ptrdiff_t(pos), rows.begin() + std::ptrdiff_t(end));
+            std::vector<std::vector<float>> chunk_logits;
+            const uint32_t bucket = pos == 0u ? plan.padded_decode_bucket : 0u;
+            const bool     zos    = pos == 0u && plan.zos.zero_overhead_sync;
+            if (!stepper_.step_batch(chunk, bucket, zos, chunk_logits, err)) return false;
+            if (chunk_logits.size() != chunk.size()) {
+                return (err = "step_batch returned mismatched logit count", false);
+            }
+            for (size_t i = 0u; i < chunk.size(); ++i) logits[pos + i] = std::move(chunk_logits[i]);
+            pos = end;
+        }
+        return true;
+    }
+
+    bool apply_decode_outputs(const std::vector<std::vector<float>>& logits) {
+        for (SpecLane& lane : lanes_) {
+            if (!apply_lane(lane, logits)) return false;
+        }
+        return true;
+    }
+
+    // True while slot `sid` still serves request `id` (handle_sampled frees it on stop, length or cancel).
+    bool live(uint32_t sid, uint64_t id) const {
+        return sched_.slot(sid).state != sched::SlotState::kFree && active_[sid].req.id == id;
+    }
+
+    // One decode slot's rows: the anchor's pick alone, or a verify's kept drafts and the target's next pick, each a
+    // committed position; then, while the request goes on, the rejected rows taken back.
+    bool apply_lane(SpecLane& lane, const std::vector<std::vector<float>>& logits) {
+        const uint32_t sid = lane.slot;
+        const uint64_t id  = active_[sid].req.id;
+        std::string    err;
+        if (!lane.drafts.empty() && !spec_->accept(lane, logits, err)) return fail_all(err);
+        for (uint32_t i = 0; i <= lane.accepted; ++i) {
+            sched_.commit_decode(sid);
+            if (spec_ != nullptr) active_[sid].tail.push(i == 0u ? lane.anchor : lane.drafts[i - 1u]);
+            if (!handle_sampled(sid, logits[lane.first_row + i])) return false;
+            if (!live(sid, id)) return true;
+        }
+        return lane.drafts.empty() || spec_->settle(lane, active_[sid].tail, err) || fail_all(err);
+    }
+
+    bool apply_prefill_outputs(const sched::StepPlan& plan,
+                               const std::vector<std::vector<float>>& logits,
+                               const std::vector<size_t>& pf_logit_idx) {
+        for (size_t i = 0u; i < plan.prefills.size(); ++i) {
+            const sched::ScheduledPrefill& pf = plan.prefills[i];
+            sched_.commit_prefill(pf.slot_id, pf.chunk_len);
+            ActiveReq&   ar   = active_[pf.slot_id];
+            const size_t done = size_t(pf.start_offset + pf.chunk_len);
+            if (ar.v2_frame) {
+                wire_.put(p3::format_progress_v2_jsonl(ar.req.id, done, false));
+            } else {
+                wire_.put(p3::format_progress_jsonl(ar.req.id, done));
+            }
+            if (pf.is_final_chunk) {
+                ar.prefill_end  = Clock::now();
+                ar.prefill_done = true;
+                if (spec_ != nullptr) ar.tail.reset(ar.req.prompt_ids);
+                if (!handle_sampled(pf.slot_id, logits[pf_logit_idx[i]])) return false;
+            }
+        }
+        return true;
+    }
+
+    bool handle_sampled(uint32_t sid, const std::vector<float>& logits) {
+        ActiveReq& ar = active_[sid];
+        if (inbox_.cancelled(ar.req.id)) {
+            emit_cancel(ar.req.id, ar.v2_frame, ar.thinking, ar.stats);
+            inbox_.clear_cancel(ar.req.id);
+            release_slot(sid, false);
+            return true;
+        }
+        const int32_t pos = sched_.slot(sid).last_pos;
+        const Pick    k   = sample(logits, ar.req.sampling, ar.stats.output_tokens);
+        if (k.token < 0) return fail_all("non-finite logits at position " + std::to_string(pos));
+        record_token_timing(ar.stats, ar.start);
+        const bool was = ar.thinking;
+        ar.thinking    = k.token == kThinkOpen || (ar.thinking && k.token != kThinkClose);
+        const sched::FinishKind fk = sched_.record_token(sid, k.token == kEosId);
+        if (fk == sched::FinishKind::kStop) {
+            wire_.put(p3::format_terminal_jsonl(ar.req.id, std::nullopt, was, "stop", ar.stats, "", ar.v2_frame));
+            release_slot(sid, true);
+            return true;
+        }
+        if (fk == sched::FinishKind::kLength) {
+            wire_.put(p3::format_terminal_jsonl(ar.req.id, k.token, was, "length", ar.stats, "", ar.v2_frame));
+            release_slot(sid, true);
+            return true;
+        }
+        wire_.put(p3::format_token_jsonl(ar.req.id, k.token, "", was, k.prob, k.logprob, false, ar.v2_frame));
+        ar.pending_token = k.token;
+        return true;
+    }
+
+    void release_slot(uint32_t sid, bool count_done) {
+        if (count_done && on_timing_) {
+            const ActiveReq& ar  = active_[sid];
+            const auto       now = Clock::now();
+            const double     pms = ar.prefill_done ? elapsed_ms(ar.start, ar.prefill_end) : elapsed_ms(ar.start, now);
+            const double     dms = ar.prefill_done ? elapsed_ms(ar.prefill_end, now) : 0.0;
+            on_timing_(RequestTiming{ar.req.id, pms, dms, ar.stats.step_ms});
+        }
+        active_[sid] = ActiveReq{};
+        sched_.release(sid);
+        if (count_done) {
+            ++completed_;
+            if (on_complete_) on_complete_();
+        }
+    }
+
+    void emit_queued_heartbeats(bool force) {
+        bool has_waiting_prefill = false;
+        if (pending_.empty()) {
+            for (uint32_t sid = 0u; sid < sched_.max_slots(); ++sid) {
+                const sched::SlotInfo& sl = sched_.slot(sid);
+                if (sl.state == sched::SlotState::kPrefill && !sl.cancelled && active_[sid].v2_frame) {
+                    has_waiting_prefill = true;
+                    break;
+                }
+            }
+            if (!has_waiting_prefill) return;
+        }
+        const auto now = Clock::now();
+        const auto ms  = std::chrono::duration_cast<std::chrono::milliseconds>(now - last_hb_).count();
+        if (!force && ms < static_cast<int64_t>(hb_interval_ms_)) return;
+        last_hb_ = now;
+        for (uint32_t sid = 0u; sid < sched_.max_slots(); ++sid) {
+            const sched::SlotInfo& sl = sched_.slot(sid);
+            if (sl.state != sched::SlotState::kPrefill || sl.cancelled || !active_[sid].v2_frame) continue;
+            bool ran_this_tick = false;
+            for (const sched::ScheduledPrefill& pf : last_plan_.prefills) {
+                if (pf.slot_id == sid) { ran_this_tick = true; break; }
+            }
+            if (!ran_this_tick) {
+                wire_.put(p3::format_progress_v2_jsonl(active_[sid].req.id, sl.prefilled, true));
+            }
+        }
+        for (const p3::StdioGenerateReq& r : pending_) {
+            if (r.is_v2_enqueue) wire_.put(p3::format_progress_v2_jsonl(r.id, 0u, true));
+        }
+    }
+
+    bool fail_all(const std::string& err) {
+        const std::string msg = "the 1214 runner's step failed: " + err;
+        for (uint32_t sid = 0u; sid < sched_.max_slots(); ++sid) {
+            if (sched_.slot(sid).state == sched::SlotState::kFree) continue;
+            wire_.put(p3::format_error_jsonl(active_[sid].req.id, msg, active_[sid].v2_frame));
+            release_slot(sid, false);
+        }
+        while (!pending_.empty()) {
+            wire_.put(p3::format_error_jsonl(pending_.front().id, msg, pending_.front().is_v2_enqueue));
+            pending_.pop_front();
+        }
+        return false;
+    }
+
+    BatchStepper&                    stepper_;
+    Wire&                            wire_;
+    Inbox&                           inbox_;
+    size_t                           vocab_;
+    sched::BatchScheduler            sched_;
+    std::vector<ActiveReq>           active_;
+    std::deque<p3::StdioGenerateReq> pending_;
+    sched::StepPlan                  last_plan_{};
+    Clock::time_point                last_hb_{};
+    uint32_t                         hb_interval_ms_     = 2000u;
+    uint32_t                         prefill_batch_size_ = 0u;
+    uint64_t                         steps_          = 0u;
+    uint64_t                         completed_      = 0u;
+    std::function<void()>                         on_complete_;
+    std::function<void(const RequestTiming&)>     on_timing_;
+    SpecDecoder*                                  spec_ = nullptr;
+    std::vector<SpecLane>                         lanes_;  // this step's decode slots (decode_rows)
+};
+
+} // namespace banz::dsv41::serve
+

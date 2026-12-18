@@ -2,6 +2,7 @@
 // Banz F1 Engine: CPU Unit Tests & Speed Benchmark for Item #9 (24-TPC Top-64 BF16 Sampler).
 
 #include "banz_topk_sampler.hpp"
+#include "banz/spec_verify.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -10,7 +11,9 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <map>
 #include <random>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -486,6 +489,77 @@ void test_host_merge_speed_benchmark() {
     check(c24_ms < 0.05, "24-chunk host merge+sample must be < 0.05 ms/tok");
 }
 
+// The distribution behind the plain sampler (`merge_and_distribution_topk64`, two TP sources over 128 tokens) is the
+// one the sampler draws from, and first tokens written through pair walk guesses and the lossless verify
+// (banz/spec_verify.hpp, the GLM p/q hook's path) follow it. Chi-square at p = 0.001 over 200,000 draws.
+double chi2_crit_001(double dof) {
+    const double z = 3.090, h = 2.0 / (9.0 * dof);
+    return dof * std::pow(1.0 - h + z * std::sqrt(h), 3.0);
+}
+
+bool follows(const banz::spec::SparseDist& p, const std::map<int32_t, uint64_t>& counts, uint64_t n) {
+    double chi = 0.0, seen = 0.0;
+    uint32_t cells = 0u;
+    for (size_t i = 0u; i < p.ids.size(); ++i) {
+        const auto it = counts.find(p.ids[i]);
+        const double got = (it == counts.end()) ? 0.0 : double(it->second), want = double(n) * p.probs[i];
+        seen += got;
+        chi += (got - want) * (got - want) / want;
+        ++cells;
+    }
+    return seen == double(n) && cells >= 2u && chi < chi2_crit_001(double(cells - 1u));
+}
+
+banz::spec::SparseDist merged_row_dist(const std::vector<uint16_t>& lg, const std::vector<int32_t>& ids,
+                                       const banz_topk::TopkSamplingParams& sp) {
+    const banz_topk::TopkCandidateSource src[2] = {{lg.data(), ids.data(), 64u}, {lg.data() + 64, ids.data() + 64, 64u}};
+    int32_t di[banz_topk::kMaxTopK];
+    double dp[banz_topk::kMaxTopK];
+    const uint32_t n = banz_topk::merge_and_distribution_topk64(src, 2u, sp, di, dp);
+    return {{di, di + n}, {dp, dp + n}};
+}
+
+void test_distribution_behind_sampler() {
+    std::mt19937_64 gen(2026u);
+    std::normal_distribution<float> z(0.0f, 2.0f), w(0.0f, 0.7f);
+    std::vector<int32_t> ids(128);
+    std::vector<uint16_t> lg0(128), lg1(128);
+    for (uint32_t i = 0u; i < 128u; ++i) {
+        ids[i] = int32_t(i);
+        lg0[i] = banz_topk::f32_to_bf16_rne(z(gen));
+        lg1[i] = banz_topk::f32_to_bf16_rne(z(gen));
+    }
+    banz_topk::TopkSamplingParams sp{};
+    sp.temperature = 0.8f;
+    sp.top_p = 0.95f;
+    sp.seed = 99u;
+    const std::vector<banz::spec::SparseDist> p{merged_row_dist(lg0, ids, sp), merged_row_dist(lg1, ids, sp),
+                                                merged_row_dist(lg1, ids, sp)};
+    std::vector<float> pred(128 * 4), succ(128 * 4), proj(2 * 4), unary(32);
+    for (auto* v : {&pred, &succ, &proj, &unary}) {
+        for (auto& x : *v) x = w(gen);
+    }
+    std::vector<int32_t> cand(32);
+    for (auto& c : cand) c = int32_t(gen() % 128u);
+    const banz::spec::PairTables t{pred.data(), succ.data(), 4u, 128u};
+    const banz::spec::WalkRows rows{cand.data(), unary.data(), proj.data(), 16u};
+    const banz::spec::SampleShape shape{sp.temperature, 0, sp.top_p};
+    const banz_topk::TopkCandidateSource src0[2] = {{lg0.data(), ids.data(), 64u}, {lg0.data() + 64, ids.data() + 64, 64u}};
+    std::map<int32_t, uint64_t> spec_first, plain_first;
+    const uint64_t n = 200000u;
+    std::vector<banz::spec::SparseDist> q;
+    int32_t g[2]{};
+    for (uint64_t k = 0u; k < n; ++k) {
+        const banz::spec::DrawKey key{sp.seed, 7u};
+        const uint32_t m = banz::spec::draw_walk(t, rows, 2u, 7, shape, key, k * 4u, g, q);
+        const auto r = banz::spec::verify_chain(std::span(p).first(m + 1u), q, std::span(g, m), key, k * 4u);
+        ++spec_first[r.kept >= 1u ? g[0] : r.next];
+        ++plain_first[banz_topk::merge_and_sample_topk64(src0, 2u, sp, k).token_id];
+    }
+    check(follows(p[0], plain_first, n), "the distribution behind the sampler is the one the sampler draws from");
+    check(follows(p[0], spec_first, n), "first tokens through walk guesses and the p/q verify follow it");
+}
+
 } // namespace
 
 int main() {
@@ -495,6 +569,7 @@ int main() {
     test_descriptor_builder_and_validator();
     test_sampling_parity_vs_full_vocab();
     test_host_merge_speed_benchmark();
+    test_distribution_behind_sampler();
     if (g_failures == 0) {
         std::printf("=== ALL TEST_BANZ_TOPK64 PASSED (0 failures) ===\n");
         return 0;

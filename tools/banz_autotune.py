@@ -559,7 +559,7 @@ def self_test() -> int:
     slim_dec = next(d for d in omitted_decs if d.lever == "slim_decode_swiglu_elf")
     _require(slim_dec.old_val == "on" and slim_dec.new_val == "off" and not slim_dec.accepted, 'slim_dec.old_val == "on" and slim_dec.new_val == "off" and not slim_dec.accepted')
 
-    # Audit P2-13: registry defaults for true & enum levers, bare candidate expansion, and
+    # internal #32 P2-13: registry defaults for true & enum levers, bare candidate expansion, and
     # case/hyphen normalization on forbidden & locked levers (DYNAMIC-EDMA-WD-CTXT, etc.).
     _require(lever_default("warm-tpc-icache") is True, 'lever_default("warm-tpc-icache") is True')
     _require(lever_default("KV-MODE") == "int4", 'lever_default("KV-MODE") == "int4"')

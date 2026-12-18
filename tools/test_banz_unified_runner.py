@@ -32,6 +32,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 import pytest
 
+from shipped_models import SHIPPED_MODEL_SPECS
+
 TOOLS_DIR = Path(__file__).resolve().parent
 REPO_ROOT = TOOLS_DIR.parent
 MODELS_DIR = REPO_ROOT / "models"
@@ -412,12 +414,12 @@ def test_drafter_cow_sizing_and_hw_fault_gates() -> None:
         assert doc["speed_levers"]["ok"] is False
 
 
-def test_wave16_levers_all_8_shipped_models_and_experimental_gates() -> None:
-    # 1) All 8 shipped models/*.json specs pass with Wave-16 lever planning & safe defaults
+def test_wave16_levers_all_shipped_models_and_experimental_gates() -> None:
+    # 1) Every shipped models/*.json spec passes with Wave-16 lever planning & safe defaults
     shipped_specs = sorted(
         p for p in MODELS_DIR.glob("*.json") if p.name != "schema.json"
     )
-    assert len(shipped_specs) == 8, f"Expected 8 shipped model specs, got {[p.name for p in shipped_specs]}"
+    assert [p.name for p in shipped_specs] == sorted(SHIPPED_MODEL_SPECS)
     for sp in shipped_specs:
         plan = _run_plan_json(["--model-spec", str(sp)])
         w16 = plan["wave16_levers"]

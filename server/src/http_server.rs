@@ -2508,21 +2508,10 @@ pub fn build_http_app_with_tokenizer(
     let backend_mode_str = if use_runner_backend { "runner" } else { "ffi" };
 
     let runner_bridge = if use_runner_backend {
-        let bin = cfg
-            .runner_bin
-            .clone()
-            .expect("validated non-empty runner_bin");
-        let (startup_secs, watchdog_secs, prefill_secs) = resolve_runner_timeouts(cfg)?;
-        let mut rcfg = RunnerBridgeConfig::new(bin, cfg.runner_args.clone());
-        rcfg.max_inflight = tier_preset.burst_max_c.max(1);
-        rcfg.startup_timeout = Duration::from_secs(startup_secs);
-        rcfg.watchdog_timeout = Duration::from_secs(watchdog_secs);
-        rcfg.prefill_watchdog_timeout = if prefill_secs == 0 {
-            None
-        } else {
-            Some(Duration::from_secs(prefill_secs.max(watchdog_secs)))
-        };
-        Some(RunnerBridge::spawn(rcfg)?)
+        Some(RunnerBridge::spawn(runner_bridge_config(
+            cfg,
+            tier_preset.burst_max_c,
+        )?)?)
     } else {
         None
     };
@@ -2821,7 +2810,15 @@ pub fn build_http_app_with_tokenizer(
         enable_demo: cfg.enable_demo,
         enable_priority_scheduling: true,
         routed_dp_size: dp_replicas,
-        context_length: spec.max_context_tokens,
+        context_length: crate::dsv41_serve::context_limit(&spec, false).map_or(spec.max_context_tokens, |c| c.max_tokens),
+        image_passthrough: crate::dsv41_serve::is_dsv41_spec(&spec) && crate::dsv41_vision::enabled(),
+        input_modalities: if crate::dsv41_serve::is_dsv41_spec(&spec) && crate::dsv41_vision::enabled() {
+            vec!["text".into(), "image".into()]
+        } else {
+            vec!["text".into()]
+        },
+        model_aliases: crate::model_registry::served_name_aliases(&spec.model_id),
+        context_limit: crate::dsv41_serve::context_limit(&spec, crate::dsv41_serve::long_slot_enabled()),
         ..RouteConfig::default()
     };
 
@@ -2998,6 +2995,30 @@ fn resolve_timeout_env(name: &str) -> Result<Option<u64>, String> {
         Err(std::env::VarError::NotPresent) => Ok(None),
         Err(_) => Err(format!("invalid non-UTF-8 {name} environment variable")),
     }
+}
+
+/// The runner bridge's config from the server's: the runner command, the in-flight cap and the timeouts.
+pub fn runner_bridge_config(
+    cfg: &ServerConfig,
+    burst_max_c: usize,
+) -> Result<RunnerBridgeConfig, String> {
+    let bin = cfg
+        .runner_bin
+        .clone()
+        .ok_or_else(|| "--backend runner requires --runner-bin <path>".to_owned())?;
+    let (startup_secs, watchdog_secs, prefill_secs) = resolve_runner_timeouts(cfg)?;
+    let mut rcfg = RunnerBridgeConfig::new(bin, cfg.runner_args.clone());
+    rcfg.max_inflight = burst_max_c.max(1);
+    rcfg.startup_timeout = Duration::from_secs(startup_secs);
+    // A request (the boot probe first) may wait at the slot gate as long as the runner may take to start.
+    rcfg.slot_wait_timeout = rcfg.slot_wait_timeout.max(rcfg.startup_timeout);
+    rcfg.watchdog_timeout = Duration::from_secs(watchdog_secs);
+    rcfg.prefill_watchdog_timeout = if prefill_secs == 0 {
+        None
+    } else {
+        Some(Duration::from_secs(prefill_secs.max(watchdog_secs)))
+    };
+    Ok(rcfg)
 }
 
 /// Resolves `(startup_secs, watchdog_secs, prefill_secs)` with precedence `CLI/cfg > env > default`.
@@ -3311,6 +3332,8 @@ fn select_tool_call_format(spec: &ModelSpec) -> ToolCallFormat {
         ToolCallFormat::GlmXml
     } else if is_qwen4_spec(spec) {
         ToolCallFormat::QwenXml
+    } else if crate::dsv41_serve::is_dsv41_spec(spec) {
+        ToolCallFormat::Json
     } else {
         ToolCallFormat::Auto
     }
@@ -3785,6 +3808,14 @@ async fn handle_runner_job(
     if job.events.is_closed() {
         return;
     }
+    let (prompt_tokens, vision_stage) =
+        match crate::dsv41_media::attach(&spec, &job.request, prompt_tokens, req_num).await {
+            Ok(pair) => pair,
+            Err(message) => {
+                let _ = job.events.send(GenerationEvent::Error { message }).await;
+                return;
+            }
+        };
     let input_tokens = prompt_tokens.len().max(1);
     let max_out = resolve_max_output_tokens(
         job.request.max_output_tokens,
@@ -4021,7 +4052,7 @@ async fn handle_runner_job(
         None => None,
     };
 
-    let runner_req = RunnerGenerateRequest {
+    let mut runner_req = RunnerGenerateRequest {
         cmd: "generate".to_owned(),
         id: 0,
         prompt_ids: prompt_tokens.clone(),
@@ -4058,6 +4089,7 @@ async fn handle_runner_job(
         ..RunnerGenerateRequest::default()
     };
 
+    crate::dsv41_media::apply_to_runner_request(&mut runner_req, vision_stage.as_ref());
     // Submit to runner BEFORE emitting GenerationEvent::Started ([B-P2-3]); race against client
     // disconnect so a gone HTTP client never remains queued inside the FIFO slot gate (`P2-3`).
     let submit_res = tokio::select! {
@@ -4118,6 +4150,9 @@ async fn handle_runner_job(
     };
     let mut opt_decoder = tokenizer.new_stream_decoder().ok().flatten();
     let mut tag_parser = StreamingTagParser::with_tools(job.request.tools.clone(), tc_format);
+    if crate::dsv41_serve::is_dsv41_spec(&spec) && tc_format != ToolCallFormat::Disabled {
+        tag_parser.enable_dsml();
+    }
     let mut stop_filter = StopHoldbackFilter::new(job.request.stop.clone(), eos_token_ids.clone());
     // P2-12: Apply user stop_sequences strictly to visible text (NOT inside reasoning traces),
     // while still checking EOS token IDs inside reasoning.
@@ -4607,14 +4642,15 @@ async fn handle_runner_job(
 
     // Pass-7 (TP1 P2 #7 / TP2 S4B): When a v2 runner emits the final EOS / `max_out` token with
     // `done=false` immediately followed by a separate `{"event":"done","checkpoint_id":...}` frame,
-    // briefly drain that terminal frame (<= 500 ms; returns in < 0.2 ms when already flushed)
+    // wait for that terminal frame (returns in < 0.2 ms when already flushed). A worker that is
+    // reading another long chat sends it seconds later; giving up then costs a full reread
     // instead of calling `stream.cancel()` prematurely. Eliminates spurious `requests_cancelled`
     // and `late_checkpoint_evictions` so `radix_prefix` indexes completed bit-63 checkpoints!
     if await_trailing_done && !cancelled_by_client && stream_err.is_none() {
-        const TRAILING_DONE_GRACE: Duration = Duration::from_millis(500);
+        const TRAILING_DONE_GRACE: Duration = Duration::from_secs(20);
         let grace_deadline = tokio::time::Instant::now() + TRAILING_DONE_GRACE;
         let mut got_trailing_done = false;
-        'trailing_done: {
+        'trailing_done: loop {
             let rem = grace_deadline.saturating_duration_since(tokio::time::Instant::now());
             if rem.is_zero() {
                 break 'trailing_done;
@@ -4697,6 +4733,7 @@ async fn handle_runner_job(
                     }
                 }
                 got_trailing_done = true;
+                break 'trailing_done;
             }
         }
         if !got_trailing_done {
@@ -6782,6 +6819,8 @@ pub fn render_chat_prompt_with_policy(
             .text("model")
             .text("\n");
         Ok(prompt)
+    } else if mt.starts_with(crate::dsv41_serve::MODEL_TYPE_PREFIX) {
+        crate::dsv41_serve::render(req)
     } else if mt.starts_with("deepseek") {
         let mut prompt = Prompt::new();
         prompt.special(resin_recipe::deepseek::BOS);
@@ -7212,6 +7251,31 @@ mod tests {
         let status = resp.status();
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    // e2 C3e9c: the boot probe waits at the slot gate for a starting runner; a gate shorter than the startup budget
+    // failed the DeepSeek 1214 boot check (engram pin plus setup past 300 s, startup budget 900 s).
+    #[test]
+    fn runner_slot_gate_waits_as_long_as_the_runner_may_start() {
+        let slow = ServerConfig {
+            runner_bin: Some("runner".into()),
+            runner_startup_timeout_secs: Some(900),
+            ..ServerConfig::default()
+        };
+        let rcfg = runner_bridge_config(&slow, 1).expect("bridge config");
+        assert_eq!(rcfg.startup_timeout, Duration::from_secs(900));
+        assert!(rcfg.slot_wait_timeout >= rcfg.startup_timeout, "slot gate {:?}", rcfg.slot_wait_timeout);
+        let quick = ServerConfig {
+            runner_bin: Some("runner".into()),
+            runner_startup_timeout_secs: Some(60),
+            ..ServerConfig::default()
+        };
+        let rcfg = runner_bridge_config(&quick, 1).expect("bridge config");
+        assert_eq!(
+            rcfg.slot_wait_timeout,
+            Duration::from_secs(crate::runner_bridge::DEFAULT_RUNNER_STARTUP_TIMEOUT_SECS),
+            "a quick startup keeps the default gate"
+        );
     }
 
     #[tokio::test]
@@ -9469,7 +9533,7 @@ def handle_gen(msg):
         seen_seeds.append(msg.get("seed"))
         seed = msg.get("seed")
     if seed == 101:
-        # Turn 1 (Claude Code SSE): literal <think>/</think> with is_thinking=true + GLM-5.3 XML parallel tool calls split across chunks!
+        # Turn 1 (internal Code SSE): literal <think>/</think> with is_thinking=true + GLM-5.3 XML parallel tool calls split across chunks!
         for t in ["<think>", "check ", "repo", "</think>"]:
             emit({"id": rid, "tok": 10, "text": t, "is_thinking": True, "done": False})
         chunks = [
@@ -9484,7 +9548,7 @@ def handle_gen(msg):
             emit({"id": rid, "tok": 20 + i, "text": c, "is_thinking": False, "done": i == len(chunks) - 1,
                   "stats": {"output_tokens": 10, "cached_tokens": 999} if i == len(chunks) - 1 else None})
     elif seed == 102:
-        # Turn 2 (Claude Code round-trip with signature + redacted_thinking + is_error + image tool_result)
+        # Turn 2 (internal Code round-trip with signature + redacted_thinking + is_error + image tool_result)
         emit({"id": rid, "tok": 11, "text": "<thi", "is_thinking": True, "done": False})
         emit({"id": rid, "tok": 12, "text": "nk>recovering</think>", "is_thinking": True, "done": False})
         emit({"id": rid, "tok": 13, "text": "<tool_call>Read<arg_key>path</arg_key><arg_value>b.rs</arg_value></tool_call>",
@@ -11028,6 +11092,85 @@ for raw in sys.stdin:
     }
 
     #[tokio::test]
+    async fn busy_runner_late_trailing_done_keeps_checkpoint_for_next_turn() {
+        // A worker that is reading another chat hands over the finished chat's checkpoint well after
+        // the last token, behind another frame. Dropping it made every next turn reread the whole chat.
+        let script = r#"
+import json, sys, time
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+emit({"event": "ready", "protocol_version": 2, "max_slots": 8, "continuous_batching": True, "prefix_checkpoints": True})
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("cmd") == "shutdown":
+        break
+    if msg.get("cmd") == "evict_slot":
+        emit({"event": "slot_evicted", "checkpoint_id": msg["checkpoint_id"]})
+    if msg.get("cmd") != "enqueue":
+        continue
+    rid, pids = msg["req_id"], msg.get("prompt_ids", [])
+    if msg.get("max_tokens") == 1 and pids == [42]:
+        emit({"event": "done", "req_id": rid, "tok": 7, "text": "ok", "finish_reason": "stop"})
+        continue
+    emit({"event": "token", "req_id": rid, "tok": 10, "text": "answer", "is_thinking": False})
+    emit({"event": "token", "req_id": rid, "tok": 248046, "text": "", "is_thinking": False})
+    emit({"event": "token", "req_id": rid, "text": "", "is_thinking": False})
+    time.sleep(1.2)
+    emit({"event": "done", "req_id": rid, "finish_reason": "stop", "checkpoint_id": 77,
+          "checkpoint_tokens": len(pids), "stats": {"output_tokens": 1}})
+"#;
+        let reg = ModelRegistry::with_builtin_presets();
+        let cfg = ServerConfig {
+            model_id: "qwen4_35b_a3b".into(),
+            world_size: 1,
+            dry_run_cpu_only: true,
+            enable_demo: true,
+            enable_prefix_prefill_skip: true,
+            backend: BackendMode::Runner,
+            runner_bin: Some("python3".into()),
+            runner_args: vec!["-u".into(), "-c".into(), script.into()],
+            boot_check_prompt_id: Some(42),
+            runner_watchdog_timeout_secs: Some(8),
+            ..ServerConfig::default()
+        };
+        let app = build_http_app(&cfg, &reg).expect("build late done app");
+        for _ in 0..80 {
+            if app.telemetry.boot_check() == BootCheckState::Pass {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(app.telemetry.boot_check(), BootCheckState::Pass);
+
+        let (status, body) = send_request(
+            app.router.clone(),
+            Request::post("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    json!({
+                        "model": "qwen4_35b_a3b",
+                        "max_tokens": 64,
+                        "messages": [{"role": "user", "content": "a long agent chat"}]
+                    })
+                    .to_string(),
+                ))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let bridge = app.runner_bridge.as_ref().expect("runner bridge");
+        let snap = bridge.snapshot();
+        assert_eq!(snap.requests_cancelled, 0, "a finished request must not be cancelled: {snap:?}");
+        assert_eq!(snap.late_checkpoint_evictions, 0, "the saved chat must not be thrown away: {snap:?}");
+        assert!(
+            !app.telemetry.radix_prefix.lock().unwrap().is_empty(),
+            "the next turn must find the saved chat"
+        );
+        bridge.shutdown();
+    }
+
+    #[tokio::test]
     async fn p7_w2_tp1_inflight_32_trailing_done_retains_checkpoint_and_late_evict_nonfatal() {
         // Verifies Pass-7 Wave 2 #5 + TP1 P2 #7:
         // 1) TP1 `world_size=1` exposes `burst_max_c == 32` and `runner_bridge.max_inflight == 32`
@@ -11416,9 +11559,9 @@ for raw in sys.stdin:
             "stats": {"output_tokens": 1, "draft_k": 7, "accepted_drafts": 5.25, "step_ms": 14.2},
         })
     elif tag == 13:
-        # Audit P2-2: bare `id` without `checkpoint_id` MUST be ignored (never clashes with req_id)!
+        # internal P2-2: bare `id` without `checkpoint_id` MUST be ignored (never clashes with req_id)!
         emit({"event": "checkpoint_evicted", "id": 9223372036854775822})
-        # Audit P2-3: both `checkpoint_id` AND `checkpoint_ids` in the same frame (with duplicate + 0)
+        # internal P2-3: both `checkpoint_id` AND `checkpoint_ids` in the same frame (with duplicate + 0)
         # MUST BOTH be processed without duplicating the shared ID!
         emit({
             "event": "checkpoint_evicted",
@@ -11879,7 +12022,7 @@ for line in sys.stdin:
         assert_eq!(app.telemetry.boot_check(), BootCheckState::Pass);
         let bridge = app.runner_bridge.as_ref().expect("runner bridge");
 
-        // Realistic Claude Code prompt proportions: ~400-tok system + tools, ~180-tok CLAUDE.md
+        // Realistic internal Code prompt proportions: ~400-tok system + tools, ~180-tok internal.md
         // reminder, ~180-tok memory/env reminder, and a 4-word session-unique user prompt.
         let sys_text = (0..380)
             .map(|i| format!("sysword{i}"))
@@ -12064,7 +12207,7 @@ for line in sys.stdin:
         assert_eq!(ia[..ca[1]], ib[..cb[1]]);
         assert!(ia.len() >= ca[1] + 2);
 
-        // 2) Flattened string with nested `</system-reminder>` documentation inside CLAUDE.md.
+        // 2) Flattened string with nested `</system-reminder>` documentation inside internal.md.
         let glm_spec = ModelSpec::preset_glm53_flash();
         let flat_prefix = format!(
             "<system-reminder>\nNote about literal </system-reminder> tag {}\n</system-reminder>\n",

@@ -15,7 +15,7 @@ void main(tensor maxima, tensor indices, tensor nan_indices, tensor result, int 
       }
       first_nan = s_i32_min(first_nan, nan);
     }
-    int5 out = {0, row, 0, 0, 0};
+    int5 out = {row, 0, 0, 0, 0};
     s_i32_st_g(gen_addr(out, result), first_nan == 2147483647 ? index : first_nan);
   }
 }

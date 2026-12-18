@@ -1649,7 +1649,7 @@ bool DirectRoceCard::ring_doorbell_batch(const int* qp_indices,
     auto flush_wc_doorbells = [&]() noexcept {
         if (!wrote_any_mmio) return;
         // Flush write-combining BAR fill buffers after the doorbell burst so the last
-        // doorbell cannot linger and cause latency spikes or timeouts (Audit P2-7).
+        // doorbell cannot linger and cause latency spikes or timeouts (internal P2-7).
         std::atomic_thread_fence(std::memory_order_release);
 #if defined(__x86_64__) || defined(_M_X64)
         _mm_sfence();
@@ -1674,7 +1674,7 @@ bool DirectRoceCard::ring_doorbell_batch(const int* qp_indices,
                 const uint32_t used = (max_entries + ps.fifo_pi - ci_entries) & (max_entries - 1u);
                 if ((max_entries - used) > (1u + kG2DbFifoExtraGuard)) break;
                 // Push any earlier doorbell in this batch out of the WC fill buffer BEFORE
-                // spinning so the NIC observes it and can advance `ci_entries` (Audit P2-a).
+                // spinning so the NIC observes it and can advance `ci_entries` (internal P2-a).
                 flush_wc_doorbells();
                 if (immediate_expire) {
                     if (err_msg) *err_msg = "Timed out waiting for NIC user DB FIFO credit";
@@ -1701,7 +1701,7 @@ bool DirectRoceCard::ring_doorbell_batch(const int* qp_indices,
 
         uint8_t* db_ptr = static_cast<uint8_t*>(ps.fifo_regs_cpu) + ps.fifo_regs_offset;
         if ((reinterpret_cast<uintptr_t>(db_ptr) & 7u) == 0u) {
-            // Single atomic 64-bit volatile store prevents WC splitting/reordering (Audit P2-7).
+            // Single atomic 64-bit volatile store prevents WC splitting/reordering (internal P2-7).
             static_assert(std::endian::native == std::endian::little,
                           "DirectRoceNic 64-bit doorbell pack assumes little-endian");
             uint64_t db64 = 0ULL;
@@ -3693,7 +3693,7 @@ bool build_roce_reduce_tpc_params(RoceReduceKernelKind kernel_kind,
         if (err_msg) *err_msg = "Invalid DeterministicReduceDesc world_size/local_rank";
         return false;
     }
-    // Clamp numel and tiles*128 to signed INT32_MAX to prevent int5 TPC coordinate overflow (Audit P2-2).
+    // Clamp numel and tiles*128 to signed INT32_MAX to prevent int5 TPC coordinate overflow (internal #40 P2-2).
     constexpr size_t kMaxTpcCoord = static_cast<size_t>(std::numeric_limits<int32_t>::max());
     if (desc.numel == 0u || desc.numel > kMaxTpcCoord) {
         if (err_msg) *err_msg = "DeterministicReduceDesc numel must be in [1, INT32_MAX]";
@@ -3938,7 +3938,7 @@ bool build_deterministic_ar_schedule(DeterministicArAlgorithm algo,
         out.num_pre_reduce_phases = 1u;
         // Runtime `det_chunk_direct_mesh` always RDMA-WRITEs directly from `src_va`
         // (overlapping any optional local `self_copy` behind wire TX), so `src_slot`
-        // is unconditionally `kG2InvalidDetSlot` (Audit P2-3).
+        // is unconditionally `kG2InvalidDetSlot` (internal #40 P2-3).
         for (uint32_t r = 0u; r < world_size; ++r) {
             for (uint32_t p = 0u; p < world_size; ++p) {
                 if (r == p) continue;
@@ -4609,8 +4609,11 @@ void RoceOrShmCollective::shutdown() noexcept {
     stage_local_self_slot_ = false;
     det_hooks_synchronous_ = false;
     det_reduce_fn_ = {};
+    det_reduce_fp32_fn_ = {};
     det_self_copy_fn_ = {};
     det_wait_fn_ = {};
+    det_fp32_wait_fn_ = {};
+    det_fp32_hooks_synchronous_ = false;
     det_poisoned_.store(false, std::memory_order_release);
     for (uint32_t p = 0u; p < 2u; ++p) {
         for (uint32_t i = 0u; i < ge::kMaxWorldSize; ++i) {
@@ -4671,6 +4674,7 @@ inline constexpr uint64_t kDetFlagHasSyncOrWait = 1ULL << 13;
 inline constexpr uint64_t kDetFlagLocalValid    = 1ULL << 14;
 inline constexpr uint64_t kDetFlagAutoMode      = 1ULL << 15;
 inline constexpr uint64_t kDetFlagOverflow      = 1ULL << 16;
+inline constexpr uint64_t kDetFlagFp32          = 1ULL << 17;
 inline constexpr uint64_t kDetFlagConsensusMask =
     ~(kDetFlagDstInSram | kDetFlagDstEqSrc | kDetFlagLocalValid);
 
@@ -4696,6 +4700,15 @@ void RoceOrShmCollective::set_deterministic_reduce_hook(
     det_self_copy_fn_      = std::move(self_copy_fn);
     det_wait_fn_           = std::move(wait_fn);
     det_hooks_synchronous_ = hooks_are_synchronous;
+}
+
+void RoceOrShmCollective::set_deterministic_reduce_fp32_hook(
+    DeterministicDeviceReduceFn reduce_fn,
+    DeterministicDeviceWaitFn wait_fn,
+    bool hooks_are_synchronous) {
+    det_reduce_fp32_fn_ = std::move(reduce_fn);
+    det_fp32_wait_fn_ = std::move(wait_fn);
+    det_fp32_hooks_synchronous_ = hooks_are_synchronous;
 }
 
 uint32_t RoceOrShmCollective::drain_rank_cqs_nonblocking(uint32_t rank) noexcept {
@@ -4990,7 +5003,7 @@ bool RoceOrShmCollective::poll_link_checked(uint32_t rank,
     DirectRoceCard* my_rc = roce_cards_[rank];
     const uint32_t nic = peer_nics_[rank][peer][link_idx];
     const DirectRoceQpState* qs = my_rc->qp_state(peer_qps_[rank][peer][link_idx]);
-    // Fail closed if local QP metadata is missing or qp_num == 0 (Audit N-a).
+    // Fail closed if local QP metadata is missing or qp_num == 0 (internal #40b N-a).
     if (!qs || qs->qp_num == 0u) {
         if (err_msg) {
             *err_msg = "Invalid/zero local qp_num on nic=" + std::to_string(nic) +
@@ -5055,9 +5068,18 @@ bool RoceOrShmCollective::invoke_wait_safe(const DeterministicDeviceWaitFn* wait
                                            uint32_t rank,
                                            SteadyTimePoint phase_deadline,
                                            std::string* err_msg) noexcept {
+    return invoke_wait_safe_with_contract(
+        wait_fn, rank, phase_deadline, det_hooks_synchronous_, err_msg);
+}
+
+bool RoceOrShmCollective::invoke_wait_safe_with_contract(
+    const DeterministicDeviceWaitFn* wait_fn,
+    uint32_t rank,
+    SteadyTimePoint phase_deadline,
+    bool hooks_synchronous,
+    std::string* err_msg) noexcept {
     if (!wait_fn || !(*wait_fn)) {
-        // Already validated at entry consensus that `det_hooks_synchronous_ == true`.
-        return det_hooks_synchronous_;
+        return hooks_synchronous;
     }
     try {
         return (*wait_fn)(rank, remaining_phase_ms(phase_deadline), err_msg);
@@ -5119,7 +5141,34 @@ bool RoceOrShmCollective::det_chunk_direct_mesh(uint32_t rank,
                                                 const DeterministicDeviceWaitFn* wait_fn,
                                                 double timeout_ms,
                                                 std::string* err_msg) {
-    const uint32_t chunk_bytes = static_cast<uint32_t>(chunk_elems * sizeof(uint16_t));
+    return det_chunk_direct_mesh_elems(rank, src_va, dst_va, residual_va,
+                                       global_elem_off, chunk_elems, sizeof(uint16_t),
+                                       stage_local_self_slot_,
+                                       det_hooks_synchronous_,
+                                       reduce_fn, wait_fn, timeout_ms, err_msg);
+}
+
+bool RoceOrShmCollective::det_chunk_direct_mesh_elems(
+    uint32_t rank,
+    uint64_t src_va,
+    uint64_t dst_va,
+    uint64_t residual_va,
+    size_t global_elem_off,
+    size_t chunk_elems,
+    size_t elem_bytes,
+    bool stage_self_slot,
+    bool hooks_synchronous,
+    const DeterministicDeviceReduceFn& reduce_fn,
+    const DeterministicDeviceWaitFn* wait_fn,
+    double timeout_ms,
+    std::string* err_msg) {
+    DeterministicElemSpan span{};
+    if (!checked_deterministic_elem_span(global_elem_off, chunk_elems, elem_bytes, &span) ||
+        span.byte_count == 0u) {
+        if (err_msg) *err_msg = "Invalid deterministic element span";
+        return false;
+    }
+    const uint32_t chunk_bytes = span.byte_count;
     const RdmaStripedPlan plan = compute_rdma_striped_plan(chunk_bytes, active_links_per_peer_);
 
     // Entry consensus barrier (for chunk 0) or prior chunk's exit barrier (for chunk k >= 1)
@@ -5188,7 +5237,7 @@ bool RoceOrShmCollective::det_chunk_direct_mesh(uint32_t rank,
 
     // Optional self-copy overlapped while peer RDMA frames traverse the wire; waited below before reduce.
     bool launched_self_copy = false;
-    if (ok && stage_local_self_slot_) {
+    if (ok && stage_self_slot) {
         ok = invoke_copy_safe(rank, roce_peer_rx_va(rank, rank), src_va, chunk_bytes, err_msg);
         launched_self_copy = ok;
     }
@@ -5198,18 +5247,20 @@ bool RoceOrShmCollective::det_chunk_direct_mesh(uint32_t rank,
         ok = my_rc->poll_cq_batch_spin_checked(
             poll_nics, poll_specs, n_links, remaining_phase_ms(xfer_deadline), err_msg);
         if (!ok) {
-            // Drain any remaining already-landed CQEs on this rank; exit barrier latches poison (Audit P2-8).
+            // Drain any remaining already-landed CQEs on this rank; exit barrier latches poison (internal P2-8).
             (void)drain_rank_cqs_nonblocking(rank);
         }
     }
 
     // Wait for overlapped async self-copy completion before local TPC reduce (and also drain an
-    // already-launched local self-copy on CQE poll failure so avoidable writes quiesce; Audit N-b).
+    // already-launched local self-copy on CQE poll failure so avoidable writes quiesce; internal #40b N-b).
     const bool need_red_deadline = launched_self_copy || (wait_fn != nullptr && static_cast<bool>(*wait_fn));
     const SteadyTimePoint red_deadline = need_red_deadline ? make_phase_deadline(timeout_ms) : SteadyTimePoint{};
     if (launched_self_copy) {
         std::string copy_wait_err;
-        if (!invoke_wait_safe(wait_fn, rank, red_deadline, ok ? err_msg : &copy_wait_err)) {
+        if (!invoke_wait_safe_with_contract(
+                wait_fn, rank, red_deadline, hooks_synchronous,
+                ok ? err_msg : &copy_wait_err)) {
             ok = false;
         }
     }
@@ -5224,18 +5275,20 @@ bool RoceOrShmCollective::det_chunk_direct_mesh(uint32_t rank,
         desc.dst_hbm_va           = dst_va;
         desc.rx_scratch_base_va   = rx_scratch_[rank].dev_va;
         desc.rx_slot_stride_bytes = rx_slot_bytes_;
-        desc.self_copied_to_slot  = stage_local_self_slot_;
+        desc.self_copied_to_slot  = stage_self_slot;
         desc.fuse_residual_add    = (residual_va != 0ULL);
         desc.residual_hbm_va      = residual_va;
         desc.algorithm            = DeterministicArAlgorithm::DirectFullMesh;
+        desc.elem_bytes           = elem_bytes;
         for (uint32_t s = 0u; s < world_size_; ++s) {
-            desc.slot_hbm_vas[s] = (s == rank && !stage_local_self_slot_)
+            desc.slot_hbm_vas[s] = (s == rank && !stage_self_slot)
                 ? src_va
                 : roce_peer_rx_va(rank, s);
         }
         ok = invoke_reduce_safe(reduce_fn, desc, err_msg);
         if (ok) {
-            ok = invoke_wait_safe(wait_fn, rank, red_deadline, err_msg);
+            ok = invoke_wait_safe_with_contract(
+                wait_fn, rank, red_deadline, hooks_synchronous, err_msg);
         }
     }
 
@@ -5379,7 +5432,7 @@ bool RoceOrShmCollective::det_chunk_scatter_gather(uint32_t rank,
         if (!ok) (void)drain_rank_cqs_nonblocking(rank);
     }
 
-    // Drain an already-launched local self-copy even if CQE poll failed (Audit N-b).
+    // Drain an already-launched local self-copy even if CQE poll failed (internal #40b N-b).
     const bool need_red_deadline = launched_self_copy || (wait_fn != nullptr && static_cast<bool>(*wait_fn));
     const SteadyTimePoint red_deadline = need_red_deadline ? make_phase_deadline(timeout_ms) : SteadyTimePoint{};
     if (launched_self_copy) {
@@ -5534,7 +5587,7 @@ bool RoceOrShmCollective::det_chunk_recursive_doubling(uint32_t rank,
     if (ok && stage_local_self_slot_) {
         const auto cp_deadline = make_phase_deadline(timeout_ms);
         ok = invoke_copy_safe(rank, roce_peer_rx_va(rank, rank), src_va, chunk_bytes, err_msg);
-        // MUST wait for self-copy completion BEFORE step 0 RDMA reads `rx_slot[rank]` (Audit P1-3)!
+        // MUST wait for self-copy completion BEFORE step 0 RDMA reads `rx_slot[rank]` (internal #40 P1-3)!
         if (ok) {
             ok = invoke_wait_safe(wait_fn, rank, cp_deadline, err_msg);
         }
@@ -5625,7 +5678,7 @@ bool RoceOrShmCollective::det_chunk_ring_allgather(uint32_t rank,
     if (ok && stage_local_self_slot_) {
         const auto cp_deadline = make_phase_deadline(timeout_ms);
         ok = invoke_copy_safe(rank, roce_peer_rx_va(rank, rank), src_va, chunk_bytes, err_msg);
-        // MUST wait for self-copy completion BEFORE step 0 RDMA reads `rx_slot[rank]` (Audit P1-3)!
+        // MUST wait for self-copy completion BEFORE step 0 RDMA reads `rx_slot[rank]` (internal #40 P1-3)!
         if (ok) {
             ok = invoke_wait_safe(wait_fn, rank, cp_deadline, err_msg);
         }
@@ -5762,7 +5815,7 @@ bool RoceOrShmCollective::allreduce_device_bf16_deterministic_rank(
         return true;
     }
 
-    // Fast fail-closed if prior deterministic call poisoned the CQ/barrier state (Audit P1-2).
+    // Fast fail-closed if prior deterministic call poisoned the CQ/barrier state (internal #40 P1-2).
     if (det_poisoned_.load(std::memory_order_acquire)) {
         if (err_msg) {
             *err_msg = "Deterministic RoCE collective poisoned by prior failure/timeout; "
@@ -5783,7 +5836,7 @@ bool RoceOrShmCollective::allreduce_device_bf16_deterministic_rank(
     }
 
     // Unified cross-rank fingerprint consensus barrier BEFORE any rank-local early return or
-    // algorithm selection (closes Audit P1-1, P1-3, P2-1).
+    // algorithm selection (closes internal #40 P1-1, P1-3, P2-1).
     const bool overflow = (numel > (std::numeric_limits<size_t>::max() / sizeof(uint16_t)));
     const size_t total_bytes = overflow ? 0u : (numel * sizeof(uint16_t));
     const uint64_t eff_dst_va = all_dst_hbm_vas_opt ? all_dst_hbm_vas_opt[rank] : dst_hbm_va;
@@ -5980,6 +6033,143 @@ bool RoceOrShmCollective::allreduce_device_bf16_deterministic_rank(
     return true;
 }
 
+bool RoceOrShmCollective::allreduce_device_fp32_deterministic_rank(
+    uint32_t rank,
+    uint64_t src_hbm_va,
+    uint64_t dst_hbm_va,
+    size_t count,
+    double timeout_ms,
+    std::string* err_msg,
+    bool caller_ok) {
+    if (world_size_ == 0u || rank >= world_size_) {
+        if (err_msg) *err_msg = "FP32 rank out of range or world_size is zero";
+        return false;
+    }
+    if (!(timeout_ms > 0.0) || !std::isfinite(timeout_ms)) {
+        if (err_msg) *err_msg = "FP32 timeout_ms must be finite and > 0";
+        return false;
+    }
+
+    constexpr size_t elem_bytes = sizeof(float);
+    const bool overflow = count > (std::numeric_limits<size_t>::max() / elem_bytes);
+    const size_t total_bytes = overflow ? 0u : count * elem_bytes;
+    const auto range_ok = [total_bytes](uint64_t va) {
+        return va != 0ULL && (va % alignof(float)) == 0ULL && total_bytes > 0u &&
+               va <= std::numeric_limits<uint64_t>::max() - (total_bytes - 1u);
+    };
+    const DeterministicDeviceWaitFn* wait_ptr =
+        det_fp32_wait_fn_ ? &det_fp32_wait_fn_ : nullptr;
+    const bool hook_ok = static_cast<bool>(det_reduce_fp32_fn_);
+    const bool completion_ok = det_fp32_hooks_synchronous_ || wait_ptr != nullptr;
+
+    if (world_size_ == 1u) {
+        if (!caller_ok || count == 0u || overflow || !range_ok(src_hbm_va) ||
+            !range_ok(dst_hbm_va) || !hook_ok || !completion_ok) {
+            if (err_msg) *err_msg = "Invalid TP1 deterministic FP32 request";
+            return false;
+        }
+        DeterministicReduceDesc desc{};
+        desc.world_size = 1u;
+        desc.local_rank = rank;
+        desc.numel = count;
+        desc.slot_hbm_vas[0] = src_hbm_va;
+        desc.dst_hbm_va = dst_hbm_va;
+        desc.elem_bytes = elem_bytes;
+        if (!invoke_reduce_safe(det_reduce_fp32_fn_, desc, err_msg)) return false;
+        return invoke_wait_safe_with_contract(
+            wait_ptr, rank, make_phase_deadline(timeout_ms),
+            det_fp32_hooks_synchronous_, err_msg);
+    }
+    if (det_poisoned_.load(std::memory_order_acquire)) {
+        if (err_msg) *err_msg = "Deterministic FP32 collective is poisoned";
+        return false;
+    }
+    if (backend_ != RoceBackendKind::DirectHblRoce || active_links_per_peer_ == 0u) {
+        if (err_msg) *err_msg = "Deterministic FP32 requires DirectHblRoce";
+        return false;
+    }
+
+    const bool slot_ok = rx_slot_bytes_ >= elem_bytes &&
+                         (rx_slot_bytes_ % elem_bytes) == 0u &&
+                         rank < rx_scratch_.size() && rx_scratch_[rank].valid() &&
+                         (rx_scratch_[rank].dev_va % alignof(float)) == 0ULL;
+    const bool src_ok = !overflow && range_ok(src_hbm_va) &&
+                        !is_va_in_card_sram(rank, src_hbm_va, total_bytes);
+    const bool local_valid = count > 0u && slot_ok && src_ok && range_ok(dst_hbm_va) &&
+                             hook_ok && completion_ok;
+    if (!local_valid && err_msg && err_msg->empty()) {
+        if (count == 0u) *err_msg = "FP32 count must be > 0";
+        else if (overflow) *err_msg = "FP32 count byte-size overflow";
+        else if (!slot_ok) *err_msg = "FP32 receive slot is missing or not 4-byte aligned";
+        else if (!src_ok) *err_msg = "FP32 source address is invalid, unaligned, or in SRAM";
+        else if (!range_ok(dst_hbm_va)) *err_msg = "FP32 destination address is invalid or unaligned";
+        else if (!hook_ok) *err_msg = "Deterministic FP32 reduce hook is not registered";
+        else *err_msg = "Deterministic FP32 hook requires wait or synchronous completion";
+    }
+
+    uint64_t flags = static_cast<uint64_t>(DeterministicArAlgorithm::DirectFullMesh);
+    flags |= kDetFlagFp32;
+    if (hook_ok) flags |= kDetFlagHasReduceFn;
+    if (completion_ok) flags |= kDetFlagHasSyncOrWait;
+    if (local_valid) flags |= kDetFlagLocalValid;
+    if (overflow) flags |= kDetFlagOverflow;
+    if (dst_hbm_va == src_hbm_va) flags |= kDetFlagDstEqSrc;
+
+    const auto entry_deadline = make_phase_deadline(timeout_ms);
+    const uint32_t cslot = static_cast<uint32_t>(roce_bar_.generation() & 1ULL);
+    det_slots_[cslot][rank].numel.store(static_cast<uint64_t>(count), std::memory_order_release);
+    det_slots_[cslot][rank].dst_va.store(dst_hbm_va, std::memory_order_release);
+    det_slots_[cslot][rank].flags_word.store(flags, std::memory_order_release);
+    det_slots_[cslot][rank].sg_thresh.store(elem_bytes, std::memory_order_release);
+    det_slots_[cslot][rank].dst_table_hash.store(0ULL, std::memory_order_release);
+    det_slots_[cslot][rank].ok.store((local_valid && caller_ok) ? 1u : 0u,
+                                     std::memory_order_release);
+    if (!roce_bar_.arrive_and_wait_for(remaining_phase_ms(entry_deadline))) {
+        det_poisoned_.store(true, std::memory_order_release);
+        if (err_msg) *err_msg = "Timed out at FP32 entry consensus barrier";
+        return false;
+    }
+
+    const uint64_t ref_count = det_slots_[cslot][0].numel.load(std::memory_order_acquire);
+    const uint64_t ref_flags = det_slots_[cslot][0].flags_word.load(std::memory_order_acquire);
+    bool all_valid = true;
+    bool all_match = true;
+    for (uint32_t r = 0u; r < world_size_; ++r) {
+        const uint64_t rn = det_slots_[cslot][r].numel.load(std::memory_order_acquire);
+        const uint64_t rf = det_slots_[cslot][r].flags_word.load(std::memory_order_acquire);
+        all_valid &= det_slots_[cslot][r].ok.load(std::memory_order_acquire) != 0u;
+        all_match &= rn == ref_count &&
+                     (rf & kDetFlagConsensusMask) == (ref_flags & kDetFlagConsensusMask);
+    }
+    if (!all_match || !all_valid) {
+        if (err_msg && err_msg->empty()) {
+            *err_msg = all_match ? "Peer rank failed FP32 entry validation"
+                                 : "Cross-rank FP32 fingerprint mismatch";
+        }
+        return false;
+    }
+
+    const size_t max_chunk = deterministic_chunk_capacity(rx_slot_bytes_, elem_bytes);
+    for (size_t off = 0u; off < count; off += max_chunk) {
+        const size_t chunk = std::min(max_chunk, count - off);
+        DeterministicElemSpan span{};
+        if (!checked_deterministic_elem_span(off, chunk, elem_bytes, &span)) {
+            if (err_msg) *err_msg = "FP32 chunk byte span overflow";
+            return false;
+        }
+        const bool ok = det_chunk_direct_mesh_elems(
+            rank, src_hbm_va + span.byte_offset, dst_hbm_va + span.byte_offset,
+            0ULL, off, chunk, elem_bytes, false, det_fp32_hooks_synchronous_,
+            det_reduce_fp32_fn_, wait_ptr,
+            timeout_ms, err_msg);
+        if (!ok) {
+            det_poisoned_.store(true, std::memory_order_release);
+            return false;
+        }
+    }
+    return true;
+}
+
 DirectRoceCard* RoceOrShmCollective::roce_card(uint32_t rank) noexcept {
     return (rank < roce_cards_.size()) ? roce_cards_[rank] : nullptr;
 }
@@ -6073,7 +6263,7 @@ bool RoceOrShmCollective::allreduce_device_bf16_rank(uint32_t rank,
 
     // Pass-6 P6-17 opt-in deterministic fixed-order RDMA path (never silently degrades to
     // unordered HW BF16 ADD!). Routes through unified consensus so ranks never split between
-    // FastArShm and returning false (Audit P1-1 / P1-2 / P2-1).
+    // FastArShm and returning false (internal #40 P1-1 / P1-2 / P2-1).
     if (deterministic_fixed_order_) {
         if (!(timeout_ms > 0.0) || !std::isfinite(timeout_ms)) {
             if (err_msg) *err_msg = "timeout_ms must be finite and > 0";
@@ -6158,7 +6348,7 @@ bool RoceOrShmCollective::allreduce_device_bf16_rank(uint32_t rank,
     const uint16_t red_cfg = g2_encode_nic_reduction(G2NicReductionDt::kBf16, G2NicReductionOp::kAdd);
     auto fail_hw_add = [&](const char* fallback_msg) -> bool {
         // Drain ready CQEs on this rank, latch poison, and abort `roce_bar_` immediately so
-        // peer TP4 ranks waiting on Stage 1 or Stage 4 never hang (Audit P1 + 2A P2-8).
+        // peer TP4 ranks waiting on Stage 1 or Stage 4 never hang (internal P1 + 2A P2-8).
         (void)drain_rank_cqs_nonblocking(rank);
         det_poisoned_.store(true, std::memory_order_release);
         roce_bar_.abort();

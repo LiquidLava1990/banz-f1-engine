@@ -1,0 +1,505 @@
+{
+  "engine_gap_note": "keys the engine spec parser does not read yet (dsv41-tp4 F-2); each moves into the spec when the parser reads it",
+  "deepseek_v41": {
+    "layers": {
+      "n_layers": 40,
+      "n_mtp_layers": 3,
+      "compress_ratios": [
+        0,
+        0,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        2,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        1,
+        0,
+        0,
+        0
+      ],
+      "kv_source_layers": [
+        2,
+        8,
+        14,
+        20
+      ],
+      "index_source_layers": [
+        2,
+        8,
+        14,
+        20,
+        24,
+        28,
+        32,
+        36
+      ],
+      "window_only_attention_layers": [
+        0,
+        1,
+        40,
+        41,
+        42
+      ],
+      "window_only_cache_layers": [
+        0,
+        1,
+        3,
+        4,
+        5,
+        6,
+        7,
+        9,
+        10,
+        11,
+        12,
+        13,
+        15,
+        16,
+        17,
+        18,
+        19,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        37,
+        38,
+        39,
+        40,
+        41,
+        42
+      ],
+      "kv_owner": {
+        "2": 2,
+        "3": 2,
+        "4": 2,
+        "5": 2,
+        "6": 2,
+        "7": 2,
+        "8": 8,
+        "9": 8,
+        "10": 8,
+        "11": 8,
+        "12": 8,
+        "13": 8,
+        "14": 14,
+        "15": 14,
+        "16": 14,
+        "17": 14,
+        "18": 14,
+        "19": 14,
+        "20": 20,
+        "21": 20,
+        "22": 20,
+        "23": 20,
+        "24": 20,
+        "25": 20,
+        "26": 20,
+        "27": 20,
+        "28": 20,
+        "29": 20,
+        "30": 20,
+        "31": 20,
+        "32": 20,
+        "33": 20,
+        "34": 20,
+        "35": 20,
+        "36": 20,
+        "37": 20,
+        "38": 20,
+        "39": 20
+      },
+      "index_owner": {
+        "2": 2,
+        "3": 2,
+        "4": 2,
+        "5": 2,
+        "6": 2,
+        "7": 2,
+        "8": 8,
+        "9": 8,
+        "10": 8,
+        "11": 8,
+        "12": 8,
+        "13": 8,
+        "14": 14,
+        "15": 14,
+        "16": 14,
+        "17": 14,
+        "18": 14,
+        "19": 14,
+        "20": 20,
+        "21": 20,
+        "22": 20,
+        "23": 20,
+        "24": 24,
+        "25": 24,
+        "26": 24,
+        "27": 24,
+        "28": 28,
+        "29": 28,
+        "30": 28,
+        "31": 28,
+        "32": 32,
+        "33": 32,
+        "34": 32,
+        "35": 32,
+        "36": 36,
+        "37": 36,
+        "38": 36,
+        "39": 36
+      },
+      "candidate_source_layer": 20,
+      "candidate_topk_blocks": 2048,
+      "candidate_block_size": 8,
+      "candidate_reader_layers": [
+        24,
+        28,
+        32,
+        36
+      ]
+    },
+    "yoco_ladder": {
+      "enabled": false,
+      "full_rows_through_layer": 20,
+      "exact_rows": {
+        "21": 2414,
+        "22": 2287,
+        "23": 2160,
+        "24": 2033,
+        "25": 1906,
+        "26": 1779,
+        "27": 1652,
+        "28": 1525,
+        "29": 1398,
+        "30": 1271,
+        "31": 1144,
+        "32": 1017,
+        "33": 890,
+        "34": 763,
+        "35": 636,
+        "36": 509,
+        "37": 382,
+        "38": 255,
+        "39": 128
+      }
+    },
+    "mhc": {
+      "hc_mult": 4,
+      "sinkhorn_iters": 20,
+      "eps": 1e-06
+    },
+    "experts": {
+      "storage": "fp4_e2m1",
+      "routed": {
+        "layers": 384,
+        "mtp": 128
+      },
+      "test_only_storage": [
+        "fp8_e4m3_expanded"
+      ]
+    },
+    "ep_layouts": {
+      "ep4": {
+        "world": 4,
+        "owner": "expert_id % world",
+        "backbone_local": 96,
+        "mtp_local": 32
+      },
+      "ep8": {
+        "world": 8,
+        "owner": "expert_id % world",
+        "backbone_local": 48,
+        "mtp_local": 16
+      }
+    },
+    "kv_pools": {
+      "value_bits": 4,
+      "window": {
+        "layers": 43,
+        "slots_per_sequence": 128,
+        "native": "fp8_e4m3_ue8m0_32",
+        "bytes_per_slot": 288,
+        "default": "int4_symmetric_group32",
+        "options": [
+          "int4_symmetric_group32",
+          "fp4_e2m1_e4m3_16"
+        ],
+        "lossless": false,
+        "note": "the only lossy KV step: the 128 newest tokens per layer, FP8 in model.py, stored 4-bit"
+      },
+      "compressed": {
+        "layers": [
+          2,
+          8,
+          14,
+          20
+        ],
+        "entries_per_token": 2.5,
+        "native": "fp4_e2m1_e4m3_16",
+        "bytes_per_entry": 288,
+        "default": "fp4_e2m1_e4m3_16",
+        "lossless": true
+      },
+      "index_keys": {
+        "layers": [
+          2,
+          8,
+          14,
+          20
+        ],
+        "entries_per_token": 2.5,
+        "native": "fp4_e2m1_ue8m0_32",
+        "bytes_per_entry": 68,
+        "default": "fp4_e2m1_ue8m0_32",
+        "lossless": true
+      },
+      "replicated_cp_attention_copy": false,
+      "sequence_sharding": "b2_exact_sequence_sharded_kv"
+    },
+    "shared_expert_split": {
+      "w1_w3": "column",
+      "w2": "row",
+      "reduce": "separate_fp32_then_bf16"
+    },
+    "sharding": {
+      "rules": {
+        "host_ram": [
+          "layers\\.\\d+\\.engram\\.embed\\.(?:weight|scale)"
+        ],
+        "ep_expert": [
+          "(?:layers|mtp)\\.\\d+\\.ffn\\.experts\\.\\d+\\.w[123]\\.(?:weight|scale)"
+        ],
+        "column": [
+          "(?:layers|mtp)\\.\\d+\\.attn\\.(?:wq_b|wo_a|indexer\\.wq_b)\\.(?:weight|scale)",
+          "(?:layers|mtp)\\.\\d+\\.attn\\.attn_sink",
+          "layers\\.\\d+\\.attn\\.indexer\\.weights_proj\\.weight",
+          "(?:layers|mtp)\\.\\d+\\.ffn\\.shared_experts\\.w[13]\\.(?:weight|scale)",
+          "head\\.weight"
+        ],
+        "row": [
+          "(?:layers|mtp)\\.\\d+\\.attn\\.wo_b\\.(?:weight|scale)",
+          "(?:layers|mtp)\\.\\d+\\.ffn\\.shared_experts\\.w2\\.(?:weight|scale)"
+        ],
+        "replicated": [
+          "embed\\.weight",
+          "norm\\.weight",
+          "(?:layers|mtp)\\.\\d+\\.(?:attn_norm|ffn_norm)\\.weight",
+          "(?:layers|mtp)\\.\\d+\\.attn\\.(?:wq_a|wkv)\\.(?:weight|scale)",
+          "(?:layers|mtp)\\.\\d+\\.attn\\.(?:q_norm|kv_norm)\\.weight",
+          "layers\\.\\d+\\.attn\\.compressor\\.(?:wkv|wgate|norm)\\.weight",
+          "layers\\.\\d+\\.attn\\.indexer\\.(?:wk|k_norm)\\.weight",
+          "(?:layers|mtp)\\.\\d+\\.ffn\\.gate\\.(?:weight|bias|bias_vl)",
+          "(?:layers|mtp)\\.\\d+\\.hc_(?:attn|ffn)_(?:fn|base|scale)",
+          "layers\\.\\d+\\.engram\\.(?:wkv\\.(?:weight|scale)|q_weight|k_weight)",
+          "mtp\\.\\d+\\.(?:main_proj\\.(?:weight|scale)|main_norm\\.weight|norm\\.weight|markov_head\\.(?:embed|head)\\.weight|confidence_head\\.proj\\.weight)"
+        ],
+        "sidecar": [
+          "vision\\.blocks\\.\\d+\\.(?:norm[12]\\.weight|attn\\.(?:wqkv|wo)\\.(?:weight|bias)|mlp\\.w[12]\\.weight)",
+          "vision\\.(?:norm\\.weight|patch_embed\\.proj\\.(?:weight|bias))",
+          "aligner\\.w[12]\\.(?:weight|bias)",
+          "image_(?:start|end|newline)"
+        ]
+      }
+    },
+    "engram": {
+      "layers": [
+        1,
+        14
+      ],
+      "num_embeddings": [
+        384006168,
+        384016682
+      ],
+      "vocab_size": 16000000,
+      "compressed_vocab_size": 99092,
+      "pad_id": 2,
+      "host_table": {
+        "dir": "/mnt/data1/banz-packs/deepseek_v4_1_flash_1214_engram",
+        "file": "engram_host_table.bin",
+        "row_bytes": 264,
+        "row_layout": "256 x F8_E4M3 then 8 x F8_E8M0",
+        "shared_per_host": true
+      }
+    },
+    "dspark": {
+      "block_size": 5,
+      "target_layers": [
+        37,
+        38,
+        39
+      ],
+      "markov_rank": 256,
+      "n_routed_experts": 128,
+      "n_activated_experts": 3,
+      "noise_token_id": 128799
+    }
+  },
+  "vision": {
+    "model_type": "deepseek_v41_vision",
+    "layers": 32,
+    "dim": 1024,
+    "heads": 16,
+    "inter": 2816,
+    "patch": 14,
+    "merge": 3,
+    "rope_theta": 10000.0,
+    "lm_dim": 5120,
+    "tensor_prefixes": [
+      "vision.",
+      "aligner.",
+      "image_"
+    ],
+    "tensor_count": 266,
+    "vl_routing_bias_tensors": 43,
+    "sidecar_dir": "vision",
+    "max_image_tokens": 1024,
+    "min_pixels": 295936,
+    "image_token_id": 129264,
+    "sidecar_gib": 0.9
+  },
+  "sharding": {
+    "deploy_layouts": [
+      {
+        "name": "tp4",
+        "dp": 1,
+        "tp": 4,
+        "modules": [
+          [
+            0,
+            1,
+            2,
+            3
+          ]
+        ],
+        "needs_owner_card6": false
+      },
+      {
+        "name": "dp2_tp4",
+        "dp": 2,
+        "tp": 4,
+        "modules": [
+          [
+            0,
+            1,
+            2,
+            3
+          ],
+          [
+            4,
+            5,
+            6,
+            7
+          ]
+        ],
+        "needs_owner_card6": true
+      },
+      {
+        "name": "tp8",
+        "dp": 1,
+        "tp": 8,
+        "modules": [
+          [
+            0,
+            1,
+            2,
+            3,
+            4,
+            5,
+            6,
+            7
+          ]
+        ],
+        "needs_owner_card6": true
+      }
+    ],
+    "hbm_per_rank_gib": {
+      "1": 286.85,
+      "2": 144.64,
+      "4": 73.54,
+      "8": 37.99
+    },
+    "weights_source": "shard_headers",
+    "rules": {
+      "exclude_patterns": [
+        "vision.",
+        "aligner.",
+        "image_"
+      ]
+    }
+  },
+  "decode_loop": {
+    "speculation": {
+      "drafter_block_sizes": {
+        "dspark": 5
+      },
+      "cow_state_slots_formula": "1 + max_draft_k"
+    }
+  },
+  "architecture": {
+    "bos_token_id": 0
+  },
+  "runner_levers": {
+    "load_odirect": true,
+    "prefix_prefill_skip": true,
+    "cascade_prefix_attn": false,
+    "mme_prefill_flash_attn": true,
+    "mme_prefill_flash_fp8": false,
+    "direct_scaleup_nic": true,
+    "fused_hc_pre_mix": false,
+    "static_qman_5edma": false,
+    "dynamic_edma_wd_ctxt": false,
+    "sub4_weight_unpack": "off",
+    "fp6_weight_unpack": "off",
+    "prmoe_f8mac": true,
+    "fused_hc_post_norm": true,
+    "drafter_mode": "mtp",
+    "adaptive_spec_depth": false,
+    "wave_mme_fp8_moe": false,
+    "wave_mme_arc_op9": false
+  }
+}

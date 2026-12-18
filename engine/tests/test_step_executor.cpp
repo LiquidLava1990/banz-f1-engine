@@ -1004,6 +1004,47 @@ void test_step_executor_glm53_prefill_piggyback_and_dual_ab() {
 // Test 11-13: 24-TPC Tail-Wave Elimination, Config Toggles, Roofline Math & Live Fail-Closed
 // ============================================================================
 
+// Kernel binders hand back each kernel's exact index space; aligning it to the 24-TPC grid would move the range past
+// or short of the kernel's tensors (25 tiles align to 24 and drop one). Exact grids pass through, other callback grids
+// still align, a binder refusal carries its reason, and without a callback nothing is bound: the launch is refused
+// (Sol recheck g3: placeholder act_in / act_out tensors made a kernel read and write the wrong buffers).
+void test_bind_tpc_launch_keeps_exact_binder_grids() {
+    banz::OpDispatchRecord op{};
+    op.rows = 3u;
+    banz::LiveStepBuffers bufs{};
+    bufs.act_in_va  = 0x10000ull;
+    bufs.act_out_va = 0x20000ull;
+    std::string err;
+
+    ::ge::TpcLaunchParams unbound{};
+    REQUIRE(!banz::StepExecutor::bind_tpc_launch(op, bufs, unbound, &err));
+    REQUIRE(unbound.tensors.empty());
+    REQUIRE(err.find("tpc_params_cb") != std::string::npos);
+
+    bufs.tpc_params_cb = [](const banz::OpDispatchRecord&, ::ge::TpcLaunchParams& p, std::string*) {
+        p.grid_size[0] = 25u;
+        return true;
+    };
+    ::ge::TpcLaunchParams aligned{};
+    REQUIRE(banz::StepExecutor::bind_tpc_launch(op, bufs, aligned, &err));
+    REQUIRE(aligned.grid_size[0] == banz::StepExecutor::compute_aligned_tpc_grid(25u));
+    REQUIRE(aligned.tensors.empty());
+
+    bufs.tpc_params_exact_grid = true;
+    ::ge::TpcLaunchParams exact{};
+    REQUIRE(banz::StepExecutor::bind_tpc_launch(op, bufs, exact, &err));
+    REQUIRE(exact.grid_size[0] == 25u);
+
+    bufs.tpc_params_cb = [](const banz::OpDispatchRecord&, ::ge::TpcLaunchParams&, std::string* e) {
+        if (e != nullptr) *e = "no binder rule for op";
+        return false;
+    };
+    ::ge::TpcLaunchParams refused{};
+    REQUIRE(!banz::StepExecutor::bind_tpc_launch(op, bufs, refused, &err));
+    REQUIRE(err == "no binder rule for op");
+    pass("bind_tpc_launch: exact binder grids kept, callback grids aligned, refusals named, no binder refused");
+}
+
 void test_zero_25wg_tpc_tail_waves_and_config_toggles() {
     REQUIRE(banz::StepExecutor::compute_aligned_tpc_grid(0u) == 0u);
     REQUIRE(banz::StepExecutor::compute_aligned_tpc_grid(1u) == 1u);
@@ -1234,6 +1275,14 @@ void test_fail_closed_live_validation_and_abort_coordinator() {
     bufs.residual_va        = 0x0000003002000000ULL;
     bufs.engram_host_dev_va = 0x0000004000000000ULL;
     bufs.engram_dst_hbm_va  = 0x0000003003000000ULL;
+
+    // 4a) Every TPC kernel needs a binder before anything launches: no tpc_params_cb refuses, naming each kernel.
+    REQUIRE(!exec.validate_live_readiness(plan, bufs, errs));
+    const std::string unbound_head = "Unbound TPC kernel (set LiveStepBuffers::tpc_params_cb to a kernel binder): ";
+    REQUIRE(!errs.empty() && std::all_of(errs.begin(), errs.end(), [&unbound_head](const std::string& e) {
+        return e.rfind(unbound_head, 0) == 0u;
+    }));
+    bufs.tpc_params_cb = [](const banz::OpDispatchRecord&, ::ge::TpcLaunchParams&, std::string*) { return true; };
 
     REQUIRE(exec.validate_live_readiness(plan, bufs, errs));
     REQUIRE(errs.empty());
@@ -1607,6 +1656,7 @@ int main(int argc, char** argv) {
     test_step_executor_qwen4_prefill_piggyback_and_dual_ab();
     test_step_executor_glm53_tier1_and_full_decode();
     test_step_executor_glm53_prefill_piggyback_and_dual_ab();
+    test_bind_tpc_launch_keeps_exact_binder_grids();
     test_zero_25wg_tpc_tail_waves_and_config_toggles();
     test_roofline_summary_exact_math();
     test_fail_closed_live_validation_and_abort_coordinator();

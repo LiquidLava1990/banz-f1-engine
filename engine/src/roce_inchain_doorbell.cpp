@@ -633,7 +633,7 @@ bool build_inchain_allreduce_step_plan(const InChainDoorbellConfig& cfg,
         return set_plan_fail(out_plan, InChainFallbackReason::kInvalidPayloadSpec,
                              "calls_per_step must be >= 1");
     }
-    // Audit W22 P1-2: Sender bank comes from circular WQE slot parity (`slot & 1`) while receiver
+    // internal W22 P1-2: Sender bank comes from circular WQE slot parity (`slot & 1`) while receiver
     // bank comes from `call_idx & 1` restarting at 0 each step. Both `calls_per_step` and
     // `initial_wqe_pi` MUST be even under EVERY policy so sender and receiver banks stay locked.
     if ((cfg.calls_per_step & 1u) != 0u) {
@@ -682,7 +682,7 @@ bool build_inchain_allreduce_step_plan(const InChainDoorbellConfig& cfg,
 
     uint32_t local_tx_sob_lbw27[kNumPingPongBanks] = {0u, 0u};
     if (cfg.sync.track_tx_sob) {
-        // Audit W22 P1-3: Fail closed until TX SOB init zeroing, causal wait, reset, and 15-bit peak
+        // internal W22 P1-3: Fail closed until TX SOB init zeroing, causal wait, reset, and 15-bit peak
         // bounding are wired into the step plan (otherwise requester kSob increments leak/overflow).
         return set_plan_fail(out_plan, InChainFallbackReason::kInvalidSobMapping,
                              "track_tx_sob=true is rejected fail-closed until TX SOB init/wait/reset is implemented");

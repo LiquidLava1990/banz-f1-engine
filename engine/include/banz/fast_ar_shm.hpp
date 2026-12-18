@@ -1,6 +1,7 @@
 #pragma once
 
 #include "banz/contracts.hpp"
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 
@@ -31,6 +32,23 @@ public:
         const uint64_t bytes = uint64_t(rows) * hidden * sizeof(uint16_t);
         if (bytes > stride || bytes > kFastArMaxBytesPerRank || bytes >= split_threshold) return {};
         return {base + rank * stride, base + world * stride};
+    }
+
+    // Sums of at most this many elements run on rank 0 alone; larger sums split over the ranks.
+    static constexpr size_t kSingleRankElems = 2048u;
+
+    // The elements [begin, end) of a `count` element sum that rank `rank` of `world` reduces: rank 0 alone for
+    // small sums, else equal shares rounded up to whole 64 byte lines (32 BF16); the last share ends the buffer.
+    struct Share {
+        size_t begin = 0u;
+        size_t end   = 0u;
+    };
+    static constexpr Share share(uint32_t rank, uint32_t world, size_t count) noexcept {
+        if (world == 0u || rank >= world) return {};
+        if (count <= kSingleRankElems) return rank == 0u ? Share{0u, count} : Share{};
+        const size_t per   = ((count + world - 1u) / world + 31u) & ~size_t(31u);
+        const size_t begin = std::min(count, size_t(rank) * per);
+        return {begin, std::min(count, begin + per)};
     }
 
     static bool eligible(uint32_t world_size, uint32_t rows, uint32_t hidden_dim) noexcept {

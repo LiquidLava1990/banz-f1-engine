@@ -658,7 +658,7 @@ static inline struct f8d_k_range f8d_compute_k_range(int k_blocks, int k_split, 
 }
 
 // Hardware-prefetched, 8-wide pipelined route load + O(R) direct-indexed SLM dedup
-// (replaces 128 serial exposed s_i32_ld_g round-trips + O(R*U) scan; Audit #1 win!).
+// (replaces 128 serial exposed s_i32_ld_g round-trips + O(R*U) scan; internal #1 win!).
 // Builds ascending per-expert linked lists (g_uhead/g_utail/g_rnext) and 3-bucket LPT `g_uord`
 // storing unique-expert indices `u in [0, num_u)`.
 static inline int f8d_build_unique_slm(struct f8d_cfg cfg,

@@ -2,7 +2,9 @@
 #pragma once
 
 #include "banz/abort_coordinator.hpp"
+#include "banz/chain_slab_allocator.hpp"
 #include "banz/device_plumbing.hpp"
+#include "banz/launch_buffer_pool.hpp"
 #include "banz/mme_cache.hpp"
 #include "banz/scal_loader.hpp"
 #include "banz/scal_packets.hpp"
@@ -58,7 +60,7 @@ struct TpcLaunchParams {
 };
 
 // Persistent load-time built ECB + Static QMAN launch image living in HBM (`hbm_shared`).
-// Enables ZERO per-step PDMA staging copies (`stage_us == 0.0`, Audit A P0-1).
+// Enables ZERO per-step PDMA staging copies (`stage_us == 0.0`, internal A P0-1).
 // Tracks `kernel_epoch` & `code_hash` so hot-swapped kernels fail closed against stale ECBs!
 struct PreparedLaunch {
     void*    hbm_scal_buf            = nullptr; // Allocated from `hbm_shared` (or `host_shared` fallback)
@@ -602,6 +604,8 @@ TpcChainBoxAssignment assign_chain_tpc_engines(const ChainOpSpec& op,
 struct PreparedChain {
     void*    tpc_scal_buf       = nullptr;
     void*    mme_scal_buf       = nullptr;
+    ChainSlabAllocator::Block tpc_slab_block{};  // set instead of tpc_scal_buf when the image lives in a chain slab
+    ChainSlabAllocator::Block mme_slab_block{};
     void*    owner_scal         = nullptr;
     uint64_t owner_instance_id  = 0ULL;
     uint64_t kernel_epoch       = 0ULL;
@@ -712,7 +716,7 @@ struct CompiledChainImages {
 // (`ECB_CMD_BANZ_MOE_EXEC`) commands. Proves:
 //   - Dynamic ECB chunk 0 is `NOP(yield=0, switch_cq=1)` with valid 256B LIST_SIZE,
 //   - Zero Static ECB commands straddle 256B chunk boundaries,
-//   - Every `op9` has `SWTC=0, YIELD=0` (no mid-chain SWTC per Audit P2-11), valid 8B-aligned
+//   - Every `op9` has `SWTC=0, YIELD=0` (no mid-chain SWTC per internal P2-11), valid 8B-aligned
 //     `ctrl_core_addr` in `[0x40000000..0x7FFFFFFF]`, exact `cpu_index == e`, and is immediately
 //     preceded by a `STATIC_DESC_V2` with ZERO writes to `0xB004` (`MME_CTRL_LO_CMD`),
 //   - QMAN `SWTC=1` appears ONLY on the very last QMAN packet of each MME engine!
@@ -777,7 +781,7 @@ public:
     DirectScalCard(const DirectScalCard&) = delete;
     DirectScalCard& operator=(const DirectScalCard&) = delete;
 
-    // Default fail-closed module allowlist (Audit A P1-11): Node A ONLY (`4,5,6,7`).
+    // Default fail-closed module allowlist (internal A P1-11): Node A ONLY (`4,5,6,7`).
     // Modules 0..3 (live Node B) are refused unless `BANZ_ALLOWED_MODULES` overrides explicitly.
     static constexpr const char* kDefaultAllowedModules = "4,5,6,7";
     static bool is_module_allowed(uint32_t module_id,
@@ -788,7 +792,7 @@ public:
     void close() noexcept;
     bool is_open() const noexcept { return fd_ >= 0 && scal_ != nullptr; }
 
-    // Cross-rank abort & poison control (Audit A P0-4).
+    // Cross-rank abort & poison control (internal A P0-4).
     // Once a CG wait times out or observes peer abort, `poisoned_` latches true and all
     // subsequent `submit_*` / `launch_*` / `prepare_*` calls fail closed until `close()` + reopen.
     void set_abort(AbortCoordinator* ac, uint64_t epoch) noexcept {
@@ -874,7 +878,7 @@ public:
                                 std::string* err_msg = nullptr);
 
     // Persistent launch images: stage ECB + Static QMAN payload ONCE into HBM at prepare time,
-    // then dispatch repeatedly with ZERO per-step PDMA (`stage_us == 0.0`, Audit A P0-1).
+    // then dispatch repeatedly with ZERO per-step PDMA (`stage_us == 0.0`, internal A P0-1).
     bool prepare_tpc_launch(const TpcLaunchParams& params,
                             PreparedLaunch& out,
                             std::string* err_msg = nullptr,
@@ -888,9 +892,20 @@ public:
                             uint64_t addr_cout1 = 0ULL);
     void free_prepared_launch(PreparedLaunch& pl) noexcept;
 
+    // Gives every kept launch buffer back to SCAL and returns the released bytes. Call it before measuring or
+    // coalescing the shared pool.
+    uint64_t trim_launch_buffers() noexcept;
+
+    // Sets aside `total_bytes` of the shared HBM pool for chain images, as slabs of at most `max_slab_bytes`
+    // (one SCAL buffer each, so no slab crosses an ARC window). Later chains are placed by the engine instead of
+    // SCAL's hole walk and fall back to their own SCAL buffer when the slabs are full. Call after open(); returns
+    // false with `err_msg` when SCAL cannot give the memory (slabs already taken stay in use).
+    bool reserve_chain_slabs(uint64_t total_bytes, uint64_t max_slab_bytes, std::string* err_msg = nullptr);
+    ChainSlabAllocator::Stats chain_slab_stats() const noexcept { return chain_slab_.stats(); }
+
     // Appends optional `UPDATE_RECIPE_BASE_V2` + `DISPATCH_COMPUTE_ECB_LIST_V3` into `ccb`
     // (zero PDMA). Updates `last_recipe_base0_*` (and `last_tpc_isa_va_` for TPC) so a
-    // following normal launch can never skip `UPDATE_RECIPE_BASE_V2` (Audit A R1).
+    // following normal launch can never skip `UPDATE_RECIPE_BASE_V2` (internal A R1).
     // Fails closed if `poisoned_`, `pl.kernel_epoch != kernel_epoch_`, owning `scal_`
     // mismatch, cold launch on a warm-only TPC image, or non-zero `expected_code_hash` mismatch.
     bool enqueue_prepared(CommandStreamBuilder& ccb,
@@ -936,10 +951,23 @@ public:
                            LaunchTimingUs* timing = nullptr,
                            std::string* err_msg = nullptr,
                            double timeout_ms = 5000.0);
+    // The CCB of `launch_chain_sync` (its own ALLOC_BARRIER_V2 / DISPATCH_BARRIER pair, one CCB a chain so
+    // `compute_.cg_target` stays exact and the 64 KiB ring's credit check backpressures a long run) submitted with no
+    // host wait. Takes chains prepared with `in_chain_sob_reset=true` only, and needs `has_async_chain()`.
+    bool launch_chain_async(const PreparedChain& ch, std::string* err_msg = nullptr);
+    // Packs `count` in-chain-SOB-reset PreparedChains into one or more minimal-padding CCB submits
+    // (each keeping its own ALLOC_BARRIER_V2 / DISPATCH_BARRIER pair, incrementing cg_target by count).
+    bool launch_chains_batch_async(const PreparedChain* const* chains, size_t count, std::string* err_msg = nullptr);
+    // Waits for the last `launch_chain_async` (a completion group only grows, so every earlier chain is done too);
+    // true at once when none is pending.
+    bool wait_chain(std::string* err_msg = nullptr, double timeout_ms = 5000.0);
+    // Async chains need the chain sync state and a force-ordered compute0 completion group, so back to back chain
+    // barriers never overlap on the shared SOB pool.
+    bool has_async_chain() const noexcept { return chain_sync_.ready && compute_.force_order; }
 
     // Builds the 256B-padded synchronous single-op compute0 CCB used by `launch_tpc_sync`,
     // `launch_mme_sync`, and `launch_prepared_sync`.
-    // Pass-7 P0-1 (Audit): ALWAYS emits `UPDATE_RECIPE_BASE_V2` unconditionally before
+    // Pass-7 P0-1 (internal #43): ALWAYS emits `UPDATE_RECIPE_BASE_V2` unconditionally before
     // `ALLOC_BARRIER_V2` / `DISPATCH_COMPUTE_ECB_LIST_V3` regardless of `last_recipe_base0_*_`
     // so external/async chains can never leave hardware `recipe_base0` pointing at another image.
     bool build_sync_launch_ccb(uint8_t engine_group,
@@ -953,7 +981,7 @@ public:
                                std::string* err_msg = nullptr) const;
 
     // Appends final `DISPATCH_BARRIER` + `pad_to_256()` for `launch_chain_sync`; if `ccb.has_error()`
-    // is set, resets `last_recipe_base0_*_` trackers fail-closed (Audit P1-1) so unsubmitted
+    // is set, resets `last_recipe_base0_*_` trackers fail-closed (internal #44a P1-1) so unsubmitted
     // chain addresses can never suppress a subsequent `UPDATE_RECIPE_BASE_V2`.
     bool finalize_chain_sync_ccb(CommandStreamBuilder& ccb,
                                  std::string* err_msg = nullptr);
@@ -1007,7 +1035,8 @@ private:
 
     bool init_stream(StreamCtx& ctx, const char* stream_name, const char* cg_name, std::string* err_msg);
     bool submit_stream_ccb(StreamCtx& ctx, const std::vector<uint8_t>& pkt,
-                           uint64_t* out_target, double* submit_us, std::string* err_msg);
+                           uint64_t* out_target, double* submit_us, std::string* err_msg,
+                           uint64_t cg_inc = 1ULL);
     bool wait_stream_cg(StreamCtx& ctx, uint64_t target, double timeout_ms, std::string* err_msg);
 
     bool build_tpc_image(const TpcLaunchParams& params,
@@ -1047,6 +1076,11 @@ private:
                             const PreparedChain& ch,
                             bool allow_host_sob_reset,
                             std::string* err_msg);
+    // The one-chain compute0 CCB of `launch_chain_sync` and `launch_chain_async`.
+    bool build_chain_ccb(const PreparedChain& ch,
+                         bool allow_host_sob_reset,
+                         CommandStreamBuilder& ccb,
+                         std::string* err_msg);
 
     struct ChainSyncState {
         static constexpr uint32_t kNumTpcSobs = ChainSyncConfig::kNumTpcSobs; // 16
@@ -1067,6 +1101,19 @@ private:
 
     uint16_t compute_all_barrier_target() const noexcept;
     bool     check_not_poisoned(std::string* err_msg) const;
+    void*    alloc_launch_buffer(void* scal_pool, uint64_t bytes) noexcept;
+
+    enum class SlabStage { kPlaced, kNoRoom, kFailed };
+    bool      stage_chain_image(const std::vector<uint8_t>& img, void*& out_buf, ChainSlabAllocator::Block& out_block,
+                                uint64_t& out_va, uint32_t& out_ca, std::string* err_msg);
+    SlabStage stage_chain_image_in_slab(const std::vector<uint8_t>& img, ChainSlabAllocator::Block& out_block,
+                                        uint64_t& out_va, uint32_t& out_ca, std::string* err_msg);
+    void      release_chain_image(void* buf, const ChainSlabAllocator::Block& block) noexcept;
+    void      drop_chain_slabs() noexcept;
+
+    static constexpr uint64_t kLaunchPoolMaxBytes = 8ULL << 20;
+    LaunchBufferPool launch_pool_{kLaunchPoolMaxBytes};
+    ChainSlabAllocator chain_slab_;
 
     ScalApiTable    scal_api_{};
     HlThunkApiTable hlt_api_{};
@@ -1091,6 +1138,7 @@ private:
     std::atomic<bool> poisoned_{false};
 
     uint64_t kernel_epoch_          = 1ULL;
+    uint64_t async_chain_target_    = 0ULL;  // compute0 target of the last launch_chain_async not yet waited on
     uint64_t last_tpc_isa_va_       = 0ULL;
     uint64_t last_recipe_base0_tpc_ = 0ULL;
     uint64_t last_recipe_base0_mme_ = 0ULL;
@@ -1117,11 +1165,11 @@ private:
     uint64_t scratch_dev_va_  = 0u;
     uint64_t scratch_bytes_   = 16u * 1024u * 1024u;
 
-    // Single-thread owner guard for shared `ecb_host_` / HBM sync staging buffer (Audit P2-3).
+    // Single-thread owner guard for shared `ecb_host_` / HBM sync staging buffer (internal P2-3).
     std::atomic<std::thread::id> owner_thread_{};
 };
 
-// Free helper matching Audit A P0-2 snippet.
+// Free helper matching internal A P0-2 snippet.
 inline std::optional<SramWindow> query_sram_window(const DirectScalCard& card) noexcept {
     return card.query_sram_window();
 }

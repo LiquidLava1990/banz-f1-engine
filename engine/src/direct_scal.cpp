@@ -70,6 +70,8 @@ inline uint64_t align_up_u64(uint64_t v, uint64_t a) noexcept {
     return (a <= 1ull) ? v : ((v + a - 1ull) & ~(a - 1ull));
 }
 
+} // namespace
+
 // Fail-closed module selection honoring `BANZ_ALLOWED_MODULES` (default "4,5,6,7" = Node A ONLY).
 bool resolve_module_id_for_rank(uint32_t rank, uint32_t& out_module_id, std::string& err) {
     const char* raw_env = std::getenv("BANZ_ALLOWED_MODULES");
@@ -124,6 +126,8 @@ bool resolve_module_id_for_rank(uint32_t rank, uint32_t& out_module_id, std::str
     return true;
 }
 
+namespace {
+
 std::string locate_tpc_elf_dir(const std::filesystem::path& bnzw_dir,
                                const std::filesystem::path& spec_path,
                                std::vector<std::string>& searched) {
@@ -153,6 +157,8 @@ std::string locate_tpc_elf_dir(const std::filesystem::path& bnzw_dir,
     }
     return {};
 }
+
+} // namespace
 
 bool upload_tpc_registry_to_hbm(DirectScalCard& card,
                                 TpcKernelRegistry& reg,
@@ -223,6 +229,8 @@ bool upload_tpc_registry_to_hbm(DirectScalCard& card,
     out_arena = arena;
     return true;
 }
+
+namespace {
 
 std::string join_errors(const std::vector<std::string>& errs, size_t max_show = 4u) {
     std::ostringstream oss;
@@ -336,7 +344,7 @@ GeStatus DirectScalRuntime::init() {
         return fail(GE_ERR_NO_DEVICE, "init: " + oerr);
     }
 
-    // Audit A P0-2: query live SRAM base AND usable size from the opened DirectScalCard.
+    // internal A P0-2: query live SRAM base AND usable size from the opened DirectScalCard.
     const std::optional<SramWindow> win = query_sram_window(*card);
     if (!win.has_value() || !win->valid() || win->bytes <= kSramReservedBottom) {
         card->close();
@@ -345,7 +353,7 @@ GeStatus DirectScalRuntime::init() {
                         std::to_string(module_id));
     }
 
-    // Audit A P0-4: wire cross-rank AbortCoordinator + background `scal_bg_workV2` poller (5 ms).
+    // internal A P0-4: wire cross-rank AbortCoordinator + background `scal_bg_workV2` poller (5 ms).
     auto ac = std::make_unique<AbortCoordinator>();
     const char* shm_env = std::getenv("BANZ_ABORT_SHM_NAME");
     if (cfg_.world_size > 1u && non_empty_cstr(shm_env)) {

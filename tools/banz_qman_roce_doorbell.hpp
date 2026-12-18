@@ -433,7 +433,7 @@ constexpr uint32_t db_fifo_free_credits(uint32_t max_entries,
 // Derives unvalidated Gaudi 2 NIC UMR doorbell 64-bit LBW and 32-bit LBU addresses.
 // Enforces Node A isolation (modules 4,5,6,7 ONLY; live GLM-5.3 production runs on Node B
 // 0,1,2,3 which remains hard-refused until isolated Node A probes pass and owner explicitly
-// authorizes a gated Node B roll-out; Deep Audit 2A P2-9), 1-based `usr_fifo_num` in
+// authorizes a gated Node B roll-out; internal Deep Audit 2A P2-9), 1-based `usr_fifo_num` in
 // [1..30], 8-byte alignment, and optional strict sub-offset parity (`0x00` odd, `0x80` even).
 inline bool derive_nic_db_fifo_lbw_addr(uint32_t local_module,
                                         uint32_t hw_nic,
@@ -618,7 +618,7 @@ inline std::array<ge::SchedCmdLbwWrite, 2> build_sched_lbw_pair(
     return cmds;
 }
 
-// NEVER-CACHE / SINGLE-SHOT CONTRACT (Deep Audit 2A P2-9):
+// NEVER-CACHE / SINGLE-SHOT CONTRACT (internal Deep Audit 2A P2-9):
 //   `QmanRoceDoorbellPlan` snapshots live per-QP `wqe_pi` and per-port `fifo_pi` / `fifo_ci`
 //   at build time. Serialized `MSG_LONG` / `SchedCmdLbwWrite` bytes MUST NEVER be cached or
 //   replayed across steps (replaying would ring a stale `wqe_pi` and desync `fifo_pi`).
@@ -772,7 +772,7 @@ public:
     }
 
     // Convenience helper consuming live `DirectRocePortState` and `DirectRoceQpState` directly.
-    // WARNING (Audit P2-9): Captures transient `ps.fifo_pi` and `qs.pi` (`wqe_pi`) at call time.
+    // WARNING (internal P2-9): Captures transient `ps.fifo_pi` and `qs.pi` (`wqe_pi`) at call time.
     // The emitted packets are strictly single-use and MUST NEVER be cached or replayed across calls!
     bool add_from_states(uint32_t local_module,
                          const DirectRocePortState& ps,

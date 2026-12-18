@@ -283,6 +283,66 @@ GeoProfile build_geo_profile(MmeGeometry geo, const MmeShapeKey& key, bool singl
     return p;
 }
 
+// C row pitch (MmeShapeKey::c_row_stride). The compiler lays C out packed: element (row, col) at row * n + col, the
+// B * m rows of a BGEMM stacked. A strided C keeps every column coordinate and moves each row to row * pitch, so an
+// offset v = row * n + col becomes row * pitch + col. Dimension 0 (columns) of the C tensor and of each output AGU
+// port stays as compiled; every outer field holds whole rows plus a column remainder and is remapped.
+int64_t pitch_offset(int64_t v, uint32_t n, uint32_t pitch) noexcept {
+    const int64_t mag = v < 0 ? -v : v;
+    const int64_t out = (mag / n) * pitch + mag % n;
+    return v < 0 ? -out : out;
+}
+
+template <typename T>
+bool remap_pitch_field(T& field, uint32_t n, uint32_t pitch) noexcept {
+    const int64_t out = pitch_offset(static_cast<int64_t>(field), n, pitch);
+    if (out > std::numeric_limits<int32_t>::max() || out < std::numeric_limits<int32_t>::min()) return false;
+    field = static_cast<T>(out);
+    return true;
+}
+
+// The C tensor's row fields: valid elements and loop strides of dims 1..4, ROI of dims 1..3, spatial strides and
+// start offsets (both name dims 1..4).
+bool remap_c_tensor(std::array<uint32_t, kGaudi2MmeDescDwords>& dw, uint32_t n, uint32_t pitch) noexcept {
+    DecodedMmeTensor t  = read_tensor(dw, kDwTensorC);
+    bool             ok = true;
+    for (uint32_t i = 1u; i < 5u; ++i) {
+        ok = remap_pitch_field(t.valid_elements[i], n, pitch) && remap_pitch_field(t.loop_stride[i], n, pitch) && ok;
+    }
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        ok = remap_pitch_field(t.spatial_strides[i], n, pitch) && remap_pitch_field(t.start_offset[i], n, pitch) && ok;
+        ok = (i == 0u || remap_pitch_field(t.roi_size[i], n, pitch)) && ok;
+    }
+    write_tensor(dw, kDwTensorC, t);
+    return ok;
+}
+
+// Dims 1..4 of both output AGU ports, master and slave (dim 0 is the column offset).
+bool remap_agu_out(std::array<uint32_t, kGaudi2MmeDescDwords>& dw, uint32_t n, uint32_t pitch) noexcept {
+    bool ok = true;
+    for (uint32_t slot = 0u; slot < 4u; ++slot) {
+        for (uint32_t d = 1u; d < 5u; ++d) {
+            uint32_t& word = dw[kDwAguOutBase + slot * 5u + d];
+            int32_t   v    = i32_from_u32(word);
+            ok             = remap_pitch_field(v, n, pitch) && ok;
+            word           = u32_from_i32(v);
+        }
+    }
+    return ok;
+}
+
+// Moves C rows to key.c_pitch() in every descriptor of `descs`; a packed or one row key is left exactly as compiled.
+bool apply_c_row_pitch(const MmeShapeKey& key, std::vector<MmeEngineDesc>& descs, std::string& err) {
+    if (!key.c_strided()) return true;
+    for (MmeEngineDesc& d : descs) {
+        if (!remap_c_tensor(d.dwords, key.n, key.c_pitch()) || !remap_agu_out(d.dwords, key.n, key.c_pitch())) {
+            err = "C row pitch " + std::to_string(key.c_pitch()) + " overflows the 32-bit Gaudi 2 MME C coordinates";
+            return false;
+        }
+    }
+    return true;
+}
+
 } // namespace
 
 uint8_t gaudi2_mme_hw_dtype(MmeDType dt) noexcept {
@@ -396,6 +456,36 @@ static NativeMmeCompileResult compile_mme_impl(
         res.error = "Invalid GEMM shape: M, K, and N must all be > 0";
         return res;
     }
+    if (key.c_row_stride != 0u && key.c_row_stride < key.n) {
+        res.error = "C row pitch " + std::to_string(key.c_row_stride) + " is narrower than N " + std::to_string(key.n);
+        return res;
+    }
+    if (key.batch_interleaved && key.trans_a != 0u) {
+        res.error = "batch_interleaved BGEMM requires trans_a == 0";
+        return res;
+    }
+    if (key.batch_interleaved && key.c_row_stride != 0u) {
+        res.error = "batch_interleaved BGEMM cannot be combined with c_row_stride";
+        return res;
+    }
+    if (key.a_row_stride != 0u) {
+        if (key.a_row_stride < key.k) {
+            res.error = "A row pitch " + std::to_string(key.a_row_stride) + " is narrower than K " + std::to_string(key.k);
+            return res;
+        }
+        if (key.trans_a != 0u) {
+            res.error = "a_row_stride requires trans_a == 0";
+            return res;
+        }
+        if (key.batch_interleaved) {
+            res.error = "a_row_stride cannot be combined with batch_interleaved";
+            return res;
+        }
+        if (key.batch > 1u) {
+            res.error = "a_row_stride requires batch == 1";
+            return res;
+        }
+    }
     const uint32_t M = key.m;
     const uint32_t K = key.k;
     const uint32_t N = key.n;
@@ -411,9 +501,19 @@ static NativeMmeCompileResult compile_mme_impl(
         res.error = "Tensor element count exceeds 32-bit Gaudi 2 MME coordinate range";
         return res;
     }
-    const uint64_t a_tot = a_mat * B;
+    const bool interleaved = key.is_batch_interleaved();
+    const bool a_strided   = key.a_strided();
+    const uint64_t a_row_stride   = a_strided
+                                        ? static_cast<uint64_t>(key.a_pitch())
+                                        : (interleaved ? static_cast<uint64_t>(B) * K : static_cast<uint64_t>(K));
+    const uint64_t a_batch_stride = a_strided
+                                        ? static_cast<uint64_t>(M) * a_row_stride
+                                        : (interleaved ? static_cast<uint64_t>(K) : a_mat);
+    const uint64_t a_tot = a_strided ? a_batch_stride : (a_mat * B);
     const uint64_t b_tot = b_mat * B;
     const uint64_t c_tot = c_mat * B;
+    const uint64_t c_row_stride   = interleaved ? static_cast<uint64_t>(B) * N : static_cast<uint64_t>(N);
+    const uint64_t c_batch_stride = interleaved ? static_cast<uint64_t>(N) : c_mat;
 
     MmeGeometry chosen_geo = (opts.geometry == MmeGeometry::Auto)
                                  ? select_gaudi2_mme_geometry(key)
@@ -432,6 +532,25 @@ static NativeMmeCompileResult compile_mme_impl(
     }
     const GeoProfile prof = build_geo_profile(chosen_geo, key, opts.single_engine_independent);
     res.selected_geometry = chosen_geo;
+    if (interleaved) {
+        const uint64_t max_i32 = static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
+        const uint64_t max_rows = std::max<uint64_t>(align_up_u32(M, 16u), prof.m_step);
+        const uint64_t max_batches = static_cast<uint64_t>(std::max(B, prof.b_step));
+        if (max_rows > max_i32 / a_row_stride || max_rows > max_i32 / c_row_stride ||
+            max_batches > max_i32 / a_batch_stride || max_batches > max_i32 / c_batch_stride) {
+            res.error = "Interleaved BGEMM strides exceed 32-bit Gaudi 2 MME coordinate range";
+            return res;
+        }
+    }
+    if (a_strided) {
+        const uint64_t max_i32 = static_cast<uint64_t>(std::numeric_limits<int32_t>::max());
+        const uint64_t max_rows = std::max<uint64_t>(align_up_u32(M, 16u), prof.m_step);
+        const uint64_t max_batches = static_cast<uint64_t>(std::max(B, prof.b_step));
+        if (max_rows > max_i32 / a_row_stride || max_batches > max_i32 / a_batch_stride) {
+            res.error = "A row pitch " + std::to_string(key.a_pitch()) + " exceeds 32-bit Gaudi 2 MME coordinate range";
+            return res;
+        }
+    }
 
     const bool trans_a_hw = (key.trans_a == 0u);
     const bool trans_b_hw = (key.trans_b != 0u);
@@ -739,42 +858,44 @@ static NativeMmeCompileResult compile_mme_impl(
             DecodedMmeTensor tb{};
             DecodedMmeTensor tc{};
 
-            // Valid element bounds (identical across geometries for a given (M,K,N,B,ta,tb)).
+            // Valid element bounds (each dim d holds size[d] * stride[d], checked independently by MME AGU).
+            const uint32_t a_tot32 = static_cast<uint32_t>(a_tot);
             const uint32_t a_v0 = trans_a_hw ? K : M;
-            const uint32_t a_v1 = static_cast<uint32_t>(a_mat);
-            const uint32_t a_v2 = static_cast<uint32_t>(a_tot);
-            ta.valid_elements = {a_v0, a_v1, a_v2, a_v2, a_v2};
+            const uint32_t a_v1 = static_cast<uint32_t>(trans_a_hw ? static_cast<uint64_t>(M) * a_row_stride : a_mat);
+            const uint32_t a_v2 = static_cast<uint32_t>(trans_a_hw ? static_cast<uint64_t>(B) * a_batch_stride : a_tot);
+            ta.valid_elements = {a_v0, a_v1, a_v2, a_tot32, a_tot32};
 
             const uint32_t b_v0 = trans_b_hw ? K : N;
             const uint32_t b_v1 = static_cast<uint32_t>(b_mat);
             const uint32_t b_v2 = static_cast<uint32_t>(b_tot);
             tb.valid_elements = {b_v0, b_v1, b_v2, b_v2, b_v2};
 
+            const uint32_t c_tot32 = static_cast<uint32_t>(c_tot);
             const uint32_t c_v0 = N;
-            const uint32_t c_v1 = static_cast<uint32_t>(c_mat);
-            const uint32_t c_v2 = static_cast<uint32_t>(c_tot);
-            tc.valid_elements = {c_v0, c_v1, c_v2, c_v2, c_v2};
+            const uint32_t c_v1 = static_cast<uint32_t>(static_cast<uint64_t>(M) * c_row_stride);
+            const uint32_t c_v2 = static_cast<uint32_t>(static_cast<uint64_t>(B) * c_batch_stride);
+            tc.valid_elements = {c_v0, c_v1, c_v2, c_tot32, c_tot32};
 
-            // Default upper-dim strides & ROIs equal to total tensor elements.
+            // Default upper-dim strides & ROIs equal to total tensor elements (dim 2 uses batch span for interleaved).
             ta.loop_stride     = {0, 0, static_cast<int32_t>(a_tot), static_cast<int32_t>(a_tot), static_cast<int32_t>(a_tot)};
             tb.loop_stride     = {0, 0, static_cast<int32_t>(b_tot), static_cast<int32_t>(b_tot), static_cast<int32_t>(b_tot)};
             tc.loop_stride     = {0, 0, static_cast<int32_t>(c_tot), static_cast<int32_t>(c_tot), static_cast<int32_t>(c_tot)};
-            ta.roi_size        = {a_v0, a_v1, a_v2, a_v2};
+            ta.roi_size        = {a_v0, a_v1, a_v2, a_tot32};
             tb.roi_size        = {b_v0, b_v1, b_v2, b_v2};
-            tc.roi_size        = {c_v0, c_v1, c_v2, c_v2};
-            ta.spatial_strides = {static_cast<int32_t>(a_v0), static_cast<int32_t>(a_v1), static_cast<int32_t>(a_v2), static_cast<int32_t>(a_v2)};
+            tc.roi_size        = {c_v0, c_v1, c_v2, c_tot32};
+            ta.spatial_strides = {static_cast<int32_t>(trans_a_hw ? a_row_stride : a_v0), static_cast<int32_t>(a_v1), static_cast<int32_t>(a_v2), static_cast<int32_t>(a_tot)};
             tb.spatial_strides = {static_cast<int32_t>(b_v0), static_cast<int32_t>(b_v1), static_cast<int32_t>(b_v2), static_cast<int32_t>(b_v2)};
-            tc.spatial_strides = {static_cast<int32_t>(c_v0), static_cast<int32_t>(c_v1), static_cast<int32_t>(c_v2), static_cast<int32_t>(c_v2)};
+            tc.spatial_strides = {static_cast<int32_t>(c_row_stride), static_cast<int32_t>(c_v1), static_cast<int32_t>(c_v2), static_cast<int32_t>(c_tot)};
 
             // Batch loop stride (dim 2) when batch > 1 or batch concurrency > 1.
             if (B > 1u || prof.b_step > 1u) {
-                ta.loop_stride[2] = static_cast<int32_t>(prof.b_step * a_mat);
+                ta.loop_stride[2] = static_cast<int32_t>(prof.b_step * a_batch_stride);
                 tb.loop_stride[2] = static_cast<int32_t>(prof.b_step * b_mat);
-                tc.loop_stride[2] = static_cast<int32_t>(prof.b_step * c_mat);
+                tc.loop_stride[2] = static_cast<int32_t>(prof.b_step * c_batch_stride);
                 if (B == 1u && prof.b_step > 1u) {
-                    ta.roi_size[2] = static_cast<uint32_t>(prof.b_step * a_mat);
+                    ta.roi_size[2] = static_cast<uint32_t>(prof.b_step * a_batch_stride);
                     tb.roi_size[2] = static_cast<uint32_t>(prof.b_step * b_mat);
-                    tc.roi_size[2] = static_cast<uint32_t>(prof.b_step * c_mat);
+                    tc.roi_size[2] = static_cast<uint32_t>(prof.b_step * c_batch_stride);
                 }
             }
 
@@ -782,7 +903,7 @@ static NativeMmeCompileResult compile_mme_impl(
             const uint32_t m_loop_stride_rows = prof.m_step;
             if (trans_a_hw) {
                 ta.loop_stride[0] = 0;
-                ta.loop_stride[1] = static_cast<int32_t>(m_loop_stride_rows * static_cast<uint64_t>(K));
+                ta.loop_stride[1] = static_cast<int32_t>(m_loop_stride_rows * a_row_stride);
             } else {
                 ta.loop_stride[0] = static_cast<int32_t>(m_loop_stride_rows);
                 ta.loop_stride[1] = 0;
@@ -795,7 +916,7 @@ static NativeMmeCompileResult compile_mme_impl(
                 tb.loop_stride[1] = 0;
             }
             tc.loop_stride[0] = static_cast<int32_t>(prof.n_step);
-            tc.loop_stride[1] = static_cast<int32_t>(m_loop_stride_rows * static_cast<uint64_t>(N));
+            tc.loop_stride[1] = static_cast<int32_t>(m_loop_stride_rows * c_row_stride);
 
             // For non-transposed input operands (spatial dim = K), ROI dim 1 matches k_tile * stride.
             if (!trans_a_hw) {
@@ -806,18 +927,18 @@ static NativeMmeCompileResult compile_mme_impl(
             }
 
             // Base spatial offsets for multi-activation M/N/B tiling.
-            const int32_t b_base_a = static_cast<int32_t>(b_off * a_mat);
+            const int32_t b_base_a = static_cast<int32_t>(b_off * a_batch_stride);
             const int32_t b_base_b = static_cast<int32_t>(b_off * b_mat);
-            const int32_t b_base_c = static_cast<int32_t>(b_off * c_mat);
+            const int32_t b_base_c = static_cast<int32_t>(b_off * c_batch_stride);
 
             if (trans_a_hw && m_off > 0u) {
-                ta.start_offset[0] = static_cast<int32_t>(static_cast<uint64_t>(m_off) * K);
+                ta.start_offset[0] = static_cast<int32_t>(static_cast<uint64_t>(m_off) * a_row_stride);
             }
             if (trans_b_hw && n_off > 0u) {
                 tb.start_offset[0] = static_cast<int32_t>(static_cast<uint64_t>(n_off) * K);
             }
             if (m_off > 0u) {
-                tc.start_offset[0] = static_cast<int32_t>(static_cast<uint64_t>(m_off) * N);
+                tc.start_offset[0] = static_cast<int32_t>(static_cast<uint64_t>(m_off) * c_row_stride);
             }
 
             // Spatial ROI and per-geometry port/AGU configuration.
@@ -910,20 +1031,20 @@ static NativeMmeCompileResult compile_mme_impl(
 
             switch (chosen_geo) {
                 case MmeGeometry::Wide4x1: {
-                    const int32_t ba = b_base_a + (prof.wide4x1_batch2x ? static_cast<int32_t>(eng * a_mat) : 0);
+                    const int32_t ba = b_base_a + (prof.wide4x1_batch2x ? static_cast<int32_t>(eng * a_batch_stride) : 0);
                     const int32_t bb = b_base_b + (prof.wide4x1_batch2x ? static_cast<int32_t>(eng * b_mat) : 0);
-                    const int32_t bc = b_base_c + (prof.wide4x1_batch2x ? static_cast<int32_t>(eng * c_mat) : 0);
+                    const int32_t bc = b_base_c + (prof.wide4x1_batch2x ? static_cast<int32_t>(eng * c_batch_stride) : 0);
                     const uint32_t eng_col = (prof.wide4x1_batch2x || prof.wide4x1_single_pair) ? 0u : (eng * 512u);
                     const uint32_t m_pad2  = align_up_u32(M, 2u);
 
                     // A: 1 port (in0) shared across Master/Slave (interleaved by 2 rows).
                     if (trans_a_hw) {
                         ta.roi_size[0]        = k_tile;
-                        ta.roi_size[1]        = static_cast<uint32_t>(static_cast<uint64_t>(m_pad2) * K);
-                        ta.spatial_strides[0] = static_cast<int32_t>(2u * K);
+                        ta.roi_size[1]        = static_cast<uint32_t>(static_cast<uint64_t>(m_pad2) * a_row_stride);
+                        ta.spatial_strides[0] = static_cast<int32_t>(2u * a_row_stride);
                         sp_m1_a = std::clamp<uint32_t>(div_ceil_u32(std::min<uint32_t>(m_rem_act, 128u), 2u), 1u, 64u) - 1u;
                         set_agu_in(dw, 0u, false, static_cast<int32_t>(k_off), 0, ba);
-                        set_agu_in(dw, 0u, true,  static_cast<int32_t>(k_off), static_cast<int32_t>(K), ba);
+                        set_agu_in(dw, 0u, true,  static_cast<int32_t>(k_off), static_cast<int32_t>(a_row_stride), ba);
                     } else {
                         ta.roi_size[0]        = P;
                         ta.spatial_strides[0] = static_cast<int32_t>(M);
@@ -945,8 +1066,8 @@ static NativeMmeCompileResult compile_mme_impl(
                         tc.roi_size[0] = std::clamp(live, 1u, 256u);
                         if (live == 0u) sp_m1_b = 0u;
                     }
-                    tc.roi_size[1]        = static_cast<uint32_t>(static_cast<uint64_t>(m_pad2) * N);
-                    tc.spatial_strides[0] = static_cast<int32_t>(N);
+                    tc.roi_size[1]        = static_cast<uint32_t>(static_cast<uint64_t>(m_pad2) * c_row_stride);
+                    tc.spatial_strides[0] = static_cast<int32_t>(c_row_stride);
                     const uint32_t m_rem_pad2 = align_up_u32(std::min<uint32_t>(m_rem_act, 128u), 2u);
                     sp_m1_c               = std::max<uint32_t>(m_rem_pad2, 2u) - 1u;
                     set_agu_out(dw, 0u, false, static_cast<int32_t>(n_off + eng_col),        0, bc);
@@ -959,22 +1080,22 @@ static NativeMmeCompileResult compile_mme_impl(
                 case MmeGeometry::Sym2x2_W:
                 case MmeGeometry::Sym2x2_Bgemm2x: {
                     const bool is_b2x = (chosen_geo == MmeGeometry::Sym2x2_Bgemm2x);
-                    const int32_t ba = b_base_a + (is_b2x ? static_cast<int32_t>(eng * a_mat) : 0);
+                    const int32_t ba = b_base_a + (is_b2x ? static_cast<int32_t>(eng * a_batch_stride) : 0);
                     const int32_t bb = b_base_b + (is_b2x ? static_cast<int32_t>(eng * b_mat) : 0);
-                    const int32_t bc = b_base_c + (is_b2x ? static_cast<int32_t>(eng * c_mat) : 0);
+                    const int32_t bc = b_base_c + (is_b2x ? static_cast<int32_t>(eng * c_batch_stride) : 0);
                     const uint32_t eng_col = is_b2x ? 0u : (eng * 256u);
                     const uint32_t m_pad4  = align_up_u32(M, 4u);
 
                     // A: 2 ports (in0, in4), 4-row interleave across Master/Slave.
                     if (trans_a_hw) {
                         ta.roi_size[0]        = k_tile;
-                        ta.roi_size[1]        = static_cast<uint32_t>(static_cast<uint64_t>(m_pad4) * K);
-                        ta.spatial_strides[0] = static_cast<int32_t>(4u * K);
+                        ta.roi_size[1]        = static_cast<uint32_t>(static_cast<uint64_t>(m_pad4) * a_row_stride);
+                        ta.spatial_strides[0] = static_cast<int32_t>(4u * a_row_stride);
                         sp_m1_a = std::clamp<uint32_t>(div_ceil_u32(std::min<uint32_t>(m_rem_act, 256u), 4u), 1u, 64u) - 1u;
-                        set_agu_in(dw, 0u, false, static_cast<int32_t>(k_off), 0,                         ba);
-                        set_agu_in(dw, 0u, true,  static_cast<int32_t>(k_off), static_cast<int32_t>(K),   ba);
-                        set_agu_in(dw, 4u, false, static_cast<int32_t>(k_off), static_cast<int32_t>(2*K), ba);
-                        set_agu_in(dw, 4u, true,  static_cast<int32_t>(k_off), static_cast<int32_t>(3*K), ba);
+                        set_agu_in(dw, 0u, false, static_cast<int32_t>(k_off), 0,                                    ba);
+                        set_agu_in(dw, 0u, true,  static_cast<int32_t>(k_off), static_cast<int32_t>(a_row_stride),   ba);
+                        set_agu_in(dw, 4u, false, static_cast<int32_t>(k_off), static_cast<int32_t>(2*a_row_stride), ba);
+                        set_agu_in(dw, 4u, true,  static_cast<int32_t>(k_off), static_cast<int32_t>(3*a_row_stride), ba);
                     } else {
                         ta.roi_size[0]        = P;
                         ta.spatial_strides[0] = static_cast<int32_t>(M);
@@ -991,29 +1112,29 @@ static NativeMmeCompileResult compile_mme_impl(
 
                     // C: 2 ports (out0=cols+0, out1=cols+128), Master even rows, Slave odd rows.
                     tc.roi_size[0]        = 256u;
-                    tc.roi_size[1]        = static_cast<uint32_t>(static_cast<uint64_t>(m_pad4) * N);
-                    tc.spatial_strides[0] = static_cast<int32_t>(2u * N);
+                    tc.roi_size[1]        = static_cast<uint32_t>(static_cast<uint64_t>(m_pad4) * c_row_stride);
+                    tc.spatial_strides[0] = static_cast<int32_t>(2u * c_row_stride);
                     const uint32_t m_rem_pad4 = align_up_u32(std::min<uint32_t>(m_rem_act, 256u), 4u);
                     sp_m1_c               = std::max<uint32_t>(m_rem_pad4 / 2u, 2u) - 1u;
-                    set_agu_out(dw, 0u, false, static_cast<int32_t>(n_off + eng_col),        0,                       bc);
-                    set_agu_out(dw, 0u, true,  static_cast<int32_t>(n_off + eng_col),        static_cast<int32_t>(N), bc);
-                    set_agu_out(dw, 1u, false, static_cast<int32_t>(n_off + eng_col + 128u), 0,                       bc);
-                    set_agu_out(dw, 1u, true,  static_cast<int32_t>(n_off + eng_col + 128u), static_cast<int32_t>(N), bc);
+                    set_agu_out(dw, 0u, false, static_cast<int32_t>(n_off + eng_col),        0,                                  bc);
+                    set_agu_out(dw, 0u, true,  static_cast<int32_t>(n_off + eng_col),        static_cast<int32_t>(c_row_stride), bc);
+                    set_agu_out(dw, 1u, false, static_cast<int32_t>(n_off + eng_col + 128u), 0,                                  bc);
+                    set_agu_out(dw, 1u, true,  static_cast<int32_t>(n_off + eng_col + 128u), static_cast<int32_t>(c_row_stride), bc);
                     break;
                 }
 
                 case MmeGeometry::Sym2x2_H: {
-                    // Engines interleave M via start_offset[0] (+K on A, +N on C).
+                    // Engines interleave M via start_offset[0] (+a_row_stride on A, +c_row_stride on C).
                     if (trans_a_hw) {
-                        ta.start_offset[0]    += static_cast<int32_t>(eng * K);
+                        ta.start_offset[0]    += static_cast<int32_t>(eng * a_row_stride);
                         ta.roi_size[0]         = k_tile;
-                        ta.roi_size[1]         = static_cast<uint32_t>(std::max<uint64_t>(M, 8u) * K);
-                        ta.spatial_strides[0]  = static_cast<int32_t>(8u * K);
+                        ta.roi_size[1]         = static_cast<uint32_t>(std::max<uint64_t>(M, 8u) * a_row_stride);
+                        ta.spatial_strides[0]  = static_cast<int32_t>(8u * a_row_stride);
                         sp_m1_a = std::clamp<uint32_t>(div_ceil_u32(std::min<uint32_t>(m_rem_act, 512u), 8u), 1u, 64u) - 1u;
-                        set_agu_in(dw, 0u, false, static_cast<int32_t>(k_off), 0,                         b_base_a);
-                        set_agu_in(dw, 0u, true,  static_cast<int32_t>(k_off), static_cast<int32_t>(2*K), b_base_a);
-                        set_agu_in(dw, 4u, false, static_cast<int32_t>(k_off), static_cast<int32_t>(4*K), b_base_a);
-                        set_agu_in(dw, 4u, true,  static_cast<int32_t>(k_off), static_cast<int32_t>(6*K), b_base_a);
+                        set_agu_in(dw, 0u, false, static_cast<int32_t>(k_off), 0,                                    b_base_a);
+                        set_agu_in(dw, 0u, true,  static_cast<int32_t>(k_off), static_cast<int32_t>(2*a_row_stride), b_base_a);
+                        set_agu_in(dw, 4u, false, static_cast<int32_t>(k_off), static_cast<int32_t>(4*a_row_stride), b_base_a);
+                        set_agu_in(dw, 4u, true,  static_cast<int32_t>(k_off), static_cast<int32_t>(6*a_row_stride), b_base_a);
                     } else {
                         ta.roi_size[0]        = P;
                         ta.spatial_strides[0] = static_cast<int32_t>(M);
@@ -1030,16 +1151,16 @@ static NativeMmeCompileResult compile_mme_impl(
                     config_b_2ports(0u, 128u, b_base_b, b_base_b);
 
                     // C: 4-row interleave (eng0 = rows 0,2,4...; eng1 = rows 1,3,5...).
-                    tc.start_offset[0]   += static_cast<int32_t>(eng * N);
+                    tc.start_offset[0]   += static_cast<int32_t>(eng * c_row_stride);
                     tc.roi_size[0]        = std::min<uint32_t>(N, 256u);
                     if (N > 256u) tc.roi_size[0] = 256u;
-                    tc.roi_size[1]        = static_cast<uint32_t>(std::max<uint64_t>(M, 4u) * N);
-                    tc.spatial_strides[0] = static_cast<int32_t>(4u * N);
+                    tc.roi_size[1]        = static_cast<uint32_t>(std::max<uint64_t>(M, 4u) * c_row_stride);
+                    tc.spatial_strides[0] = static_cast<int32_t>(4u * c_row_stride);
                     sp_m1_c = std::clamp<uint32_t>(div_ceil_u32(std::min<uint32_t>(m_rem_act, 512u), 4u), 1u, 128u) - 1u;
-                    set_agu_out(dw, 0u, false, static_cast<int32_t>(n_off),        0,                         b_base_c);
-                    set_agu_out(dw, 0u, true,  static_cast<int32_t>(n_off),        static_cast<int32_t>(2*N), b_base_c);
-                    set_agu_out(dw, 1u, false, static_cast<int32_t>(n_off + 128u), 0,                         b_base_c);
-                    set_agu_out(dw, 1u, true,  static_cast<int32_t>(n_off + 128u), static_cast<int32_t>(2*N), b_base_c);
+                    set_agu_out(dw, 0u, false, static_cast<int32_t>(n_off),        0,                                    b_base_c);
+                    set_agu_out(dw, 0u, true,  static_cast<int32_t>(n_off),        static_cast<int32_t>(2*c_row_stride), b_base_c);
+                    set_agu_out(dw, 1u, false, static_cast<int32_t>(n_off + 128u), 0,                                    b_base_c);
+                    set_agu_out(dw, 1u, true,  static_cast<int32_t>(n_off + 128u), static_cast<int32_t>(2*c_row_stride), b_base_c);
                     break;
                 }
 
@@ -1047,14 +1168,14 @@ static NativeMmeCompileResult compile_mme_impl(
                     // A: 4 ports per core {in2, in4, in3, in1}, 16-row interleave across 2 engines.
                     constexpr uint32_t kSbA4[4] = {2u, 4u, 3u, 1u};
                     if (trans_a_hw) {
-                        ta.start_offset[0]   += static_cast<int32_t>(eng * K);
+                        ta.start_offset[0]   += static_cast<int32_t>(eng * a_row_stride);
                         ta.roi_size[0]        = k_tile;
-                        ta.roi_size[1]        = static_cast<uint32_t>(std::max<uint64_t>(M, 16u) * K);
-                        ta.spatial_strides[0] = static_cast<int32_t>(16u * K);
+                        ta.roi_size[1]        = static_cast<uint32_t>(std::max<uint64_t>(M, 16u) * a_row_stride);
+                        ta.spatial_strides[0] = static_cast<int32_t>(16u * a_row_stride);
                         sp_m1_a = std::clamp<uint32_t>(div_ceil_u32(std::min<uint32_t>(m_rem_act, 1024u), 16u), 1u, 64u) - 1u;
                         for (uint32_t p = 0u; p < 4u; ++p) {
-                            const int32_t ym = static_cast<int32_t>(static_cast<uint64_t>(p * 4u) * K);
-                            const int32_t ys = static_cast<int32_t>(static_cast<uint64_t>(p * 4u + 2u) * K);
+                            const int32_t ym = static_cast<int32_t>(static_cast<uint64_t>(p * 4u) * a_row_stride);
+                            const int32_t ys = static_cast<int32_t>(static_cast<uint64_t>(p * 4u + 2u) * a_row_stride);
                             set_agu_in(dw, kSbA4[p], false, static_cast<int32_t>(k_off), ym, b_base_a);
                             set_agu_in(dw, kSbA4[p], true,  static_cast<int32_t>(k_off), ys, b_base_a);
                         }
@@ -1087,25 +1208,25 @@ static NativeMmeCompileResult compile_mme_impl(
                     }
 
                     // C: 128 cols, 8-row interleave across 2 engines x 2 cores x 2 out ports.
-                    tc.start_offset[0]   += static_cast<int32_t>(eng * N);
+                    tc.start_offset[0]   += static_cast<int32_t>(eng * c_row_stride);
                     tc.roi_size[0]        = 128u;
-                    tc.roi_size[1]        = static_cast<uint32_t>(std::max<uint64_t>(M, 8u) * N);
-                    tc.spatial_strides[0] = static_cast<int32_t>(8u * N);
+                    tc.roi_size[1]        = static_cast<uint32_t>(std::max<uint64_t>(M, 8u) * c_row_stride);
+                    tc.spatial_strides[0] = static_cast<int32_t>(8u * c_row_stride);
                     sp_m1_c = std::clamp<uint32_t>(div_ceil_u32(std::min<uint32_t>(m_rem_act, 1024u), 8u), 1u, 128u) - 1u;
-                    set_agu_out(dw, 0u, false, static_cast<int32_t>(n_off), 0,                         b_base_c);
-                    set_agu_out(dw, 0u, true,  static_cast<int32_t>(n_off), static_cast<int32_t>(2*N), b_base_c);
-                    set_agu_out(dw, 1u, false, static_cast<int32_t>(n_off), static_cast<int32_t>(4*N), b_base_c);
-                    set_agu_out(dw, 1u, true,  static_cast<int32_t>(n_off), static_cast<int32_t>(6*N), b_base_c);
+                    set_agu_out(dw, 0u, false, static_cast<int32_t>(n_off), 0,                                    b_base_c);
+                    set_agu_out(dw, 0u, true,  static_cast<int32_t>(n_off), static_cast<int32_t>(2*c_row_stride), b_base_c);
+                    set_agu_out(dw, 1u, false, static_cast<int32_t>(n_off), static_cast<int32_t>(4*c_row_stride), b_base_c);
+                    set_agu_out(dw, 1u, true,  static_cast<int32_t>(n_off), static_cast<int32_t>(6*c_row_stride), b_base_c);
                     break;
                 }
 
                 case MmeGeometry::Small2x1_Bgemm4x: {
                     if (prof.tiny_double_accum) {
                         // Tiny N<=64, M<=64, B==1: 8-way virtual batch slots in dim 2 (slot 0 active).
-                        const int32_t ba0 = static_cast<int32_t>((eng * 4u + 0u) * a_mat);
-                        const int32_t ba1 = static_cast<int32_t>((eng * 4u + 1u) * a_mat);
-                        const int32_t ba2 = static_cast<int32_t>((eng * 4u + 2u) * a_mat);
-                        const int32_t ba3 = static_cast<int32_t>((eng * 4u + 3u) * a_mat);
+                        const int32_t ba0 = static_cast<int32_t>((eng * 4u + 0u) * a_batch_stride);
+                        const int32_t ba1 = static_cast<int32_t>((eng * 4u + 1u) * a_batch_stride);
+                        const int32_t ba2 = static_cast<int32_t>((eng * 4u + 2u) * a_batch_stride);
+                        const int32_t ba3 = static_cast<int32_t>((eng * 4u + 3u) * a_batch_stride);
 
                         const int32_t bb0 = static_cast<int32_t>((eng * 4u + 0u) * b_mat);
                         const int32_t bb1 = static_cast<int32_t>((eng * 4u + 1u) * b_mat);
@@ -1119,7 +1240,7 @@ static NativeMmeCompileResult compile_mme_impl(
 
                         if (trans_a_hw) {
                             ta.roi_size[0]        = k_tile;
-                            ta.spatial_strides[0] = static_cast<int32_t>(K);
+                            ta.spatial_strides[0] = static_cast<int32_t>(a_row_stride);
                             sp_m1_a               = std::max<uint32_t>(std::min<uint32_t>(m_rem_act, 64u), 1u) - 1u;
                             set_agu_in(dw, 0u, false, static_cast<int32_t>(k_off), 0, ba0);
                             set_agu_in(dw, 0u, true,  static_cast<int32_t>(k_off), 0, ba2);
@@ -1164,21 +1285,21 @@ static NativeMmeCompileResult compile_mme_impl(
                         set_agu_out(dw, 1u, true,  0, 0, bc3);
                     } else {
                         // 4x batch concurrency across the 4 physical MME cores (eng0-M, eng0-S, eng1-M, eng1-S).
-                        const int32_t bam = b_base_a + static_cast<int32_t>((eng * 2u + 0u) * a_mat);
-                        const int32_t bas = b_base_a + static_cast<int32_t>((eng * 2u + 1u) * a_mat);
+                        const int32_t bam = b_base_a + static_cast<int32_t>((eng * 2u + 0u) * a_batch_stride);
+                        const int32_t bas = b_base_a + static_cast<int32_t>((eng * 2u + 1u) * a_batch_stride);
                         const int32_t bbm = b_base_b + static_cast<int32_t>((eng * 2u + 0u) * b_mat);
                         const int32_t bbs = b_base_b + static_cast<int32_t>((eng * 2u + 1u) * b_mat);
-                        const int32_t bcm = b_base_c + static_cast<int32_t>((eng * 2u + 0u) * c_mat);
-                        const int32_t bcs = b_base_c + static_cast<int32_t>((eng * 2u + 1u) * c_mat);
+                        const int32_t bcm = b_base_c + static_cast<int32_t>((eng * 2u + 0u) * c_batch_stride);
+                        const int32_t bcs = b_base_c + static_cast<int32_t>((eng * 2u + 1u) * c_batch_stride);
 
                         if (trans_a_hw) {
                             ta.roi_size[0]        = k_tile;
-                            ta.spatial_strides[0] = static_cast<int32_t>(2u * K);
+                            ta.spatial_strides[0] = static_cast<int32_t>(2u * a_row_stride);
                             sp_m1_a = std::clamp<uint32_t>(div_ceil_u32(std::min<uint32_t>(m_rem_act, 128u), 2u), 1u, 64u) - 1u;
-                            set_agu_in(dw, 0u, false, static_cast<int32_t>(k_off), 0,                       bam);
-                            set_agu_in(dw, 0u, true,  static_cast<int32_t>(k_off), 0,                       bas);
-                            set_agu_in(dw, 4u, false, static_cast<int32_t>(k_off), static_cast<int32_t>(K), bam);
-                            set_agu_in(dw, 4u, true,  static_cast<int32_t>(k_off), static_cast<int32_t>(K), bas);
+                            set_agu_in(dw, 0u, false, static_cast<int32_t>(k_off), 0,                                  bam);
+                            set_agu_in(dw, 0u, true,  static_cast<int32_t>(k_off), 0,                                  bas);
+                            set_agu_in(dw, 4u, false, static_cast<int32_t>(k_off), static_cast<int32_t>(a_row_stride), bam);
+                            set_agu_in(dw, 4u, true,  static_cast<int32_t>(k_off), static_cast<int32_t>(a_row_stride), bas);
                         } else {
                             ta.roi_size[0]        = P;
                             ta.spatial_strides[0] = static_cast<int32_t>(M);
@@ -1193,32 +1314,32 @@ static NativeMmeCompileResult compile_mme_impl(
                         config_b_2ports(0u, 0u, bbm, bbs);
 
                         tc.roi_size[0]        = std::min<uint32_t>(N, 128u);
-                        tc.spatial_strides[0] = static_cast<int32_t>(2u * N);
+                        tc.spatial_strides[0] = static_cast<int32_t>(2u * c_row_stride);
                         sp_m1_c = std::clamp<uint32_t>(div_ceil_u32(std::min<uint32_t>(m_rem_act, 128u), 2u), 1u, 64u) - 1u;
-                        set_agu_out(dw, 0u, false, static_cast<int32_t>(n_off), 0,                       bcm);
-                        set_agu_out(dw, 0u, true,  static_cast<int32_t>(n_off), 0,                       bcs);
-                        set_agu_out(dw, 1u, false, static_cast<int32_t>(n_off), static_cast<int32_t>(N), bcm);
-                        set_agu_out(dw, 1u, true,  static_cast<int32_t>(n_off), static_cast<int32_t>(N), bcs);
+                        set_agu_out(dw, 0u, false, static_cast<int32_t>(n_off), 0,                                  bcm);
+                        set_agu_out(dw, 0u, true,  static_cast<int32_t>(n_off), 0,                                  bcs);
+                        set_agu_out(dw, 1u, false, static_cast<int32_t>(n_off), static_cast<int32_t>(c_row_stride), bcm);
+                        set_agu_out(dw, 1u, true,  static_cast<int32_t>(n_off), static_cast<int32_t>(c_row_stride), bcs);
                     }
                     break;
                 }
 
                 case MmeGeometry::Tall1x2: {
                     // 4x batch concurrency on dim 2, each core computes 256M x 64N.
-                    const int32_t bam = b_base_a + static_cast<int32_t>((eng * 2u + 0u) * a_mat);
-                    const int32_t bas = b_base_a + static_cast<int32_t>((eng * 2u + 1u) * a_mat);
+                    const int32_t bam = b_base_a + static_cast<int32_t>((eng * 2u + 0u) * a_batch_stride);
+                    const int32_t bas = b_base_a + static_cast<int32_t>((eng * 2u + 1u) * a_batch_stride);
                     const int32_t bbm = b_base_b + static_cast<int32_t>((eng * 2u + 0u) * b_mat);
                     const int32_t bbs = b_base_b + static_cast<int32_t>((eng * 2u + 1u) * b_mat);
-                    const int32_t bcm = b_base_c + static_cast<int32_t>((eng * 2u + 0u) * c_mat);
-                    const int32_t bcs = b_base_c + static_cast<int32_t>((eng * 2u + 1u) * c_mat);
+                    const int32_t bcm = b_base_c + static_cast<int32_t>((eng * 2u + 0u) * c_batch_stride);
+                    const int32_t bcs = b_base_c + static_cast<int32_t>((eng * 2u + 1u) * c_batch_stride);
 
                     constexpr uint32_t kSbA4[4] = {2u, 4u, 3u, 1u};
                     if (trans_a_hw) {
                         ta.roi_size[0]        = k_tile;
-                        ta.spatial_strides[0] = static_cast<int32_t>(4u * K);
+                        ta.spatial_strides[0] = static_cast<int32_t>(4u * a_row_stride);
                         sp_m1_a = std::clamp<uint32_t>(div_ceil_u32(std::min<uint32_t>(m_rem_act, 256u), 4u), 1u, 64u) - 1u;
                         for (uint32_t p = 0u; p < 4u; ++p) {
-                            const int32_t yp = static_cast<int32_t>(static_cast<uint64_t>(p) * K);
+                            const int32_t yp = static_cast<int32_t>(static_cast<uint64_t>(p) * a_row_stride);
                             set_agu_in(dw, kSbA4[p], false, static_cast<int32_t>(k_off), yp, bam);
                             set_agu_in(dw, kSbA4[p], true,  static_cast<int32_t>(k_off), yp, bas);
                         }
@@ -1249,12 +1370,12 @@ static NativeMmeCompileResult compile_mme_impl(
                     }
 
                     tc.roi_size[0]        = std::min<uint32_t>(N, 64u);
-                    tc.spatial_strides[0] = static_cast<int32_t>(2u * N);
+                    tc.spatial_strides[0] = static_cast<int32_t>(2u * c_row_stride);
                     sp_m1_c = std::clamp<uint32_t>(div_ceil_u32(std::min<uint32_t>(m_rem_act, 256u), 2u), 1u, 128u) - 1u;
-                    set_agu_out(dw, 0u, false, static_cast<int32_t>(n_off), 0,                       bcm);
-                    set_agu_out(dw, 0u, true,  static_cast<int32_t>(n_off), 0,                       bcs);
-                    set_agu_out(dw, 1u, false, static_cast<int32_t>(n_off), static_cast<int32_t>(N), bcm);
-                    set_agu_out(dw, 1u, true,  static_cast<int32_t>(n_off), static_cast<int32_t>(N), bcs);
+                    set_agu_out(dw, 0u, false, static_cast<int32_t>(n_off), 0,                                  bcm);
+                    set_agu_out(dw, 0u, true,  static_cast<int32_t>(n_off), 0,                                  bcs);
+                    set_agu_out(dw, 1u, false, static_cast<int32_t>(n_off), static_cast<int32_t>(c_row_stride), bcm);
+                    set_agu_out(dw, 1u, true,  static_cast<int32_t>(n_off), static_cast<int32_t>(c_row_stride), bcs);
                     break;
                 }
 
@@ -1273,7 +1394,7 @@ static NativeMmeCompileResult compile_mme_impl(
                 }
                 if (chosen_geo == MmeGeometry::Small2x1_Bgemm4x && !prof.tiny_double_accum && trans_a_hw) {
                     // The two interleaved rows share a full aligned ROI even at M=1.
-                    ta.roi_size[1] = align_up_u32(M, 2u) * K;
+                    ta.roi_size[1] = static_cast<uint32_t>(static_cast<uint64_t>(align_up_u32(M, 2u)) * a_row_stride);
                     tc.roi_size[1] = align_up_u32(M, 2u) * N;
                 }
             }
@@ -1281,7 +1402,7 @@ static NativeMmeCompileResult compile_mme_impl(
             // with the master and slave addressing consecutive batch items.
             // C uses a singleton dimension before the row dimension so the
             // odd lane can start one element earlier in the interleaved ROI.
-            if (compact_tail && chosen_geo == MmeGeometry::Wide4x1 &&
+            if (!interleaved && compact_tail && chosen_geo == MmeGeometry::Wide4x1 &&
                 B == 16u && M <= 32u && K == 512u && N == 256u && trans_a_hw && trans_b_hw &&
                 key.dtype == MmeDType::BF16 && key.out_dtype == MmeDType::BF16) {
                 ta.loop_stride[2] = 4 * a_mat;
@@ -1360,6 +1481,9 @@ static NativeMmeCompileResult compile_mme_impl(
 
     if (tmpl.descs.empty()) {
         res.error = "Internal error: synthesized 0 descriptors";
+        return res;
+    }
+    if (!apply_c_row_pitch(key, tmpl.descs, res.error)) {
         return res;
     }
 

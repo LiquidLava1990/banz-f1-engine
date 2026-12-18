@@ -57,7 +57,6 @@
 //     1.0 KiB static SLM), 0 SFU LUTs, 0 SW_L0CS on stores, 0 var-stride LOOPs, 0 VRF spills.
 
 #define DSA_SM_FLAG_CAUSAL    (1 << 0)
-#define DSA_SM_SLM_MAX_WORDS  256
 
 #define PF_NEG_INF_F32        (-1.0e30f)
 #define PF_MASK_SENT          (-1.0e37f)
@@ -74,10 +73,6 @@
 #define DSA_SW_SWAP_GRP                                                                        \
   (SW_GROUP0_EN | SW_GROUP1_EN | SW_DUAL_GROUP0_EN | SW_DUAL_GROUP1_EN |                       \
    SW_DUAL_GROUP2_EN | SW_DUAL_GROUP3_EN)
-
-// 1.0 KiB static SLM cache holding causal/t_kv-clipped mask words for the current `q_tok`
-// (up to tile_len = 8,192 KV tokens; direct s_u32_ld_g fallback for tile_len > 8,192).
-static __local__ unsigned int g_mask[DSA_SM_SLM_MAX_WORDS];
 
 // Branchless uint32 with low `n` bits set (clamped to [0, 32]); strictly free of C shift UB.
 static inline unsigned int dsa_low_mask(int n) {
@@ -141,6 +136,73 @@ static inline float64 dsa_vexp2_deg5(float64 s, float scale_log2e, float64 neg_m
   return v_f32_sel_less_f32_b(r, PF_EXP2_FLOOR_F32, zf, r);
 }
 
+// Per-`q_tok` lane masks (all ones = token selected) for the whole K-tile, expanded once and reused by
+// every head row of that query token and by both passes. 64 tokens per vector, tile_len <= 8,192.
+#define DSA_SM_MAX_VECS  128
+static __local__ uint64 g_keep[DSA_SM_MAX_VECS];
+
+static inline uint64 dsa_expand(unsigned int lo, unsigned int hi, uint64 is_lo32, uint64 bit_m) {
+  const uint64 wv = v_u32_sel_eq_u32_b(is_lo32, 1u, (uint64)lo, (uint64)hi);
+  return v_u32_sel_eq_u32_b(wv & bit_m, 0u, 0u, 0xFFFFFFFFu);
+}
+
+// Fill `g_keep[0, tile_len / 64)` for `q_tok`; returns nonzero when any token is selected.
+static inline unsigned int dsa_load_keep(tensor t1, int w_base, int q_tok, int c_val, int tile_len,
+                                         uint64 is_lo32, uint64 bit_m) {
+  unsigned int any_w = 0u;
+  const int c_end = (c_val + 127) & ~127;
+  int5 cp = {w_base, q_tok, 0, 0, 0};
+  #pragma clang loop unroll(disable)
+  for (int pw = 0; pw < (c_end >> 5); pw += 32) {
+    cp[0] = w_base + pw;
+    prefetch(gen_addr(cp, t1), 0);
+  }
+  #pragma clang loop unroll(disable)
+  for (int c = 0; c < c_end; c += 128) {
+    const dsa_u32x4 mv = dsa_load4_clip(t1, w_base, c >> 5, q_tok, c_val);
+    any_w |= (mv.w0 | mv.w1 | mv.w2 | mv.w3);
+    g_keep[(c >> 6) + 0] = dsa_expand(mv.w0, mv.w1, is_lo32, bit_m);
+    g_keep[(c >> 6) + 1] = dsa_expand(mv.w2, mv.w3, is_lo32, bit_m);
+  }
+  #pragma clang loop unroll(disable)
+  for (int c = c_end; c < tile_len; c += 64) g_keep[c >> 6] = (uint64)0u;
+  return any_w;
+}
+
+// Pass 1: `max(S * scale_log2e)` over the selected tokens, 4 vectors per step, no branches.
+static inline float64 dsa_row_max(tensor t0, int r, int c_end, float scale_log2e) {
+  const float64 sent = (float64)PF_MASK_SENT;
+  float64 m0 = sent, m1 = sent, m2 = sent, m3 = sent;
+  int5 c0 = {0, r, 0, 0, 0}, c1 = {64, r, 0, 0, 0}, c2 = {128, r, 0, 0, 0}, c3 = {192, r, 0, 0, 0};
+  const int c4 = c_end & ~255;
+  int v = 0;
+  #pragma clang loop unroll(disable)
+  for (int c = 0; c < c4; c += 256) {
+    const float64 s0 = v_f32_ld_tnsr_b(c0, t0) * scale_log2e;
+    const float64 s1 = v_f32_ld_tnsr_b(c1, t0) * scale_log2e;
+    const float64 s2 = v_f32_ld_tnsr_b(c2, t0) * scale_log2e;
+    const float64 s3 = v_f32_ld_tnsr_b(c3, t0) * scale_log2e;
+    m0 = v_f32_max_b(m0, v_f32_sel_eq_u32_b(g_keep[v + 0], 0u, sent, s0));
+    m1 = v_f32_max_b(m1, v_f32_sel_eq_u32_b(g_keep[v + 1], 0u, sent, s1));
+    m2 = v_f32_max_b(m2, v_f32_sel_eq_u32_b(g_keep[v + 2], 0u, sent, s2));
+    m3 = v_f32_max_b(m3, v_f32_sel_eq_u32_b(g_keep[v + 3], 0u, sent, s3));
+    c0[0] += 256; c1[0] += 256; c2[0] += 256; c3[0] += 256;
+    v += 4;
+  }
+  if (c4 < c_end) {
+    const float64 s0 = v_f32_ld_tnsr_b(c0, t0) * scale_log2e;
+    const float64 s1 = v_f32_ld_tnsr_b(c1, t0) * scale_log2e;
+    m0 = v_f32_max_b(m0, v_f32_sel_eq_u32_b(g_keep[v + 0], 0u, sent, s0));
+    m1 = v_f32_max_b(m1, v_f32_sel_eq_u32_b(g_keep[v + 1], 0u, sent, s1));
+  }
+  return v_f32_max_b(v_f32_max_b(v_f32_max_b(m0, m1), v_f32_max_b(m2, m3)), PF_NEG_INF_F32);
+}
+
+// Selected-token `2^(S * scale_log2e - m)`; a masked lane is exactly zero.
+static inline float64 dsa_keep_exp2(float64 s, uint64 keep, float scale_log2e, float64 neg_m) {
+  return (float64)((uint64)dsa_vexp2_deg5(s, scale_log2e, neg_m, (float64)0.0f) & keep);
+}
+
 void main(tensor t0,
           tensor t1,
           tensor t2,
@@ -157,6 +219,7 @@ void main(tensor t0,
   // Strict fail-closed parameter and dimension validation (0 silent fallbacks).
   int bad = (tile_len <= 0);
   bad |= ((tile_len & 127) != 0);
+  bad |= (tile_len > 64 * DSA_SM_MAX_VECS);
   bad |= (k_start < 0);
   bad |= ((k_start & 63) != 0);
   bad |= (q_start < 0);
@@ -170,7 +233,6 @@ void main(tensor t0,
 
   const int num_rows      = DSA_DIM(t0, 1);
   const int w_base        = k_start >> 5;
-  const int n_words       = tile_len >> 5;
   const int need_mask_u32 = (k_start + tile_len) >> 5;
   bad = (num_rows <= 0);
   bad |= (DSA_DIM(t0, 0) < tile_len);
@@ -189,8 +251,6 @@ void main(tensor t0,
   if (r_beg >= r_en) return;
 
   const int is_causal  = (flags & DSA_SM_FLAG_CAUSAL) ? 1 : 0;
-  const int use_slm    = (n_words <= DSA_SM_SLM_MAX_WORDS) ? 1 : 0;
-  const int scale_pos  = (scale_log2e > 0.0f) ? 1 : 0;
 
   const uint64 lid      = read_lane_id_4b_b();
   const uint64 g8       = lid & 7u;
@@ -201,7 +261,6 @@ void main(tensor t0,
   const uint64 is_lo32  = v_u32_sel_less_u32_b(lid, 32u, 1u, 0u);
   const uint64 bit_m    = v_u32_shl_b((uint64)1u, (int64)(lid & 31u));
   const float64 zf      = (float64)0.0f;
-  const float64 sent    = (float64)PF_MASK_SENT;
   const float64 ninf    = (float64)PF_NEG_INF_F32;
   const float64 v10     = (float64)1.0f;
   const bfloat128 zb    = (bfloat128)(bf16)0.0f;
@@ -220,7 +279,6 @@ void main(tensor t0,
   }
 
   int last_q_tok = -2;
-  int cached_c_val = 0;
   int cached_c_end = 0;
   unsigned int cached_any = 0u;
 
@@ -232,7 +290,7 @@ void main(tensor t0,
       ++ql;
     }
 
-    // Recompute causal/t_kv limit & reload SLM bitmask ONLY when `q_tok` changes!
+    // Recompute causal/t_kv limit & reload the lane masks ONLY when `q_tok` changes!
     if (q_tok != last_q_tok) {
       last_q_tok = q_tok;
       int c_val = 0;
@@ -241,97 +299,12 @@ void main(tensor t0,
         const int k_hi  = is_causal ? s_i32_min(t_kv, q_pos + 1) : t_kv;
         c_val = s_i32_max(0, s_i32_min(tile_len, k_hi - k_start));
       }
-      const int c_end = (c_val + 127) & ~127;
-      cached_c_val = c_val;
-      cached_c_end = c_end;
-      unsigned int any_w = 0u;
-      if (use_slm) {
-        if (c_val > 0) {
-          const int end_w = c_end >> 5;
-          int5 cp = {w_base, q_tok, 0, 0, 0};
-          #pragma clang loop unroll(disable)
-          for (int pw = 0; pw < end_w; pw += 64) {
-            cp[0] = w_base + pw;
-            prefetch(gen_addr(cp, t1), 0);
-          }
-          // 4-wide batched mask load for [0, c_end) only (base_c < c_val guaranteed!).
-          #pragma clang loop unroll(disable)
-          for (int wi = 0; wi < end_w; wi += 4) {
-            const dsa_u32x4 mv = dsa_load4_clip(t1, w_base, wi, q_tok, c_val);
-            g_mask[wi + 0] = mv.w0; g_mask[wi + 1] = mv.w1;
-            g_mask[wi + 2] = mv.w2; g_mask[wi + 3] = mv.w3;
-            any_w |= (mv.w0 | mv.w1 | mv.w2 | mv.w3);
-          }
-        }
-        cached_any = any_w;
-      } else {
-        cached_any = (c_val > 0) ? 1u : 0u;
-      }
-    }
-
-    const int c_val = cached_c_val;
-    const int c_end = cached_c_end;
-    unsigned int any_bits = 0u;
-    float64 mx = sent;
-
-    if (cached_any != 0u) {
-      // -----------------------------------------------------------------------
-      // Pass 1: 3-case 64/128-token sparse max reduction over [0, c_end) only.
-      // -----------------------------------------------------------------------
-      float64 mx_r0 = sent, mx_r1 = sent;
-      int had_full = 0;
-      int wi = 0;
-      int5 cs = {0, r, 0, 0, 0};
-      #pragma clang loop unroll(disable)
-      for (int c = 0; c < c_end; c += 128) {
-        unsigned int w0, w1, w2, w3;
-        if (use_slm) {
-          w0 = g_mask[wi + 0]; w1 = g_mask[wi + 1];
-          w2 = g_mask[wi + 2]; w3 = g_mask[wi + 3];
-        } else {
-          const dsa_u32x4 mv = dsa_load4_clip(t1, w_base, wi, q_tok, c_val);
-          w0 = mv.w0; w1 = mv.w1; w2 = mv.w2; w3 = mv.w3;
-        }
-        wi += 4;
-        const unsigned int wor = w0 | w1 | w2 | w3;
-        if (wor == 0u) continue;
-        any_bits |= wor;
-
-        if ((w0 & w1 & w2 & w3) == 0xFFFFFFFFu && scale_pos) {
-          // Case 2 fast path: full 128-token active DSA block (zero mask, 2-way max!).
-          cs[0] = c;
-          const float64 a0 = v_f32_ld_tnsr_b(cs, t0);
-          cs[0] = c + 64;
-          const float64 a1 = v_f32_ld_tnsr_b(cs, t0);
-          mx_r0 = v_f32_max_b(mx_r0, a0);
-          mx_r1 = v_f32_max_b(mx_r1, a1);
-          had_full = 1;
-        } else {
-          // Per-64-token 3-case path (empty skip / full unmasked / partial shift+and mask).
-          #pragma clang loop unroll(disable)
-          for (int h = 0; h < 2; ++h) {
-            const unsigned int hw0 = (h == 0) ? w0 : w2;
-            const unsigned int hw1 = (h == 0) ? w1 : w3;
-            if ((hw0 | hw1) == 0u) continue;
-            cs[0] = c + (h << 6);
-            float64 sv = v_f32_max_b(v_f32_ld_tnsr_b(cs, t0) * scale_log2e, ninf);
-            if ((hw0 & hw1) != 0xFFFFFFFFu) {
-              const uint64 wv  = v_u32_sel_eq_u32_b(is_lo32, 1u, (uint64)hw0, (uint64)hw1);
-              const uint64 act = wv & bit_m;
-              sv = v_f32_sel_eq_u32_b(act, 0u, sent, sv);
-            }
-            mx = v_f32_max_b(mx, sv);
-          }
-        }
-      }
-      if (had_full) {
-        const float64 mf = v_f32_max_b(v_f32_max_b(mx_r0, mx_r1) * scale_log2e, ninf);
-        mx = v_f32_max_b(mx, mf);
-      }
+      cached_c_end = (c_val + 127) & ~127;
+      cached_any   = dsa_load_keep(t1, w_base, q_tok, c_val, tile_len, is_lo32, bit_m);
     }
 
     // All-zero row fast exit: zero P_tile[r] and write {-1e30f, 0.0f, 1.0f, 0.0f} to ml_tile[r].
-    if (any_bits == 0u) {
+    if (cached_any == 0u) {
       int5 cz = {0, r, 0, 0, 0};
       #pragma clang loop unroll(disable)
       for (int c = 0; c < tile_len; c += 128) {
@@ -344,86 +317,35 @@ void main(tensor t0,
       continue;
     }
 
-    // -------------------------------------------------------------------------
-    // Pass 2: 3-case 64/128-token Horner deg-5 `exp2` -> linear BF16 P_tile[r].
-    // -------------------------------------------------------------------------
-    const float64 m_vec = dsa_red(mx, 0, m_xor4, m_xor2, m_xor1);
+    const int c_end     = cached_c_end;
+    const int c4        = c_end & ~255;
+    const float64 m_vec = dsa_red(dsa_row_max(t0, r, c_end, scale_log2e), 0, m_xor4, m_xor2, m_xor1);
     const float64 neg_m = zf - m_vec;
-    const float64 vc4   = (float64)PF_E2_C4;
-    const float64 vc3   = (float64)PF_E2_C3;
-    const float64 vc2   = (float64)PF_E2_C2;
-    const float64 vc1   = (float64)PF_E2_C1;
+
+    // Pass 2: 4-way interleaved Horner deg-5 `exp2` -> linear BF16 P_tile[r], no branches.
+    // Even and odd vectors keep their own running sum in token order, so `l` is the same to the bit.
     float64 sm0 = zf, sm1 = zf;
-    int wi = 0;
-    int5 cs = {0, r, 0, 0, 0};
-    int5 co = {0, r, 0, 0, 0};
-
+    int5 c0 = {0, r, 0, 0, 0}, c1 = {64, r, 0, 0, 0}, c2 = {128, r, 0, 0, 0}, c3 = {192, r, 0, 0, 0};
+    int5 co = {0, r, 0, 0, 0}, cp = {128, r, 0, 0, 0};
+    int v = 0;
     #pragma clang loop unroll(disable)
-    for (int c = 0; c < c_end; c += 128) {
-      unsigned int w0, w1, w2, w3;
-      if (use_slm) {
-        w0 = g_mask[wi + 0]; w1 = g_mask[wi + 1];
-        w2 = g_mask[wi + 2]; w3 = g_mask[wi + 3];
-      } else {
-        const dsa_u32x4 mv = dsa_load4_clip(t1, w_base, wi, q_tok, c_val);
-        w0 = mv.w0; w1 = mv.w1; w2 = mv.w2; w3 = mv.w3;
-      }
-      wi += 4;
-      co[0] = c;
-
-      if ((w0 | w1 | w2 | w3) == 0u) {
-        // Case 1: all 128 tokens masked out -> zero S_tile reads, zero exp2!
-        v_bf16_st_tnsr(co, t2, zb);
-        continue;
-      }
-
-      if ((w0 & w1 & w2 & w3) == 0xFFFFFFFFu) {
-        // Case 2: full 128-token active DSA block -> 2-way interleaved Horner deg-5 exp2!
-        cs[0] = c;
-        const float64 s0 = v_f32_ld_tnsr_b(cs, t0);
-        cs[0] = c + 64;
-        const float64 s1 = v_f32_ld_tnsr_b(cs, t0);
-        const float64 d0 = v_f32_min_b(
-            v_f32_max_b(v_f32_mac_b(s0, scale_log2e, neg_m, 0), PF_EXP2_CLAMP_F32), 1.0f);
-        const float64 d1 = v_f32_min_b(
-            v_f32_max_b(v_f32_mac_b(s1, scale_log2e, neg_m, 0), PF_EXP2_CLAMP_F32), 1.0f);
-        const int64 n0 = v_convert_f32_to_i32_b(d0, SW_RHNE);
-        const int64 n1 = v_convert_f32_to_i32_b(d1, SW_RHNE);
-        const float64 f0 = d0 - v_convert_i32_to_f32_b(n0, SW_RHNE);
-        const float64 f1 = d1 - v_convert_i32_to_f32_b(n1, SW_RHNE);
-        float64 p0 = v_f32_mac_b(f0, PF_E2_C5, vc4, 0);
-        float64 p1 = v_f32_mac_b(f1, PF_E2_C5, vc4, 0);
-        p0 = v_f32_mac_b(p0, f0, vc3, 0); p1 = v_f32_mac_b(p1, f1, vc3, 0);
-        p0 = v_f32_mac_b(p0, f0, vc2, 0); p1 = v_f32_mac_b(p1, f1, vc2, 0);
-        p0 = v_f32_mac_b(p0, f0, vc1, 0); p1 = v_f32_mac_b(p1, f1, vc1, 0);
-        p0 = v_f32_mac_b(p0, f0, v10, 0); p1 = v_f32_mac_b(p1, f1, v10, 0);
-        const float64 r0 = (float64)v_i32_add_b((int64)p0, v_i32_shl_b(n0, 23));
-        const float64 r1 = (float64)v_i32_add_b((int64)p1, v_i32_shl_b(n1, 23));
-        const float64 e0 = v_f32_sel_less_f32_b(r0, PF_EXP2_FLOOR_F32, zf, r0);
-        const float64 e1 = v_f32_sel_less_f32_b(r1, PF_EXP2_FLOOR_F32, zf, r1);
-        sm0 = sm0 + e0;
-        sm1 = sm1 + e1;
-        v_bf16_st_tnsr(co, t2, convert_float128_to_bfloat128((float128){e0, e1}, SW_LINEAR | SW_RHNE));
-        continue;
-      }
-
-      // Case 3 (or mixed 64-tok pair): 2-iter rolled half sharing 1 dsa_vexp2_deg5 site.
-      float64 e0 = zf, e1 = zf;
-      #pragma clang loop unroll(disable)
-      for (int h = 0; h < 2; ++h) {
-        const unsigned int hw0 = (h == 0) ? w0 : w2;
-        const unsigned int hw1 = (h == 0) ? w1 : w3;
-        if ((hw0 | hw1) == 0u) continue;
-        cs[0] = c + (h << 6);
-        float64 ev = dsa_vexp2_deg5(v_f32_ld_tnsr_b(cs, t0), scale_log2e, neg_m, zf);
-        if ((hw0 & hw1) != 0xFFFFFFFFu) {
-          const uint64 wv  = v_u32_sel_eq_u32_b(is_lo32, 1u, (uint64)hw0, (uint64)hw1);
-          const uint64 act = wv & bit_m;
-          ev = v_f32_sel_eq_u32_b(act, 0u, zf, ev);
-        }
-        if (h == 0) { e0 = ev; sm0 = sm0 + ev; }
-        else        { e1 = ev; sm1 = sm1 + ev; }
-      }
+    for (int c = 0; c < c4; c += 256) {
+      const float64 e0 = dsa_keep_exp2(v_f32_ld_tnsr_b(c0, t0), g_keep[v + 0], scale_log2e, neg_m);
+      const float64 e1 = dsa_keep_exp2(v_f32_ld_tnsr_b(c1, t0), g_keep[v + 1], scale_log2e, neg_m);
+      const float64 e2 = dsa_keep_exp2(v_f32_ld_tnsr_b(c2, t0), g_keep[v + 2], scale_log2e, neg_m);
+      const float64 e3 = dsa_keep_exp2(v_f32_ld_tnsr_b(c3, t0), g_keep[v + 3], scale_log2e, neg_m);
+      sm0 = (sm0 + e0) + e2;
+      sm1 = (sm1 + e1) + e3;
+      v_bf16_st_tnsr(co, t2, convert_float128_to_bfloat128((float128){e0, e1}, SW_LINEAR | SW_RHNE));
+      v_bf16_st_tnsr(cp, t2, convert_float128_to_bfloat128((float128){e2, e3}, SW_LINEAR | SW_RHNE));
+      c0[0] += 256; c1[0] += 256; c2[0] += 256; c3[0] += 256; co[0] += 256; cp[0] += 256;
+      v += 4;
+    }
+    if (c4 < c_end) {
+      const float64 e0 = dsa_keep_exp2(v_f32_ld_tnsr_b(c0, t0), g_keep[v + 0], scale_log2e, neg_m);
+      const float64 e1 = dsa_keep_exp2(v_f32_ld_tnsr_b(c1, t0), g_keep[v + 1], scale_log2e, neg_m);
+      sm0 = sm0 + e0;
+      sm1 = sm1 + e1;
       v_bf16_st_tnsr(co, t2, convert_float128_to_bfloat128((float128){e0, e1}, SW_LINEAR | SW_RHNE));
     }
 

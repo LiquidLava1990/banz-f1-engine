@@ -229,6 +229,8 @@ pub struct GenerationJob {
     pub events: mpsc::Sender<GenerationEvent>,
     /// Frontend queue admission, before recipe rendering and engine submission.
     pub enqueued_at: Instant,
+    /// Long-context slot held by this chat; dropping the job frees it (finish, error, cancel).
+    pub context_slot: Option<crate::context_slot::SlotGuard>,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]

@@ -83,7 +83,7 @@ inline constexpr uint32_t kWyFlagFullHilo  = 64u; // flags bit 6: Wave-22 full h
 // together; for C=64, Mode 3 serializes after Stage-0 kk_raw/qk_raw completion before next launch.
 inline constexpr ge::ChainBarrierMode kWyStateInitWaitMode = ge::ChainBarrierMode::kWaitTpc;
 
-// Audit Vet W8 [P2-3]: Fail-closed host descriptor dtype check for Modes 4 & 6 of
+// internal Vet W8 [P2-3]: Fail-closed host descriptor dtype check for Modes 4 & 6 of
 // `banz_wy_prefill_ops_hilo_bf16.o` (kernel checks dim0 >= 128 only, not descriptor dtype).
 inline bool validate_wy_mode46_dtypes(const ge::TpcLaunchParams& tp,
                                       std::string* err = nullptr) noexcept {

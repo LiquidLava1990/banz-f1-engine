@@ -41,11 +41,34 @@ struct MmeShapeKey {
     uint8_t  trans_b = 0;
     MmeDType out_dtype = MmeDType::BF16; // Underlying uint8_t (0=BF16); distinguishes FP8->BF16 vs FP8->FP32 (H1 Tier 2 #1)
     uint32_t batch = 1;                  // Batch count for BGEMM (default 1 for 2D GEMM)
+    // Output C row pitch in elements: C row r starts at r * c_row_stride (the B * m rows of a BGEMM stacked). 0 means
+    // packed (n). A pitch wider than n lets m > 1 rows write a column slice of a wider buffer row.
+    uint32_t c_row_stride = 0;
+    // Token-outer, batch-inner BGEMM layout: A is [m, batch, k] (row stride batch * k, batch stride k) and C is
+    // [m, batch, n] (row stride batch * n, batch stride n); weight B stays [batch, n, k]. Requires trans_a == 0 and
+    // c_row_stride == 0.
+    bool batch_interleaved = false;
+    // Input A row pitch in elements (trans_a == 0, batch == 1): A row r starts at r * a_row_stride. 0 means packed
+    // (k). A pitch wider than k lets m > 1 rows read a column slice of a wider buffer row.
+    uint32_t a_row_stride = 0;
+
+    // The pitch the descriptor walks A rows with: k when packed.
+    uint32_t a_pitch() const noexcept { return a_row_stride == 0u ? k : a_row_stride; }
+    // True when A rows are not packed and more than one row is read (one row never reads the pitch).
+    bool a_strided() const noexcept { return m > 1u && a_pitch() != k; }
+    // The pitch the descriptor walks C rows with: n when packed.
+    uint32_t c_pitch() const noexcept { return c_row_stride == 0u ? n : c_row_stride; }
+    // True when C rows are not packed and more than one row is written (one row never reads the pitch).
+    bool c_strided() const noexcept { return m > 1u && c_pitch() != n; }
+    // True when interleaved BGEMM layout differs from packed [batch, m, ...] (m == 1 and batch == 1 are identical).
+    bool is_batch_interleaved() const noexcept { return batch_interleaved && batch > 1u && m > 1u; }
 
     bool operator==(const MmeShapeKey& o) const noexcept {
         return m == o.m && k == o.k && n == o.n && dtype == o.dtype &&
                trans_a == o.trans_a && trans_b == o.trans_b &&
-               out_dtype == o.out_dtype && batch == o.batch;
+               out_dtype == o.out_dtype && batch == o.batch &&
+               c_row_stride == o.c_row_stride && batch_interleaved == o.batch_interleaved &&
+               a_row_stride == o.a_row_stride;
     }
 
     bool operator<(const MmeShapeKey& o) const noexcept {
@@ -56,7 +79,12 @@ struct MmeShapeKey {
         if (trans_a != o.trans_a) return trans_a < o.trans_a;
         if (trans_b != o.trans_b) return trans_b < o.trans_b;
         if (out_dtype != o.out_dtype) return static_cast<uint8_t>(out_dtype) < static_cast<uint8_t>(o.out_dtype);
-        return batch < o.batch;
+        if (batch != o.batch) return batch < o.batch;
+        if (c_row_stride != o.c_row_stride) return c_row_stride < o.c_row_stride;
+        if (batch_interleaved != o.batch_interleaved) {
+            return static_cast<uint8_t>(batch_interleaved) < static_cast<uint8_t>(o.batch_interleaved);
+        }
+        return a_row_stride < o.a_row_stride;
     }
 };
 
@@ -76,12 +104,15 @@ struct MmeShapeKeyHash {
                              | (static_cast<uint64_t>(s.trans_b) << 16)
                              | (static_cast<uint64_t>(s.out_dtype) << 24);
         h ^= mix(flags);
+        if (s.c_row_stride != 0u) h ^= mix(0x9e3779b97f4a7c15ULL ^ static_cast<uint64_t>(s.c_row_stride));
+        if (s.batch_interleaved) h ^= mix(0xd1b54a32d192ed03ULL);
+        if (s.a_row_stride != 0u) h ^= mix(0x94d049bb133111ebULL ^ static_cast<uint64_t>(s.a_row_stride));
         return static_cast<size_t>(h);
     }
 };
 
 // Single Gaudi 2 MME hardware descriptor (one activation on one MME engine 0..1).
-// Optional signed base-address deltas preserve graph-compiler per-activation tensor offsets (Audit A P1-3).
+// Optional signed base-address deltas preserve graph-compiler per-activation tensor offsets (internal A P1-3).
 struct MmeEngineDesc {
     bool operator==(const MmeEngineDesc&) const = default;
     uint16_t activation = 0;
@@ -118,7 +149,7 @@ struct MmeDescriptorTemplate {
     // Patches A/B/C (and optional Cout1) 64-bit device/SRAM addresses + per-activation deltas
     // and SOB target directly into `out`.
     // Fails closed (returns false) if `storeEn1 == 1` in `dwords[10]` and `addr_cout1 == 0`
-    // so dual-output descriptors can NEVER fault/write to VA 0 (Audit A P1-3).
+    // so dual-output descriptors can NEVER fault/write to VA 0 (internal A P1-3).
     bool patch_into(uint64_t addr_a,
                     uint64_t addr_b,
                     uint64_t addr_c,
@@ -135,7 +166,7 @@ struct MmeDescriptorTemplate {
     static void enable_rmw_bf16_add(std::array<uint32_t, kGaudi2MmeDescDwords>& out) noexcept;
 
     // Explicit opt-in rate-limiter override for reg 0x29C (dword index 165).
-    // `parse_mme_desc_text` preserves the dumped RATE_LIMITER by default (Audit A P1-12).
+    // `parse_mme_desc_text` preserves the dumped RATE_LIMITER by default (internal A P1-12).
     static void set_rate_limiter(std::array<uint32_t, kGaudi2MmeDescDwords>& out,
                                  uint32_t rate_limiter) noexcept;
 };

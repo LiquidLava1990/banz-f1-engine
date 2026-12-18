@@ -23,14 +23,14 @@
 //   6. Sharded `lm_head` (`V/TP`: 124,160 TP2 / 62,080 TP4) + exact global top-1 / top-64 merge
 //      + optional replicated DFlash2 (`block_size=8`, lossless 100% EXACT greedy, zero draft AR)
 //      + optional global-scale per-tensor `lm_head_fp8=on|off` (`FP8_143`, 0 post-scale for greedy).
-//   7. Full Review Audit compliance:
+//   7. Full internal audit compliance:
 //      - `qwen4_ple_conv1d_d3_bf16`: explicit 4 SRFs enforced (abort on mismatch).
-//      - `qwen4_hc_post_norm_fused_bf16`: Audit F2 alias & weight_offset==1.0f asserts.
+//      - `qwen4_hc_post_norm_fused_bf16`: internal F2 alias & weight_offset==1.0f asserts.
 //      - `qwen4_hc_pre_fused_bf16`: modes 1/2 host dim/alias asserts; mode 4 default OFF,
 //        strictly aborts if `w_up_T == 0` (never falls back to `w_up`).
 //      - `qwen4_prmoe_g2f8_fast`: host precondition validator + bad-shape selftest;
 //        default `prmoe_ksplit=1`, `prmoe_expert_dedup=off`.
-//      - `dflash2_conv_bf16` / `dflash2_selector_bf16`: Audit C1..C3, S4, S5, 7-SRF asserts.
+//      - `dflash2_conv_bf16` / `dflash2_selector_bf16`: internal C1..C3, S4, S5, 7-SRF asserts.
 
 #include "banz_hbm_accounting.hpp"
 #include "banz/bnzw_loader.hpp"
@@ -585,7 +585,7 @@ inline void sum_bf16_canonical(const uint16_t* const* rank_ptrs,
 }
 
 // ---------------------------------------------------------------------------
-// Audit host precondition validators (prmoe_fast, hc_post_norm_fused, hc_pre_fused)
+// internal host precondition validators (prmoe_fast, hc_post_norm_fused, hc_pre_fused)
 // ---------------------------------------------------------------------------
 bool validate_prmoe_fast_host(const ge::TpcLaunchParams& p, std::string* err_out = nullptr) noexcept {
     auto fail = [&](const std::string& msg) -> bool {
@@ -666,8 +666,8 @@ inline bool validate_hc_post_norm_fused_host(uint64_t h_va, uint64_t h_out_va,
     return true;
 }
 
-// Audit-vetted host precondition validator for `banz_splitkv_int4_attn_bf16.c`
-// (enforces all 10 required host asserts from AUDIT_VET_Q7_SPLITKV_INT4.md).
+// internal-vetted host precondition validator for `banz_splitkv_int4_attn_bf16.c`
+// (enforces all 10 required host asserts from OPUS_VET_Q7_SPLITKV_INT4.md).
 inline bool validate_splitkv_int4_host(const ge::TpcLaunchParams& p,
                                        uint32_t max_seq_len_in,
                                        uint32_t expected_swz_bit,
@@ -856,7 +856,7 @@ bool selftest_host_all(bool verbose = false) {
         p.tensors[1].dim_0_size = 128u; // invalid non-mult-256
         if (validate_prmoe_fast_host(p, &err)) return false;
     }
-    // 4. Verify Audit F2 alias checks
+    // 4. Verify internal F2 alias checks
     std::string e;
     if (validate_hc_post_norm_fused_host(0x1000, 0x1000, 0x1000, 1.0f, &e)) return false;
     if (validate_hc_post_norm_fused_host(0x1000, 0x1000, 0x3000, 0.0f, &e)) return false;
@@ -870,7 +870,7 @@ bool selftest_host_all(bool verbose = false) {
         auto r = fast_argmax_bf16_val(v.data(), uint32_t(v.size()));
         if (r.idx != 63 || r.bf16_bits != f32_to_bf16_rne(4.5f)) return false;
     }
-    // 6. Verify Audit splitkv_int4 host precondition asserts across TP1/TP2/TP4
+    // 6. Verify internal splitkv_int4 host precondition asserts across TP1/TP2/TP4
     for (uint32_t tp : {1u, 2u, 4u}) {
         const auto g = TpGeom::make(tp, 0u);
         const uint32_t nt = g.qsa_kv_heads;
@@ -947,16 +947,16 @@ struct EngineLevers {
     bool     fast_ar_shm               = true;   // AVX-512 FP32 RNE exact canonical reducer
     bool     pdma_tx_bf16_add          = false;  // H2D in-flight BF16 ADD cross-add (TP2 0-CPU-reduce!)
     bool     split_half_ar             = false;  // Full-duplex pipelined Half-0 / Half-1 AR
-    // Core kernel & memory levers (Audit-approved defaults!)
+    // Core kernel & memory levers (internal-approved defaults!)
     bool     fp8_hw                    = true;
-    bool     swz_f8                    = false;  // [P7 P0-2] Disabled: loses on every exact cell (Audit)
+    bool     swz_f8                    = false;  // [P7 P0-2] Disabled: loses on every exact cell (internal #43)
     bool     prmoe_f8mac               = true;   // [P7 P0-2] Shared model-spec flag (TP dispatches prmoe_fast on linear/sharded weights)
-    uint32_t prmoe_ksplit              = 1u;     // Review Audit: default 1
-    bool     prmoe_expert_dedup        = false;  // Review Audit: default off
+    uint32_t prmoe_ksplit              = 1u;     // internal audit: default 1
+    bool     prmoe_expert_dedup        = false;  // internal audit: default off
     bool     fused_hc_post_norm        = true;   // qwen4_hc_post_norm_fused_bf16.o (-79 barriers!)
     bool     fused_gdn_norm_sig        = true;   // qwen4_hc_pre_fused mode=1 (-30 barriers!)
     bool     fused_qsa_norm_rope       = true;   // qwen4_hc_pre_fused mode=2 (-20 barriers!)
-    bool     fused_hc_pre_mix          = false;  // Review Audit: default OFF; abort if w_up_T==0
+    bool     fused_hc_pre_mix          = false;  // internal audit: default OFF; abort if w_up_T==0
     bool     tpc_two_boxes             = false;
     bool     sram_scratch              = true;
     bool     sram_hot_pin              = true;
@@ -1113,7 +1113,7 @@ struct EngineLevers {
         mix_b(tpc_shadow_preload_fix); mix_b(tpc_icache_prefetch);
         mix_b(mme_hw_autosignal); mix_b(qman_compaction);
         mix_b(qman_delta_compaction); mix_b(mme_b2b_no_eb);
-        // [Audit N-5] mme_attn_fast_f8 and flash_exp2_poly are omitted from plan_cache_sig
+        // [internal #41b N-5] mme_attn_fast_f8 and flash_exp2_poly are omitted from plan_cache_sig
         // and rejected at parse time until shared dispatch headers receive companion Wave-2 edits.
         return h;
     }
@@ -1212,7 +1212,7 @@ struct EngineLevers {
         std::string raw_json;
         if (!banz_qwen4_p3::load_model_spec_file(next.registry, path, err, &raw_json)) return false;
         if (!next.pull_from_registry(err)) return false;
-        // [P7 P0-2 / Audit P1-NEW-1] Apply model spec `"runner_levers"` through `set_kv`
+        // [P7 P0-2 / internal #44c-2 P1-NEW-1] Apply model spec `"runner_levers"` through `set_kv`
         // AFTER canonical merge, normalizing keys, skipping `"opt_in_notes"`, and strictly
         // enforcing policy locks atomically before committing `*this`.
         if (!banz_qwen4_p3::apply_model_spec_runner_levers_json(
@@ -1272,7 +1272,7 @@ struct EngineLevers {
         return true;
     }
 
-    // [Audit P1-6] Defaults to `strict_production()` so runtime stdio/API requests CANNOT flip
+    // [internal #41 P1-6] Defaults to `strict_production()` so runtime stdio/API requests CANNOT flip
     // experimental levers (`fp6_weight_unpack` / `sub4_weight_unpack`). Pass `allow_experimental=true`
     // only in controlled offline selftests.
     bool apply_levers_json(std::string_view json_utf8,
@@ -1447,12 +1447,12 @@ struct EngineLevers {
             mtp_conf_threshold = x; return true;
         }
         else if (k == "mme_attn_fast_f8") {
-            // [Audit N-5] Shared tools/banz_mme_attn_dispatch.hpp (used by GLM) awaits companion edit.
+            // [internal #41b N-5] Shared tools/banz_mme_attn_dispatch.hpp (used by GLM) awaits companion edit.
             if (err) *err = "mme_attn_fast_f8 is disabled pending companion dispatch edit in shared tools/banz_mme_attn_dispatch.hpp";
             return false;
         }
         else if (k == "flash_exp2_poly") {
-            // [Audit N-5] Shared tools/banz_mme_prefill_flash_dispatch.hpp (used by GLM) awaits companion edit.
+            // [internal #41b N-5] Shared tools/banz_mme_prefill_flash_dispatch.hpp (used by GLM) awaits companion edit.
             if (err) *err = "flash_exp2_poly is disabled pending companion dispatch edit in shared tools/banz_mme_prefill_flash_dispatch.hpp";
             return false;
         }
@@ -1763,7 +1763,7 @@ struct EngineLevers {
           << ",\"index_share_for_mtp_iteration\":" << b(index_share_for_mtp_iteration)
           << ",\"mtp_draft_k\":" << mtp_draft_k
           << ",\"mtp_conf_threshold\":" << mtp_conf_threshold
-          // [Audit NIT-d] Disabled KERN keys (mme_attn_fast_f8, flash_exp2_poly) omitted from to_json.
+          // [internal #41c NIT-d] Disabled KERN keys (mme_attn_fast_f8, flash_exp2_poly) omitted from to_json.
           << ",\"roce_deterministic\":" << b(roce_deterministic)
           << ",\"tpc_shadow_preload_fix\":" << b(tpc_shadow_preload_fix)
           << ",\"tpc_icache_prefetch\":" << b(tpc_icache_prefetch)
@@ -2727,7 +2727,7 @@ public:
         const bool det_ready = roce_det_hook_registered && roce_coll &&
                                roce_coll->deterministic_fixed_order_enabled() &&
                                !roce_coll->is_deterministic_poisoned();
-        // [Audit R-5] Cluster-uniform RoCE eligibility gate (0 extra barriers on decode < roce_min_bytes!).
+        // [internal #41c R-5] Cluster-uniform RoCE eligibility gate (0 extra barriers on decode < roce_min_bytes!).
         // Whenever RoCE may run, ALL ranks run an unconditional consensus vote before entering RoCE
         // AND before overwriting `dev_buf_va` so a single-rank copy/NIC fault NEVER misaligns barriers!
         const bool try_roce = use_direct_roce && roce_active && roce_coll &&
@@ -3076,7 +3076,7 @@ struct PleHostTable {
         };
         if (T >= 512u) {
             constexpr size_t kWorkers = 4u;
-            // [Audit P2-8] RAII join guard prevents std::terminate if std::thread creation throws.
+            // [internal #36 P2-8] RAII join guard prevents std::terminate if std::thread creation throws.
             struct ThreadJoinGuard {
                 std::thread th[kWorkers - 1u]{};
                 ~ThreadJoinGuard() noexcept {
@@ -3378,9 +3378,9 @@ public:
     LayerWeights                            mtp_layer{};
     uint64_t                                mtp_k_int4 = 0ULL, mtp_k_scale = 0ULL;
     uint64_t                                mtp_v_int4 = 0ULL, mtp_v_scale = 0ULL;
-    uint64_t                                s_mtp_slot_h = 0ULL; // [Audit N-3] Persistent per-slot trunk hidden snapshot
+    uint64_t                                s_mtp_slot_h = 0ULL; // [internal #41b N-3] Persistent per-slot trunk hidden snapshot
     uint64_t                                s_mtp_h = 0ULL, s_mtp_fc_e = 0ULL, s_mtp_fc_h = 0ULL;
-    uint64_t                                s_mtp_bt = 0ULL; // [Audit N-7] Dedicated MTP split-KV block table (never aliases s_qsa_bt_batch!)
+    uint64_t                                s_mtp_bt = 0ULL; // [internal #41b N-7] Dedicated MTP split-KV block table (never aliases s_qsa_bt_batch!)
     uint64_t                                s_qsa_bt_slot_aligned = 0ULL; // [P7 TP2 P0] 256B-aligned per-slot B=1 block table rows
     uint64_t                                qsa_bt_slot_stride_bytes = 0ULL;
     ge::HbmAlloc                            c2_sc_arena{}; // [P7 P0-3] Optional in-HBM (c2) per_nblk128 compact scales
@@ -3517,7 +3517,7 @@ public:
 
     KvQuantPatch kv_qpatch_b1[10][2]{};
     KvQuantPatch kv_qpatch_bn[10][2][kMaxBatchHard]{};
-    // [Audit P2-3] Heap-backed per-blk (1..8) verify KV quant patches -> ZERO rebuild/CCB thrash!
+    // [internal #41 P2-3] Heap-backed per-blk (1..8) verify KV quant patches -> ZERO rebuild/CCB thrash!
     std::vector<KvQuantPatch> kv_qpatch_v8[8]{};
     bool kv_qpatch_b1_ready = false;
     uint32_t kv_qpatch_bn_ready_count = 0u;
@@ -3759,7 +3759,7 @@ public:
     }
 
     void select_scratch_for_rows(uint32_t rows, bool force_hbm = false) noexcept {
-        // [Audit P1-1 + P6-19] Compare MME-padded bucket `effective_m_bucket(rows)` against `sram_hot_max_t`
+        // [internal #36 P1-1 + P6-19] Compare MME-padded bucket `effective_m_bucket(rows)` against `sram_hot_max_t`
         // so non-bucket `rows` (or sparse cache round-ups) NEVER overflow SRAM overlay!
         const uint32_t m_bkt = effective_m_bucket(rows);
         const bool want_sram = sram_active && !force_hbm &&
@@ -3835,7 +3835,7 @@ public:
         return cur - start;
     }
 
-    // [A-P1-5 + P6-18 + Audit P1-2] Snapshot atomic per-rank seq-0 recurrent + DFlash2 ring KV + MTP metadata.
+    // [A-P1-5 + P6-18 + internal #41 P1-2] Snapshot atomic per-rank seq-0 recurrent + DFlash2 ring KV + MTP metadata.
     bool save_prefix_checkpoint(const std::vector<int32_t>& prompt_tokens,
                                 bool include_df2_ring = false,
                                 const std::string& checkpoint_id = {},
@@ -3957,7 +3957,7 @@ public:
     void apply_levers_runtime() noexcept {
         const uint64_t cur_sig = levers.plan_cache_sig();
         if (applied_lever_sig != 0ULL && cur_sig != applied_lever_sig) {
-            // [Audit P1-2] Any plan/KV-format lever change invalidates live prefix checkpoint lineage!
+            // [internal #36 P1-2] Any plan/KV-format lever change invalidates live prefix checkpoint lineage!
             ++live_kv_epoch;
             live_kv_tokens.clear();
         }
@@ -5035,7 +5035,7 @@ public:
         const uint64_t okd = (kv_deq_sz > 0ULL) ? salloc(kv_deq_sz) : 0ULL;
         const uint64_t ovd = (kv_deq_sz > 0ULL) ? salloc(kv_deq_sz) : 0ULL;
         const uint64_t state_need = align_up(soff, 4096ULL);
-        // [P6-08 / Audit P2-5] Driver-backed >= 2 GiB HBM safety floor (`hlthunk_get_dram_usage`).
+        // [P6-08 / internal #41 P2-5] Driver-backed >= 2 GiB HBM safety floor (`hlthunk_get_dram_usage`).
         if (!banz_qwen4_p3::check_card_hbm_safety_floor(card, recompute_hbm_bytes(), state_need)) {
             std::fprintf(stderr, "[R%u FAIL] state_arena (%.2f GiB) violates >= 2 GiB HBM safety floor "
                          "(free=%.2f GiB, tracked_used=%.2f GiB; lower --max-batch/--max-seq)\n",
@@ -5122,7 +5122,7 @@ public:
         const uint64_t o_sr2s = aalloc(logit_rows * 4ULL);
 
         const uint64_t scratch_need = align_up(aoff, 4096ULL);
-        // [P6-08 / Audit P2-5] Driver-backed >= 2 GiB HBM safety floor (`hlthunk_get_dram_usage`).
+        // [P6-08 / internal #41 P2-5] Driver-backed >= 2 GiB HBM safety floor (`hlthunk_get_dram_usage`).
         if (!banz_qwen4_p3::check_card_hbm_safety_floor(card, recompute_hbm_bytes(), scratch_need)) {
             std::fprintf(stderr, "[R%u FAIL] scratch_arena (%.2f GiB) violates >= 2 GiB HBM safety floor "
                          "(free=%.2f GiB, tracked_used=%.2f GiB; lower --max-batch/--max-m)\n",
@@ -5348,7 +5348,7 @@ public:
                     card.scratch_host_ptr(), static_cast<size_t>(card.scratch_bytes()));
             }
             if (!sram_active && sram_pinned_bytes > 0ULL) {
-                // [Audit P2-2] Roll back pinned weights if overlay init/zero failed so fallback SRAM never overlaps pins.
+                // [internal #36 P2-2] Roll back pinned weights if overlay init/zero failed so fallback SRAM never overlaps pins.
                 sram_pinned_bytes = 0ULL;
                 sram_pinned_tensors = 0u;
                 sram_pin_base_va = 0ULL;
@@ -5685,7 +5685,7 @@ public:
         a.prefer_fp8_cascade    = levers.cascade_attn_fp8;
         a.cache_is_swizzled     = levers.int4_kv_swizzled;
         a.cache_is_pure3bit     = kv_cache_is_pure3bit;
-        // [Audit P0-1] TP1 h_kv==2 INT4 KV is ALWAYS token-major [256, max_seq] (hook sets kv_token_major_h2=true).
+        // [internal P0-1] TP1 h_kv==2 INT4 KV is ALWAYS token-major [256, max_seq] (hook sets kv_token_major_h2=true).
         a.kv_direct_int4_layout = (geom.qsa_kv_heads == 2u) && !alloc_kv_deq_flag;
         a.tok_major_vec_sc      = levers.c5_tok_major_vec_sc;
         a.q_already_rotated     = q_already_rotated;
@@ -5816,7 +5816,7 @@ public:
         return true;
     }
 
-    // [Audit P2-3] Cache patchable verify KV quant launches per `blk` (1..8) -> ZERO rebuild/CCB thrash!
+    // [internal #41 P2-3] Cache patchable verify KV quant launches per `blk` (1..8) -> ZERO rebuild/CCB thrash!
     bool ensure_kv_qpatch_v8(uint32_t B, uint32_t blk = 8u) {
         if (B == 0u || B > max_spec_batch || blk == 0u || blk > 8u) return false;
         const uint32_t bi = blk - 1u;
@@ -5933,7 +5933,7 @@ public:
         return fire_staged_h2d(xfers);
     }
 
-    // ---- TPC parameter builders (with ALL mandatory Audit host asserts!) ----
+    // ---- TPC parameter builders (with ALL mandatory internal host asserts!) ----
     ge::TpcLaunchParams p_grouped_rmsnorm(uint64_t x, uint64_t w, uint64_t y, uint32_t T) const {
         uint32_t b0 = 1u, b1 = 1u;
         choose_boxes_2d(4u, T, b0, b1, 24u);
@@ -5977,7 +5977,7 @@ public:
             {2u, kHidden, f2u(0.25f)}, {kHidden / 128u, T, 1, 1, 1}, {b0, b1, 1, 1, 1});
     }
 
-    // Mandatory 4-SRF builder for `qwen4_ple_conv1d_d3_bf16` (Audit P0-1!)
+    // Mandatory 4-SRF builder for `qwen4_ple_conv1d_d3_bf16` (internal P0-1!)
     ge::TpcLaunchParams p_ple_conv_d3(uint32_t T, uint32_t B, uint32_t has_init, int32_t commit_mode,
                                       uint32_t slot0 = 0u) const {
         uint32_t cb0 = 2u, cb1 = 1u;
@@ -6017,7 +6017,7 @@ public:
             {4u, T, 1, 1, 1}, {b0, b1, 1, 1, 1});
     }
 
-    // Audit-vetted mode=1: `gdn_norm (plain w, D=128) + sigmoid(z)` with host dim/alias assert!
+    // internal-vetted mode=1: `gdn_norm (plain w, D=128) + sigmoid(z)` with host dim/alias assert!
     ge::TpcLaunchParams p_gdn_norm_sig_fused(const LayerWeights& lw, uint32_t T) const {
         if (geom.gdn_v_heads == 0u || geom.gdn_z_dim != geom.gdn_v_heads * 128u ||
             s_gdn_out == s_qkvz + uint64_t(geom.gdn_qkv_dim) * 2ULL) {
@@ -6038,7 +6038,7 @@ public:
             {geom.gdn_v_heads, T, 1, 1, 1}, {b0, b1, 1, 1, 1});
     }
 
-    // Audit-vetted mode=2: `qsa_rmsnorm (D=256, +1) + neox_rope(64)` with host dim/alias assert!
+    // internal-vetted mode=2: `qsa_rmsnorm (D=256, +1) + neox_rope(64)` with host dim/alias assert!
     ge::TpcLaunchParams p_qsa_norm_rope_fused(uint64_t in_va, uint32_t s1, uint32_t s2,
                                               uint64_t gamma_va, uint64_t out_va,
                                               uint32_t num_heads, uint32_t T) const {
@@ -6061,7 +6061,7 @@ public:
             {num_heads, T, 1, 1, 1}, {b0, b1, 1, 1, 1});
     }
 
-    // Mode=4: default OFF per Review Audit; strictly aborts if `w_up_T == 0` (NO fallback to `w_up`!)
+    // Mode=4: default OFF per internal audit; strictly aborts if `w_up_T == 0` (NO fallback to `w_up`!)
     ge::TpcLaunchParams p_hc_pre_mix_fused(const HcWeights& hc, uint32_t T,
                                            uint64_t opt_tap_va = 0ULL,
                                            uint32_t opt_tap_stride = kHidden) const {
@@ -6493,13 +6493,13 @@ public:
     }
 
     uint64_t estimate_free_hbm_bytes() noexcept {
-        // [Audit P2-5] Queries live `hlthunk_get_dram_usage` when `card.fd() >= 0`.
+        // [internal #41 P2-5] Queries live `hlthunk_get_dram_usage` when `card.fd() >= 0`.
         const uint64_t used = recompute_hbm_bytes() + roce_dst_arena.bytes +
                               mtp_verify_arena.bytes + moe_mme_ctx.scratch.bytes + wy_ctx.scratch.bytes;
         return banz_qwen4_p3::estimate_card_free_hbm_bytes(card, used);
     }
 
-    // [Audit N-3] Zero dirty MTP KV rows & invalidate cached hidden snapshot for `slot`.
+    // [internal #41b N-3] Zero dirty MTP KV rows & invalidate cached hidden snapshot for `slot`.
     bool reset_mtp_slot_kv(uint32_t slot) noexcept {
         if (slot >= kMaxBatchHard) return true;
         mtp_slot_h_valid[slot] = 0u;
@@ -6520,7 +6520,7 @@ public:
         return ok;
     }
 
-    // [Audit N-3] Snapshot slot's accepted 4-stream trunk hidden row into disjoint `s_mtp_slot_h`
+    // [internal #41b N-3] Snapshot slot's accepted 4-stream trunk hidden row into disjoint `s_mtp_slot_h`
     // right after each main forward step (zero cost when MTP weights are not loaded).
     void snapshot_mtp_slot_hidden(uint32_t slot, uint64_t h_base_va, uint32_t row_idx) noexcept {
         if (!mtp_loaded || s_mtp_slot_h == 0ULL || h_base_va == 0ULL ||
@@ -6536,7 +6536,7 @@ public:
         }
     }
 
-    // [P6-05 / Audit P1-3 / #41b N-1 / #41c R-3] Qwen4 3-tensor QSA sparse indexer
+    // [P6-05 / internal #41 P1-3 / #41b N-1 / #41c R-3] Qwen4 3-tensor QSA sparse indexer
     // (`index_qk_proj BF16[640,2048]`, `q_layernorm [128]`, `k_layernorm [128]`, 4Q:1KV, D=128, kpool=4, budget=2048).
     // Updates per-slot K-pools on every chunk invoked via `forward_prefill` (incl. TP B==1 prefill-routed
     // decode and partial boundary pool recomputation); gates top-k selection on `T == 1 && kv_len > budget &&
@@ -6574,7 +6574,7 @@ public:
             return 0u;
         }
         const bool want_select = (T == 1u) && (kv_len > idx_cfg.budget);
-        // [Audit P1-3] Strided per-head q_layernorm (stride=640 across [T, 640]) + unified offset +1.0f.
+        // [internal #41 P1-3] Strided per-head q_layernorm (stride=640 across [T, 640]) + unified offset +1.0f.
         const uint32_t D = idx_cfg.head_dim;
         const uint32_t qk_dim = banz_qwen4_p3::kQwen4IndexerQkDim;
         if (want_select) {
@@ -6601,7 +6601,7 @@ public:
             return 0u;
         }
 
-        // [Audit N-1] Full-chunk + unaligned boundary pool mean update into per-slot `kp_base_va`.
+        // [internal #41b N-1] Full-chunk + unaligned boundary pool mean update into per-slot `kp_base_va`.
         std::vector<uint16_t> qk_host(size_t(T) * qk_dim);
         if (!d2h(qk_host.data(), idx_arena.s_qk_proj, qk_host.size() * 2u)) { slot_st->reset(); return 0u; }
         std::vector<float> k_f32(size_t(T) * D, 0.0f);
@@ -6656,7 +6656,7 @@ public:
         return n_sel;
     }
 
-    // [P6-07 / Audit P2-1, P2-5] Lazy-load TP-sharded native 1-layer MTP weights (`mtp.layers.0.*`).
+    // [P6-07 / internal #41 P2-1, P2-5] Lazy-load TP-sharded native 1-layer MTP weights (`mtp.layers.0.*`).
     bool load_native_mtp() {
         if (mtp_loaded) return true;
         if (!has_mtp_weights || loaded_bnzw_path.empty()) return false;
@@ -6865,7 +6865,7 @@ public:
         return true;
     }
 
-    // [P6-07 / Audit P2-1 / #41b N-2, N-3, N-7] FULL single batched step of TP-sharded native
+    // [P6-07 / internal #41 P2-1 / #41b N-2, N-3, N-7] FULL single batched step of TP-sharded native
     // 1-layer MTP (`B = 1..32`), strictly matching `QWEN4_EXACT_MATH_CONTRACT.md:448-452`:
     //   e_n = rms_norm_1p(embed[tok[p+1]], pre_fc_norm_emb, 1e-6) @ W_fc_emb.T             [B, 2048]
     //   h_n = rms_norm_1p(h_last[p], pre_fc_norm_hid, 1e-6, group=2048).view(4B,2048) @ W_fc_hid.T  [B, 4, 2048]
@@ -6929,7 +6929,7 @@ public:
              ge::make_tpc_tensor_2d(s_embed, ge::kTpcDtBf16, kHidden, B)},
             {f2u(kRmsEps), f2u(1.0f)}, {B, 1, 1, 1, 1}, {std::max(1u, (B + 23u) / 24u), 1, 1, 1, 1}), "mtp_en") ||
             !sync_mme(M_fc_e, kHidden, kHidden, s_embed, mtp_dense.fc_embedding, s_mtp_fc_e)) return false;
-        // [Audit N-2] Locked input contract: grouped RMSNorm (+1.0f, group=2048) -> per-stream
+        // [internal #41b N-2] Locked input contract: grouped RMSNorm (+1.0f, group=2048) -> per-stream
         // fc_hidden (M = 4B rows) -> broadcast-add e_n across all 4 streams (output mixer is step 4 ONLY!).
         if (!sync_tpc(p_grouped_rmsnorm(s_mtp_h, mtp_dense.pre_fc_norm_hidden, s_h_norm, B), "mtp_hn") ||
             !sync_mme(M_fc_h, kHidden, kHidden, s_h_norm, mtp_dense.fc_hidden, s_mtp_fc_h)) return false;
@@ -7024,7 +7024,7 @@ public:
         bool ran_mtp_attn = false;
         if (B == 1u) {
             const uint32_t sidx0 = slot_ids ? std::min(slot_ids[0], max_batch - 1u) : 0u;
-            // [Audit N-1/N-2] Require exact per-slot L39 kv_len == pos + 1 alignment (no off-by-one!).
+            // [internal #41b N-1/N-2] Require exact per-slot L39 kv_len == pos + 1 alignment (no off-by-one!).
             const bool can_share_l39 = levers.index_share_for_mtp_iteration &&
                                        idx_arena.shared_l39_valid_for(sidx0) &&
                                        (idx_arena.shared_l39_kv_len_for(sidx0) == max_kv_len) &&
@@ -7050,7 +7050,7 @@ public:
         }
         if (!ran_mtp_attn && !kv_cache_is_pure3bit && levers.splitkv_int4 && has_splitkv &&
             s_mtp_bt != 0ULL && (!use_fwht || use_qo_fwht)) {
-            // [Audit N-7] Write into dedicated `s_mtp_bt` so main decode's `s_qsa_bt_batch` is NEVER clobbered!
+            // [internal #41b N-7] Write into dedicated `s_mtp_bt` so main decode's `s_qsa_bt_batch` is NEVER clobbered!
             std::vector<int32_t> bt_m(size_t(B) * max_blocks_per_seq);
             for (uint32_t b = 0u; b < B; ++b) {
                 const uint32_t sidx = slot_ids ? std::min(slot_ids[b], max_batch - 1u) : b;
@@ -7068,7 +7068,7 @@ public:
         }
         if (!ran_mtp_attn) {
             if (qsa_k_deq == 0ULL || qsa_v_deq == 0ULL) {
-                // [Audit N-7] Transient geometry mismatch under `--no-kv-deq-buf`: soft yield K=0!
+                // [internal #41b N-7] Transient geometry mismatch under `--no-kv-deq-buf`: soft yield K=0!
                 if (out_transient_unavailable) *out_transient_unavailable = true;
                 return false;
             }
@@ -7236,7 +7236,7 @@ public:
         return true;
     }
 
-    // [P6-07 / Audit P2-1 / #41b N-2, N-3, N-7] Propose K=1..4 native MTP draft tokens across B=1..32 users:
+    // [P6-07 / internal #41 P2-1 / #41b N-2, N-3, N-7] Propose K=1..4 native MTP draft tokens across B=1..32 users:
     //   - Uses `pos = base_pos - 1` (`p`, not anchor `p+1`; guards `base_pos == 0`).
     //   - Gathers from per-slot persistent `s_mtp_slot_h` snapshot (immune to sibling prefill `s_h` overwrite!).
     //   - Compacts active users on every step `k > 0` so gate-stopped users NEVER overwrite their KV row!
@@ -7847,7 +7847,7 @@ public:
                         {nt, sw}, {nt, T, 1, 1, 1}, {nt, qbox_t, 1, 1, 1}), "kv_qv"))
                         return false;
                 }
-                // [P6-05 / Audit N-1] Per-slot QSA 3-tensor sparse indexer: updates K-pools on all chunks
+                // [P6-05 / internal #41b N-1] Per-slot QSA 3-tensor sparse indexer: updates K-pools on all chunks
                 // (T >= 1, including odd boundaries) and selects top-2048 strictly when T == 1 && kv_len > 2048.
                 uint64_t pf_idx_va = 0ULL;
                 const uint32_t pf_k_sparse = run_qsa_indexer(qs, lw, M_pad, T, pos0, kv_len, pf_idx_va, seq_slot);
@@ -7873,7 +7873,7 @@ public:
                     fa.int4_kv_swizzled  = levers.int4_kv_swizzled;
                     fa.kv_is_bf16_linear = false;
                     fa.kv_is_pure3bit    = kv_cache_is_pure3bit;
-                    fa.kv_is_paged       = false; // [Audit P0-2] Slot slice [slot_i4_base..] is token-major linear INT4 (never paged for h_kv=2)
+                    fa.kv_is_paged       = false; // [internal P0-2] Slot slice [slot_i4_base..] is token-major linear INT4 (never paged for h_kv=2)
                     fa.block_tokens      = kKvBlockToks;
                     fa.num_blocks        = pf_tot_blks;
                     fa.max_blocks        = max_blocks_per_seq;
@@ -7899,7 +7899,7 @@ public:
                     fa.pinned_base       = (sram_pinned_bytes > 0ULL) ? sram_pin_base_va : 0ULL;
                     fa.pinned_bytes      = sram_pinned_bytes;
                     bool wy_cleared = false;
-                    // [Audit R2 P2 / P2-a] Mark SRAM overlay dirty BEFORE attempting prefill flash dispatch
+                    // [internal R2 P2 / P2-a] Mark SRAM overlay dirty BEFORE attempting prefill flash dispatch
                     // so partial writes on error/OOM still scrub before returning to SRAM decode!
                     if (!active_scratch_is_sram && fa_sram_va == sram_prefill_flash_va) {
                         sram_overlay_dirty_from_flash = true;
@@ -8400,7 +8400,7 @@ public:
         const bool use_qo_fwht   = use_fwht && levers.qo_fwht;
         const uint32_t skv_s     = use_splitkv ? effective_skv_splits(B, kv_len) : 0u;
         const bool use_lm_f8     = levers.lm_head_fp8 && has_dense_ops && (lm_head_fp8_w != 0ULL);
-        // [Audit P1-6] Per-step sampler routing via `skip_argmax` (never flip global `gpu_sampler` lever!).
+        // [internal #41 P1-6] Per-step sampler routing via `skip_argmax` (never flip global `gpu_sampler` lever!).
         const bool use_gpu_samp_10srf = !skip_argmax && (geom.tp_size == 1u) && has_sampler &&
                                         (active_sampling.do_sample() || levers.gpu_sampler);
         const bool use_gpu_tk    = !skip_argmax && !use_gpu_samp_10srf && levers.gpu_sampler && has_topk;
@@ -9777,7 +9777,7 @@ public:
         const bool use_lm_f8     = levers.lm_head_fp8 && has_dense_ops && (lm_head_fp8_w != 0ULL);
         const bool use_gpu_tk    = levers.gpu_sampler && has_topk;
         // [P7 P0-3] Gate verify MME MoE on mme_grouped_moe_decode, exclude B==1 lossy (c2)/(c1) verify
-        // (Audit NO-GO), and require c2_rescaled before entering kPerNBlock128Fp8!
+        // (internal #43 NO-GO), and require c2_rescaled before entering kPerNBlock128Fp8!
         const bool is_lossy_moe_v = (levers.moe_scale_mode == banz_moe_mme::BlockScaleMode::kPerNBlock128Fp8 ||
                                      levers.moe_scale_mode == banz_moe_mme::BlockScaleMode::kPerExpertFp8);
         const bool use_mme_moe_v = levers.mme_grouped_moe_decode && has_moe_mme_ops && !levers.swz_f8 &&
@@ -10605,7 +10605,7 @@ public:
     std::string p5_mme_flash_elf_path, p5_mme_flash_cache_path;
     std::string p6_mme_attn_fast_f8_elf_path, p6_roce_reduce_elf_path;
     bool cluster_poisoned = false;
-    // [Audit P1-1] Split-KV reference snapshot for exact same-state `cos_vs_skv` comparison.
+    // [internal P1-1] Split-KV reference snapshot for exact same-state `cos_vs_skv` comparison.
     // Card-5 MME runs NEVER populate this map, and a run NEVER compares against itself (`null` in JSON!).
     struct CtxRefSnapshot {
         std::string          tag;
@@ -11369,7 +11369,7 @@ public:
             cur = nxt;
         }
         const double wall_ms = now_ms() - t0;
-        // [Audit P1-1] Post-timing exact row-0 logit cosine vs a DISTINCT Split-KV baseline on the
+        // [internal P1-1] Post-timing exact row-0 logit cosine vs a DISTINCT Split-KV baseline on the
         // exact same `(B, ctx_len, p_n, steps, tail_prompt, fwht_kv, pure3bit)` snapshot & input token trajectory!
         // Card-5 runs NEVER record themselves as reference; outputs `null` in JSON when no distinct ref exists.
         CtxCosOutcome cos_res{};
@@ -12145,7 +12145,7 @@ int main(int argc, char** argv) {
             return 1;
         }
         {
-            // [Audit P1-1 + P6-19] Sparse cache round-up (T=40 -> cached 48 > hot_max_t=40 -> HBM!).
+            // [internal #36 P1-1 + P6-19] Sparse cache round-up (T=40 -> cached 48 > hot_max_t=40 -> HBM!).
             Qwen4TpRank probe_rk{};
             for (uint32_t cm : {1u, 4u, 8u, 16u, 32u, 48u, 64u, 128u}) {
                 ge::MmeDescriptorTemplate tm{};
@@ -12162,12 +12162,12 @@ int main(int argc, char** argv) {
             probe_rk.sram_decode_vas.h = 0x200000ULL;
             probe_rk.select_scratch_for_rows(40u);
             if (probe_rk.active_scratch_is_sram) {
-                std::fprintf(stderr, "[SELFTEST FAIL] [Audit P1-1] TP T=40 (bucket=48) routed to SRAM when hot_max_t=40!\n");
+                std::fprintf(stderr, "[SELFTEST FAIL] [internal P1-1] TP T=40 (bucket=48) routed to SRAM when hot_max_t=40!\n");
                 return 1;
             }
             probe_rk.select_scratch_for_rows(32u);
             if (!probe_rk.active_scratch_is_sram) {
-                std::fprintf(stderr, "[SELFTEST FAIL] [Audit P1-1] TP T=32 (bucket=32) should route to SRAM when hot_max_t=40!\n");
+                std::fprintf(stderr, "[SELFTEST FAIL] [internal P1-1] TP T=32 (bucket=32) should route to SRAM when hot_max_t=40!\n");
                 return 1;
             }
             // [P6-33] reset_kv_qpatch_only() MUST bump kv_qpatch_gen!
@@ -12177,20 +12177,20 @@ int main(int argc, char** argv) {
                 std::fprintf(stderr, "[SELFTEST FAIL] [P6-33] TP reset_kv_qpatch_only did not bump kv_qpatch_gen!\n");
                 return 1;
             }
-            // [Audit P1-2] Lever change bumps live_kv_epoch & clears live_kv_tokens; identical lever keeps lineage!
+            // [internal #36 P1-2] Lever change bumps live_kv_epoch & clears live_kv_tokens; identical lever keeps lineage!
             probe_rk.live_kv_tokens = {1, 2, 3};
             const uint64_t ep0 = probe_rk.live_kv_epoch;
             EngineLevers same_lv = probe_rk.levers;
             (void)probe_rk.apply_levers_with_invalidation(same_lv);
             if (probe_rk.live_kv_epoch != ep0 || probe_rk.live_kv_tokens.size() != 3u) {
-                std::fprintf(stderr, "[SELFTEST FAIL] [Audit P1-2] TP identical lever refresh bumped epoch!\n");
+                std::fprintf(stderr, "[SELFTEST FAIL] [internal P1-2] TP identical lever refresh bumped epoch!\n");
                 return 1;
             }
             EngineLevers diff_lv = same_lv;
             diff_lv.fwht_kv = !same_lv.fwht_kv;
             (void)probe_rk.apply_levers_with_invalidation(diff_lv);
             if (probe_rk.live_kv_epoch == ep0 || !probe_rk.live_kv_tokens.empty()) {
-                std::fprintf(stderr, "[SELFTEST FAIL] [Audit P1-2] TP fwht_kv flip failed to bump live_kv_epoch!\n");
+                std::fprintf(stderr, "[SELFTEST FAIL] [internal P1-2] TP fwht_kv flip failed to bump live_kv_epoch!\n");
                 return 1;
             }
         }
@@ -12244,7 +12244,7 @@ int main(int argc, char** argv) {
                     EngineLevers lvs = base;
                     std::string les;
                     if (lvs.apply_levers_json(j, &les)) {
-                        std::fprintf(stderr, "[SELFTEST FAIL] [Audit P1-6] TP strict_production() allowed experimental %s!\n",
+                        std::fprintf(stderr, "[SELFTEST FAIL] [internal P1-6] TP strict_production() allowed experimental %s!\n",
                                      p5_keys[k]);
                         return 1;
                     }
@@ -12266,15 +12266,15 @@ int main(int argc, char** argv) {
                     return 1;
                 }
             }
-            // [Audit P1-6] Runtime `strict_production()` default MUST reject experimental fp6/sub4!
+            // [internal #41 P1-6] Runtime `strict_production()` default MUST reject experimental fp6/sub4!
             EngineLevers lv_strict = base;
             std::string le_strict;
             if (lv_strict.apply_levers_json("{\"fp6_weight_unpack\":\"fp6_e3m2\"}", &le_strict)) {
-                std::fprintf(stderr, "[SELFTEST FAIL] [Audit P1-6] TP strict_production() allowed fp6_weight_unpack!\n");
+                std::fprintf(stderr, "[SELFTEST FAIL] [internal P1-6] TP strict_production() allowed fp6_weight_unpack!\n");
                 return 1;
             }
             if (lv_strict.apply_levers_json("{\"sub4_weight_unpack\":\"fp4_e2m1\"}", &le_strict)) {
-                std::fprintf(stderr, "[SELFTEST FAIL] [Audit P1-6] TP strict_production() allowed sub4_weight_unpack!\n");
+                std::fprintf(stderr, "[SELFTEST FAIL] [internal P1-6] TP strict_production() allowed sub4_weight_unpack!\n");
                 return 1;
             }
             EngineLevers lv_fp6 = base;
@@ -12375,12 +12375,12 @@ int main(int argc, char** argv) {
                     return 1;
                 }
             }
-            // [Audit N-5] Rejected KERN no-op levers must fail at parse time with unchanged plan_cache_sig!
+            // [internal #41b N-5] Rejected KERN no-op levers must fail at parse time with unchanged plan_cache_sig!
             const uint64_t sb4 = lv.plan_cache_sig();
             if (lv.set_kv("mme_attn_fast_f8=on", &le) || lv.set_kv("mme_attn_fast_f8=off", &le) ||
                 lv.set_kv("flash_exp2_poly=deg4", &le) || lv.set_kv("flash_exp2_poly=deg5", &le) ||
                 lv.plan_cache_sig() != sb4) {
-                std::fprintf(stderr, "[SELFTEST FAIL] [Audit N-5] TP KERN no-op levers must reject at parse time\n");
+                std::fprintf(stderr, "[SELFTEST FAIL] [internal N-5] TP KERN no-op levers must reject at parse time\n");
                 return 1;
             }
             // [P5-TP4 Bug #2] Empty rank without --build-w-up-t MUST report all_hc_w_up_t_ready() == false!
@@ -12397,7 +12397,7 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-        // [Audit P1-1] Verify `cos_vs_skv` never compares a Card-5 run against itself or drifted state!
+        // [internal P1-1] Verify `cos_vs_skv` never compares a Card-5 run against itself or drifted state!
         {
             std::unordered_map<uint64_t, Qwen4TpCluster::CtxRefSnapshot> rmap;
             const std::vector<int32_t> h_ok{760, 12, 34};
@@ -12417,7 +12417,7 @@ int main(int argc, char** argv) {
                 !c_match.has_cos || std::fabs(c_match.cos_val - 0.6) > 1e-6 ||
                 c_drift.has_cos || std::string(c_drift.state) != "state_drifted" ||
                 c_self.has_cos || std::string(c_self.state) != "same_tag") {
-                std::fprintf(stderr, "[SELFTEST FAIL] [Audit P1-1] evaluate_ctx_cos_vs_skv guard failed\n");
+                std::fprintf(stderr, "[SELFTEST FAIL] [internal P1-1] evaluate_ctx_cos_vs_skv guard failed\n");
                 return 1;
             }
         }
@@ -12536,7 +12536,7 @@ int main(int argc, char** argv) {
             return true;
         };
 
-        // [P6-01 + P6-18 + Audit N-4] NDJSON v2 Continuous-Batching Daemon Loop (`1..max_slots`).
+        // [P6-01 + P6-18 + internal #41b N-4] NDJSON v2 Continuous-Batching Daemon Loop (`1..max_slots`).
         // Conflicting plan_cache_sig sibling requests are queued (deferred until active slots drain)
         // instead of rejected; live_lv_json is mutex-guarded; base_levers restore when idle.
         uint32_t active_slot_count = 0u;
@@ -12553,7 +12553,7 @@ int main(int argc, char** argv) {
             if (!rq.levers_json.empty() && !out_lv.apply_levers_json(rq.levers_json, &lerr)) {
                 return false;
             }
-            // [Audit P2-5] Enforce non-bypassable preserve_thinking lock after strict_production() merge!
+            // [internal #36 P2-5] Enforce non-bypassable preserve_thinking lock after strict_production() merge!
             out_lv.preserve_thinking = true;
             out_lv.mme_moe_lossy_oracle_verified = base_levers.mme_moe_lossy_oracle_verified;
             if (out_lv.fused_hc_pre_mix && !cluster.all_ranks_w_up_t_ready()) {
@@ -12600,7 +12600,7 @@ int main(int argc, char** argv) {
                 return false;
             }
 
-            // [Audit P1-6 / #41b N-4] Defensive check (can_admit_concurrent already defers conflicts).
+            // [internal #41 P1-6 / #41b N-4] Defensive check (can_admit_concurrent already defers conflicts).
             const uint64_t live_sig = cluster.ranks[0]->levers.plan_cache_sig();
             const uint64_t req_sig  = req_lv.plan_cache_sig();
             if (active_slot_count > 0u && req_sig != live_sig) {
@@ -12610,7 +12610,7 @@ int main(int argc, char** argv) {
             sl.need_host_sample = sl.req.sampling.do_sample() ||
                                   sl.req.sampling.has_penalties() ||
                                   sl.req.vocab_bitmask.has_value();
-            // [Audit NIT-c] RAII revert guard ensures failed admission never leaves mutated levers stuck!
+            // [internal #41c NIT-c] RAII revert guard ensures failed admission never leaves mutated levers stuck!
             const EngineLevers prev_lv = cluster.ranks[0]->levers;
             bool lv_changed = false;
             struct TpLeverRevertGuard {
@@ -12688,7 +12688,7 @@ int main(int argc, char** argv) {
                             sl.req.prompt_ids, cand, ex.use_df2, sl.req.checkpoint_id);
                     });
                     if (rok) {
-                        // [Audit N-1/N-3] Clear slot-0 MTP KV + indexer K-pool validity on restored prefix!
+                        // [internal #41b N-1/N-3] Clear slot-0 MTP KV + indexer K-pool validity on restored prefix!
                         for (uint32_t r = 0u; r < cluster.tp_size; ++r) {
                             (void)cluster.ranks[r]->reset_mtp_slot_kv(0u);
                             cluster.ranks[r]->idx_arena.invalidate_slot(0u);
@@ -12727,7 +12727,7 @@ int main(int argc, char** argv) {
 
         cbs.on_release = [&](banz_qwen4_p3::ContinuousBatchSlot&) {
             if (active_slot_count > 0u) --active_slot_count;
-            // [Audit N-4 + P7 Wave 2 #4 / TP2 P1] Once all active slots drain, reclaim transient
+            // [internal #41b N-4 + P7 Wave 2 #4 / TP2 P1] Once all active slots drain, reclaim transient
             // MoE ECB templates & trim stale long-ctx step_plans so hbm_shared never overflows across requests!
             if (active_slot_count == 0u && !cluster.any_rank_poisoned()) {
                 for (uint32_t r = 0u; r < cluster.tp_size; ++r) {
@@ -12758,7 +12758,7 @@ int main(int argc, char** argv) {
                 : banz_qwen4_p3::choose_default_qwen4_prefill_chunk(cluster.tp_size, total, cluster.ranks[0]->max_m);
             uint32_t eff_chunk = std::max(1u, std::min({req_chunk, cluster.ranks[0]->max_m,
                                                         banz_qwen4_p3::kQwen4MaxPrefillChunk}));
-            // [Audit P2-4] Honor server-requested per-chunk preemption cap (`prefill_budget_tokens`).
+            // [internal #41 P2-4] Honor server-requested per-chunk preemption cap (`prefill_budget_tokens`).
             if (sl.req.prefill_budget_tokens > 0u) {
                 eff_chunk = std::max(1u, std::min(eff_chunk, sl.req.prefill_budget_tokens));
             }
@@ -12809,7 +12809,7 @@ int main(int argc, char** argv) {
                 return true;
             }
             if (sl.slot_idx == 0u && ex.lv.prefix_prefill_skip) {
-                // [Audit R-1] Incoming `enqueue.checkpoint_id` is a lookup hint ONLY; always allocate
+                // [internal #41c R-1] Incoming `enqueue.checkpoint_id` is a lookup hint ONLY; always allocate
                 // a fresh runner-tagged ID (bit 63) so the existing radix hint entry is never overwritten!
                 const uint64_t cid_num = cluster.ranks[0]->prefix_cache.alloc_checkpoint_id(0ULL);
                 const std::string cid_key = (cid_num != 0ULL) ? std::to_string(cid_num) : std::string{};
@@ -12953,7 +12953,7 @@ int main(int argc, char** argv) {
                         sl.next_tok = bonus;
                         return true;
                     }
-                    // [Audit P2-2] Only disable MTP/DFlash2 on hard draft failure (keep active on k_draft == 0!).
+                    // [internal #41 P2-2] Only disable MTP/DFlash2 on hard draft failure (keep active on k_draft == 0!).
                     if (!draft_ok) {
                         if (ex.use_df2) ex.use_df2 = false;
                         if (ex.use_mtp) ex.use_mtp = false;

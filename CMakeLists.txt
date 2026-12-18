@@ -25,6 +25,23 @@ add_library(banz_f1 SHARED
     engine/src/bnzw_loader.cpp
     engine/src/abort_coordinator.cpp
     engine/src/layer_graph.cpp
+    engine/src/compile_report.cpp
+    engine/src/autotune_cache.cpp
+    engine/src/plan_budget_audit.cpp
+    engine/src/kernel_binders.cpp
+    engine/src/kernel_binders_pack.cpp
+    engine/src/kernel_binders_ops.cpp
+    engine/src/tpc_arg_bind_core.cpp
+    engine/src/tpc_arg_bind_attention.cpp
+    engine/src/tpc_arg_bind_sampling.cpp
+    engine/src/tpc_arg_bind_mixer.cpp
+    engine/src/tpc_arg_bind_dsv4.cpp
+    engine/src/tpc_arg_bind_dsv4_moe.cpp
+    engine/src/tpc_arg_bind_dsv41_indexer.cpp
+    engine/src/weight_upload.cpp
+    engine/src/weight_upload_stream.cpp
+    engine/src/weight_upload_sim.cpp
+    engine/src/weight_upload_card.cpp
     engine/src/async_mtp.cpp
     engine/src/kv_ring_window.cpp
     engine/src/hybrid_allreduce.cpp
@@ -32,13 +49,28 @@ add_library(banz_f1 SHARED
     engine/src/roce_inchain_doorbell.cpp
     engine/src/runtime_patch.cpp
     engine/src/step_executor.cpp
+    engine/src/activation_plan.cpp
+    engine/src/activation_routes_dsv41.cpp
+    engine/src/rope_table.cpp
+    engine/src/dsv41_weights.cpp
+    engine/src/dsv41_mtp_graph.cpp
+    engine/src/dsv41_engram.cpp
+    engine/src/dsv41_upload.cpp
+    engine/src/dsv41_tiles.cpp
+    engine/src/dsv41_tile_records.cpp
+    engine/src/record_passes.cpp
+    engine/src/dsv41_driver.cpp
+    engine/src/rank_reduce.cpp
+    engine/src/dsv41_views.cpp
     engine/src/chained_step_ecb.cpp
     engine/src/polar_qjl_kv.cpp
     engine/src/speed_levers.cpp
+    engine/src/spec_verify.cpp
+    engine/src/suffix_draft.cpp
     engine/src/c_abi.cpp
 )
 
-# Guard against orphaned C++20 engine sources (Audit Track C P1-30).
+# Guard against orphaned C++20 engine sources (internal Track C P1-30).
 add_library(banz_hbm_stream_scheduler STATIC engine/src/hbm_stream_scheduler.cpp)
 get_target_property(_BANZ_SCHED_SRCS banz_hbm_stream_scheduler SOURCES)
 file(GLOB _BANZ_ENGINE_SRCS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/*.cpp")
@@ -434,6 +466,8 @@ if(BANZ_BUILD_TESTS)
         target_compile_options(${test_target} PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
         add_test(NAME ${test_target} COMMAND ${test_target})
     endforeach()
+    # The trace bridge calls ge::LayerOpNode::referenced_kernels(), which lives in banz_f1.
+    target_link_libraries(test_banz_layer_graph_trace PRIVATE banz_f1)
     add_executable(test_banz_phase0
         engine/tests/test_phase0_contracts.cpp
     )
@@ -455,6 +489,162 @@ if(BANZ_BUILD_TESTS)
     target_link_libraries(test_banz_step_executor PRIVATE banz_f1)
     target_compile_options(test_banz_step_executor PRIVATE -Wall -Wextra -Wpedantic -O2)
     add_test(NAME banz_step_executor COMMAND test_banz_step_executor)
+
+    add_executable(test_banz_spec_coverage
+        engine/tests/test_spec_coverage.cpp
+    )
+    target_link_libraries(test_banz_spec_coverage PRIVATE banz_f1)
+    target_compile_options(test_banz_spec_coverage PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME banz_spec_coverage COMMAND test_banz_spec_coverage ${CMAKE_CURRENT_SOURCE_DIR}/models)
+
+    # F-2 spec fields (docs/plans/dsv41-tp4.md): each key read, lowered, or refused by name.
+    add_executable(test_banz_spec_fields
+        engine/tests/test_spec_fields.cpp
+    )
+    target_link_libraries(test_banz_spec_fields PRIVATE banz_f1)
+    target_compile_options(test_banz_spec_fields PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME banz_spec_fields COMMAND test_banz_spec_fields ${CMAKE_CURRENT_SOURCE_DIR}/models)
+
+    # Kernel argument binders and weight upload (B8). Each test takes the tree root.
+    # DeepSeek V4.1 kernel binders (B11).
+    add_executable(test_dsv4_binders engine/tests/test_dsv4_binders.cpp)
+    target_link_libraries(test_dsv4_binders PRIVATE banz_f1)
+    target_compile_options(test_dsv4_binders PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME test_dsv4_binders COMMAND test_dsv4_binders)
+    # DeepSeek V4.1 P1 kernel binders: FP8 expand, sparse dispatch, FP4 routed GEMV.
+    add_executable(test_dsv4_moe_binders engine/tests/test_dsv4_moe_binders.cpp)
+    target_link_libraries(test_dsv4_moe_binders PRIVATE banz_f1)
+    target_compile_options(test_dsv4_moe_binders PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME test_dsv4_moe_binders COMMAND test_dsv4_moe_binders)
+    # The live step dispatch against a recording LaunchPort, no card (docs/plans/dsv41-step-driver.md step 1).
+    add_executable(test_launch_port engine/tests/test_launch_port.cpp)
+    target_link_libraries(test_launch_port PRIVATE banz_f1)
+    target_compile_options(test_launch_port PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME test_launch_port COMMAND test_launch_port ${CMAKE_CURRENT_SOURCE_DIR})
+    # The activation plan of a compiled step, no card (docs/plans/dsv41-step-driver.md step 2).
+    add_executable(test_activation_plan engine/tests/test_activation_plan.cpp)
+    target_link_libraries(test_activation_plan PRIVATE banz_f1)
+    target_compile_options(test_activation_plan PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME test_activation_plan COMMAND test_activation_plan ${CMAKE_CURRENT_SOURCE_DIR})
+    # The RoPE tables of the 1214 against model.py, no card (docs/plans/dsv41-step-driver.md step 6).
+    add_executable(test_rope_table engine/tests/test_rope_table.cpp)
+    target_link_libraries(test_rope_table PRIVATE banz_f1)
+    target_compile_options(test_rope_table PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME test_rope_table COMMAND test_rope_table ${CMAKE_CURRENT_SOURCE_DIR})
+    # The 1214 weight slots of a compiled graph and their binding, no card (docs/plans/dsv41-step-driver.md step 5).
+    add_executable(test_dsv41_weights engine/tests/test_dsv41_weights.cpp)
+    target_link_libraries(test_dsv41_weights PRIVATE banz_f1)
+    target_compile_options(test_dsv41_weights PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME test_dsv41_weights COMMAND test_dsv41_weights ${CMAKE_CURRENT_SOURCE_DIR})
+    add_executable(test_dsv41_mtp_graph engine/tests/test_dsv41_mtp_graph.cpp)
+    target_link_libraries(test_dsv41_mtp_graph PRIVATE banz_f1)
+    target_compile_options(test_dsv41_mtp_graph PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME test_dsv41_mtp_graph COMMAND test_dsv41_mtp_graph)
+    # The 1214 card upload: own rank file plus every rank's shared expert pieces, no card (step 5, owner 12-16 11:3x PM).
+    add_executable(test_dsv41_upload engine/tests/test_dsv41_upload.cpp)
+    target_link_libraries(test_dsv41_upload PRIVATE banz_f1)
+    target_compile_options(test_dsv41_upload PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME test_dsv41_upload COMMAND test_dsv41_upload)
+    # The 1214 expanded GEMMs as N tiles of SRAM buffers, no card (step 5d part 2, owner 12-16 11:3x PM ET).
+    add_executable(test_dsv41_tiles engine/tests/test_dsv41_tiles.cpp)
+    target_link_libraries(test_dsv41_tiles PRIVATE banz_f1)
+    target_compile_options(test_dsv41_tiles PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME test_dsv41_tiles COMMAND test_dsv41_tiles ${CMAKE_CURRENT_SOURCE_DIR})
+    add_executable(test_dsv41_tile_records engine/tests/test_dsv41_tile_records.cpp)
+    target_link_libraries(test_dsv41_tile_records PRIVATE banz_f1)
+    target_compile_options(test_dsv41_tile_records PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME test_dsv41_tile_records COMMAND test_dsv41_tile_records ${CMAKE_CURRENT_SOURCE_DIR})
+
+    # P6: the 1214 engram host side (n-gram hash, host table gather) against engram.py and model.py on P2's prompts.
+    # The row checks read the 203 GB host table: -DBANZ_DSV41_ENGRAM_TABLE=<pack>/engram_host_table.bin (- skips them).
+    set(BANZ_DSV41_ENGRAM_TABLE "-" CACHE STRING "The 1214 engram host table for test_dsv41_engram ('-': hash only)")
+    add_executable(test_dsv41_engram engine/tests/test_dsv41_engram.cpp)
+    target_link_libraries(test_dsv41_engram PRIVATE banz_f1)
+    target_compile_options(test_dsv41_engram PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME test_dsv41_engram COMMAND test_dsv41_engram
+              "${CMAKE_CURRENT_SOURCE_DIR}/engine/tests/data/dsv41_engram" "${BANZ_DSV41_ENGRAM_TABLE}" "${CMAKE_CURRENT_BINARY_DIR}")
+    add_executable(banz_dsv41_engram_bench tools/banz_dsv41_engram_bench.cpp)
+    target_include_directories(banz_dsv41_engram_bench PRIVATE engine/tests)
+    target_link_libraries(banz_dsv41_engram_bench PRIVATE banz_f1)
+    target_compile_options(banz_dsv41_engram_bench PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    # P6: the engram rows' host to card copy per step on rank 0's module (sync and async PDMA), one card, no kernels.
+    add_executable(banz_dsv41_engram_h2d tools/banz_dsv41_engram_h2d.cpp)
+    target_link_libraries(banz_dsv41_engram_h2d PRIVATE banz_f1)
+    target_compile_options(banz_dsv41_engram_h2d PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+
+    # docs/plans/dsv41-step-driver.md step 3 (e2 HANDOFF C1): the 1214 rank driver runs the layer 0 probe through the
+    # live dispatch on the recording port at TP4.
+    add_executable(test_dsv41_driver engine/tests/test_dsv41_driver.cpp)
+    target_link_libraries(test_dsv41_driver PRIVATE banz_f1)
+    target_compile_options(test_dsv41_driver PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME test_dsv41_driver COMMAND test_dsv41_driver ${CMAKE_CURRENT_SOURCE_DIR})
+    # The 1214 serving fast path: the MME output C row pitch (P13), sparse routed experts, padded row buckets with the
+    # reused plan and kept prepared launches, the fallback counter and the one row dual-step bypass. CPU only.
+    add_executable(test_dsv41_fast_path engine/tests/test_dsv41_fast_path.cpp)
+    target_link_libraries(test_dsv41_fast_path PRIVATE banz_f1)
+    target_compile_options(test_dsv41_fast_path PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME test_dsv41_fast_path COMMAND test_dsv41_fast_path ${CMAKE_CURRENT_SOURCE_DIR})
+
+    # e2 HANDOFF C3: the rank order all-reduce of the 1214 parity runs and the driver's collective callback.
+    add_executable(test_rank_reduce engine/tests/test_rank_reduce.cpp)
+    target_link_libraries(test_rank_reduce PRIVATE banz_f1)
+    target_compile_options(test_rank_reduce PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME test_rank_reduce COMMAND test_rank_reduce)
+
+    # e2 HANDOFF C3: the RoPE tables and the dense test KV of a 1214 step (whole layer 0 on the recording port).
+    add_executable(test_dsv41_views engine/tests/test_dsv41_views.cpp)
+    target_link_libraries(test_dsv41_views PRIVATE banz_f1)
+    target_compile_options(test_dsv41_views PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME test_dsv41_views COMMAND test_dsv41_views ${CMAKE_CURRENT_SOURCE_DIR})
+    add_executable(test_dsv41_indexer engine/tests/test_dsv41_indexer.cpp)
+    target_link_libraries(test_dsv41_indexer PRIVATE banz_f1)
+    target_compile_options(test_dsv41_indexer PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME test_dsv41_indexer COMMAND test_dsv41_indexer ${CMAKE_CURRENT_SOURCE_DIR})
+
+    # e2 HANDOFF C2: the first DeepSeek 1214 card numbers (one rank on its card, teacher forced from P2's golden);
+    # C3e7b: the chain, every layer and the head a token over the prompt then greedy decode (tools/banz_dsv41_card.hpp).
+    # C3e9a: the runner behind banz-f1-server's --serve-stdio (tools/banz_dsv41_session.hpp, banz_dsv41_serve.hpp)
+    # and its request loop's CPU test.
+    foreach(dsv41_tool IN ITEMS banz_dsv41_probe banz_dsv41_chain banz_dsv41_runner test_banz_dsv41_serve
+            test_dsv41_batch_sched test_dsv41_yoco test_dsv41_adaptive_zos test_dsv41_mtp)
+        add_executable(${dsv41_tool} tools/${dsv41_tool}.cpp)
+        target_link_libraries(${dsv41_tool} PRIVATE banz_f1)
+        target_compile_options(${dsv41_tool} PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    endforeach()
+    foreach(dsv41_test IN ITEMS test_banz_dsv41_serve test_dsv41_batch_sched test_dsv41_yoco test_dsv41_adaptive_zos test_dsv41_mtp)
+        add_test(NAME ${dsv41_test} COMMAND ${dsv41_test})
+    endforeach()
+    foreach(b8_test IN ITEMS test_kernel_binders test_kernel_binder_ops test_weight_upload)
+        add_executable(${b8_test} engine/tests/${b8_test}.cpp)
+        target_link_libraries(${b8_test} PRIVATE banz_f1)
+        target_compile_options(${b8_test} PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+        add_test(NAME ${b8_test} COMMAND ${b8_test} ${CMAKE_CURRENT_SOURCE_DIR})
+    endforeach()
+    set_tests_properties(test_weight_upload test_kernel_binder_ops PROPERTIES
+                         ENVIRONMENT "BANZ_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/test_scratch")
+    add_executable(banz_gen_kernel_layouts tools/banz_gen_kernel_layouts.cpp)
+    target_link_libraries(banz_gen_kernel_layouts PRIVATE banz_f1)
+    add_test(NAME kernel_arg_layouts_generate
+             COMMAND banz_gen_kernel_layouts ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_BINARY_DIR}/kernel_arg_layouts.inc)
+    # Binder launches stay byte-equal to the runners' own launch code: the GLM and Qwen call sites named in the cases
+    # file are copied at build time, so a runner edit that moves or changes one fails here instead of on a card.
+    find_package(Python3 COMPONENTS Interpreter REQUIRED)
+    set(binder_golden_dir ${CMAKE_CURRENT_BINARY_DIR}/binder_golden)
+    file(MAKE_DIRECTORY ${binder_golden_dir})
+    add_custom_command(OUTPUT ${binder_golden_dir}/runner_golden_calls.inc
+        COMMAND ${Python3_EXECUTABLE} -B ${CMAKE_CURRENT_SOURCE_DIR}/tools/banz_binder_golden_extract.py
+                --root ${CMAKE_CURRENT_SOURCE_DIR}
+                --cases ${CMAKE_CURRENT_SOURCE_DIR}/engine/tests/kernel_binder_golden_cases.txt
+                --out ${binder_golden_dir}/runner_golden_calls.inc --arity ${binder_golden_dir}/runner_call_arity.tsv
+        DEPENDS tools/banz_binder_golden_extract.py engine/tests/kernel_binder_golden_cases.txt
+                tools/banz_glm53_runner.cpp tools/banz_qwen4_runner.cpp
+        COMMENT "Copying the runners' launch sites for the binder golden")
+    add_executable(test_kernel_binder_golden engine/tests/test_kernel_binder_golden.cpp
+                   ${binder_golden_dir}/runner_golden_calls.inc)
+    target_include_directories(test_kernel_binder_golden PRIVATE ${binder_golden_dir} ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_kernel_binder_golden PRIVATE banz_f1)
+    target_compile_options(test_kernel_binder_golden PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME test_kernel_binder_golden COMMAND test_kernel_binder_golden ${CMAKE_CURRENT_SOURCE_DIR})
 
     add_executable(test_banz_chained_step_ecb
         engine/tests/test_chained_step_ecb.cpp
@@ -507,6 +697,52 @@ if(BANZ_BUILD_TESTS)
     target_link_libraries(test_banz_flash_template_inline_box PRIVATE banz_f1)
     target_compile_options(test_banz_flash_template_inline_box PRIVATE -Wall -Wextra -Wpedantic -O2)
     add_test(NAME banz_flash_template_inline_box COMMAND test_banz_flash_template_inline_box)
+
+    add_executable(test_banz_chain_slab_allocator
+        engine/tests/test_chain_slab_allocator.cpp
+    )
+    target_link_libraries(test_banz_chain_slab_allocator PRIVATE banz_f1)
+    target_compile_options(test_banz_chain_slab_allocator PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME banz_chain_slab_allocator COMMAND test_banz_chain_slab_allocator)
+
+    add_executable(test_banz_spec_write_stats
+        engine/tests/test_spec_write_stats.cpp
+    )
+    target_compile_options(test_banz_spec_write_stats PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    target_include_directories(test_banz_spec_write_stats PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/engine/include)
+    add_test(NAME banz_spec_write_stats COMMAND test_banz_spec_write_stats)
+
+    foreach(spec_test IN ITEMS spec_verify suffix_draft)
+        add_executable(test_banz_${spec_test} engine/tests/test_${spec_test}.cpp)
+        target_compile_options(test_banz_${spec_test} PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+        target_link_libraries(test_banz_${spec_test} PRIVATE banz_f1)
+        add_test(NAME banz_${spec_test} COMMAND test_banz_${spec_test})
+    endforeach()
+
+    add_executable(test_banz_autotune_tier0
+        engine/tests/test_autotune_tier0.cpp
+    )
+    target_compile_options(test_banz_autotune_tier0 PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    target_include_directories(test_banz_autotune_tier0 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/engine/include)
+    add_test(NAME banz_autotune_tier0 COMMAND test_banz_autotune_tier0)
+
+    add_executable(test_banz_autotune_cache
+        engine/tests/test_autotune_cache.cpp
+    )
+    target_link_libraries(test_banz_autotune_cache PRIVATE banz_f1)
+    target_compile_options(test_banz_autotune_cache PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME banz_autotune_cache COMMAND test_banz_autotune_cache ${CMAKE_CURRENT_BINARY_DIR})
+
+    file(GLOB _BANZ_MODEL_SPECS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/models/*.json")
+    list(FILTER _BANZ_MODEL_SPECS EXCLUDE REGEX "/schema\\.json$")
+    add_executable(test_banz_plan_compile_all_specs
+        engine/tests/test_plan_compile_all_specs.cpp
+    )
+    target_link_libraries(test_banz_plan_compile_all_specs PRIVATE banz_f1)
+    target_compile_options(test_banz_plan_compile_all_specs PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME banz_plan_compile_all_specs
+             COMMAND test_banz_plan_compile_all_specs ${CMAKE_CURRENT_BINARY_DIR}/plan_compile_all_specs.json
+                     ${_BANZ_MODEL_SPECS})
 
     add_executable(test_banz_shared_m64_dispatch
         engine/tests/test_shared_m64_dispatch.cpp
@@ -693,4 +929,73 @@ if(BANZ_BUILD_TESTS)
     target_link_libraries(test_banz_v19_dsa_dev_chain PRIVATE banz_f1)
     target_compile_options(test_banz_v19_dsa_dev_chain PRIVATE -Wall -Wextra -Werror -O2)
     add_test(NAME banz_v19_dsa_dev_chain COMMAND test_banz_v19_dsa_dev_chain)
+
+    add_executable(test_banz_v20_lane_speed
+        tests/test_banz_v20_lane_speed.cpp
+    )
+    target_include_directories(test_banz_v20_lane_speed PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_banz_v20_lane_speed PRIVATE banz_f1)
+    target_compile_options(test_banz_v20_lane_speed PRIVATE -Wall -Wextra -Werror -O2)
+    add_test(NAME banz_v20_lane_speed COMMAND test_banz_v20_lane_speed)
+
+    add_executable(test_banz_v110_glm
+        tests/test_banz_v110_glm.cpp
+    )
+    target_include_directories(test_banz_v110_glm PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools
+                               ${CMAKE_CURRENT_SOURCE_DIR}/engine/include)
+    target_compile_definitions(test_banz_v110_glm PRIVATE BANZ_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}")
+    target_compile_options(test_banz_v110_glm PRIVATE -Wall -Wextra -Werror -O2)
+    find_package(Threads REQUIRED)
+    target_link_libraries(test_banz_v110_glm PRIVATE Threads::Threads)
+    add_test(NAME banz_v110_glm COMMAND test_banz_v110_glm)
+
+    add_executable(test_banz_v110_dsv41_shapes
+        tests/test_banz_v110_dsv41_shapes.cpp
+    )
+    target_include_directories(test_banz_v110_dsv41_shapes PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_banz_v110_dsv41_shapes PRIVATE banz_f1)
+    target_compile_options(test_banz_v110_dsv41_shapes PRIVATE -Wall -Wextra -Werror -O2)
+    add_test(NAME banz_v110_dsv41_shapes COMMAND test_banz_v110_dsv41_shapes)
+
+    add_executable(test_banz_spec_goodput
+        tests/test_banz_spec_goodput.cpp
+    )
+    target_link_libraries(test_banz_spec_goodput PRIVATE banz_f1)
+    target_compile_options(test_banz_spec_goodput PRIVATE -Wall -Wextra -Werror -O2)
+    add_test(NAME banz_spec_goodput COMMAND test_banz_spec_goodput)
+
+    add_executable(test_banz_topk64
+        tests/test_banz_topk64.cpp
+    )
+    target_include_directories(test_banz_topk64 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_banz_topk64 PRIVATE banz_f1)
+    target_compile_options(test_banz_topk64 PRIVATE -Wall -Wextra -Werror -O2)
+    add_test(NAME banz_topk64 COMMAND test_banz_topk64)
+
+    add_executable(test_banz_index_regions
+        tests/test_banz_index_regions.cpp
+    )
+    target_include_directories(test_banz_index_regions PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_compile_options(test_banz_index_regions PRIVATE -Wall -Wextra -Werror -O2)
+    add_test(NAME banz_index_regions COMMAND test_banz_index_regions)
+
+    add_executable(test_banz_workspace_census
+        tests/test_banz_workspace_census.cpp
+    )
+    target_link_libraries(test_banz_workspace_census PRIVATE banz_f1)
+    target_compile_options(test_banz_workspace_census PRIVATE -Wall -Wextra -Werror -O2)
+    add_test(NAME banz_workspace_census COMMAND test_banz_workspace_census)
+
+    add_executable(test_banz_ar_world
+        tests/test_banz_ar_world.cpp
+    )
+    target_link_libraries(test_banz_ar_world PRIVATE banz_f1)
+    target_compile_options(test_banz_ar_world PRIVATE -Wall -Wextra -Werror -O2)
+    add_test(NAME banz_ar_world COMMAND test_banz_ar_world)
+
+    add_executable(banz_ar_world_bench
+        tools/banz_ar_world_bench.cpp
+    )
+    target_link_libraries(banz_ar_world_bench PRIVATE banz_f1 pthread)
+    target_compile_options(banz_ar_world_bench PRIVATE -Wall -Wextra -Werror -O2 -march=native)
 endif()

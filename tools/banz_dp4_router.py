@@ -56,8 +56,12 @@ import sys
 import time
 from collections import OrderedDict
 from dataclasses import dataclass, field
+from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlsplit
+from urllib.parse import urlsplit
+
+import banz_router_v110 as v110
 
 DEFAULT_BACKENDS = (
     "http://127.0.0.1:18284",
@@ -90,7 +94,7 @@ _HAS_ASYNCIO_TIMEOUT = hasattr(asyncio, "timeout")
 
 ALLOWED_HTTP_METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"})
 
-# Public inference routes exposed via :18274 (Audit P2-12: admin /v1/engine/* is blocked 403).
+# Public inference routes exposed via :18274 (internal #44d P2-12: admin /v1/engine/* is blocked 403).
 ALLOWED_PROXY_PATHS = frozenset(
     {
         "/v1/chat/completions",
@@ -115,13 +119,13 @@ PREFIX_ROUTED_PATHS = frozenset(
 
 BILLING_HEADER_PREFIX = "x-anthropic-billing-header"
 
-DEFAULT_PREFIX_USER_BYTES = 1024 * 1024  # 1 MiB (Audit P1-3)
+DEFAULT_PREFIX_USER_BYTES = 1024 * 1024  # 1 MiB (internal #44d-2 P1-3)
 DEFAULT_PREFIX_SYSTEM_BYTES = 65536
 DEFAULT_PREFIX_LEADING_SYSTEM_BYTES = 8192  # W23-R3: stable leading system-prefix cap (head-only)
 DEFAULT_PREFIX_TOOLS_BYTES = 16384
 DEFAULT_PREFIX_TAIL_BYTES = 4096
 DEFAULT_SYSTEM_PREFIX_MIN_BYTES = 512  # Wave-7: min normalized system+tools UTF-8 bytes for secondary affinity
-DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB (Audit P2-N2)
+DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024  # 16 MiB (internal #44d-2 P2-N2)
 DEFAULT_STICKY_SLACK = 2  # W23-R3: keep multi-turn Auto-Team bursts on warm card
 DEFAULT_SPILL_MAX_BODY_BYTES = 8 * 1024  # 8 KiB (W23-R3: keep <8K-token Auto-Team turns warm)
 # Long session turns (>= 64 KiB body, about 16K tokens) may stay on their warm card up to this many
@@ -191,7 +195,7 @@ def _strip_volatile_system_text(text: str) -> str:
 
 
 def _is_ascii_digits(val: str) -> bool:
-    """Strict ASCII decimal digit check (rejects Latin-1 superscripts like '²'; Audit P2-8)."""
+    """Strict ASCII decimal digit check (rejects Latin-1 superscripts like '²'; internal P2-8)."""
     return bool(val) and val.isascii() and val.isdigit()
 
 
@@ -224,6 +228,9 @@ def _classify_proxy_path(path_only: str) -> int:
     return 404
 
 
+LAST_BODY_KEYS_MAX = 8192  # v1.10: chats whose last body size is kept for follow-up read estimates
+
+
 @dataclass(frozen=True)
 class RouterConfig:
     host: str = "127.0.0.1"
@@ -231,6 +238,12 @@ class RouterConfig:
     backends: tuple[str, ...] = DEFAULT_BACKENDS
     health_path: str = "/ready"
     health_interval_s: float = 2.0
+    read_bucket_bytes: int = 64 * 1024  # v1.10: new chats go to the shortest read queue, compared in buckets (0 = off)
+    answer_check_interval_s: float = 60.0  # v1.10: seconds between answer-checked health rounds (0 = off)
+    answer_check_timeout_s: float = 120.0
+    answer_check_strikes: int = 3
+    kv_high_water: float = 0.85  # v1.11: copies past this KV share get no new chats; follow-ups may leave
+    kv_poll_interval_s: float = 5.0  # v1.11: KV status poll of every copy (0 = off)
     health_timeout_s: float = 1.5
     header_timeout_s: float = 15.0
     body_timeout_s: float = 60.0
@@ -293,7 +306,7 @@ def resolve_api_key(cli_api_key: str | None) -> str:
 def is_request_authorized(req_headers: list[tuple[str, str]], expected_key: str) -> bool:
     """Constant-time API key check matching `Authorization: Bearer <key>` or `x-api-key: <key>`.
 
-    Deep Audit #1 P0-2: matches `banz-f1-server` (`http_server.rs:2879`) semantics:
+    internal Deep Audit #1 P0-2: matches `banz-f1-server` (`http_server.rs:2879`) semantics:
       - Accepts if EITHER `Authorization: Bearer <key>` (case-insensitive `Bearer` scheme)
         OR `x-api-key: <key>` equals `expected_key` via `hmac.compare_digest`.
       - Rejects duplicate `Authorization` or duplicate `x-api-key` headers (anti-smuggling).
@@ -344,6 +357,16 @@ class BackendState:
     last_error: str = ""
     consecutive_failures: int = 0
     consecutive_successes: int = 0
+    reading_bytes: int = 0  # v1.10: prompt bytes of open requests not yet at their first token
+    reads_open: int = 0
+    slots: int = 0  # runner slots the card reports (0 = unknown)
+    model_id: str = ""
+    answer_failures: int = 0
+    answer_down: bool = False
+    last_answer: str = ""
+    kv_epoch: tuple[int, int, int] | None = None  # v1.11: (restarts, poison restarts, requests started) applied
+    kv_epoch_now: tuple[int, int, int] | None = None  # v1.11: the same, last read from the copy's status
+    kv: Any = None  # v1.11: the copy's KvView from its status (None until polled)
 
     def to_status_dict(self) -> dict[str, Any]:
         return {
@@ -360,6 +383,12 @@ class BackendState:
             "consecutive_failures": self.consecutive_failures,
             "consecutive_successes": self.consecutive_successes,
             "last_error": self.last_error,
+            "reading_bytes": self.reading_bytes,
+            "reads_open": self.reads_open,
+            "slots": self.slots,
+            "answer_failures": self.answer_failures,
+            "answer_down": self.answer_down,
+            "last_answer": self.last_answer,
         }
 
 
@@ -391,7 +420,7 @@ def parse_backend_url(raw_url: str, index: int, *, initial_healthy: bool = False
 class _NormalizedSectionHasher:
     """Incremental whitespace-normalizing UTF-8 SHA-256 hasher with strict byte caps.
 
-    Audit P1-3 + NIT 8: budgets strictly in UTF-8 bytes (never mixing character counts
+    internal P1-3 + NIT 8: budgets strictly in UTF-8 bytes (never mixing character counts
     with byte counts), streams across every block of a multi-block content list in O(N) time
     and O(tail_bytes) RAM, and matches `sha256(" ".join(text.strip().split()).encode("utf-8"))`
     when within `max_bytes`. If normalized UTF-8 output exceeds `max_bytes`, also digests the
@@ -586,7 +615,7 @@ def _feed_leading_turn_items(
 ) -> None:
     """Hash all system/developer and leading non-assistant items before the first assistant turn.
 
-    Audit P1-4 + P2-N6: works identically for Chat/Anthropic `messages` lists and
+    internal P1-4 + P2-N6: works identically for Chat/Anthropic `messages` lists and
     Responses API `input` lists (including multi-message leading user boilerplate such as
     environment context followed by the user's real prompt, while staying Turn-N stable once
     the model emits an `assistant` message, `reasoning`, or tool call).
@@ -850,7 +879,7 @@ async def _await_with_timeout(coro: Any, timeout_s: float) -> Any:
 
 
 async def _drain_client(writer: asyncio.StreamWriter, timeout_s: float) -> bool:
-    """Bounded client drain preventing stalled sockets from pinning `inflight` (Audit P2-11).
+    """Bounded client drain preventing stalled sockets from pinning `inflight` (internal P2-11).
 
     W23-R4 Area 7 fast path: skips `await writer.drain()` when the open transport write buffer
     is already empty (`get_write_buffer_size() == 0`), avoiding per-chunk Task/timer churn.
@@ -869,7 +898,7 @@ async def _drain_client(writer: asyncio.StreamWriter, timeout_s: float) -> bool:
         await _await_with_timeout(writer.drain(), timeout_s)
         return True
     except asyncio.TimeoutError:
-        # Audit NIT 6: abort buffered transport immediately so it cannot outlive the slot.
+        # internal #44d-2 NIT 6: abort buffered transport immediately so it cannot outlive the slot.
         if transport is not None:
             with contextlib.suppress(Exception):
                 transport.abort()
@@ -958,6 +987,7 @@ class Dp4RouterState:
         ]
         # Maps full prefix_sha256 -> (backend_index, last_touch_monotonic_s)
         self.prefix_lru: OrderedDict[str, tuple[int, float]] = OrderedDict()
+        self._last_body_bytes: OrderedDict[str, int] = OrderedDict()  # v1.10: body size of each chat's last turn
         # Wave-7: maps system+tools sha256 -> {backend_index: last_touch_monotonic_s}
         self.system_prefix_lru: OrderedDict[str, dict[int, float]] = OrderedDict()
         # W23-R3: tertiary stable leading-system-prefix sha256 -> {backend_index: last_touch_monotonic_s}
@@ -974,6 +1004,8 @@ class Dp4RouterState:
         self.leading_system_prefix_hits_total: int = 0
         self.provisional_affinity_hits_total: int = 0
         self.provisional_affinity_rollbacks_total: int = 0
+        self.kv_memory_losses_total: int = 0  # v1.11: copies that restarted and lost their chats
+        self.kv_sticky_moves_total: int = 0  # v1.11: follow-ups moved off a copy past the KV high-water mark
         self.prefix_misses_total: int = 0
         self.prefix_misses_cold_total: int = 0  # no tier knew a healthy warm card
         self.prefix_misses_busy_total: int = 0  # a warm card existed but was over slack or excluded by spill
@@ -1202,7 +1234,7 @@ class Dp4RouterState:
     ) -> bool:
         """Record prefix -> backend affinity.
 
-        Review Audit P2-1: When `preserve_existing_healthy=True` (used after a Q4 spill off a busy
+        internal audit P2-1: When `preserve_existing_healthy=True` (used after a Q4 spill off a busy
         warm card onto an idle card), keep an existing live, non-expired, healthy mapping intact
         so a short side request cannot pull a long session's affinity off its warm card.
         Returns `True` if `backend_index` was written, `False` if skipped/preserved.
@@ -1252,6 +1284,11 @@ class Dp4RouterState:
             large_prompt=cfg.spill_max_body_bytes == 0 or body_bytes >= cfg.spill_max_body_bytes,
             full_hit_slack=max(cfg.sticky_slack, cfg.sticky_large_slack) if large_body else cfg.sticky_slack,
         )
+
+    def _can_share_system_card(self, ctx: _AcquireCtx, sb: BackendState) -> bool:
+        """A new chat that matches only the system prompt (tiers 2 and 3) reads its own text on any card, so it waits
+        on a busy warm card only when no card is idle; prompt size does not change that (v1.10)."""
+        return sb.inflight == 0 or ctx.min_inflight > 0 or self.cfg.sticky_allow_colocate_over_idle
 
     def _can_colocate(self, ctx: _AcquireCtx, sb: BackendState, *, is_full_hit: bool = False) -> bool:
         cfg = self.cfg
@@ -1343,6 +1380,9 @@ class Dp4RouterState:
             return None
         sb = self.backends[sticky_idx]
         ctx.warm_seen = True
+        if self._kv_moves_off(ctx, sb):
+            self.kv_sticky_moves_total += 1
+            return None
         can_colocate = self._can_colocate(ctx, sb, is_full_hit=True)
         if can_colocate and sb.inflight <= ctx.min_inflight + ctx.full_hit_slack:
             self.prefix_lru[key] = (sticky_idx, ctx.now)
@@ -1352,6 +1392,14 @@ class Dp4RouterState:
         if not can_colocate:
             self.last_acquire_q4_spill = True
         return None
+
+    def _kv_moves_off(self, ctx: _AcquireCtx, sticky: BackendState) -> bool:
+        """v1.11: a follow-up leaves its copy only when that copy is past the KV high-water mark and another
+        eligible copy is not."""
+        hwm = self.cfg.kv_high_water
+        if not v110.past_high_water(sticky.kv, hwm):
+            return False
+        return any(not v110.past_high_water(b.kv, hwm) for b in self._eligible_cards(ctx) if b is not sticky)
 
     def _pick_full_provisional(self, ctx: _AcquireCtx) -> BackendState | None:
         """Priority 1b: exact session prefix still warming (pre-2xx) on some card."""
@@ -1405,19 +1453,66 @@ class Dp4RouterState:
         eligible = [
             sb
             for sb in self._warm_cards(ctx, all_idxs)
-            if self._can_colocate(ctx, sb) and sb.inflight <= ctx.min_inflight + self.cfg.sticky_slack
+            if self._can_share_system_card(ctx, sb) and sb.inflight <= ctx.min_inflight + self.cfg.sticky_slack
         ]
+        if self.cfg.read_bucket_bytes > 0:
+            eligible = v110.keep_no_worse_reads(eligible, self._eligible_cards(ctx), self.cfg.read_bucket_bytes)
         if not eligible:
             return None
-        chosen = self._rr_pick(eligible, prefer=confirmed)
+        chosen = (self._pick_by_read_rank(eligible, prefer=confirmed) if self.cfg.read_bucket_bytes > 0
+                  else self._rr_pick(eligible, prefer=confirmed))
         is_prov = chosen.index not in confirmed
         if not is_prov:
             confirmed_lru[key][chosen.index] = ctx.now
             confirmed_lru.move_to_end(key)
         return chosen, is_prov
 
+    def read_bytes_for(self, hit_kind: str, prefix_key: str | None, body_bytes: int) -> int:
+        """v1.10: prompt bytes the card must read; a follow-up reads only what is new since its chat's last turn."""
+        last = self._last_body_bytes.get(prefix_key) if hit_kind == "full" and prefix_key else None
+        return body_bytes if last is None else max(0, body_bytes - last)
+
+    def forget_backend_kv(self, index: int) -> None:
+        """v1.11: the copy at `index` lost its chat memory (runner, poison or server restart): forget the chats and
+        system prompts it held so their next turns are placed by read queue and load."""
+        for key in [k for k, (idx, _) in self.prefix_lru.items() if idx == index]:
+            del self.prefix_lru[key]
+            self._last_body_bytes.pop(key, None)
+        for table in (self.system_prefix_lru, self.leading_system_prefix_lru):
+            for key in [k for k, cards in table.items() if index in cards]:
+                del table[key][index]
+                if not table[key]:
+                    del table[key]
+        self.kv_memory_losses_total += 1
+
+    def note_body_bytes(self, prefix_key: str | None, body_bytes: int) -> None:
+        if prefix_key is None:
+            return
+        self._last_body_bytes[prefix_key] = body_bytes
+        self._last_body_bytes.move_to_end(prefix_key)
+        while len(self._last_body_bytes) > LAST_BODY_KEYS_MAX:
+            self._last_body_bytes.popitem(last=False)
+
+    def _eligible_cards(self, ctx: _AcquireCtx) -> list[BackendState]:
+        return [b for b in self.backends if b.healthy and ctx.allows(b.index)]
+
+    def _pick_by_read_rank(self, pool: list[BackendState], prefer: set[int] | None = None) -> BackendState:
+        """v1.10: a free slot and the shortest read queue first, then fewer requests, a warm prefix, round robin."""
+        if not pool:
+            raise RuntimeError("No eligible backend selected in acquire_backend")
+        n = len(self.backends)
+        bucket = self.cfg.read_bucket_bytes
+        hwm = self.cfg.kv_high_water
+        chosen = min(pool, key=lambda b: (v110.kv_tier(b.kv, hwm), v110.read_rank(b, bucket),
+                                          0 if prefer is None or b.index in prefer else 1,
+                                          (b.index - self._rr_cursor) % n))
+        self._rr_cursor = (chosen.index + 1) % n
+        return chosen
+
     def _pick_least_busy(self, ctx: _AcquireCtx) -> BackendState:
         """Priority 4: least-busy eligible card with fair round-robin tie-break."""
+        if self.cfg.read_bucket_bytes > 0:
+            return self._pick_by_read_rank(self._eligible_cards(ctx))
         n = len(self.backends)
         for offset in range(n):
             idx = (self._rr_cursor + offset) % n
@@ -1514,6 +1609,8 @@ class Dp4RouterState:
             "leading_system_prefix_hits_total": self.leading_system_prefix_hits_total,
             "provisional_affinity_hits_total": self.provisional_affinity_hits_total,
             "provisional_affinity_rollbacks_total": self.provisional_affinity_rollbacks_total,
+            "kv_memory_losses_total": self.kv_memory_losses_total,
+            "kv_sticky_moves_total": self.kv_sticky_moves_total,
             "prefix_misses_total": self.prefix_misses_total,
             "prefix_misses_cold_total": self.prefix_misses_cold_total,
             "prefix_misses_busy_total": self.prefix_misses_busy_total,
@@ -1610,6 +1707,7 @@ _BACKEND_METRIC_FAMILIES: tuple[tuple[str, str, str, Any], ...] = (
     ("banz_dp4_backend_bytes_streamed_total", "counter", "Upstream response body bytes forwarded.",
      lambda b: b.bytes_streamed_total),
 )
+_BACKEND_METRIC_FAMILIES = _BACKEND_METRIC_FAMILIES + v110.KV_METRIC_FAMILIES  # v1.11: per copy KV
 
 
 async def _http_probe_once(
@@ -1676,7 +1774,7 @@ async def probe_backend(
         state.consecutive_failures = 0
         state.consecutive_successes += 1
         state.last_error = ""
-        if initial or state.healthy or state.consecutive_successes >= up_thresh:
+        if (initial or state.healthy or state.consecutive_successes >= up_thresh) and not state.answer_down:
             state.healthy = True
     else:
         state.consecutive_successes = 0
@@ -1751,7 +1849,7 @@ async def _read_chunked_request_body(
     max_bytes: int,
     timeout_s: float,
 ) -> bytes | tuple[int, str]:
-    """Read HTTP/1.1 chunked request body under one total deadline (Audit P2-N3)."""
+    """Read HTTP/1.1 chunked request body under one total deadline (internal P2-N3)."""
     deadline = time.monotonic() + max(0.05, timeout_s)
 
     def _rem() -> float:
@@ -1859,6 +1957,11 @@ class BanzDp4Router:
         self.state = Dp4RouterState(cfg)
         self._server: asyncio.AbstractServer | None = None
         self._probe_task: asyncio.Task[None] | None = None
+        self._answer_task: asyncio.Task[Any] | None = None  # v1.10 answer-checked health round in flight
+        self._next_answer_check = 0.0
+        self._kv_task: asyncio.Task[Any] | None = None  # v1.11 KV status poll in flight
+        self._next_kv_poll = 0.0
+        self._kv_alerts = v110.KvAlerts(self.cfg.kv_high_water)
         self._stop_event = asyncio.Event()
         self._active_connections: int = 0
         self.bound_port: int = cfg.port
@@ -1886,6 +1989,27 @@ class BanzDp4Router:
                 healthy += 1
         return healthy
 
+    def _maybe_answer_check(self) -> None:
+        """v1.10: start one answer-checked health round every `answer_check_interval_s` (0 = off), never two at once."""
+        every = self.cfg.answer_check_interval_s
+        now = time.monotonic()
+        if every <= 0 or now < self._next_answer_check or (self._answer_task and not self._answer_task.done()):
+            return
+        self._next_answer_check = now + every
+        self._answer_task = asyncio.create_task(v110.answer_check_round(
+            self.state.backends, self.cfg.answer_check_timeout_s, self.cfg.answer_check_strikes,
+            self.state.forget_backend_kv))
+
+    def _maybe_kv_poll(self) -> None:
+        """v1.11: read every copy's KV accounting and memory epoch every `kv_poll_interval_s` (0 = off)."""
+        every = self.cfg.kv_poll_interval_s
+        now = time.monotonic()
+        if every <= 0 or now < self._next_kv_poll or (self._kv_task and not self._kv_task.done()):
+            return
+        self._next_kv_poll = now + every
+        self._kv_task = asyncio.create_task(v110.kv_poll_round(
+            self.state.backends, self._kv_alerts, self.state.forget_backend_kv, now))
+
     async def _probe_loop(self) -> None:
         while not self._stop_event.is_set():
             with contextlib.suppress(asyncio.TimeoutError):
@@ -1896,6 +2020,8 @@ class BanzDp4Router:
             if self._stop_event.is_set():
                 break
             await self.probe_all_once()
+            self._maybe_answer_check()
+            self._maybe_kv_poll()
 
     async def start(self, *, run_initial_probe: bool = True) -> None:
         self._stop_event.clear()
@@ -1924,7 +2050,7 @@ class BanzDp4Router:
             self._probe_task = None
         if self._server is not None:
             self._server.close()
-            # Audit P2-14: bound wait_closed() on Python 3.12+ so SIGTERM never hangs.
+            # internal #44d P2-14: bound wait_closed() on Python 3.12+ so SIGTERM never hangs.
             with contextlib.suppress(asyncio.TimeoutError, Exception):
                 await asyncio.wait_for(
                     self._server.wait_closed(),
@@ -2030,7 +2156,7 @@ class BanzDp4Router:
                 )
                 return
 
-            # Deep Audit #1 P0-2: enforce constant-time API key auth BEFORE route probing,
+            # internal Deep Audit #1 P0-2: enforce constant-time API key auth BEFORE route probing,
             # `100 Continue`, or request-body buffering. Liveness probes `/health` and `/ready`
             # remain open unless `--auth-protect-health` is enabled.
             if self.cfg.api_key and (
@@ -2075,7 +2201,7 @@ class BanzDp4Router:
 
             body = b""
             if transfer_codings:
-                # Audit P2-15: `chunked` must be the exact final coding (and appear only once).
+                # internal #44d P2-15: `chunked` must be the exact final coding (and appear only once).
                 if transfer_codings[-1] != "chunked" or transfer_codings.count("chunked") != 1:
                     await _write_simple_response(
                         client_writer,
@@ -2200,7 +2326,7 @@ class BanzDp4Router:
             try:
                 await asyncio.wait_for(client_writer.wait_closed(), timeout=0.25)
             except Exception:
-                # Audit NIT 6: abort any lingering buffered transport on close timeout.
+                # internal #44d-2 NIT 6: abort any lingering buffered transport on close timeout.
                 transport = getattr(client_writer, "transport", None)
                 if transport is not None:
                     with contextlib.suppress(Exception):
@@ -2247,7 +2373,7 @@ class BanzDp4Router:
         peer = client_writer.get_extra_info("peername")
         peer_ip = str(peer[0]) if isinstance(peer, tuple) and peer else ""
 
-        # Audit P2-10: always strip `expect` so upstream never stalls on `100-continue`.
+        # internal #44d P2-10: always strip `expect` so upstream never stalls on `100-continue`.
         skip_req_hdrs = (
             HOP_BY_HOP_HEADERS | connection_tokens | {"host", "content-length", "expect"}
         )
@@ -2291,6 +2417,7 @@ class BanzDp4Router:
                 hit_kind = self.state.last_acquire_hit_kind
                 provisional_res = self.state.last_provisional_affinity
                 tried.add(backend.index)
+                read = v110.ReadTracker(backend, self.state.read_bytes_for(hit_kind, prefix_key, len(body)))
                 up_writer: asyncio.StreamWriter | None = None
                 abort_cb: Any = None
                 sent_headers_to_client = False
@@ -2333,7 +2460,7 @@ class BanzDp4Router:
                         self.state.client_aborts_total += 1
                         return
 
-                    # Audit P2-10: skip interim 1xx responses (e.g. 100 Continue, 102, 103).
+                    # internal #44d P2-10: skip interim 1xx responses (e.g. 100 Continue, 102, 103).
                     # Audit P2-6: bound response header wait with dedicated first_byte_timeout_s.
                     first_byte_to = self.cfg.effective_first_byte_timeout_s()
                     status_line = ""
@@ -2363,7 +2490,7 @@ class BanzDp4Router:
                     else:
                         raise ConnectionError("too many interim 1xx upstream responses")
 
-                    # Audit P2-16: pre-first-byte retry on backend 503 when another healthy card exists.
+                    # internal #44d P2-16: pre-first-byte retry on backend 503 when another healthy card exists.
                     if (
                         up_status == 503
                         and attempt + 1 < max_attempts
@@ -2376,7 +2503,7 @@ class BanzDp4Router:
 
                     if 200 <= up_status < 300:
                         # W23-R3: promote pre-TTFT provisional affinity into confirmed LRU tables
-                        # (Review Audit P2-1: preserve existing healthy warm-card full_hash on Q4 spill).
+                        # (internal audit P2-1: preserve existing healthy warm-card full_hash on Q4 spill).
                         self.state.confirm_provisional_affinity(
                             provisional_res,
                             prefix_key=prefix_key,
@@ -2385,6 +2512,7 @@ class BanzDp4Router:
                             backend_index=backend.index,
                             preserve_existing_healthy=was_q4_spill,
                         )
+                        self.state.note_body_bytes(prefix_key, len(body))
 
                     # Detect framing (chunked vs Content-Length vs EOF) and SSE mode.
                     is_chunked = False
@@ -2411,7 +2539,7 @@ class BanzDp4Router:
 
                     skip_resp = (HOP_BY_HOP_HEADERS - {"transfer-encoding"}) | resp_conn_tokens
                     if is_chunked:
-                        # Audit P2-15 (RFC 9112 sec 6.3): never forward both TE and Content-Length.
+                        # internal #44d P2-15 (RFC 9112 sec 6.3): never forward both TE and Content-Length.
                         skip_resp = skip_resp | {"content-length"}
                         resp_content_length = None
                     out_lines = [status_line]
@@ -2433,7 +2561,7 @@ class BanzDp4Router:
                         if not has_cache_ctrl:
                             out_lines.append("Cache-Control: no-cache")
 
-                    # Audit P2-9 & P2-11: isolate client write/drain failures from upstream
+                    # internal #44d P2-9 & P2-11: isolate client write/drain failures from upstream
                     # errors so a disconnected/stalled client NEVER marks a healthy backend down!
                     sent_headers_to_client = True
                     try:
@@ -2452,15 +2580,16 @@ class BanzDp4Router:
 
                     if is_chunked:
                         aborted = await self._stream_chunked_body(
-                            up_reader, client_writer, client_watch, backend
+                            up_reader, client_writer, client_watch, backend, on_data=read.feed
                         )
                     elif resp_content_length is not None:
                         aborted = await self._stream_fixed_body(
-                            up_reader, client_writer, client_watch, backend, resp_content_length
+                            up_reader, client_writer, client_watch, backend, resp_content_length,
+                            on_data=read.feed,
                         )
                     else:
                         aborted = await self._stream_eof_body(
-                            up_reader, client_writer, client_watch, backend
+                            up_reader, client_writer, client_watch, backend, on_data=read.feed
                         )
                     if aborted:
                         self.state.client_aborts_total += 1
@@ -2503,6 +2632,7 @@ class BanzDp4Router:
                             await asyncio.wait_for(up_writer.wait_closed(), timeout=0.25)
                     if provisional_res is not None and provisional_res.active:
                         self.state.rollback_provisional_affinity(provisional_res)
+                    read.close()
                     self.state.release_backend(backend)
 
             await _write_simple_response(
@@ -2522,6 +2652,7 @@ class BanzDp4Router:
         client_writer: asyncio.StreamWriter,
         client_watch: asyncio.Task[bytes],
         backend: BackendState,
+        on_data: Callable[[bytes], None] | None = None,
     ) -> bool:
         """Forward HTTP/1.1 chunked framing bit-exact via 64 KiB raw pass-through (W23-R4 Area 7).
 
@@ -2631,6 +2762,8 @@ class BanzDp4Router:
 
             out = data if pos == n else data[:pos]
             backend.bytes_streamed_total += len(out)
+            if on_data is not None:
+                on_data(out)
             try:
                 client_writer.write(out)
             except (ConnectionError, OSError):
@@ -2647,6 +2780,7 @@ class BanzDp4Router:
         client_watch: asyncio.Task[bytes],
         backend: BackendState,
         remaining: int,
+        on_data: Callable[[bytes], None] | None = None,
     ) -> bool:
         read_to = self.cfg.read_timeout_s
         drain_to = self.cfg.client_drain_timeout_s
@@ -2671,6 +2805,8 @@ class BanzDp4Router:
                 break
             remaining -= len(data)
             backend.bytes_streamed_total += len(data)
+            if on_data is not None:
+                on_data(data)
             try:
                 client_writer.write(data)
             except (ConnectionError, OSError):
@@ -2685,6 +2821,7 @@ class BanzDp4Router:
         client_writer: asyncio.StreamWriter,
         client_watch: asyncio.Task[bytes],
         backend: BackendState,
+        on_data: Callable[[bytes], None] | None = None,
     ) -> bool:
         read_to = self.cfg.read_timeout_s
         drain_to = self.cfg.client_drain_timeout_s
@@ -2709,6 +2846,8 @@ class BanzDp4Router:
             if not data:
                 break
             backend.bytes_streamed_total += len(data)
+            if on_data is not None:
+                on_data(data)
             try:
                 client_writer.write(data)
             except (ConnectionError, OSError):
@@ -2729,6 +2868,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     ap.add_argument("--health-path", default="/ready", help="Backend readiness path (default: /ready)")
     ap.add_argument("--health-interval", type=float, default=2.0, help="Probe interval in seconds")
+    ap.add_argument("--read-bucket-kib", type=int, default=64,
+                    help="v1.10: new chats go to the card with the shortest read queue, in buckets of this many KiB (0 = off)")
+    ap.add_argument("--answer-check-interval", type=float, default=60.0,
+                    help="v1.10: seconds between answer-checked health rounds (0 = off)")
+    ap.add_argument("--answer-check-strikes", type=int, default=3,
+                    help="v1.10: wrong, failed or hung answers in a row that take a card out of routing")
     ap.add_argument("--health-timeout", type=float, default=1.5, help="Per-probe timeout in seconds")
     ap.add_argument(
         "--header-timeout",
@@ -2988,6 +3133,9 @@ def main(argv: list[str] | None = None) -> int:
         backends=backends,
         health_path=args.health_path,
         health_interval_s=args.health_interval,
+        read_bucket_bytes=max(0, args.read_bucket_kib) * 1024,
+        answer_check_interval_s=max(0.0, args.answer_check_interval),
+        answer_check_strikes=max(1, args.answer_check_strikes),
         health_timeout_s=args.health_timeout,
         header_timeout_s=args.header_timeout,
         body_timeout_s=args.body_timeout,

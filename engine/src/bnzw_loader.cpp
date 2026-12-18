@@ -1078,6 +1078,7 @@ uint32_t bnzw_dtype_bytes(BnzwDType dt) noexcept {
         case BnzwDType::F8_E4M3:
         case BnzwDType::F8_E4M3FNUZ:
         case BnzwDType::F8_E5M2:
+        case BnzwDType::F8_E8M0:
             return 1u;
         case BnzwDType::I16:
         case BnzwDType::U16:
@@ -1103,6 +1104,7 @@ BnzwDType bnzw_parse_dtype(const std::string& s) {
     if (s == "F8_E4M3")     return BnzwDType::F8_E4M3;
     if (s == "F8_E4M3FNUZ") return BnzwDType::F8_E4M3FNUZ;
     if (s == "F8_E5M2")     return BnzwDType::F8_E5M2;
+    if (s == "F8_E8M0")     return BnzwDType::F8_E8M0;
     if (s == "I16")     return BnzwDType::I16;
     if (s == "U16")     return BnzwDType::U16;
     if (s == "F16")     return BnzwDType::F16;
@@ -1124,6 +1126,7 @@ const char* bnzw_dtype_name(BnzwDType dt) noexcept {
         case BnzwDType::F8_E4M3:     return "F8_E4M3";
         case BnzwDType::F8_E4M3FNUZ: return "F8_E4M3FNUZ";
         case BnzwDType::F8_E5M2:     return "F8_E5M2";
+        case BnzwDType::F8_E8M0:     return "F8_E8M0";
         case BnzwDType::I16:     return "I16";
         case BnzwDType::U16:     return "U16";
         case BnzwDType::F16:     return "F16";

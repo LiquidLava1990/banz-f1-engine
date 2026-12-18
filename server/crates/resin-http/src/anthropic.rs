@@ -22,7 +22,7 @@ use crate::protocol::{
     ConversationRequest, FIRST_USER_PREFIX_BYTES_KEY, GenerationEvent, ResponseAccumulator,
     anthropic_json_error, first_user_array_prefix_bytes,
 };
-use crate::{AppState, RequestError, RequestResult, ResponseMetadata};
+use crate::{AppState, RequestError, RequestResult, ResponseMetadata, media_passthrough};
 
 fn to_anthropic_error((status, Json(mut body)): RequestError) -> RequestError {
     if let Some(obj) = body.as_object_mut() {
@@ -154,9 +154,14 @@ pub async fn messages(
     Json(body): Json<MessagesRequest>,
 ) -> RequestResult<Response> {
     let stream = body.stream;
-    let request = conversation_request(&state, &headers, body).map_err(to_anthropic_error)?;
+    let mut request = conversation_request(&state, &headers, body).map_err(to_anthropic_error)?;
+    state.pass_images(&mut request.messages).await.map_err(to_anthropic_error)?;
+    let slot = match state.admit_context(&request, false).await {
+        Ok(slot) => slot,
+        Err(refused) => return Ok(refused),
+    };
     let (metadata, receiver) = state
-        .enqueue(request, "api_error")
+        .enqueue_with_slot(request, "api_error", slot)
         .map_err(to_anthropic_error)?;
     Ok(if stream {
         messages_stream(metadata, receiver).into_response()
@@ -215,7 +220,7 @@ fn conversation_request(
                     .insert(FIRST_USER_PREFIX_BYTES_KEY.to_owned(), json!(prefix_bytes));
             }
         }
-        messages.extend(normalize_message(message)?);
+        messages.extend(normalize_message(message, state.image_passthrough)?);
     }
     let tools = body
         .tools
@@ -261,7 +266,7 @@ fn conversation_request(
     })
 }
 
-fn normalize_message(message: Value) -> RequestResult<Vec<Value>> {
+fn normalize_message(message: Value, images: bool) -> RequestResult<Vec<Value>> {
     let Some(role) = message.get("role").and_then(Value::as_str) else {
         return Err(anthropic_invalid_request("every message must have a role"));
     };
@@ -270,92 +275,139 @@ fn normalize_message(message: Value) -> RequestResult<Vec<Value>> {
         return Ok(vec![json!({"role": role, "content": content})]);
     };
     if role == "assistant" {
-        let mut text = String::new();
-        let mut reasoning = String::new();
-        let mut tool_calls = Vec::new();
-        for block in blocks {
-            match block.get("type").and_then(Value::as_str) {
-                Some("text") => {
-                    text.push_str(block.get("text").and_then(Value::as_str).unwrap_or(""))
+        return normalize_assistant_blocks(blocks);
+    }
+    normalize_user_blocks(role, blocks, images)
+}
+
+fn normalize_assistant_blocks(blocks: Vec<Value>) -> RequestResult<Vec<Value>> {
+    let mut text = String::new();
+    let mut reasoning = String::new();
+    let mut tool_calls = Vec::new();
+    for block in blocks {
+        match block.get("type").and_then(Value::as_str) {
+            Some("text") => {
+                text.push_str(block.get("text").and_then(Value::as_str).unwrap_or(""))
+            }
+            Some("thinking") => {
+                reasoning.push_str(block.get("thinking").and_then(Value::as_str).unwrap_or(""))
+            }
+            Some("redacted_thinking") => {
+                // Accept opaque Anthropic redacted_thinking blocks in multi-turn history
+                // without returning HTTP 400.
+            }
+            Some("tool_use") => tool_calls.push(json!({
+                "id": block.get("id").cloned().unwrap_or(Value::Null),
+                "type": "function",
+                "function": {
+                    "name": block.get("name").cloned().unwrap_or(Value::Null),
+                    "arguments": block.get("input").cloned().unwrap_or_else(|| json!({})),
                 }
-                Some("thinking") => {
-                    reasoning.push_str(block.get("thinking").and_then(Value::as_str).unwrap_or(""))
-                }
-                Some("redacted_thinking") => {
-                    // Accept opaque Anthropic redacted_thinking blocks in multi-turn history
-                    // without returning HTTP 400.
-                }
-                Some("tool_use") => tool_calls.push(json!({
-                    "id": block.get("id").cloned().unwrap_or(Value::Null),
-                    "type": "function",
-                    "function": {
-                        "name": block.get("name").cloned().unwrap_or(Value::Null),
-                        "arguments": block.get("input").cloned().unwrap_or_else(|| json!({})),
-                    }
-                })),
-                Some(block_type) => {
-                    return Err(anthropic_invalid_request(format!(
-                        "assistant content block {block_type:?} is not supported"
-                    )));
-                }
-                None => {
-                    return Err(anthropic_invalid_request(
-                        "every content block must have a type",
-                    ));
-                }
+            })),
+            Some(block_type) => {
+                return Err(anthropic_invalid_request(format!(
+                    "assistant content block {block_type:?} is not supported"
+                )));
+            }
+            None => {
+                return Err(anthropic_invalid_request(
+                    "every content block must have a type",
+                ));
             }
         }
-        let mut normalized = json!({"role": "assistant", "content": text});
-        if !reasoning.is_empty() {
-            normalized["reasoning_content"] = json!(reasoning);
+    }
+    let mut normalized = json!({"role": "assistant", "content": text});
+    if !reasoning.is_empty() {
+        normalized["reasoning_content"] = json!(reasoning);
+    }
+    if !tool_calls.is_empty() {
+        normalized["tool_calls"] = json!(tool_calls);
+    }
+    Ok(vec![normalized])
+}
+
+/// One user turn: plain text, or ordered text and `image_url` parts once an image passes through.
+#[derive(Default)]
+struct UserTurn {
+    text: String,
+    parts: Vec<Value>,
+}
+
+impl UserTurn {
+    fn flush_text(&mut self) {
+        if !self.text.is_empty() {
+            self.parts.push(json!({"type": "text", "text": std::mem::take(&mut self.text)}));
         }
-        if !tool_calls.is_empty() {
-            normalized["tool_calls"] = json!(tool_calls);
-        }
-        return Ok(vec![normalized]);
     }
 
+    fn push_image(&mut self, part: Value) {
+        self.flush_text();
+        self.parts.push(part);
+    }
+
+    fn is_empty(&self) -> bool {
+        self.text.is_empty() && self.parts.is_empty()
+    }
+
+    fn take_content(&mut self) -> Value {
+        if self.parts.is_empty() {
+            return Value::String(std::mem::take(&mut self.text));
+        }
+        self.flush_text();
+        Value::Array(std::mem::take(&mut self.parts))
+    }
+}
+
+fn tool_result_message(block: &Value) -> RequestResult<Value> {
+    let is_error = block.get("is_error").and_then(Value::as_bool) == Some(true);
+    let mut result_text = content_text(block.get("content").unwrap_or(&Value::Null))?;
+    if is_error {
+        if result_text.is_empty() {
+            result_text = "[tool_error]".to_owned();
+        } else if !result_text.starts_with("[tool_error]") {
+            result_text = format!("[tool_error]\n{result_text}");
+        }
+    }
+    let mut tool_msg = json!({
+        "role": "tool",
+        "tool_call_id": block.get("tool_use_id").cloned().unwrap_or(Value::Null),
+        "content": result_text,
+    });
+    if is_error {
+        tool_msg["is_error"] = json!(true);
+    }
+    Ok(tool_msg)
+}
+
+fn normalize_user_blocks(role: &str, blocks: Vec<Value>, images: bool) -> RequestResult<Vec<Value>> {
     let mut normalized = Vec::new();
-    let mut text = String::new();
+    let mut turn = UserTurn::default();
     let mut saw_text_like_block = false;
     for block in blocks {
         match block.get("type").and_then(Value::as_str) {
             Some("text") => {
                 saw_text_like_block = true;
-                text.push_str(block.get("text").and_then(Value::as_str).unwrap_or(""));
+                turn.text.push_str(block.get("text").and_then(Value::as_str).unwrap_or(""));
+            }
+            Some("image") if images => {
+                saw_text_like_block = true;
+                turn.push_image(media_passthrough::image_part(&block).map_err(anthropic_invalid_request)?);
             }
             Some("image") => {
                 saw_text_like_block = true;
                 let note = format_media_placeholder("image", &block);
-                append_note(&mut text, &note);
+                append_note(&mut turn.text, &note);
             }
             Some("document") => {
                 saw_text_like_block = true;
-                append_document_block(&mut text, &block);
+                append_document_block(&mut turn.text, &block);
             }
             Some("tool_result") => {
-                if !text.is_empty() {
-                    normalized.push(json!({"role": role, "content": std::mem::take(&mut text)}));
+                if !turn.is_empty() {
+                    normalized.push(json!({"role": role, "content": turn.take_content()}));
                     saw_text_like_block = false;
                 }
-                let is_error = block.get("is_error").and_then(Value::as_bool) == Some(true);
-                let mut result_text = content_text(block.get("content").unwrap_or(&Value::Null))?;
-                if is_error {
-                    if result_text.is_empty() {
-                        result_text = "[tool_error]".to_owned();
-                    } else if !result_text.starts_with("[tool_error]") {
-                        result_text = format!("[tool_error]\n{result_text}");
-                    }
-                }
-                let mut tool_msg = json!({
-                    "role": "tool",
-                    "tool_call_id": block.get("tool_use_id").cloned().unwrap_or(Value::Null),
-                    "content": result_text,
-                });
-                if is_error {
-                    tool_msg["is_error"] = json!(true);
-                }
-                normalized.push(tool_msg);
+                normalized.push(tool_result_message(&block)?);
             }
             Some(block_type) => {
                 return Err(anthropic_invalid_request(format!(
@@ -369,8 +421,8 @@ fn normalize_message(message: Value) -> RequestResult<Vec<Value>> {
             }
         }
     }
-    if !text.is_empty() || (saw_text_like_block && normalized.is_empty()) {
-        normalized.push(json!({"role": role, "content": text}));
+    if !turn.is_empty() || (saw_text_like_block && normalized.is_empty()) {
+        normalized.push(json!({"role": role, "content": turn.take_content()}));
     }
     Ok(normalized)
 }

@@ -45,6 +45,28 @@ fn test_router() -> axum::Router {
     router("test-model", jobs, None, RouteConfig::default(), None)
 }
 
+/// A chat can outlive a server restart, or move to another card's server. Clients merge two replies
+/// that share an id, which rewrites the old message, loses the tool result and rereads the whole chat.
+#[tokio::test]
+async fn reply_ids_do_not_repeat_across_servers_or_restarts() {
+    let body = json!({"model": "test-model", "max_tokens": 16, "messages": [{"role": "user", "content": "hi"}]});
+    let mut seen = std::collections::HashSet::new();
+    for _server in 0..3 {
+        let app = test_router();
+        for _reply in 0..4 {
+            let request = Request::post("/v1/messages")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let (status, reply) = json_response(app.clone(), request).await;
+            assert_eq!(status, StatusCode::OK);
+            let id = reply["id"].as_str().unwrap().to_owned();
+            assert_eq!(id.len(), "msg_".len() + 16, "id shape changed: {id}");
+            assert!(seen.insert(id.clone()), "{id} was already used by another server");
+        }
+    }
+}
+
 #[tokio::test]
 async fn token_count_routes_normalize_prompts_without_generation_limits() {
     let (jobs, mut receiver) = mpsc::channel::<GenerationJob>(2);

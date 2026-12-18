@@ -1,5 +1,4 @@
 #!/usr/bin/env bash
-# SPDX-License-Identifier: Apache-2.0
 # Production wrapper for promoted Wave-14 banz_qwen4_runner (1-card TP1 champion on Node A card m).
 set -euo pipefail
 export LD_LIBRARY_PATH="/mnt/fastmodels/banz-f1/build/cmake:/usr/lib/habanalabs:${LD_LIBRARY_PATH:-}"
@@ -12,11 +11,16 @@ export BANZ_INLINE_FIRST_BOX="${BANZ_INLINE_FIRST_BOX:-0}"
 export BANZ_QWEN4_HC_WDOWN_SPLIT2="${BANZ_QWEN4_HC_WDOWN_SPLIT2:-1}"
 
 MOD="${BANZ_QWEN4_MODULE:?BANZ_QWEN4_MODULE must be set (4,5,6, or 7)}"
-MAX_SEQ="${BANZ_QWEN4_MAX_SEQ:-131072}"
-MAX_BATCH="${BANZ_QWEN4_MAX_BATCH:-16}"
+RUNNER_BIN="${BANZ_QWEN4_RUNNER_BIN:-/mnt/fastmodels/banz-f1/build/bin/banz_qwen4_runner}"
+MAX_SEQ="${BANZ_QWEN4_MAX_SEQ:-524288}"
+MAX_BATCH="${BANZ_QWEN4_MAX_BATCH:-8}"
 DRAFTER="${BANZ_QWEN4_DRAFTER:-dflash2}"
-PREFILL_SLICE="${BANZ_QWEN4_PREFILL_INTERLEAVE_SLICE:-1024}"
+# v1.10: 2048-token read slices while other chats decode (6-chat agent load vs 1024: follow-up first
+# token 23.9 to 18.8 s mean, 144.8 to 77.1 s worst, card writing 18.75 to 19.03 t/s).
+PREFILL_SLICE="${BANZ_QWEN4_PREFILL_INTERLEAVE_SLICE:-2048}"
 BATCH_PREFILL="${BANZ_QWEN4_BATCH_PREFILL_SERVE:-on}"
+READ_ORDER="${BANZ_QWEN4_PREFILL_SHORTEST_FIRST:-on}"
+MIXED_BUDGET="${BANZ_QWEN4_MIXED_PIGGYBACK_TOKENS:-2048}"
 ASYNC_HOST_PIPE="${BANZ_QWEN4_ASYNC_HOST_PIPELINE:-on}"
 ASYNC_STEP_RING="${BANZ_QWEN4_ASYNC_STEP_RING:-off}"
 DEVICE_TOPK_SAMPLE="${BANZ_QWEN4_DEVICE_TOPK_SAMPLE:-on}"
@@ -29,13 +33,51 @@ EDMA_SRAM_PREFETCH="${BANZ_QWEN4_EDMA_SRAM_PREFETCH:-off}"
 # Wave-12 Item #11: 16 GiB host-RAM prefix checkpoint cache (up from 2/4 GiB) + 64 slots.
 export BANZ_PREFIX_CACHE_MIB="${BANZ_PREFIX_CACHE_MIB:-16384}"
 export BANZ_PREFIX_CACHE_MAX_MIB="${BANZ_PREFIX_CACHE_MAX_MIB:-${BANZ_PREFIX_CACHE_MIB}}"
-export BANZ_PREFIX_CACHE_SLOTS="${BANZ_PREFIX_CACHE_SLOTS:-64}"
+export BANZ_PREFIX_CACHE_SLOTS="${BANZ_PREFIX_CACHE_SLOTS:-512}"
+
+# v1.10: the built-in 128 MiB SCAL hbm_shared pool overflows under agent load (thousands of failed
+# allocations per minute, cache churn, raw CCB fallbacks). This SCAL config override (a JSON patch that
+# first checks the pool name) raises it to 224 MiB, the most that fits the 256 MiB ARC window the pool
+# starts 32 MiB into; the runner refuses a larger pool and sizes its cache caps from the pool it opens.
+# BANZ_QWEN4_SCAL_CFG=off keeps the built-in pool.
+SCAL_CFG="${BANZ_QWEN4_SCAL_CFG:-/mnt/fastmodels/banz-f1/deploy/scal/qwen4_hbm_shared_224.json}"
+if [ "${SCAL_CFG}" != "off" ]; then
+  [ -r "${SCAL_CFG}" ] || { echo "[qwen4-wrap] SCAL config ${SCAL_CFG} not readable; set BANZ_QWEN4_SCAL_CFG=off to run the built-in pool" >&2; exit 2; }
+  export SCAL_CFG_OVERRIDE_PATH="${SCAL_CFG}"
+fi
+
+# v1.10: the server keeps only the last 32 runner stderr lines, so CG timeouts and pool storms were
+# lost. Every runner stderr line also goes, timestamped (UTC), to this file; at the size cap it rotates
+# to .1 (one old copy kept). The server still receives every line.
+RUNNER_LOG="${BANZ_QWEN4_RUNNER_LOG:-/var/log/banz-f1/qwen4_m${MOD}_runner.log}"
+RUNNER_LOG_MAX_BYTES="${BANZ_QWEN4_RUNNER_LOG_MAX_BYTES:-67108864}"
+WY_HEADROOM="${BANZ_QWEN4_WY_POOL_HEADROOM_MIB:-64}"
+keep_runner_log() {
+  local line size out
+  if ! { : >> "${RUNNER_LOG}"; } 2> /dev/null; then
+    echo "[qwen4-wrap] runner log ${RUNNER_LOG} not writable; runner stderr goes to the server only" >&2
+    exec cat > /dev/null
+  fi
+  export TZ=UTC
+  size="$(stat -c %s "${RUNNER_LOG}")"
+  exec {out}>> "${RUNNER_LOG}"
+  while IFS= read -r line || [ -n "${line}" ]; do
+    printf '%(%Y-%m-%dT%H:%M:%S)TZ %s\n' -1 "${line}" >&"${out}"
+    size=$((size + ${#line} + 22))
+    if [ "${size}" -gt "${RUNNER_LOG_MAX_BYTES}" ]; then
+      exec {out}>&-
+      mv -f "${RUNNER_LOG}" "${RUNNER_LOG}.1"
+      exec {out}>> "${RUNNER_LOG}"
+      size=0
+    fi
+  done
+}
 
 # --skip-crc keeps warm .bnzw pack load at 2.10 s (18.87 GB/s) vs 6.03 s with 8-thread parallel CRC32
 # (Gate E receipt); verify pack CRC32 offline after producing or copying new .bnzw shards.
 # --allow-experimental is passed solely to unlock silicon-proven #5 device_penalty_mask=on (W17 C5 proof);
 # wave_mme_fp8_moe and all other experimental levers remain explicitly OFF.
-exec /mnt/fastmodels/banz-f1/build/bin/banz_qwen4_runner \
+exec "${RUNNER_BIN}" \
   --allow-experimental \
   --module "${MOD}" \
   --model-spec /mnt/fastmodels/banz-f1/models/qwen4_35b_a3b.json \
@@ -54,6 +96,8 @@ exec /mnt/fastmodels/banz-f1/build/bin/banz_qwen4_runner \
   --max-m 2048 \
   --prefill-chunk 0 \
   --max-batch "${MAX_BATCH}" \
+  --lever wy_one_plan=on \
+  --lever row_sampler=on \
   --lever prefix_prefill_skip=on \
   --lever cascade_prefix_attn=off \
   --lever lm_head_fp8=off \
@@ -106,6 +150,8 @@ exec /mnt/fastmodels/banz-f1/build/bin/banz_qwen4_runner \
   --lever prefill_pool_trim=off \
   --lever prefill_interleave_slice="${PREFILL_SLICE}" \
   --lever batch_prefill_serve="${BATCH_PREFILL}" \
+  --lever prefill_shortest_first="${READ_ORDER}" \
+  --lever mixed_piggyback_tokens="${MIXED_BUDGET}" \
   --lever async_host_pipeline="${ASYNC_HOST_PIPE}" \
   --lever async_step_ring="${ASYNC_STEP_RING}" \
   --lever device_topk_sample="${DEVICE_TOPK_SAMPLE}" \
@@ -126,4 +172,5 @@ exec /mnt/fastmodels/banz-f1/build/bin/banz_qwen4_runner \
   --lever o1_conv1d_cow=on \
   --lever lazy_cow_spec=on \
   --lever adaptive_spec_depth=on \
-  "$@"
+  --lever wy_pool_headroom_mib="${WY_HEADROOM}" \
+  "$@" 2> >(tee -p >(keep_runner_log) >&2)

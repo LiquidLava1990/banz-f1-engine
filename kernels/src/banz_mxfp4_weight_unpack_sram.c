@@ -5,7 +5,7 @@
 // Clean-room Intel Gaudi 2 TPC-C kernel supporting (100% ABI-compatible):
 //   - mode == 0     (OCP MXFP4 linear): E2M1 4-bit weights + UE8M0 shared exponent per 32 elems
 //   - mode == 1     (NVFP4 linear):     E2M1 4-bit weights + FP8 E4M3FN scale per 16 elems * global_scale
-//                                       (single-rounded FP32 multiply -> BF16 SW_RHNE, Audit P1-2)
+//                                       (single-rounded FP32 multiply -> BF16 SW_RHNE)
 //   - mode == 0x100 (OCP MXFP4 split-halves fast path): byte[j] = lo(w[j]) | (hi(w[j+128]) << 4)
 //   - mode == 0x101 (NVFP4 split-halves fast path):     byte[j] = lo(w[j]) | (hi(w[j+128]) << 4)
 //
@@ -19,6 +19,8 @@
 //       into linear `uint64` — eliminating BOTH `SW_LINEAR` unpack chains (-20 VPU ops/wave!).
 //   - ZERO branches inside the hot 4-tile software-pipelined wave loop: runs 3 straight-line prefetching
 //     waves + 1 peeled drain wave per 16-tile block so LLVM schedules across tiles with 0 VLM spills!
+//   - A 4-tile vector remainder loop keeps K values below 4,096 weights, including K=2,304, off the
+//     one-tile cleanup path. Only the final 0..3 tiles use the cleanup loop.
 //   - 2-tile interleaved emit (`u0` + `u1`, `u2` + `u3`) hides Gaudi 2's 4-cycle VPU pipeline latency.
 //   - Fused byte-level `u | 0x80` before 8->16 nibble unpack saves 2 `or.i16` VPU ops per tile across all 4 modes.
 //   - Single-instruction 16-entry BF16 E2M1 shuffle LUT (0 SFU LUTs!), 100% branchless pure-VPU UE8M0 decode
@@ -190,6 +192,18 @@ static inline ushort256 unpack_idx_lin(const uchar256 u) {
       MX4_EMIT_PAIR(UNPACK_FN, u0, u1, e2m1_lut, sd, hd, ix0, ix1, ix2, ix3, out_sram_bf16, co); \
       MX4_EMIT_PAIR(UNPACK_FN, u2, u3, e2m1_lut, sd, hd, ix4, ix5, ix6, ix7, out_sram_bf16, co); \
     }                                                                                           \
+    _Pragma("clang loop unroll(disable)")                                                     \
+    for (; tile + 3 < tile_end; tile += 4) {                                                    \
+      const ushort128 e_lo = ((ushort128)v_u8_ld_tnsr_b(cs, in_scales, ld_sc16)) & (unsigned short)0x00FFu; cs[0] += 32; \
+      const uchar256 u0 = v_u8_ld_tnsr_b(cp, in_packed_w, ld_sw); cp[0] += 128;                 \
+      const uchar256 u1 = v_u8_ld_tnsr_b(cp, in_packed_w, ld_sw); cp[0] += 128;                 \
+      const uchar256 u2 = v_u8_ld_tnsr_b(cp, in_packed_w, ld_sw); cp[0] += 128;                 \
+      const uchar256 u3 = v_u8_ld_tnsr_b(cp, in_packed_w, ld_sw); cp[0] += 128;                 \
+      const bfloat128 sd = MX4_BCAST_DG0_BF16(decode_ue8m0_128(e_lo));                          \
+      const bfloat128 hd = MX4_BCAST_DG0_BF16(decode_ue8m0_half_128(e_lo));                     \
+      MX4_EMIT_PAIR(UNPACK_FN, u0, u1, e2m1_lut, sd, hd, ix0, ix1, ix2, ix3, out_sram_bf16, co); \
+      MX4_EMIT_PAIR(UNPACK_FN, u2, u3, e2m1_lut, sd, hd, ix4, ix5, ix6, ix7, out_sram_bf16, co); \
+    }                                                                                           \
     _Pragma("clang loop unroll(disable)")                                                       \
     for (; tile < tile_end; tile += 1) {                                                        \
       const ushort128 e_lo = ((ushort128)v_u8_ld_tnsr_b(cs, in_scales, ld_sc16)) & (unsigned short)0x00FFu; cs[0] += 8;     \
@@ -235,6 +249,17 @@ static inline ushort256 unpack_idx_lin(const uchar256 u) {
         NV4_EMIT_PAIR(UNPACK_FN, u2, u3, e2m1_lut, sf, 2, 3, idx_g0, idx_g1, out_sram_bf16, co); \
         u0 = n0; u1 = n1; u2 = n2; u3 = n3; s32 = ns32;                                         \
       }                                                                                         \
+      const float64 sf = decode_fp8_e4m3fn_64(s32 & 0xFFu, global_scale);                       \
+      NV4_EMIT_PAIR(UNPACK_FN, u0, u1, e2m1_lut, sf, 0, 1, idx_g0, idx_g1, out_sram_bf16, co);  \
+      NV4_EMIT_PAIR(UNPACK_FN, u2, u3, e2m1_lut, sf, 2, 3, idx_g0, idx_g1, out_sram_bf16, co);  \
+    }                                                                                           \
+    _Pragma("clang loop unroll(disable)")                                                     \
+    for (; tile + 3 < tile_end; tile += 4) {                                                    \
+      const uint64 s32 = (uint64)v_u8_ld_tnsr_b(cs, in_scales, ld_sc32); cs[0] += 64;           \
+      const uchar256 u0 = v_u8_ld_tnsr_b(cp, in_packed_w, ld_sw); cp[0] += 128;                 \
+      const uchar256 u1 = v_u8_ld_tnsr_b(cp, in_packed_w, ld_sw); cp[0] += 128;                 \
+      const uchar256 u2 = v_u8_ld_tnsr_b(cp, in_packed_w, ld_sw); cp[0] += 128;                 \
+      const uchar256 u3 = v_u8_ld_tnsr_b(cp, in_packed_w, ld_sw); cp[0] += 128;                 \
       const float64 sf = decode_fp8_e4m3fn_64(s32 & 0xFFu, global_scale);                       \
       NV4_EMIT_PAIR(UNPACK_FN, u0, u1, e2m1_lut, sf, 0, 1, idx_g0, idx_g1, out_sram_bf16, co);  \
       NV4_EMIT_PAIR(UNPACK_FN, u2, u3, e2m1_lut, sf, 2, 3, idx_g0, idx_g1, out_sram_bf16, co);  \

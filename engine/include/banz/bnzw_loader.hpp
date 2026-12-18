@@ -54,6 +54,7 @@ enum class BnzwDType : uint8_t {
     I64,
     U64,
     F64,
+    F8_E8M0, // exponent-only block scales of FP4 (E2M1) experts, banz_pack.py "F8_E8M0"
 };
 
 uint32_t bnzw_dtype_bytes(BnzwDType dt) noexcept;

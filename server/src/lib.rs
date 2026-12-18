@@ -16,6 +16,12 @@
 #[forbid(unsafe_code)]
 pub mod concurrency_turbo;
 pub mod curve_k;
+pub mod dsv41_dsml;
+pub mod dsv41_media;
+#[cfg(test)]
+mod dsv41_hook_tests;
+pub mod dsv41_serve;
+pub mod dsv41_vision;
 pub mod diffusion_loop;
 pub mod engram_prefetch;
 pub mod ffi;

@@ -22,12 +22,14 @@
 #include "banz/hw_direct_scal.hpp"
 #include "banz/hybrid_allreduce.hpp"
 #include "banz/kv_int4.hpp"
+#include "banz/launch_port.hpp"
 #include "banz/layer_graph.hpp"
 #include "banz/mme_cache.hpp"
 #include "banz/scal_packets.hpp"
 #include "banz/silicon_turbo.hpp"
 #include "banz/sram_arena.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -88,8 +90,8 @@ struct StepExecConfig {
     bool     enable_b2b_no_fence             = false; // HwFaultGated: unfenced ALLOC_BARRIER_V2 disabled forever
     bool     enable_mme_rmw_residual         = true; // MME RMW USER_DATA = 0x03F0340Du (Win #9)
     bool     enable_mme_fp8_out              = true; // FP8 output when not using BF16 RMW
-    bool     enable_sram_ping_pong           = ::ge::kEdmaPingPongSiliconValidated; // Off until 2-engine EDMA silicon gate passes (Audit A R2)
-    bool     use_prepared_launches           = true; // Persistent HBM ECB images (0 PDMA staging/step when card != nullptr, Audit A P0-1)
+    bool     enable_sram_ping_pong           = ::ge::kEdmaPingPongSiliconValidated; // Off until 2-engine EDMA silicon gate passes (internal A R2)
+    bool     use_prepared_launches           = true; // Persistent HBM ECB images (0 PDMA staging/step when card != nullptr, internal A P0-1)
     bool     enable_engram_async_prefetch    = true; // PDMA_ENGRAM(L+1) during layer L (Win #3)
     bool     enable_dual_step_ab             = true; // Interleave Lane A MME with Lane B TPC/EDMA/PDMA/AR
     bool     enable_layer_timing             = false;// Default false; true records per-layer us
@@ -99,6 +101,8 @@ struct StepExecConfig {
     uint32_t dual_step_min_rows              = kDefaultDualStepMinRows;
     uint32_t moe_sram_mme_min_rows           = ::ge::kMoeSramMmeRowThreshold;
     uint64_t shm_max_bytes_per_rank          = kDefaultShmMaxBytesPerRank; // 512 KiB/rank
+    bool     reuse_step_plan                 = false; // replay the plan of a request already seen (set_reuse_step_plan)
+    bool     force_chained_launches          = false; // chains on any chain sync port (set_chained_launches)
 };
 
 struct StepRequest {
@@ -116,6 +120,14 @@ struct StepRequest {
     bool     force_dual_step_ab       = false; // Force A/B split whenever total_rows >= 2
     uint64_t expected_abort_epoch     = 0ull;  // Checked against AbortCoordinator before dispatch
 };
+
+// A pipelined tile record's chain barrier (dsv41_tile_records.hpp TilePipeOptions). kOff: the serial barrier (wait for
+// the engine group of the op right before). The others hold only past a segment's first op:
+//   kExpandLead:    the first expand of tile i >= 1 waits for every prior MME (its bank's last reader), no TPC op.
+//   kExpandSibling: a further expand of the same tile: its lead's wait in the lead's barrier group (disjoint columns).
+//   kMmeSibling:    a tile MME in the barrier group of the op before it: it waits for the TPC ops before that group.
+//   kMmeLead:       the run's last tile MME: waits for every prior TPC op.
+enum class TilePipe : uint8_t { kOff = 0u, kExpandLead, kExpandSibling, kMmeSibling, kMmeLead };
 
 struct OpDispatchRecord {
     uint32_t          dispatch_idx            = 0u;
@@ -137,6 +149,8 @@ struct OpDispatchRecord {
     uint32_t          split_k                 = 1u; // {1, 2, 4} for skinny decode MME GEMMs
     uint32_t          rows                    = 0u; // Exact non-padded rows processed by this op
     uint8_t           sram_bank               = 0u; // 0 = Bank A, 1 = Bank B
+    uint8_t           tile_bank               = 0u; // pipelined tile record's SRAM tile buffer: 0 none, 1 or 2 (slot + 1)
+    TilePipe          tile_pipe               = TilePipe::kOff;
     uint64_t          sram_va                 = 0ull;
     bool              pdma_h2d_residual_fused = false; // Silicon Win #13 on ALLREDUCE_SHM
     bool              nic_wide_accum          = false; // Silicon Win #10 on ALLREDUCE_NIC
@@ -146,6 +160,17 @@ struct OpDispatchRecord {
     double            est_us                  = 0.0;
     double            elapsed_us              = 0.0;
 };
+
+// A chain op's barrier (StepExecutor's chained launches): the serial one, waiting for the engine group `prev_group`
+// of the op right before (none for a segment's first op, prev_group 0xFF), or past a segment's first op a pipelined
+// tile record's (TilePipe). A sibling joins the barrier group of the op before it (ge::kChainOpSameGroupAsPrev: it
+// waits on the SOB counts at that group's lead, whose own wait is `lead_wait`), so a tile MME never waits for the next
+// tile's expands. Every other op leads a new group.
+struct ChainBarrier {
+    ::ge::ChainBarrierMode wait       = ::ge::ChainBarrierMode::kNone;
+    bool                   same_group = false;
+};
+ChainBarrier chain_barrier(const OpDispatchRecord& op, uint8_t prev_group, ::ge::ChainBarrierMode lead_wait) noexcept;
 
 struct StepExecTrace {
     bool                          ok                     = false;
@@ -224,6 +249,65 @@ struct RooflineSummary {
 // Live Device Buffer Bindings for `StepExecutor::execute_live_step`
 // ============================================================================
 
+// Optional per-op hooks of a live step (the 1214's sparse routed experts, dsv41_driver.hpp). `skip` drops an op before
+// it launches; `sync_after` ends any chain segment right after the op, and `after` then runs once that op completed,
+// so the host may read what it wrote. Unset members: every op runs and nothing is read back mid-step.
+// `block` (optional, with skip) gives the ops from this one to the end of its skip block, 0 outside one: the records
+// the hooks skip or run together (one sparse expert's tile loads and MMEs). A skipped block is passed over whole, and
+// a chain never crosses a block edge, so chain segments are the same whatever a step skips.
+struct StepOpHooks {
+    std::function<bool(const OpDispatchRecord&)>               skip;
+    std::function<bool(const OpDispatchRecord&)>               sync_after;
+    std::function<bool(const OpDispatchRecord&, std::string*)> after;
+    std::function<uint32_t(const OpDispatchRecord&)>           block;
+};
+
+// Fixed padded decode row buckets of reused plans, prepared launches and chains: the smallest of {1, 4, 8, 16, 24,
+// 32} that holds `rows`; 0 for 0 and `rows` itself above 32 (no bucket; a caller that wanted one notes a fallback).
+inline constexpr std::array<uint32_t, 8> kPaddedRowBuckets{1u, 4u, 8u, 16u, 24u, 32u, 64u, 128u};
+uint32_t padded_row_bucket(uint32_t rows) noexcept;
+
+// Process-wide count of slower paths taken than the ones asked for (staged launches in place of prepared ones, no
+// chain sync on a port asked to chain, dense routed experts, rows past the largest bucket). note_fallback adds one
+// and prints a one line stderr warning the first time each `site` falls back; a harness asserts fallback_count() == 0.
+uint64_t fallback_count() noexcept;
+void     note_fallback(const char* site, const std::string& why) noexcept;
+
+// The kept chain cache (StepExecutor's prepared chains, one a chain segment) is least recently used first out:
+//   BANZ_CHAIN_CACHE_CAP  the chains one executor keeps at most (a whole count; unset, empty or 0: no cap). Past the
+//                         cap the executor's least recently launched chain goes first.
+//   out of room           a prepare_chain the card refuses for want of chain image room (chain_out_of_room) drains the
+//                         step's async chains, frees the least recently launched chains no step holds (every executor's
+//                         on the same card, oldest first, a sixteenth of them at a time) and tries again, until it
+//                         succeeds or none is left to free (then the card's error stands).
+//   eviction tiers        out of room frees the lowest chain_evict_tier first: chains of a row bucket of
+//                         kChainEvictFirstRows or more (prefill chunks) go before any 1, 4 or 8 row decode chain, so a
+//                         long prompt never evicts the hot decode chains while a prefill chain is left to free.
+// A chain in flight is never freed: an async chain's entry stays alive until the wait that drains it. chain_evictions
+// counts every chain let go this way, process wide; the count goes to stderr as scal_evictions=<n> at 1, 2, 4, 8 ...
+uint64_t chain_evictions() noexcept;
+// Chains prepared on a port, process wide; at 1, 2, 4, 8 ... stderr gets one [STATS] line with the chains kept.
+uint64_t chain_prepares() noexcept;
+// The smallest row bucket whose chains are evicted first (tier 0); smaller buckets are tier 1.
+inline constexpr uint32_t kChainEvictFirstRows = 16u;
+uint32_t chain_evict_tier(uint32_t row_bucket) noexcept;
+// The cap BANZ_CHAIN_CACHE_CAP gives (0: none); anything but a whole count is refused once on stderr and means none.
+uint32_t chain_cache_cap() noexcept;
+// True when a prepare_chain error says the card ran out of chain image room (scal_allocate_buffer refused).
+bool chain_out_of_room(const std::string& err) noexcept;
+// BANZ_CHAIN_DELTA_COMPACTION=1 (off unless exactly 1, read at each chained step's start): chains are prepared with
+// ChainBuildOptions::enable_qman_delta_compaction, per engine register deltas and shared TPC descriptors. The same ops
+// in smaller images: the DeepSeek V4.1 1214's whole 16 row step measured 347.7 MiB of chain images packed as before
+// and 54.7 MiB delta packed on the CPU, the one row step 37.8 and 11.4 MiB, so every 16 row expert block fits the
+// card's chain room beside the decode chains. Opt in until a live run checks it token for token on this path.
+bool chain_delta_compaction() noexcept;
+
+// The dual-step (two micro-batch overlap) gate: on only when `env_on` and at least two active rows. One row never
+// splits, whatever the flag says.
+bool dual_step_active(uint32_t active_batch, bool env_on) noexcept;
+// `req`'s A/B split from that gate with BANZ_DSV41_DUAL_STEP=1 as the flag: forced on when active, refused otherwise.
+void apply_dual_step_gate(StepRequest& req, uint32_t active_batch) noexcept;
+
 struct LiveStepBuffers {
     const BnzwWeightMap*                       weights           = nullptr;
     std::unordered_map<std::string, uint64_t>  op_weight_vas; // Key: "L<id>.<op_name>" or "<op_name>"
@@ -237,10 +321,33 @@ struct LiveStepBuffers {
     uint64_t                                   mtp_state_hbm_va   = 0ull; // 128B aligned MtpState VA
     void*                                      hccl_stream        = nullptr;
 
-    // Optional per-op customization hooks for live Direct-SCAL launch.
+    // Per-op hooks for live Direct-SCAL launch. tpc_params_cb (the kernel binder, kernel_binders.hpp) is required
+    // whenever the plan has a TPC op: a live step refuses unbound kernels before anything launches.
     std::function<bool(const OpDispatchRecord&, ::ge::TpcLaunchParams&, std::string*)> tpc_params_cb;
+    bool tpc_params_exact_grid = false; // true: tpc_params_cb grids are exact kernel index spaces (kernel binders)
     std::function<bool(const OpDispatchRecord&, uint64_t act_va, std::string*)>        collective_cb;
     std::function<bool(const OpDispatchRecord&, std::string*)>                         edma_cb;
+    // A and C of each MME launch, from the step's activation plan (activation_plan.hpp, act::plan_mme_addrs). Unset:
+    // act_in_va and act_out_va (the residual for a fused RMW add). When set it owns C, a fused RMW add's included.
+    std::function<bool(const OpDispatchRecord&, uint64_t& a_va, uint64_t& c_va, std::string*)> mme_addrs_cb;
+    StepOpHooks op_hooks;
+    // 0: every TPC launch is bound before the step's first launch, each step, so a refusing binder launches nothing.
+    // Nonzero: the caller vouches that tpc_params_cb binds each op as in any earlier step with the same key (same
+    // plan, arena, weights and views), and that mme_addrs_cb and the weight VAs give every MME the same A, B and C.
+    // Each TPC op is then bound the first time it launches and kept for later steps of that plan; an op the hooks
+    // skip is never bound, and a refusal ends the step at the op that refused. A chain segment prepared under the key
+    // is launched again as it is (no template copy, address callback or hash), and the plan's pre-flight is kept
+    // while the key, the port, its kernel epoch, the registry's reload epoch and these buffers' VAs and callbacks hold.
+    uint64_t tpc_bind_key = 0ull;
+};
+
+// The outcome of one live step without its per-op records (StepExecutor::execute_live_step_status): the plan the
+// step ran is the executor's kept one, never copied.
+struct LiveStepStatus {
+    bool        ok         = false;
+    bool        aborted    = false;
+    std::string error;            // the step's first error; empty when ok
+    double      elapsed_us = 0.0; // the dispatch loop's wall time
 };
 
 // ============================================================================
@@ -270,13 +377,42 @@ public:
     const HybridAllReduce&    hybrid_allreduce() const noexcept { return hybrid_ar_; }
     DirectScalCard*           card() const noexcept { return card_; }
     PagedInt4KvPool*          kv_pool() const noexcept { return kv_pool_; }
-    bool                      is_dry_run_mode() const noexcept { return card_ == nullptr; }
+    bool                      is_dry_run_mode() const noexcept { return live_port() == nullptr; }
     size_t                    prepared_cache_size() const noexcept { return prepared_cache_.size(); }
+    size_t                    kept_chain_count() const noexcept;  // chains in this executor's chain cache
     void                      clear_prepared_cache() const noexcept;
 
     void set_card(DirectScalCard* card) noexcept;
+    // Runs live steps through `port` instead of the card (a recording port in tests); nullptr goes back to the card.
+    // Frees what the previous port prepared first. The port must outlive this executor or the next set_launch_port.
+    void set_launch_port(LaunchPort* port) noexcept;
     void set_abort_coordinator(AbortCoordinator* coord) noexcept;
     void set_kv_pool(PagedInt4KvPool* kv_pool) noexcept { kv_pool_ = kv_pool; }
+    // A pass over each compiled step's records before they are numbered (the 1214's tile records,
+    // dsv41_tile_records.hpp), so planned, dry run and live steps see the same records. Unset: none. A refusal fails
+    // the step plan with the pass's reason.
+    using RecordPass = std::function<bool(StepExecTrace& trace, std::string* err)>;
+    void set_record_pass(RecordPass pass) {
+        record_pass_ = std::move(pass);
+        plan_cache_.clear();
+        kept_binds_.clear();
+        plan_epoch_ += 1u;  // chains kept under the old records never launch unchecked again
+    }
+    // Prepared launches (and with them the chain cache) on or off; a change drops what was prepared.
+    void set_prepared_launches(bool on) noexcept;
+    // Replays the compiled plan of a request already seen (same fields, step id and abort epoch aside; the caller pads
+    // rows to a padded_row_bucket) instead of compiling it every step; turning it off drops the kept plans.
+    void set_reuse_step_plan(bool on) noexcept;
+    size_t reused_plan_count() const noexcept { return plan_cache_.size(); }
+    // Chained launches whenever the port has QMAN chain sync (and prepared launches are on, layer timing off), whether
+    // or not the chained_step_ecb lever asks; a port without chain sync runs single launches with no fallback counted
+    // (only the lever's own ask counts no_chain_sync).
+    void set_chained_launches(bool on) noexcept { config_.force_chained_launches = on; }
+    // Binder calls of the last live step (0 when every launch came from kept bindings, LiveStepBuffers::tpc_bind_key)
+    // and the TPC launches kept across steps.
+    uint64_t last_step_tpc_binds() const noexcept { return last_tpc_binds_; }
+    size_t   kept_tpc_binding_count() const noexcept;
+    void     clear_kept_bindings() const noexcept { kept_binds_.clear(); }
     void set_hccl_api(const HcclApi* hccl_api, void* hccl_comm = nullptr) noexcept {
         hybrid_ar_.attach_hccl_api(hccl_api, hccl_comm);
     }
@@ -284,6 +420,12 @@ public:
     // Strict 24-TPC wavefront alignment helper (`DualStepPlanner::align_tpc_grid_24`).
     // Returns 0 for 0, 1..24 verbatim, and an exact multiple of 24 for > 24 (zero 25-WG tail waves).
     static uint32_t compute_aligned_tpc_grid(uint32_t raw_work_units) noexcept;
+
+    // Tensors and grid of one TPC op launch from bufs.tpc_params_cb; false with a reason when no binder is set or it
+    // refuses (never a placeholder pair). Callback grids are aligned to the 24-TPC grid unless
+    // bufs.tpc_params_exact_grid marks them as exact kernel index spaces, which must keep the range the tensors cover.
+    static bool bind_tpc_launch(const OpDispatchRecord& op, const LiveStepBuffers& bufs, ::ge::TpcLaunchParams& params,
+                                std::string* err);
 
     // Canonical human-readable shape key name, e.g. "m9_k4096_n2048_fp8_143".
     static std::string format_mme_shape_name(const ::ge::MmeShapeKey& key);
@@ -316,6 +458,11 @@ public:
     // null/closed card, tripped `AbortCoordinator` epoch, or missing kernels/shapes/buffers.
     StepExecTrace execute_live_step(const StepRequest& req, const LiveStepBuffers& bufs) const;
 
+    // The same live step with no per-op trace: with reuse_step_plan on, the kept plan is dispatched in place (zero
+    // copies of its records) and its pre-flight is kept under a nonzero LiveStepBuffers::tpc_bind_key. `out` (may be
+    // nullptr) gets the outcome; returns out->ok. Per-op elapsed_us is not recorded (layer timing still sums).
+    bool execute_live_step_status(const StepRequest& req, const LiveStepBuffers& bufs, LiveStepStatus* out) const;
+
     // Computes per-layer and aggregate Gaudi 2 roofline utilization:
     //   - effective HBM TB/s (`bytes / wall_us` in SI TB/s) & % of 2.45 TB/s decode peak
     //   - effective MME TFLOPS (`flops / wall_us` in SI TFLOPS) & % of 865 TFLOPS FP8 peak
@@ -327,15 +474,17 @@ private:
     struct PreparedCacheKey {
         uint32_t op_index     = 0u;
         uint64_t kernel_epoch = 0ull;
+        uint32_t row_bucket   = 0u;  // padded_row_bucket of the step's decode rows
         bool operator==(const PreparedCacheKey& other) const noexcept {
-            return op_index == other.op_index && kernel_epoch == other.kernel_epoch;
+            return op_index == other.op_index && kernel_epoch == other.kernel_epoch &&
+                   row_bucket == other.row_bucket;
         }
     };
 
     struct PreparedCacheKeyHash {
         size_t operator()(const PreparedCacheKey& k) const noexcept {
             return std::hash<uint64_t>{}(
-                (static_cast<uint64_t>(k.op_index) << 32u) ^ k.kernel_epoch);
+                ((static_cast<uint64_t>(k.op_index) << 32u) ^ k.kernel_epoch) + (static_cast<uint64_t>(k.row_bucket) << 24u));
         }
     };
 
@@ -344,7 +493,54 @@ private:
         uint64_t             signature = 0ull;
     };
 
-    void sync_card_abort_binding() const noexcept;
+    // The TPC launches of one plan, bound once and kept while the caller's bind key, the port's kernel epoch and the
+    // registry's reload epoch hold (a reload without a card moves kernel text without bumping the port's epoch).
+    struct KeptBindings {
+        uint64_t                           bind_key       = 0ull;
+        uint64_t                           kernel_epoch   = 0ull;
+        uint64_t                           registry_epoch = 0ull;
+        std::vector<::ge::TpcLaunchParams> params;  // by plan position
+        std::vector<uint64_t>              sigs;    // hash_tpc_launch_sig of each bound launch
+        std::vector<uint8_t>               bound;   // 1 once the position's launch is bound
+        size_t                             count = 0u;
+    };
+
+    // What a kept plan's last passed pre-flight saw; a step that sees the same skips the pre-flight.
+    struct ReadyStamp {
+        bool              valid          = false;
+        uint64_t          bind_key       = 0ull;
+        uint64_t          kernel_epoch   = 0ull;
+        uint64_t          registry_epoch = 0ull;
+        uint64_t          bufs_sig       = 0ull;  // the buffers' VAs and which callbacks are set
+        size_t            mme_templates  = 0u;
+        const LaunchPort* port           = nullptr;
+        bool operator==(const ReadyStamp& o) const noexcept {
+            return valid == o.valid && bind_key == o.bind_key && kernel_epoch == o.kernel_epoch &&
+                   registry_epoch == o.registry_epoch && bufs_sig == o.bufs_sig && mme_templates == o.mme_templates &&
+                   port == o.port;
+        }
+    };
+
+    // A reused plan (reuse_step_plan) and the pre-flight it last passed.
+    struct KeptPlan {
+        StepExecTrace trace;
+        ReadyStamp    ready;
+    };
+
+    struct LiveReadiness;  // the pre-flight checks of a live plan (step_executor.cpp)
+    struct LiveDispatch;   // one live step's dispatch through the port (step_executor.cpp)
+
+    // The injected port, else the card's port when a card is set, else nullptr (dry run).
+    LaunchPort* live_port() const noexcept;
+    StepExecTrace compile_records(const StepRequest& req) const; // compile_step_plan before the record pass
+    // The kept plan of `req` in place (compiled and kept on a miss), or `scratch` compiled when reuse is off or the
+    // plan failed. `stamp` gets the kept plan's pre-flight stamp, nullptr for scratch.
+    const StepExecTrace* plan_ref(const StepRequest& req, StepExecTrace& scratch, ReadyStamp** stamp) const;
+    // Steps 1 to 5 of a live step into `trace`; `copy_ops` copies the plan's records into it (execute_live_step).
+    void run_live_step(const StepRequest& req, const LiveStepBuffers& bufs, StepExecTrace& trace,
+                       bool copy_ops) const;
+    void        forget_prepared_cache() const noexcept;          // drops what was prepared without freeing it
+    void        sync_abort_binding() const noexcept;
     static uint64_t resolve_weight_va(const OpDispatchRecord& rec,
                                       const LiveStepBuffers& bufs) noexcept;
 
@@ -355,11 +551,24 @@ private:
     StepExecConfig            config_{};
     HybridAllReduce           hybrid_ar_{};
     DirectScalCard*           card_        = nullptr;
+    mutable DirectScalLaunchPort card_port_{};    // forwards to card_; mutable so const steps can hand it out
+    LaunchPort*               injected_port_ = nullptr;
     AbortCoordinator*         abort_coord_ = nullptr;
     PagedInt4KvPool*          kv_pool_     = nullptr;
+    RecordPass                record_pass_{};
+
+    DirectScalCard*           prepared_card_ = nullptr;  // the card the prepared launches and chains were made on
 
     mutable uint64_t cached_kernel_epoch_ = 0ull;
     mutable std::unordered_map<PreparedCacheKey, PreparedCacheEntry, PreparedCacheKeyHash> prepared_cache_;
+    // reuse_step_plan: request key to its plan. Node based, so a step may hold a pointer to its plan; only a miss
+    // inserts (and may clear), never while a step dispatches.
+    mutable std::unordered_map<uint64_t, KeptPlan> plan_cache_;
+    uint64_t plan_epoch_ = 0ull;  // bumped by set_record_pass: the records a request key compiles to changed
+    // Request key to its kept TPC launches. Like the other mutable caches, one executor serves one rank thread (no
+    // lock). Dropped on a card or port change and set_record_pass, never inside a step (a step holds its entry).
+    mutable std::unordered_map<uint64_t, KeptBindings>  kept_binds_;
+    mutable uint64_t                                    last_tpc_binds_ = 0ull;
 };
 
 } // namespace banz

@@ -21,6 +21,14 @@
 
 namespace ge {
 
+// The module of `rank` in BANZ_ALLOWED_MODULES (default DirectScalCard::kDefaultAllowedModules), fail-closed: an
+// empty or unparsable list, or a rank past its end, is refused with the reason in `err`.
+bool resolve_module_id_for_rank(uint32_t rank, uint32_t& out_module_id, std::string& err);
+// Uploads every loaded canonical kernel of `reg` into one HBM arena of `card`, registers each image at its VA and
+// invalidates the TPC I-cache; `out_arena` owns the text (free_hbm when done).
+bool upload_tpc_registry_to_hbm(DirectScalCard& card, TpcKernelRegistry& reg, HbmAlloc& out_arena,
+                                std::string* err_msg);
+
 inline constexpr uint64_t kDefaultWaitFlightTimeoutMs = 5000ull;
 
 // Double-buffered Depth-2 Async flight slot holding Host-ECB patch slabs and userspace spin fence.

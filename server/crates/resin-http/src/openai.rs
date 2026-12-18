@@ -140,7 +140,7 @@ pub async fn health(State(state): State<AppState>) -> Response {
 }
 
 pub async fn models(State(state): State<AppState>) -> Json<Value> {
-    Json(json!({
+    let mut body = json!({
         "object": "list",
         "data": [{
             "id": state.model.as_ref(),
@@ -153,7 +153,11 @@ pub async fn models(State(state): State<AppState>) -> Json<Value> {
             },
             "context_length": state.context_length
         }]
-    }))
+    });
+    if let Some(long) = state.context_limit.and_then(|c| c.long_slot_max) {
+        body["data"][0]["long_slot_max"] = json!(long);
+    }
+    Json(body)
 }
 
 pub async fn chat_completions(
@@ -163,8 +167,13 @@ pub async fn chat_completions(
 ) -> RequestResult<Response> {
     let stream = body.stream;
     let include_usage = body.stream_options.include_usage;
-    let request = chat_request(&state, &headers, body)?;
-    let (metadata, receiver) = state.enqueue(request, "server_error")?;
+    let mut request = chat_request(&state, &headers, body)?;
+    state.pass_images(&mut request.messages).await?;
+    let slot = match state.admit_context(&request, true).await {
+        Ok(slot) => slot,
+        Err(refused) => return Ok(refused),
+    };
+    let (metadata, receiver) = state.enqueue_with_slot(request, "server_error", slot)?;
     Ok(if stream {
         chat_stream(metadata, receiver, include_usage).into_response()
     } else {
@@ -188,6 +197,9 @@ fn chat_request(
     }
     if body.n.unwrap_or(1) != 1 {
         return Err(invalid_request("Resin currently supports only n=1"));
+    }
+    if !state.image_passthrough {
+        crate::media_passthrough::images_to_notes(&mut body.messages);
     }
     let max_output_tokens = body.max_completion_tokens.or(body.max_tokens);
     if max_output_tokens == Some(0) && !body.prompt_logprobs {
@@ -1027,7 +1039,7 @@ fn function_tools(tools: Vec<Value>) -> RequestResult<Vec<Value>> {
 }
 
 pub(crate) fn validate_model(state: &AppState, model: &str, kind: &str) -> RequestResult<()> {
-    if model != state.model.as_ref() {
+    if !state.serves_model(model) {
         return Err(request_error(
             StatusCode::NOT_FOUND,
             format!("model {model:?} is not served; expected {:?}", state.model),
