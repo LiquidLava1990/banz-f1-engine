@@ -814,7 +814,7 @@ inline void open_roce_fp32(Rank& r, bool setup_ok) {
     if (!hooked && !why.empty()) why = "rank " + std::to_string(r.rank) + " FP32 kernel: " + why;
     if (roce_mesh_vote(m, r.rank, hooked, why)) {
         r.roce = m.coll.get();
-        std::printf("[INFO] rank %u FP32 collectives on Direct-RoCE (%u links a peer, rank order sum on the card)\n",
+        std::printf(m.coll->has_deterministic_reduce_hook() ? "[INFO] rank %u FP32+BF16 collectives on Direct-RoCE (%u links a peer, rank order sum on the card)\n" : "[INFO] rank %u FP32 collectives on Direct-RoCE (%u links a peer, rank order sum on the card)\n",
                     r.rank, m.coll->active_links_per_peer());
         return;
     }
@@ -1077,7 +1077,17 @@ inline dw::CollectiveCb roce_fp32_collective(Rank& r, const act::ActivationPlan&
     return [&r, p, arena, host = std::move(host)](const banz::OpDispatchRecord& rec, uint64_t token,
                                                   std::string* err) mutable {
         const act::PlannedBuffer* x = dw::collective_x(*p, rec);
-        if (x == nullptr || x->dtype != ge::kTpcDtFp32) return host(rec, token, err);
+        if (x == nullptr) return host(rec, token, err);
+        if (x->dtype == ge::kTpcDtBf16) {
+            if (r.roce != nullptr && r.roce->has_deterministic_reduce_hook() &&
+                x->bytes > 0u && (x->bytes % sizeof(uint16_t)) == 0u) {
+                const uint64_t va = arena + x->offset;
+                return r.roce->allreduce_device_bf16_deterministic_rank(
+                    r.rank, va, va, x->bytes / sizeof(uint16_t), kRoceFp32TimeoutMs, err);
+            }
+            return host(rec, token, err);
+        }
+        if (x->dtype != ge::kTpcDtFp32) return host(rec, token, err);
         if (r.roce == nullptr || x->bytes == 0u || x->bytes % sizeof(float) != 0u) {
             if (err != nullptr) {
                 *err = "collective " + rec.op_name +

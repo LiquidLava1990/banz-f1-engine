@@ -111,6 +111,7 @@ DEFAULT_TOGGLES: tuple[ToggleSpec, ...] = (
     ToggleSpec("BANZ_GROUP_EQUAL_WAITS", "BANZ_GROUP_EQUAL_WAITS", ("1", "0")),
     ToggleSpec("BANZ_INLINE_FIRST_BOX", "BANZ_INLINE_FIRST_BOX", ("1", "0")),
     ToggleSpec("BANZ_DSV41_ROCE_FP32", "BANZ_DSV41_ROCE_FP32", ("0", "1")),
+    ToggleSpec("BANZ_DSV41_ROCE_BF16", "BANZ_DSV41_ROCE_BF16", ("1", "0")),
     ToggleSpec("BANZ_DSV41_ROCE_MIN_BYTES", "BANZ_DSV41_ROCE_MIN_BYTES", ("65536", "0")),
     ToggleSpec("BANZ_TILE_OVERLAP", "BANZ_TILE_OVERLAP", ("0", "1")),
     ToggleSpec("BANZ_DSV41_K3_MOE", "BANZ_DSV41_K3_MOE", ("0", "1")),

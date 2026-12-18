@@ -29,6 +29,7 @@ inline constexpr size_t      kRoceFp32ElemBytes    = sizeof(float);
 inline constexpr uint32_t    kRoceFp32TileElems    = 64u;
 inline constexpr uint32_t    kRoceFp32MaxTextBytes = 65536u;
 inline constexpr const char* kRoceFp32KernelFile   = "banz_fp32_sum4_ordered.o";
+inline constexpr const char* kRoceBf16KernelFile   = "banz_roce_reduce_bf16.o";
 
 // Resident HBM copy of banz_fp32_sum4_ordered.o for one DirectScalCard.
 struct RoceFp32Kernel {
@@ -86,8 +87,10 @@ struct Fp32PrepKeyHash {
 struct Fp32RankSlot {
     ::ge::DirectScalCard* card = nullptr;
     RoceFp32Kernel        kernel{};
+    RoceFp32Kernel        bf16_kernel{};
     std::atomic<bool>     ready{false};
     std::unordered_map<Fp32PrepKey, ::ge::PreparedLaunch, Fp32PrepKeyHash> prepared{};
+    std::unordered_map<Fp32PrepKey, ::ge::PreparedLaunch, Fp32PrepKeyHash> bf16_prepared{};
 };
 
 // Shared dispatch table keyed by RoceOrShmCollective pointer so each rank thread
@@ -95,7 +98,9 @@ struct Fp32RankSlot {
 struct Fp32HookTable {
     std::mutex                                    mu;
     std::array<Fp32RankSlot, kRoceFp32WorldSize>  ranks{};
-    bool                                          hook_installed = false;
+    bool                                          hook_installed      = false;
+    bool                                          bf16_hook_installed = false;
+    uint32_t                                      bf16_loaded_count   = 0u;
 };
 
 inline std::mutex& hook_registry_mutex() noexcept {
@@ -256,8 +261,9 @@ inline bool build_fp32_sum4_tpc_params(uint64_t kernel_text_hbm_va,
 }
 
 // Loads banz_fp32_sum4_ordered.o from tpc_dir, validates ELF invariants, and uploads .text to HBM.
-inline bool load_roce_fp32_kernel(::ge::DirectScalCard& card,
+inline bool load_roce_kernel_file(::ge::DirectScalCard& card,
                                   const std::string& tpc_dir,
+                                  const char* kernel_file,
                                   RoceFp32Kernel& out_kernel,
                                   std::string& err) {
     out_kernel = RoceFp32Kernel{};
@@ -265,8 +271,8 @@ inline bool load_roce_fp32_kernel(::ge::DirectScalCard& card,
         err = "DirectScalCard is not open or is poisoned";
         return false;
     }
-    const std::string path = detail::join_elf_path(tpc_dir, kRoceFp32KernelFile);
-    const auto img = ::ge::load_tpc_elf_text(path, kRoceFp32KernelFile, /*reject_rodata=*/true);
+    const std::string path = detail::join_elf_path(tpc_dir, kernel_file);
+    const auto img = ::ge::load_tpc_elf_text(path, kernel_file, /*reject_rodata=*/true);
     if (!img.has_value()) {
         err = "failed to load " + path;
         return false;
@@ -312,6 +318,11 @@ inline bool load_roce_fp32_kernel(::ge::DirectScalCard& card,
     return true;
 }
 
+inline bool load_roce_fp32_kernel(::ge::DirectScalCard& card, const std::string& tpc_dir,
+                                  RoceFp32Kernel& out_kernel, std::string& err) {
+    return load_roce_kernel_file(card, tpc_dir, kRoceFp32KernelFile, out_kernel, err);
+}
+
 // Releases one rank's resident kernel and hook slot; clears the collective hook once all ranks exit.
 inline void shutdown_roce_fp32_hook(::ge::DirectScalCard& card,
                                     banz::RoceOrShmCollective& roce,
@@ -321,19 +332,28 @@ inline void shutdown_roce_fp32_hook(::ge::DirectScalCard& card,
     if (table == nullptr) return;
 
     ::ge::HbmAlloc to_free{};
-    bool           clear_hook = false;
+    ::ge::HbmAlloc to_free_bf16{};
+    bool           clear_hook      = false;
+    bool           clear_bf16_hook = false;
     {
         std::lock_guard<std::mutex> lock(table->mu);
         auto& slot = table->ranks[rank];
         if (slot.card == &card) {
             slot.ready.store(false, std::memory_order_release);
-            to_free     = slot.kernel.text_alloc;
+            to_free = slot.kernel.text_alloc;
+            if (slot.bf16_kernel.valid()) {
+                to_free_bf16 = slot.bf16_kernel.text_alloc;
+                if (table->bf16_loaded_count > 0u) --table->bf16_loaded_count;
+            }
             if (card.is_open()) {
                 for (auto& kv : slot.prepared) card.free_prepared_launch(kv.second);
+                for (auto& kv : slot.bf16_prepared) card.free_prepared_launch(kv.second);
             }
             slot.prepared.clear();
-            slot.kernel = RoceFp32Kernel{};
-            slot.card   = nullptr;
+            slot.bf16_prepared.clear();
+            slot.kernel      = RoceFp32Kernel{};
+            slot.bf16_kernel = RoceFp32Kernel{};
+            slot.card        = nullptr;
         }
         bool any_left = false;
         for (const auto& s : table->ranks) {
@@ -346,9 +366,15 @@ inline void shutdown_roce_fp32_hook(::ge::DirectScalCard& card,
             table->hook_installed = false;
             clear_hook            = true;
         }
+        if (!any_left && table->bf16_hook_installed) {
+            table->bf16_hook_installed = false;
+            clear_bf16_hook            = true;
+        }
     }
-    if (to_free.valid() && card.is_open()) {
-        card.free_hbm(to_free);
+    if (to_free.valid() && card.is_open()) card.free_hbm(to_free);
+    if (to_free_bf16.valid() && card.is_open()) card.free_hbm(to_free_bf16);
+    if (clear_bf16_hook) {
+        roce.set_deterministic_reduce_hook({}, {}, {}, false);
     }
     if (clear_hook) {
         roce.set_deterministic_reduce_fp32_hook({}, {}, false);
@@ -385,9 +411,17 @@ inline bool init_roce_fp32_hook(RoceFp32State& state,
     if (!load_roce_fp32_kernel(card, tpc_dir, kernel, err)) {
         return false;
     }
+    RoceFp32Kernel bf16_kernel{};
+    std::string    bf16_err;
+    const char*    bf16_env = std::getenv("BANZ_DSV41_ROCE_BF16");
+    const bool     want_bf16 = (bf16_env == nullptr || std::strcmp(bf16_env, "0") != 0);
+    if (want_bf16) {
+        (void)load_roce_kernel_file(card, tpc_dir, kRoceBf16KernelFile, bf16_kernel, bf16_err);
+    }
 
     auto table = detail::get_or_create_hook_table(&roce);
     ::ge::HbmAlloc old_alloc{};
+    ::ge::HbmAlloc old_bf16_alloc{};
     {
         std::lock_guard<std::mutex> lock(table->mu);
         auto& slot = table->ranks[rank];
@@ -395,12 +429,20 @@ inline bool init_roce_fp32_hook(RoceFp32State& state,
         if (slot.card == &card && slot.kernel.text_alloc.valid()) {
             old_alloc = slot.kernel.text_alloc;
         }
+        if (slot.card == &card && slot.bf16_kernel.text_alloc.valid()) {
+            old_bf16_alloc = slot.bf16_kernel.text_alloc;
+            if (table->bf16_loaded_count > 0u) --table->bf16_loaded_count;
+        }
         if (slot.card != nullptr && slot.card->is_open()) {
             for (auto& kv : slot.prepared) slot.card->free_prepared_launch(kv.second);
+            for (auto& kv : slot.bf16_prepared) slot.card->free_prepared_launch(kv.second);
         }
         slot.prepared.clear();
-        slot.card   = &card;
-        slot.kernel = kernel;
+        slot.bf16_prepared.clear();
+        slot.card        = &card;
+        slot.kernel      = kernel;
+        slot.bf16_kernel = bf16_kernel;
+        if (bf16_kernel.valid()) ++table->bf16_loaded_count;
         slot.ready.store(true, std::memory_order_release);
 
         if (!table->hook_installed) {
@@ -483,10 +525,63 @@ inline bool init_roce_fp32_hook(RoceFp32State& state,
                 /*hooks_are_synchronous=*/true);
             table->hook_installed = true;
         }
+        if (!table->bf16_hook_installed && table->bf16_loaded_count == kRoceFp32WorldSize) {
+            roce.set_deterministic_reduce_hook(
+                [table](const banz::DeterministicReduceDesc& desc, std::string* rerr) -> bool {
+                    if (desc.local_rank >= kRoceFp32WorldSize) {
+                        if (rerr) *rerr = "BF16 reduce hook local_rank out of range";
+                        return false;
+                    }
+                    auto& rk = table->ranks[desc.local_rank];
+                    if (!rk.ready.load(std::memory_order_acquire) || rk.card == nullptr ||
+                        !rk.bf16_kernel.valid()) {
+                        if (rerr) *rerr = "BF16 reduce kernel not initialized on rank";
+                        return false;
+                    }
+                    const detail::Fp32PrepKey pkey{desc.dst_hbm_va, desc.numel, desc.slot_hbm_vas[0],
+                                                   desc.slot_hbm_vas[1], desc.slot_hbm_vas[2], desc.slot_hbm_vas[3]};
+                    auto pit = rk.bf16_prepared.find(pkey);
+                    const uint64_t kepoch = rk.card->kernel_epoch();
+                    if (pit == rk.bf16_prepared.end() || pit->second.kernel_epoch != kepoch) {
+                        if (pit != rk.bf16_prepared.end()) {
+                            rk.card->free_prepared_launch(pit->second);
+                            rk.bf16_prepared.erase(pit);
+                        }
+                        ::ge::TpcLaunchParams params{};
+                        if (!banz::build_roce_reduce_tpc_params(
+                                banz::RoceReduceKernelKind::BanzRoceReduceBf16,
+                                rk.bf16_kernel.dev_va(),
+                                rk.bf16_kernel.code_hash,
+                                desc,
+                                params,
+                                /*ones_fp32_hbm_va=*/0ULL,
+                                banz::kG2DefaultTpcCores,
+                                rerr)) {
+                            return false;
+                        }
+                        params.small_vlm = rk.bf16_kernel.small_vlm;
+                        std::string perr;
+                        ::ge::PreparedLaunch pl{};
+                        if (rk.bf16_prepared.size() >= 512u) {
+                            for (auto& kv : rk.bf16_prepared) rk.card->free_prepared_launch(kv.second);
+                            rk.bf16_prepared.clear();
+                        }
+                        if (rk.card->prepare_tpc_launch(params, pl, &perr, /*invalidate_icache=*/true)) {
+                            pit = rk.bf16_prepared.emplace(pkey, std::move(pl)).first;
+                        } else {
+                            return rk.card->launch_tpc_sync(params, nullptr, rerr);
+                        }
+                    }
+                    return rk.card->launch_prepared_sync(pit->second, nullptr, rerr);
+                },
+                /*self_copy_fn=*/{},
+                /*wait_fn=*/{},
+                /*hooks_are_synchronous=*/true);
+            table->bf16_hook_installed = true;
+        }
     }
-    if (old_alloc.valid() && card.is_open()) {
-        card.free_hbm(old_alloc);
-    }
+    if (old_alloc.valid() && card.is_open()) card.free_hbm(old_alloc);
+    if (old_bf16_alloc.valid() && card.is_open()) card.free_hbm(old_bf16_alloc);
 
     state.roce   = &roce;
     state.card   = &card;
