@@ -98,11 +98,11 @@ MME_BATCH_ROWS_P7: Tuple[int, ...] = (
 )
 SHORTLIST_VOCAB_SIZE: int = 32768
 CANONICAL_KV_BLOCK_TOKENS: int = 128
-# 124 mapped kernels, 4 diagnostic companions and 2 runner variants in kernels/src, plus 7 standalone kernels.
-ELF_CATALOG_TOTAL: int = 130
+# 126 mapped kernels, 4 diagnostic companions and 2 runner variants in kernels/src, plus 7 standalone kernels.
+ELF_CATALOG_TOTAL: int = 132
 ELF_CATALOG_TOTAL_W16: int = 85
 ELF_CATALOG_TOTAL_W20: int = 98
-ELF_CATALOG_TOTAL_W23: int = 137
+ELF_CATALOG_TOTAL_W23: int = 139
 DEFAULT_TPC_KERNELS_DIR = REPO_ROOT / "tpc_kernels"
 
 # Standalone Direct-SCAL TPC-C kernels in tpc_kernels/.
@@ -276,6 +276,8 @@ OP_TO_KERNEL: Dict[str, Tuple[str, str]] = {
     "dsv4_moe_combine": ("banz_dsv4_moe_combine_f32.c", "FP32 MoE combine, the shared expert added after the all-reduce"),
     "dsv4_argmax_part": ("banz_dsv4_argmax_part_f32.c", "FP32 argmax partials over this rank's vocab shard"),
     "dsv4_hc_mixes": ("banz_dsv4_hc_mixes_f32.c", "FP32 mHC mixes and mean square of the 4 hc streams (hc_fn stays FP32)"),
+    "dsv4_kv_gather": ("banz_dsv4_kv_gather_bf16.c", "Gather paged BF16 KV and ring-window rows into contiguous SRAM tile for MME FlashAttention"),
+    "mxfp4_swizzle_inplace": ("banz_mxfp4_swizzle_inplace_u8.c", "In-place OCP MXFP4 linear to split-halves (mode 0x100) nibble swizzle at boot"),
     "dsv4_moe_slots": ("banz_dsv4_moe_slots_f32.c", "Dense local expert route weights and combine slot rows of one EP rank"),
     "dsv4_fp8b32_expand": ("banz_dsv4_fp8b32_expand_bf16.c",
                            "FP8 E4M3 weight tile times its E8M0 32 x 32 scales, expanded exactly to BF16 in SRAM for an MME"),
