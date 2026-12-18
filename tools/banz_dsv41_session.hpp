@@ -23,6 +23,7 @@
 #pragma once
 
 #include "banz_dsv41_card.hpp"
+#include "banz_dsv41_compact_moe.hpp"
 #include "banz_dsv41_engram_pool.hpp"
 #include "banz_dsv41_meta_batch.hpp"
 #include "banz_dsv41_mtp.hpp"
@@ -333,6 +334,7 @@ struct Rank {
     // The FP32 hook slot is let go first (it reads the collective), then this rank's share of the collective: the last
     // rank's share closes it.
     ~Rank() {
+        compact_moe.clear(card.dev());
         active_idx.clear(card.dev());
         roce_fp32.reset();
         roce = nullptr;
@@ -368,6 +370,7 @@ struct Rank {
     TapSink                       tap_sink;        // the DSpark hidden tap logger, set on rank 0 of a DSpark run
     std::unique_ptr<dw::EngramGatherPool> engram_pool;  // persistent gather workers for batched engram_rows
     ActiveIdxCache                        active_idx;   // cached active-slot indexer prepared launches
+    dw::CompactMoeCache                   compact_moe;  // cached bucketed compact MoE MME chains (prefill)
 };
 
 // Chat slots of a rank's KV room (Config::max_slots, at least 1).
@@ -1462,6 +1465,53 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
                     return inner_cb(rec, token, e);
                 };
             }
+        }
+    }
+    if (dw::compact_moe_mme_on() && r.cfg != nullptr && r.card.dev().is_open()) {
+        if (dw::CompactMoePlanIndex* cmp = r.compact_moe.plan_for(
+                r.card.dev(), d, arena, bufs, r.cfg->elfs, r.rank, r.cfg->world)) {
+            if (!wrapped_hooks) {
+                saved_hooks   = bufs.op_hooks;
+                wrapped_hooks = true;
+            }
+            uint32_t active_rows = cmp->rows;
+            if (const auto pit = in.find("step.positions"); pit != in.end() && (pit->second.size() % 4u) == 0u) {
+                const size_t npos = pit->second.size() / 4u;
+                size_t last_real = 0u;
+                for (size_t j = 0u; j < npos; ++j) {
+                    int32_t pv = -1;
+                    std::memcpy(&pv, pit->second.data() + j * 4u, 4u);
+                    if (pv >= 0) last_real = j + 1u;
+                }
+                active_rows = static_cast<uint32_t>(std::min<size_t>(last_real, cmp->rows));
+            }
+            const auto lmask   = cmp->layer_mask;
+            auto orig_skip     = bufs.op_hooks.skip;
+            auto orig_sync     = bufs.op_hooks.sync_after;
+            auto orig_after    = bufs.op_hooks.after;
+            bufs.op_hooks.skip = [orig_skip, lmask](const banz::OpDispatchRecord& rec) -> bool {
+                if (orig_skip && orig_skip(rec)) return true;
+                if (rec.layer_idx >= 0 && static_cast<size_t>(rec.layer_idx) < lmask.size() &&
+                    lmask[static_cast<size_t>(rec.layer_idx)] != 0u) {
+                    return dw::CompactMoeCache::is_routed_skip_op(rec.op_name);
+                }
+                return false;
+            };
+            bufs.op_hooks.sync_after = [orig_sync, lmask](const banz::OpDispatchRecord& rec) -> bool {
+                if (orig_sync && orig_sync(rec)) return true;
+                return rec.layer_idx >= 0 && static_cast<size_t>(rec.layer_idx) < lmask.size() &&
+                       lmask[static_cast<size_t>(rec.layer_idx)] != 0u && rec.op_name == "moe_route";
+            };
+            bufs.op_hooks.after = [&r, &d, cmp, lmask, active_rows, orig_after](const banz::OpDispatchRecord& rec,
+                                                                                std::string* e) -> bool {
+                if (orig_after && !orig_after(rec, e)) return false;
+                if (rec.layer_idx >= 0 && static_cast<size_t>(rec.layer_idx) < lmask.size() &&
+                    lmask[static_cast<size_t>(rec.layer_idx)] != 0u && rec.op_name == "moe_route") {
+                    return r.compact_moe.run_layer(r.card.dev(), d, *cmp, rec.layer_idx, r.rank, r.cfg->world,
+                                                   active_rows, e);
+                }
+                return true;
+            };
         }
     }
     bufs.collective_cb          = std::move(cb);

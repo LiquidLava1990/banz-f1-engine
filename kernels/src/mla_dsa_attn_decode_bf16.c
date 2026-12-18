@@ -1441,8 +1441,8 @@ MLA_INL int mla_dsv4_setup(__local__ MlaCfg *cfg, const __local__ MlaTensors *te
   if ((int)get_dim_size(ten->attn_sink, 0) < cfg->h_q || (flags & MLA_FLAG_SOFTCAP) != 0 || cfg->mask_mode == 2) {
     return 0;
   }
-  if (w == 0)   cfg->shared_kv = (flags & MLA_FLAG_SHARED_KV) ? 1 : 0;
-  return 1;
+  cfg->shared_kv = (flags & MLA_FLAG_SHARED_KV) ? 1 : 0;
+  if (w == 0) return 1;
   return (cfg->ring_rows >= w && (int)get_dim_size(ten->win_cache, 0) >= width &&
           (int)get_dim_size(ten->win_cache, 2) >= cfg->h_kv && cfg->ring_slots > 0 &&
           (int)get_dim_size(ten->row_slots, 0) >= rows) ? 1 : 0;
