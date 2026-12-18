@@ -231,10 +231,10 @@ def test_75_elf_inventory_and_empty_pending() -> None:
     # A new kernel source must be cataloged (op, NO-GO companion or runner variant): name it before any count.
     assert inv["unaccounted_c_files"] == [], f"Uncataloged kernels in kernels/src: {inv['unaccounted_c_files']}"
     has_lightning = (KERNELS_DIR / "banz_lightning_attn_bf16.c").is_file()
-    expected_total = 130 if has_lightning else 129
+    expected_total = 132 if has_lightning else 131
     expected_mapped = 124 if has_lightning else 123
     expected_missing = ["mamba_ssd_recurrent.c"] if has_lightning else ["banz_lightning_attn_bf16.c", "mamba_ssd_recurrent.c"]
-    assert inv["expected_elf_total"] == 130 == bf.ELF_CATALOG_TOTAL
+    assert inv["expected_elf_total"] == 132 == bf.ELF_CATALOG_TOTAL
     assert inv["c_source_count"] == expected_total
     assert inv["h_header_count"] == 3
     assert inv["mapped_on_disk_count"] == expected_mapped
@@ -1189,3 +1189,4 @@ def test_runner_hint_matches_model_identity_not_family() -> None:
     accepted = bf._accepted_levers_for_runner(plan["runner_binary_hint"])
     assert accepted == bf.ACCEPTED_LEVERS_UNIFIED
     assert set(plan["runner_levers"]) <= accepted
+

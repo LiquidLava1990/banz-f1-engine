@@ -45,7 +45,7 @@ inline uint32_t compact_moe_bucket_m() noexcept {
         const char* v = std::getenv("BANZ_DSV41_COMPACT_MOE_M");
         if (v == nullptr || v[0] == '\0') return 64u;
         const unsigned long parsed = std::strtoul(v, nullptr, 10);
-        if (parsed == 16ul || parsed == 32ul || parsed == 64ul || parsed == 128ul || parsed == 256ul || parsed == 512ul) {
+        if (parsed == 16ul || parsed == 32ul || parsed == 64ul || parsed == 128ul || parsed == 192ul || parsed == 256ul || parsed == 512ul) {
             return static_cast<uint32_t>(parsed);
         }
         return 64u;
@@ -453,7 +453,8 @@ struct CompactMoeCache {
         const uint64_t h_row_bytes    = uint64_t(hidden) * 2ULL;
         const uint64_t need_gu_bytes  = uint64_t(cap) * up_row_bytes;
         const uint64_t need_act_bytes = uint64_t(cap) * act_row_bytes;
-        const uint64_t need_rt_bytes  = uint64_t(cap + rows * top_k) * h_row_bytes;
+        const uint64_t max_ovf_rows   = (uint64_t(rows) * top_k / (m_exp + 1u) + 1u) * m_exp;
+        const uint64_t need_rt_bytes  = (uint64_t(cap) + max_ovf_rows) * h_row_bytes;
         const uint64_t x_bkt_bytes    = detail::align_up_256(uint64_t(cap) * h_row_bytes);
         const uint64_t ovf_x_bytes    = detail::align_up_256(uint64_t(m_exp) * h_row_bytes);
         const uint64_t ovf_gu_bytes   = detail::align_up_256(uint64_t(m_exp) * up_row_bytes);

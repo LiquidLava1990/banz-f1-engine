@@ -506,7 +506,7 @@ void Builder::place() {
             if (const char* mv = std::getenv("BANZ_DSV41_COMPACT_MOE_M"); mv != nullptr && mv[0] != '\0') {
                 const unsigned long parsed = std::strtoul(mv, nullptr, 10);
                 if (parsed == 16ul || parsed == 32ul || parsed == 64ul ||
-                    parsed == 128ul || parsed == 256ul || parsed == 512ul) {
+                    parsed == 128ul || parsed == 192ul || parsed == 256ul || parsed == 512ul) {
                     m_exp = static_cast<uint32_t>(parsed);
                 }
             }
@@ -524,7 +524,8 @@ void Builder::place() {
                 const uint64_t h_rb = uint64_t(hidden) * 2ULL;
                 const uint64_t need_gu = uint64_t(cap) * up_rb;
                 const uint64_t need_act = uint64_t(cap) * act_rb;
-                const uint64_t need_rt = uint64_t(cap + rows * top_k + n_local * (m_exp - 1u)) * h_rb;
+                const uint64_t max_ovf_rows = (uint64_t(rows) * top_k / (m_exp + 1u) + 1u) * m_exp;
+                const uint64_t need_rt = (uint64_t(cap) + max_ovf_rows) * h_rb;
                 const uint64_t scratch = au256(uint64_t(cap) * h_rb) +
                                          au256(uint64_t(m_exp) * h_rb) +
                                          au256(uint64_t(m_exp) * up_rb) +

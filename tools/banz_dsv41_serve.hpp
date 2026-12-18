@@ -448,24 +448,20 @@ inline std::vector<int32_t> best_ids(const std::vector<float>& logits, size_t k)
     return ids;
 }
 
-// Greedy: the first maximum (model.py argmax), its probability the softmax over the whole vocab.
+// Greedy: the first maximum (model.py argmax). Runner does not emit per-token logprobs, so skip the 129K exp() loop.
 inline Pick greedy(const std::vector<float>& logits) {
-    const auto  it  = std::max_element(logits.begin(), logits.end());
-    const float top = *it;
-    double      sum = 0.0;
-    for (const float v : logits) sum += std::exp(double(v) - double(top));
-    Pick p;
-    p.token   = int32_t(it - logits.begin());
-    p.logprob = -std::log(sum);
-    p.prob    = std::exp(p.logprob);
-    return p;
+    if (logits.empty()) return Pick{};
+    const auto it = std::max_element(logits.begin(), logits.end());
+    if (!std::isfinite(*it)) return Pick{};
+    return Pick{int32_t(it - logits.begin()), 1.0, 0.0};
 }
 
 // The request's sampler at decode step `step`: greedy at temperature 0, else banz_topk's seeded draw over the 64
 // best (BF16 logits). A token of -1 means non-finite logits.
 inline Pick sample(const std::vector<float>& logits, const p3::SamplingParams& sp, uint64_t step) {
-    if (logits.empty() || !std::isfinite(*std::max_element(logits.begin(), logits.end()))) return Pick{};
+    if (logits.empty()) return Pick{};
     if (!(sp.temperature > 1e-6f)) return greedy(logits);
+    if (!std::isfinite(*std::max_element(logits.begin(), logits.end()))) return Pick{};
     std::vector<banz_topk::TopkCandidate> cands;
     for (const int32_t id : best_ids(logits, kSampleTopK)) {
         cands.push_back({banz_topk::f32_to_bf16_rne(logits[size_t(id)]), id});

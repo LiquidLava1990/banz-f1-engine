@@ -655,13 +655,18 @@ struct MmeAttnCache {
             if (kvl > max_kv_len) max_kv_len = kvl;
             if (kvl > w) needs_bt = true;
         }
-        // Reset per-layer slab so working set stays hot in L3 (~3 MB vs 104 MB).
-        tile_metas.clear();
-        slab_used = 0u;
-        const uint64_t ckey = uint64_t(lid);
+        // Key by (mask_va, k_cache_va, w, rr, rs, eff_rows) so reader layers reuse their index-source layer's
+        // packed tiles (~31/40 cache hits, ~7-10 MiB total slab per step).
+        const uint64_t k_src_va = tensor_va(lp.k_cache_t);
+        uint64_t ckey = 14695981039346656037ULL;
+        for (uint64_t v : {needs_bt ? lp.mask_va : uint64_t(0), needs_bt ? k_src_va : uint64_t(0),
+                           uint64_t(lp.sliding_window), uint64_t(lp.ring_rows),
+                           uint64_t(lp.ring_slots), uint64_t(eff_rows)}) {
+            ckey = mix(ckey, v);
+        }
         const uint32_t n_qchunks = (eff_rows + kMmeAttnBq - 1u) / kMmeAttnBq;
-        auto cit = step_packed_tiles.end();
-        if (true) {
+        auto cit = step_packed_tiles.find(ckey);
+        if (cit == step_packed_tiles.end()) {
             if (prof_on) ++ma_miss;
             const size_t first_meta = tile_metas.size();
             uint32_t layer_max_u = 0u;
@@ -886,7 +891,7 @@ struct MmeAttnCache {
                 }
                 if (u_tot > layer_max_u) layer_max_u = u_tot;
             }
-            cit = step_packed_tiles.insert_or_assign(ckey, CachedTiles{first_meta, tile_metas.size() - first_meta, layer_max_u}).first;
+            cit = step_packed_tiles.emplace(ckey, CachedTiles{first_meta, tile_metas.size() - first_meta, layer_max_u}).first;
         } else if (prof_on) {
             ++ma_hits;
         }
