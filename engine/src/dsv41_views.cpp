@@ -79,7 +79,7 @@ bool provide_kv(const StepViews& v, const OpDispatchRecord& rec, uint32_t rows, 
         }
         const binders::TensorArg cache =
             binders::tensor_4d(kv.pool_va, ge::kTpcDtBf16, kv.kv_row, block, 1u, kv.pool_rows / block);
-        table.view("k_cache", cache).view("v_cache", cache);
+        table.view("k_cache", cache).view("v_cache", cache).i32("flags", 1 << 18);
         table.view("block_tables", binders::tensor_2d(kv.block_va, ge::kTpcDtInt32, kv.read_blocks, rows));
         table.va("seq_meta", kv.meta_va).va("mask_or_indices", kv.mask_va);
         if (split_layer(kv)) table.view("win_cache", ring_view(kv));

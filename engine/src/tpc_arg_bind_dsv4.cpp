@@ -77,7 +77,10 @@ void rule_dsv4_swiglu_q32(Rule& r) {
     checked(r, "out", tensor_2d(0, kBf16, inter, t));
     r.f32("limit", 10.0f);
     r.i32("use_weight", 1);
-    r.space2(ceil_div(inter, 128u), t);
+    const uint32_t g0 = ceil_div(inter, 128u);
+    const uint32_t d1 = std::min(t, 24u);
+    const uint32_t d0 = std::max(1u, 24u / std::max(1u, d1));
+    r.space({g0, t, 1u}, {ceil_div(g0, d0), ceil_div(t, std::max(1u, d1)), 1u});
 }
 
 // banz_dsv4_hc_norm_q32_bf16.c: one member per row. flags: bit 0 hc_pre over 4 copies (x [D, 4, R]),
@@ -168,7 +171,10 @@ void rule_dsv4_moe_combine(Rule& r) {
     checked(r, "out", tensor_2d(0, kBf16, dim, t));
     r.i32("mode", 0);
     r.i32_fixed("top_k", static_cast<int32_t>(k));
-    r.space2(ceil_div(dim, 128u), t);
+    const uint32_t g0 = ceil_div(dim, 128u);
+    const uint32_t d1 = std::min(t, 24u);
+    const uint32_t d0 = std::max(1u, 24u / std::max(1u, d1));
+    r.space({g0, t, 1u}, {ceil_div(g0, d0), ceil_div(t, std::max(1u, d1)), 1u});
 }
 
 // Slots of the three partial buffers: the first of their views, else `parts` (a rank-local buffer).

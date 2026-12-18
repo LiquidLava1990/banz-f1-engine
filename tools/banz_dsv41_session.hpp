@@ -31,6 +31,7 @@
 #include "banz/dsv41_engram.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
@@ -228,6 +229,103 @@ struct TapRow {
 // it fed. Empty: no step reads its tap.
 using TapSink = std::function<bool(const dw::RankDriver&, uint64_t arena, const std::vector<TapRow>&, std::string&)>;
 
+// Dynamic active-slot indexer trimming (BANZ_DSV41_ACTIVE_IDX_SLOTS=1, default on).
+// Both banz_dsv41_idx_score_bf16 and banz_dsv41_idx_select_bf16 read S = get_dim_size(scores, 0)
+// dynamically (multiple of 128), while bits/summ only require >= the size for S. Shrinking scores
+// from full compiled ip.slots (up to 65536) to the smallest power-of-2 multiple of 128 covering
+// the launch's max active compressed slot cuts idx_allreduce bytes and packs idx_score onto all 24 TPCs.
+inline bool active_idx_on() {
+    const char* v = std::getenv("BANZ_DSV41_ACTIVE_IDX_SLOTS");
+    return v == nullptr || v[0] != '0';
+}
+
+inline bool skip_slot_zero_on() {
+    const char* v = std::getenv("BANZ_DSV41_SKIP_SLOT_ZERO");
+    return v == nullptr || v[0] != '0';
+}
+
+struct ActiveIdxLayerOps {
+    const banz::OpDispatchRecord* score       = nullptr;
+    const banz::OpDispatchRecord* allreduce   = nullptr;
+    const banz::OpDispatchRecord* cand_select = nullptr;
+    const banz::OpDispatchRecord* select      = nullptr;
+    uint64_t                      scores_va   = 0u;
+    uint32_t                      full_slots  = 0u;
+    uint32_t                      rows        = 0u;
+    uint32_t                      ratio       = 1u;
+    uint32_t                      cand        = 0u;
+    bool                          use_cand    = false;
+};
+
+struct ActiveIdxPlanIndex {
+    std::unordered_map<int32_t, ActiveIdxLayerOps> layers;
+};
+
+struct ActiveIdxCache {
+    std::unordered_map<uint64_t, ActiveIdxPlanIndex>    plans;
+    std::unordered_map<uint64_t, ::ge::PreparedLaunch>  launches;
+    bool                                                logged_active = false;
+    bool                                                logged_skip_zero = false;
+
+    static uint64_t mix(uint64_t h, uint64_t v) noexcept {
+        return (h ^ v) * 1099511628211ULL;
+    }
+
+    void clear(::ge::DirectScalCard& dev) noexcept {
+        if (dev.is_open()) {
+            for (auto& kv : launches) {
+                if (kv.second.valid()) dev.free_prepared_launch(kv.second);
+            }
+        }
+        launches.clear();
+        plans.clear();
+    }
+
+    const ActiveIdxPlanIndex& index_for(const dw::RankDriver& d, uint64_t arena) {
+        uint64_t key = 14695981039346656037ULL;
+        key = mix(key, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&d)));
+        key = mix(key, arena);
+        key = mix(key, static_cast<uint64_t>(d.trace().ops.size()));
+        if (const auto it = plans.find(key); it != plans.end()) return it->second;
+
+        ActiveIdxPlanIndex out;
+        const auto& spec = d.graph().spec();
+        const auto& plan = d.activation_plan();
+        const uint32_t cand = spec.attention.sparse_indexer.candidate_topk_blocks;
+        std::unordered_map<int32_t, ActiveIdxLayerOps> tmp;
+        for (const banz::OpDispatchRecord& op : d.trace().ops) {
+            if (op.layer_idx < 0 || !spec.is_index_source_layer(static_cast<uint32_t>(op.layer_idx))) continue;
+            if (op.op_name == "idx_score") {
+                tmp[op.layer_idx].score = &op;
+            } else if (op.op_name == "idx_allreduce") {
+                tmp[op.layer_idx].allreduce = &op;
+            } else if (op.op_name == "idx_cand_select") {
+                tmp[op.layer_idx].cand_select = &op;
+            } else if (op.op_name == "idx_select") {
+                tmp[op.layer_idx].select = &op;
+            }
+        }
+        for (auto& [lid, lo] : tmp) {
+            if (lo.score == nullptr || lo.allreduce == nullptr || lo.select == nullptr) continue;
+            const act::PlannedBuffer* x = dw::collective_x(plan, *lo.allreduce);
+            const uint32_t rows = lo.score->rows;
+            if (x == nullptr || x->dtype != ge::kTpcDtBf16 || rows == 0u) continue;
+            const uint64_t row_bytes = uint64_t(rows) * sizeof(uint16_t);
+            if (x->bytes == 0u || (x->bytes % row_bytes) != 0u) continue;
+            const uint64_t full = x->bytes / row_bytes;
+            if (full == 0u || full > 0xFFFFFFFFull || (full % 128u) != 0u) continue;
+            lo.scores_va  = arena + x->offset;
+            lo.full_slots = static_cast<uint32_t>(full);
+            lo.rows       = rows;
+            lo.ratio      = std::max(1u, spec.compress_ratio(static_cast<uint32_t>(lid)));
+            lo.use_cand   = spec.uses_candidates(static_cast<uint32_t>(lid));
+            lo.cand       = cand;
+            out.layers.emplace(lid, lo);
+        }
+        return plans.emplace(key, std::move(out)).first->second;
+    }
+};
+
 struct Rank {
     Rank() = default;
     Rank(const Rank&)            = delete;
@@ -235,6 +333,7 @@ struct Rank {
     // The FP32 hook slot is let go first (it reads the collective), then this rank's share of the collective: the last
     // rank's share closes it.
     ~Rank() {
+        active_idx.clear(card.dev());
         roce_fp32.reset();
         roce = nullptr;
         roce_mesh.reset();
@@ -268,6 +367,7 @@ struct Rank {
     std::unique_ptr<MtpRank>      mtp;             // Config::mtp: the DSpark plans and rings (setup_mtp), else none
     TapSink                       tap_sink;        // the DSpark hidden tap logger, set on rank 0 of a DSpark run
     std::unique_ptr<dw::EngramGatherPool> engram_pool;  // persistent gather workers for batched engram_rows
+    ActiveIdxCache                        active_idx;   // cached active-slot indexer prepared launches
 };
 
 // Chat slots of a rank's KV room (Config::max_slots, at least 1).
@@ -919,14 +1019,19 @@ inline bool reset_slot(Rank& r, uint32_t slot, std::string& err) {
     }
     if (slots == 1u) return reset(r, err);
     if (r.pool_va == 0u || r.slot_bytes == 0u) return (err = "KV slot reset: not set up", false);
-    if (!zero_device(r, r.pool_va + uint64_t(slot) * r.slot_bytes, r.slot_bytes, err)) {
-        return (err = "KV slot " + std::to_string(slot) + " reset: " + err, false);
-    }
-    for (const auto& [va, bytes] : r.key_pools) {
-        const uint64_t each = bytes / slots;
-        if (!zero_device(r, va + uint64_t(slot) * each, each, err)) {
-            return (err = "index key slot reset: " + err, false);
+    if (!skip_slot_zero_on()) {
+        if (!zero_device(r, r.pool_va + uint64_t(slot) * r.slot_bytes, r.slot_bytes, err)) {
+            return (err = "KV slot " + std::to_string(slot) + " reset: " + err, false);
         }
+        for (const auto& [va, bytes] : r.key_pools) {
+            const uint64_t each = bytes / slots;
+            if (!zero_device(r, va + uint64_t(slot) * each, each, err)) {
+                return (err = "index key slot reset: " + err, false);
+            }
+        }
+    } else if (r.rank == 0u && !r.active_idx.logged_skip_zero) {
+        r.active_idx.logged_skip_zero = true;
+        std::fprintf(stderr, "[INFO] dsv41 reset_slot: skipping KV/key_pool H2D zero (BANZ_DSV41_SKIP_SLOT_ZERO=1)\n");
     }
     if (slot < r.ngram.size()) r.ngram[slot] = dw::NgramState{};
     return reset_slot_tails(r, slot, err);
@@ -1148,16 +1253,224 @@ inline dw::CollectiveCb collective(Rank& r) {
 // arena), so a step builds no binder and the executor reuses its bound launches, kept chains and pre-flight
 // (LiveStepBuffers::tpc_bind_key). The step runs the executor's kept plan in place (execute_live_step_status): no
 // per-step copy of its records.
+inline bool launch_active_idx_op(
+    Rank& r, dw::RankDriver& d, uint64_t arena,
+    const std::function<bool(const banz::OpDispatchRecord&, ::ge::TpcLaunchParams&, std::string*)>& tpc_cb,
+    const ActiveIdxLayerOps& lo, uint32_t kind, uint32_t s_act, std::string* err) {
+    const banz::OpDispatchRecord* op = kind == 0u ? lo.score : (kind == 1u ? lo.cand_select : lo.select);
+    if (op == nullptr) {
+        if (err != nullptr) *err = "active_idx: missing op record for kind " + std::to_string(kind);
+        return false;
+    }
+    auto& dev = r.card.dev();
+    const uint64_t epoch = dev.kernel_epoch();
+    uint64_t key = 14695981039346656037ULL;
+    key = ActiveIdxCache::mix(key, arena);
+    key = ActiveIdxCache::mix(key, static_cast<uint64_t>(op->layer_idx));
+    key = ActiveIdxCache::mix(key, static_cast<uint64_t>(kind));
+    key = ActiveIdxCache::mix(key, static_cast<uint64_t>(lo.rows));
+    key = ActiveIdxCache::mix(key, static_cast<uint64_t>(s_act));
+    key = ActiveIdxCache::mix(key, epoch);
+    auto it = r.active_idx.launches.find(key);
+    if (it == r.active_idx.launches.end() || !it->second.valid()) {
+        const ::ge::TpcKernelSlot* slot = d.executor().tpc_registry().find(op->tpc_kernel_name);
+        if (slot == nullptr) {
+            if (err != nullptr) *err = "active_idx: kernel not loaded: " + op->tpc_kernel_name;
+            return false;
+        }
+        ::ge::TpcLaunchParams params{};
+        params.kernel_text_hbm_va = slot->hbm_va;
+        params.small_vlm          = slot->image.small_vlm;
+        params.code_hash          = slot->code_hash != 0ull ? slot->code_hash : slot->fnv1a_hash;
+        params.grid_size[0]       = op->tpc_grid_x;
+        params.box_size[0]        = 1u;
+        if (!tpc_cb || !tpc_cb(*op, params, err)) return false;
+        bool patched = false;
+        for (::ge::BlockTpcTensor& t : params.tensors) {
+            const uint64_t t_va = uint64_t(t.base_addr_low) | (uint64_t(t.base_addr_high) << 32u);
+            if (t_va == lo.scores_va && t.dim_0_size == lo.full_slots && t.dim_1_size == lo.rows) {
+                const uint32_t orig_cfg = t.tensor_config;
+                const uint32_t orig_pad = t.padding_value;
+                t = ::ge::make_tpc_tensor_2d(lo.scores_va, ::ge::kTpcDtBf16, s_act, lo.rows);
+                t.tensor_config = orig_cfg;
+                t.padding_value = orig_pad;
+                patched = true;
+                break;
+            }
+        }
+        if (!patched) {
+            if (err != nullptr) *err = "active_idx: failed to locate scores tensor for " + op->op_name;
+            return false;
+        }
+        constexpr uint32_t kTpcs = 24u;
+        if (kind == 0u) {
+            const uint32_t st = s_act / 128u;
+            const uint32_t d1 = std::min(lo.rows, kTpcs);
+            const uint32_t d0 = std::max(1u, kTpcs / d1);
+            params.grid_size[0] = st;
+            params.grid_size[1] = lo.rows;
+            params.grid_size[2] = 1u;
+            params.box_size[0]  = std::max(1u, (st + d0 - 1u) / d0);
+            params.box_size[1]  = std::max(1u, (lo.rows + d1 - 1u) / d1);
+            params.box_size[2]  = 1u;
+        } else {
+            params.grid_size[0] = 1u;
+            params.grid_size[1] = lo.rows;
+            params.grid_size[2] = 1u;
+            params.box_size[0]  = 1u;
+            params.box_size[1]  = std::max(1u, (lo.rows + kTpcs - 1u) / kTpcs);
+            params.box_size[2]  = 1u;
+        }
+        ::ge::PreparedLaunch pl{};
+        if (!dev.prepare_tpc_launch(params, pl, err, /*invalidate_icache=*/true)) return false;
+        if (it != r.active_idx.launches.end() && it->second.valid()) dev.free_prepared_launch(it->second);
+        it = r.active_idx.launches.insert_or_assign(key, std::move(pl)).first;
+    }
+    return dev.launch_prepared_sync(it->second, nullptr, err, it->second.code_hash);
+}
+
 inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs& in, dw::CollectiveCb cb,
                        std::string& err) {
     if (!ct::fill_inputs(r.card, d.activation_plan(), arena, in, err)) return false;
     banz::LiveStepBuffers& bufs = d.step_buffers(arena);
+    banz::StepOpHooks      saved_hooks{};
+    bool                   wrapped_hooks = false;
+    if (active_idx_on() && r.cfg != nullptr && r.cfg->indexer && r.card.dev().is_open()) {
+        const ActiveIdxPlanIndex& idx = r.active_idx.index_for(d, arena);
+        if (!idx.layers.empty()) {
+            int32_t max_pos = -1;
+            if (const auto pit = in.find("step.positions"); pit != in.end() && (pit->second.size() % 4u) == 0u) {
+                const size_t npos = pit->second.size() / 4u;
+                for (size_t j = 0; j < npos; ++j) {
+                    int32_t pv = -1;
+                    std::memcpy(&pv, pit->second.data() + j * 4u, 4u);
+                    if (pv > max_pos) max_pos = pv;
+                }
+            }
+            const bool has_roce_bf16 = r.roce != nullptr && r.roce->has_deterministic_reduce_hook();
+            const uint64_t scratch_cap =
+                r.card.dev().scratch_host_ptr() != nullptr ? r.card.dev().scratch_bytes() : 0u;
+            std::array<uint32_t, 128> active_slots{};
+            std::array<uint8_t, 128>  cand_layers{};
+            bool any_trimmed = false;
+            uint32_t sample_full = 0u, sample_act = 0u;
+            for (const auto& [lid, lo] : idx.layers) {
+                if (lid < 0 || static_cast<size_t>(lid) >= active_slots.size()) continue;
+                const uint32_t C = max_pos < 0 ? 0u : static_cast<uint32_t>(max_pos + 1) / lo.ratio;
+                const uint32_t nb = (C + 7u) / 8u;
+                const uint32_t need_n = lo.use_cand ? 8u * std::min(nb, lo.cand) : C;
+                uint32_t s_act = 128u;
+                while (s_act < need_n && s_act < lo.full_slots) s_act <<= 1u;
+                s_act = std::min(s_act, lo.full_slots);
+                const uint64_t bytes = uint64_t(s_act) * uint64_t(lo.rows) * sizeof(uint16_t);
+                if (s_act < lo.full_slots && (has_roce_bf16 || bytes <= scratch_cap)) {
+                    active_slots[static_cast<size_t>(lid)] = s_act;
+                    cand_layers[static_cast<size_t>(lid)]  = lo.cand_select != nullptr ? 1u : 0u;
+                    if (!any_trimmed) {
+                        sample_full = lo.full_slots;
+                        sample_act  = s_act;
+                    }
+                    any_trimmed = true;
+                }
+            }
+            if (any_trimmed) {
+                if (r.rank == 0u && !r.active_idx.logged_active) {
+                    r.active_idx.logged_active = true;
+                    std::fprintf(stderr,
+                                 "[INFO] dsv41 active_idx: trimming indexer scores (max_pos=%d, e.g. %u -> %u slots, "
+                                 "BANZ_DSV41_ACTIVE_IDX_SLOTS=1)\n",
+                                 max_pos, sample_full, sample_act);
+                }
+                saved_hooks   = bufs.op_hooks;
+                wrapped_hooks = true;
+                const auto* tpc_cb = &bufs.tpc_params_cb;
+                auto orig_skip = saved_hooks.skip;
+                auto orig_sync = saved_hooks.sync_after;
+                auto orig_after = saved_hooks.after;
+                bufs.op_hooks.skip = [orig_skip, active_slots](const banz::OpDispatchRecord& rec) -> bool {
+                    if (orig_skip && orig_skip(rec)) return true;
+                    if (rec.layer_idx >= 0 && static_cast<size_t>(rec.layer_idx) < active_slots.size() &&
+                        active_slots[static_cast<size_t>(rec.layer_idx)] != 0u) {
+                        return rec.op_name == "idx_score" || rec.op_name == "idx_cand_select" ||
+                               rec.op_name == "idx_select";
+                    }
+                    return false;
+                };
+                bufs.op_hooks.sync_after = [orig_sync, active_slots, cand_layers](
+                                               const banz::OpDispatchRecord& rec) -> bool {
+                    if (orig_sync && orig_sync(rec)) return true;
+                    if (rec.layer_idx >= 0 && static_cast<size_t>(rec.layer_idx) < active_slots.size() &&
+                        active_slots[static_cast<size_t>(rec.layer_idx)] != 0u &&
+                        cand_layers[static_cast<size_t>(rec.layer_idx)] != 0u && rec.op_name == "idx_cand_emit") {
+                        return true;
+                    }
+                    return false;
+                };
+                bufs.op_hooks.after = [&r, &d, arena, tpc_cb, &idx, orig_after, active_slots, cand_layers](
+                                          const banz::OpDispatchRecord& rec, std::string* e) -> bool {
+                    if (orig_after && !orig_after(rec, e)) return false;
+                    if (rec.layer_idx >= 0 && static_cast<size_t>(rec.layer_idx) < active_slots.size() &&
+                        active_slots[static_cast<size_t>(rec.layer_idx)] != 0u &&
+                        cand_layers[static_cast<size_t>(rec.layer_idx)] != 0u && rec.op_name == "idx_cand_emit") {
+                        return launch_active_idx_op(r, d, arena, *tpc_cb, idx.layers.at(rec.layer_idx), 2u,
+                                                    active_slots[static_cast<size_t>(rec.layer_idx)], e);
+                    }
+                    return true;
+                };
+                dw::CollectiveCb inner_cb = std::move(cb);
+                cb = [&r, &d, arena, tpc_cb, &idx, active_slots, has_roce_bf16,
+                      inner_cb = std::move(inner_cb)](const banz::OpDispatchRecord& rec, uint64_t token,
+                                                      std::string* e) mutable -> bool {
+                    if (rec.op_name == "idx_allreduce" && rec.layer_idx >= 0 &&
+                        static_cast<size_t>(rec.layer_idx) < active_slots.size() &&
+                        active_slots[static_cast<size_t>(rec.layer_idx)] != 0u) {
+                        const uint32_t s_act = active_slots[static_cast<size_t>(rec.layer_idx)];
+                        const auto&    lo    = idx.layers.at(rec.layer_idx);
+                        if (!launch_active_idx_op(r, d, arena, *tpc_cb, lo, 0u, s_act, e)) {
+                            r.reduce->abort();
+                            return false;
+                        }
+                        const size_t numel = size_t(s_act) * size_t(lo.rows);
+                        const size_t bytes = numel * sizeof(uint16_t);
+                        if (has_roce_bf16) {
+                            if (!r.roce->allreduce_device_bf16_deterministic_rank(
+                                    r.rank, lo.scores_va, lo.scores_va, numel, kRoceFp32TimeoutMs, e)) {
+                                return false;
+                            }
+                        } else {
+                            auto& dev = r.card.dev();
+                            if (!dev.memcpy_d2h(dev.scratch_dev_va(), lo.scores_va, bytes, nullptr, e)) {
+                                r.reduce->abort();
+                                return false;
+                            }
+                            if (!r.reduce->all_reduce(r.rank, dev.scratch_host_ptr(), bytes,
+                                                      banz::ReduceDtype::Bf16, e)) {
+                                return false;
+                            }
+                            if (!dev.memcpy_h2d(lo.scores_va, dev.scratch_dev_va(), bytes, nullptr, e)) {
+                                r.reduce->abort();
+                                return false;
+                            }
+                        }
+                        const uint32_t next_kind = lo.cand_select != nullptr ? 1u : 2u;
+                        if (!launch_active_idx_op(r, d, arena, *tpc_cb, lo, next_kind, s_act, e)) {
+                            r.reduce->abort();
+                            return false;
+                        }
+                        return true;
+                    }
+                    return inner_cb(rec, token, e);
+                };
+            }
+        }
+    }
     bufs.collective_cb          = std::move(cb);
     d.executor().set_card(&r.card.dev());
     banz::LiveStepStatus st;
     d.executor().execute_live_step_status(d.request(), bufs, &st);
     d.executor().set_card(nullptr);
     bufs.collective_cb = nullptr;  // the kept buffers hold no step's collective between steps
+    if (wrapped_hooks) bufs.op_hooks = std::move(saved_hooks);
     if (!st.ok) {
         r.reduce->abort();
         return (err = "live step: " + (st.error.empty() ? std::string("refused") : st.error), false);
@@ -1560,11 +1873,27 @@ inline bool row_meta(const dw::DenseKvVa& kv, int32_t p, bool card_topk, std::ve
 // Sink layer `kv`'s seq_meta {4, rows} and list {list_width, rows} over launch rows at `positions` (-1: padding),
 // -1 past each row's entries; `host_len` gets the entries the host gives a row (with the card's top-k, its ring part).
 inline bool layer_meta(const dw::DenseKvVa& kv, const std::vector<int32_t>& positions, bool card_topk,
-                       std::vector<int32_t>& seq, std::vector<int32_t>& list, size_t& host_len, std::string& err) {
+                       std::vector<int32_t>& seq, std::vector<int32_t>& list, size_t& host_len, std::string& err,
+                       bool need_list = true) {
     seq.assign(positions.size() * 4u, 0);
-    list.assign(positions.size() * kv.list_width, -1);
+    if (need_list) list.assign(positions.size() * kv.list_width, -1);
     std::vector<int32_t> s, l;
     for (size_t j = 0; j < positions.size(); ++j) {
+        if (!need_list) {
+            const int32_t p = positions[j];
+            if (p < 0) {
+                seq[j * 4u + 1u] = -1;
+            } else if (card_topk && dw::reads_compressed(kv)) {
+                const uint32_t groups = uint32_t(p + 1) / kv.read_ratio;
+                const auto cs = dw::compressed_seq_meta(kv.window, groups, p, std::min(groups, kTopK));
+                std::copy(cs.begin(), cs.end(), seq.begin() + std::ptrdiff_t(j * 4u));
+            } else {
+                const bool ok = row_meta(kv, p, card_topk, s, l, err);
+                if (!ok || s.size() != 4u) return false;
+                std::copy(s.begin(), s.end(), seq.begin() + std::ptrdiff_t(j * 4u));
+            }
+            continue;
+        }
         const bool ok = row_meta(kv, positions[j], card_topk, s, l, err);
         if (!ok || s.size() != 4u || l.size() > kv.list_width) {
             const std::string why = ok ? "seq_meta or list off its shape" : err;
@@ -1600,12 +1929,14 @@ inline bool put_lists(Rank& r, const dw::DenseKvVa& kv, const std::vector<int32_
 inline bool write_batch_meta(Rank& r, BucketPlan& b, const std::vector<int32_t>& positions, std::string& err) {
     const bool card_topk = r.cfg->indexer, whole = meta_slab_on();
     static const std::vector<int32_t> kEmptyList;
+    std::vector<int32_t> seq, list;
     for (size_t i = 0; i < b.views.kv.size(); ++i) {
         const dw::DenseKvVa& kv = b.views.kv[i];
-        std::vector<int32_t> seq, list;
+        seq.clear();
+        list.clear();
         size_t               host_len = 0u;
-        if (!layer_meta(kv, positions, card_topk, seq, list, host_len, err)) return false;
         const bool owns_list = i < r.list_slice.size() && r.list_slice[i] == i;
+        if (!layer_meta(kv, positions, card_topk, seq, list, host_len, err, owns_list)) return false;
         if (whole && !pack_meta(*b.slab, r.list_slice, i, seq, owns_list ? list : kEmptyList)) {
             return (err = "layer " + std::to_string(kv.layer) + ": batched seq_meta or list past its slab part", false);
         }
@@ -2258,3 +2589,4 @@ inline bool mtp_draft(Rank& r, uint32_t slot, int32_t p, int32_t anchor, const s
 }
 
 } // namespace banz::dsv41::session
+
