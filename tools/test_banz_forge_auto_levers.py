@@ -303,7 +303,7 @@ def test_decode_kernel_overrides() -> None:
     inventory = bf.get_85_elf_inventory(KERNELS_DIR)
     assert inventory["wave16_unaccounted"] == []
     assert inventory["wave16_missing"] == []
-    assert inventory["total_c_source_count"] == 137 == bf.ELF_CATALOG_TOTAL_W23
+    assert inventory["total_c_source_count"] == 139 == bf.ELF_CATALOG_TOTAL_W23
     for model, scope, ops in (
         ("glm53_flash", "tp4_runner_levers", {"kda_mega"}),
         ("qwen4_35b_a3b", "tp1_runner_levers",
@@ -970,7 +970,7 @@ def test_exact_cpp_parse_kv_and_cli_flags_cross_check() -> None:
         bf.UNIFIED_RUNNER_NAME: uni_cpp.read_text(encoding="utf-8", errors="replace"),
     }
 
-    # Explicit internal P1-2 regression exclusion checks
+    # Explicit Opus P1-2 regression exclusion checks
     assert {"prmoe_1box", "device_route_sort", "prmoe_reg2_t8", "mme_moe_lossy_oracle_verified",
             "mme_attn_fast_f8", "flash_exp2_poly"}.isdisjoint(real_acc["banz_qwen4_runner"])
     assert {"cross_layer_mme_tpc_overlap", "h2d_coalesce", "roce_zero_copy_post",
