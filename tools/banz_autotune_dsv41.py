@@ -101,8 +101,8 @@ DEFAULT_TOGGLES: tuple[ToggleSpec, ...] = (
     ToggleSpec("BANZ_CHAIN_TURBO", "BANZ_CHAIN_TURBO", ("1", "0")),
     ToggleSpec("BANZ_CHAIN_MME_B2B", "BANZ_CHAIN_MME_B2B", ("1", "0")),
     ToggleSpec("BANZ_CHAIN_BATCH_CCB", "BANZ_CHAIN_BATCH_CCB", ("1", "0")),
-    ToggleSpec("BANZ_DSV41_CHAIN_SLAB_MIB", "BANZ_DSV41_CHAIN_SLAB_MIB", ("176", "192", "128")),
-    ToggleSpec("BANZ_DSV41_BUCKETS", "BANZ_DSV41_BUCKETS", ("1,8,32,512", "1,8,32", "1,4,8,16,32")),
+    ToggleSpec("BANZ_DSV41_CHAIN_SLAB_MIB", "BANZ_DSV41_CHAIN_SLAB_MIB", ("192", "176", "128")),
+    ToggleSpec("BANZ_DSV41_BUCKETS", "BANZ_DSV41_BUCKETS", ("1,8,32,2048", "1,8,32,512", "1,8,32", "1,4,8,16,32")),
     ToggleSpec("BANZ_DSV41_ENGRAM_THREADS", "BANZ_DSV41_ENGRAM_THREADS", ("4", "2", "1")),
     ToggleSpec("BANZ_DSV41_CACHE_DENSE_BF16", "BANZ_DSV41_CACHE_DENSE_BF16", ("0", "1")),
     ToggleSpec("BANZ_DSV41_BATCH_STEP", "BANZ_DSV41_BATCH_STEP", ("1", "0")),
@@ -116,7 +116,11 @@ DEFAULT_TOGGLES: tuple[ToggleSpec, ...] = (
     ToggleSpec("BANZ_DSV41_SKIP_SLOT_ZERO", "BANZ_DSV41_SKIP_SLOT_ZERO", ("1", "0")),
     ToggleSpec("BANZ_DSV41_MERGE_ROUTED_RUNS", "BANZ_DSV41_MERGE_ROUTED_RUNS", ("1", "0")),
     ToggleSpec("BANZ_DSV41_COMPACT_MOE_MME", "BANZ_DSV41_COMPACT_MOE_MME", ("1", "0")),
-    ToggleSpec("BANZ_DSV41_COMPACT_MOE_M", "BANZ_DSV41_COMPACT_MOE_M", ("64", "32", "128", "16")),
+    ToggleSpec("BANZ_DSV41_COMPACT_MOE_ARENA", "BANZ_DSV41_COMPACT_MOE_ARENA", ("1", "0")),
+    ToggleSpec("BANZ_DSV41_COMPACT_MOE_M", "BANZ_DSV41_COMPACT_MOE_M", ("128", "64", "256", "32", "16")),
+    ToggleSpec("BANZ_DSV41_MME_ATTN", "BANZ_DSV41_MME_ATTN", ("1", "0")),
+    ToggleSpec("BANZ_DSV41_MME_ATTN_MAX_CH", "BANZ_DSV41_MME_ATTN_MAX_CH", ("1536", "512", "256")),
+    ToggleSpec("BANZ_DSV41_SWZ_WEIGHTS", "BANZ_DSV41_SWZ_WEIGHTS", ("1", "0")),
     ToggleSpec("BANZ_DSV41_SHARED_ENGRAM", "BANZ_DSV41_SHARED_ENGRAM", ("1", "0")),
     ToggleSpec("BANZ_DSV41_ROCE_MIN_BYTES", "BANZ_DSV41_ROCE_MIN_BYTES", ("65536", "0")),
     ToggleSpec("BANZ_TILE_OVERLAP", "BANZ_TILE_OVERLAP", ("0", "1")),
@@ -1297,5 +1301,6 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
 
 

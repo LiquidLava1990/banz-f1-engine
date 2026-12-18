@@ -4,6 +4,8 @@
 #include "banz/layer_graph.hpp"
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <functional>
 #include <numeric>
 #include <unordered_map>
@@ -490,6 +492,75 @@ bool Builder::create(const OpDispatchRecord& rec, const ParamRoute& pr, const bi
 
 // Step inputs and gaps live the whole step. Buffers are placed by first use, larger first on a tie.
 void Builder::place() {
+    // Opt-in shrink of unused dense MoE buffers when CompactMoeCache replaces them at runtime.
+    // Extends moe_gu.last to cover moe_rout.last so first_fit keeps moe_rout disjoint from moe_gu's scratch tail.
+    if (in_.graph != nullptr && in_.seqs >= 256u) {
+        const char* cm = std::getenv("BANZ_DSV41_COMPACT_MOE_MME");
+        const char* ca = std::getenv("BANZ_DSV41_COMPACT_MOE_ARENA");
+        const auto& spec = in_.graph->spec();
+        if (cm != nullptr && std::strcmp(cm, "1") == 0 &&
+            ca != nullptr && std::strcmp(ca, "1") == 0 &&
+            spec.hf_model_type == "deepseek_v41_text" && spec.ffn.moe.enabled &&
+            spec.ffn.moe.n_routed_experts > 0u && spec.ffn.moe.moe_intermediate_size > 0u) {
+            uint32_t m_exp = 64u;
+            if (const char* mv = std::getenv("BANZ_DSV41_COMPACT_MOE_M"); mv != nullptr && mv[0] != '\0') {
+                const unsigned long parsed = std::strtoul(mv, nullptr, 10);
+                if (parsed == 16ul || parsed == 32ul || parsed == 64ul ||
+                    parsed == 128ul || parsed == 256ul || parsed == 512ul) {
+                    m_exp = static_cast<uint32_t>(parsed);
+                }
+            }
+            const uint32_t rows = in_.seqs;
+            if (m_exp < rows) {
+                const uint32_t ws = std::max(1u, in_.graph->world_size());
+                const uint32_t n_local = spec.ffn.moe.n_routed_experts / ws;
+                const uint32_t hidden = in_.hidden;
+                const uint32_t inter = spec.ffn.moe.moe_intermediate_size;
+                const uint32_t top_k = std::max(1u, spec.ffn.moe.num_experts_per_tok);
+                const uint32_t cap = n_local * m_exp;
+                auto au256 = [](uint64_t v) noexcept { return (v + 255ULL) & ~255ULL; };
+                const uint64_t up_rb = uint64_t(2u * inter) * 2ULL;
+                const uint64_t act_rb = uint64_t(inter) * 2ULL;
+                const uint64_t h_rb = uint64_t(hidden) * 2ULL;
+                const uint64_t need_gu = uint64_t(cap) * up_rb;
+                const uint64_t need_act = uint64_t(cap) * act_rb;
+                const uint64_t need_rt = uint64_t(cap + rows * top_k + n_local * (m_exp - 1u)) * h_rb;
+                const uint64_t scratch = au256(uint64_t(cap) * h_rb) +
+                                         au256(uint64_t(m_exp) * h_rb) +
+                                         au256(uint64_t(m_exp) * up_rb) +
+                                         au256(uint64_t(m_exp) * act_rb) +
+                                         au256(uint64_t(cap) * sizeof(int32_t)) +
+                                         au256(uint64_t(m_exp) * sizeof(int32_t)) +
+                                         au256(uint64_t(m_exp) * sizeof(float)) + 4096ULL;
+                const uint64_t gu_total = au256(need_gu + 4096ULL) + scratch + 4096ULL;
+                std::unordered_map<std::string, uint32_t> gu_idx, rt_idx;
+                auto ends_with = [](const std::string& s, const char* suf) {
+                    const size_t sl = std::strlen(suf);
+                    return s.size() >= sl && s.compare(s.size() - sl, sl, suf) == 0;
+                };
+                for (uint32_t i = 0u; i < plan_.buffers.size(); ++i) {
+                    PlannedBuffer& b = plan_.buffers[i];
+                    if (b.kind != Role::Out) continue;
+                    std::string base = b.name;
+                    if (const size_t at = base.find('@'); at != std::string::npos) base.resize(at);
+                    if (ends_with(base, ".moe_gu")) {
+                        if (gu_total < b.bytes) b.bytes = gu_total;
+                        gu_idx[base.substr(0, base.size() - 7u)] = i;
+                    } else if (ends_with(base, ".moe_act")) {
+                        if (need_act < b.bytes) b.bytes = need_act;
+                    } else if (ends_with(base, ".moe_rout")) {
+                        if (need_rt < b.bytes) b.bytes = need_rt;
+                        rt_idx[base.substr(0, base.size() - 9u)] = i;
+                    }
+                }
+                for (const auto& [pfx, gi] : gu_idx) {
+                    if (const auto it = rt_idx.find(pfx); it != rt_idx.end()) {
+                        plan_.buffers[gi].last = std::max(plan_.buffers[gi].last, plan_.buffers[it->second].last);
+                    }
+                }
+            }
+        }
+    }
     const auto end = static_cast<uint32_t>(plan_.records.empty() ? 0u : plan_.records.size() - 1u);
     for (auto& b : plan_.buffers) {
         if (b.kind != Role::Out) b.last = end;

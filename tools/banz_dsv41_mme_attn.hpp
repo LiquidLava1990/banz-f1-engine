@@ -1,0 +1,927 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+// Opt-in MME FlashAttention for DeepSeek V4.1 1214 large-row prefill chunks.
+// Controlled by BANZ_DSV41_MME_ATTN=1 (default off).
+//
+// Replaces the TPC sparse attention kernel (`mla_dsa_attn_decode_sink_bf16`, ~560 ms/chunk)
+// on rows >= 256 by union-gathering each bq=64 query sub-chunk's unique (pb, sl) KV rows
+// into 46 MiB on-die SRAM (d.slots()[0]) via `banz_dsv4_kv_gather_bf16.o`, then running
+// tiled MME QK^T -> `banz_mme_dsa_softmax_bf16.o` -> MME PV -> `banz_mme_prefill_flash_sink_bf16.o`
+// (Mode 3 with PF_FLAG_SINK). Zero transpose is needed because Q and O are already [512, 16, mb].
+
+#include "banz_dsv41_compact_moe.hpp"
+
+#include <algorithm>
+#include <chrono>
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+namespace banz::dsv41 {
+
+inline constexpr const char* kMmeAttnGatherFile  = "banz_dsv4_kv_gather_bf16.o";
+inline constexpr const char* kMmeAttnSoftmaxFile = "banz_mme_dsa_softmax_bf16.o";
+inline constexpr const char* kMmeAttnMergeFile   = "banz_mme_prefill_flash_sink_bf16.o";
+
+inline constexpr uint32_t kMmeAttnBq     = 64u;
+inline constexpr uint32_t kMmeAttnBk     = 1024u;
+inline constexpr uint32_t kMmeAttnHq     = 16u;
+inline constexpr uint32_t kMmeAttnDim    = 512u;
+inline constexpr uint32_t kMmeAttnMTile  = kMmeAttnBq * kMmeAttnHq; // 1024
+inline constexpr uint32_t kMmeAttnMaskW  = kMmeAttnBk / 32u;        // 32 uint32s/row
+inline uint32_t mme_attn_max_ch() noexcept {
+    static const uint32_t cap = []() noexcept -> uint32_t {
+        if (const char* v = std::getenv("BANZ_DSV41_MME_ATTN_MAX_CH"); v != nullptr && v[0] != '\0') {
+            const unsigned long parsed = std::strtoul(v, nullptr, 10);
+            if (parsed >= 16ul && parsed <= 16384ul) return static_cast<uint32_t>(parsed);
+        }
+        return 256u;
+    }();
+    return cap;
+}
+
+inline constexpr uint32_t kPfFlagResetAcc = (1u << 10);
+inline constexpr uint32_t kPfFlagFinalize = (1u << 11);
+inline constexpr uint32_t kPfFlagSink     = (1u << 16);
+
+inline bool mme_attn_on() noexcept {
+    static const bool on = []() noexcept {
+        const char* v = std::getenv("BANZ_DSV41_MME_ATTN");
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    }();
+    return on;
+}
+
+struct MmeAttnLayerPlan {
+    int32_t  layer_idx        = -1;
+    uint32_t rows             = 0u;
+    uint32_t block_tokens     = 0u;
+    uint32_t num_cache_blocks = 0u;
+    uint32_t read_blocks      = 0u;
+    uint32_t ring_rows        = 0u;
+    uint32_t ring_slots       = 0u;
+    uint32_t list_width       = 0u;
+    uint32_t sliding_window   = 0u;
+    uint32_t scale_log2e_bits = 0u;
+
+    uint64_t q_va             = 0ULL;
+    uint64_t bt_va            = 0ULL;
+    uint64_t seq_meta_va      = 0ULL;
+    uint64_t mask_va          = 0ULL;
+    uint64_t row_slots_va     = 0ULL;
+
+    ::ge::BlockTpcTensor k_cache_t{};
+    ::ge::BlockTpcTensor win_cache_t{};
+    ::ge::BlockTpcTensor out_t{};
+    ::ge::BlockTpcTensor attn_sink_t{};
+};
+
+struct MmeAttnPlanIndex {
+    bool                                          attempted = false;
+    bool                                          usable    = false;
+    uint32_t                                      rows      = 0u;
+    uint64_t                                      epoch     = 0ULL;
+    ::ge::MmeDescriptorTemplate                   tmpl_qk{};
+    ::ge::MmeDescriptorTemplate                   tmpl_pv{};
+    std::unordered_map<int32_t, MmeAttnLayerPlan> layers;
+    std::array<uint8_t, 128>                      layer_mask{};
+};
+
+struct MmeAttnCache {
+    RoceFp32Kernel k_gather{};
+    RoceFp32Kernel k_softmax{};
+    RoceFp32Kernel k_merge{};
+    bool           gather_borrowed  = false;
+    bool           softmax_borrowed = false;
+    bool           merge_borrowed   = false;
+    uint64_t       gather_va = 0ULL, gather_hash = 0ULL;
+    uint64_t       softmax_va = 0ULL, softmax_hash = 0ULL;
+    uint64_t       merge_va = 0ULL, merge_hash = 0ULL;
+    bool           gather_sv = false, softmax_sv = false, merge_sv = false;
+    bool           kernels_tried = false;
+    bool           logged_active = false;
+
+    // Tiny 64 KiB HBM staging for u_pb, u_sl, mask_u32, and dummy tensor (PDMA writes HBM).
+    ::ge::HbmAlloc hbm_scr{};
+    uint64_t       u_pb_va = 0ULL, u_sl_va = 0ULL, mask_hbm_va = 0ULL, dummy_va = 0ULL;
+
+    // SRAM tile layout inside d.slots()[0] (11.2 MiB total out of ~46 MiB free during attention).
+    uint64_t sram_k_va = 0ULL, sram_s_va = 0ULL, sram_p_va = 0ULL;
+    uint64_t sram_o_va = 0ULL, sram_oacc_va = 0ULL, sram_ml_va = 0ULL, sram_mlacc_va = 0ULL;
+
+    std::unordered_map<uint64_t, MmeAttnPlanIndex> plans;
+
+    // Cached 5-op PreparedChains keyed by (plan_ptr, layer_idx, q_chunk, tile_kind, epoch).
+    struct ChainEntry {
+        ::ge::PreparedChain ch{};
+        uint64_t            last_use = 0ULL;
+    };
+    std::unordered_map<uint64_t, ChainEntry> chains;
+    uint64_t                                 use_tick = 0ULL;
+
+    // Per-step D2H cache (cleared via begin_step()).
+    std::vector<int32_t>                             h_row_slots;
+    bool                                             have_row_slots = false;
+    std::unordered_map<uint64_t, std::vector<int32_t>> step_seq_meta;
+    std::unordered_map<uint64_t, std::vector<int32_t>> step_mask_lists;
+    // Keyed by (bt_va, slot): 1 row of block_tables per unique active slot.
+    std::unordered_map<uint64_t, std::vector<int32_t>> step_bt_rows;
+
+    // Reusable deduplication open-addressing hash table (65536 slots, epoch stamped, 0 allocs).
+    static constexpr uint32_t kHtMask = 65535u;
+    std::vector<uint64_t> ht_keys;
+    std::vector<uint32_t> ht_vals;
+    std::vector<uint32_t> ht_epoch;
+    uint32_t              cur_ht_epoch = 1u;
+
+    static constexpr uint32_t kTileWords = 6144u; // 24 KiB: upb[0..1023], usl[2048..3071], mask[4096..6143]
+    struct TileMeta {
+        uint32_t qc       = 0u;
+        uint32_t kind     = 0u;
+        size_t   slab_off = 0u;
+    };
+    struct CachedTiles {
+        size_t   first = 0u;
+        size_t   count = 0u;
+        uint32_t max_u = 0u;
+    };
+    std::vector<uint32_t>                     tile_slab;
+    size_t                                    slab_used = 0u;
+    std::vector<TileMeta>                     tile_metas;
+    std::unordered_map<uint64_t, CachedTiles> step_packed_tiles;
+    std::unordered_map<uint64_t, uint64_t>    step_mask_hash;
+    // Flat L1/L2 epoch-stamped lookup tables for single-slot qchunks (no hashing, no division).
+    std::vector<uint32_t>                     ring_ep, ring_uid;
+    std::vector<uint32_t>                     comp_ep, comp_uid;
+    uint32_t                                  flat_epoch = 1u;
+
+    static uint64_t mix(uint64_t h, uint64_t v) noexcept {
+        return (h ^ v) * 1099511628211ULL;
+    }
+
+    static bool is_q_rope_op(const std::string& name) noexcept {
+        return name == "attn_causal_paged/rope_tail_bf16" || name == "attn_mla_dsa_sparse/rope_tail_bf16";
+    }
+
+    static bool is_sink_attn_op(const std::string& name) noexcept {
+        return name == "attn_causal_paged/mla_dsa_attn_decode_sink_bf16" ||
+               name == "attn_mla_dsa_sparse/mla_dsa_attn_decode_sink_bf16";
+    }
+
+    static uint64_t tensor_va(const ::ge::BlockTpcTensor& t) noexcept {
+        return uint64_t(t.base_addr_low) | (uint64_t(t.base_addr_high) << 32u);
+    }
+
+    void begin_step() {
+        have_row_slots = false;
+        step_seq_meta.clear();
+        step_mask_lists.clear();
+        step_bt_rows.clear();
+        step_packed_tiles.clear();
+        step_mask_hash.clear();
+        tile_metas.clear();
+        slab_used = 0u;
+    }
+
+    void reset_ht() {
+        if (ht_keys.size() != kHtMask + 1u) {
+            ht_keys.assign(kHtMask + 1u, 0ULL);
+            ht_vals.assign(kHtMask + 1u, 0u);
+            ht_epoch.assign(kHtMask + 1u, 0u);
+            cur_ht_epoch = 1u;
+            return;
+        }
+        ++cur_ht_epoch;
+        if (cur_ht_epoch == 0u) {
+            ht_epoch.assign(kHtMask + 1u, 0u);
+            cur_ht_epoch = 1u;
+        }
+    }
+
+    bool ht_find_or_insert(uint64_t key, uint32_t new_val, uint32_t& out_val) noexcept {
+        uint32_t idx = static_cast<uint32_t>((key ^ (key >> 33u)) * 0xff51afd7ed558ccdULL) & kHtMask;
+        for (uint32_t probe = 0u; probe < 1024u; ++probe) {
+            if (ht_epoch[idx] != cur_ht_epoch) {
+                ht_epoch[idx] = cur_ht_epoch;
+                ht_keys[idx]  = key;
+                ht_vals[idx]  = new_val;
+                out_val       = new_val;
+                return true;
+            }
+            if (ht_keys[idx] == key) {
+                out_val = ht_vals[idx];
+                return false;
+            }
+            idx = (idx + 1u) & kHtMask;
+        }
+        return false; // table full (unreachable: <= 40,960 entries)
+    }
+
+    bool load_one(::ge::DirectScalCard& dev, RankDriver& d, const std::string& elfs_dir, const char* name,
+                  const char* file, RoceFp32Kernel& dst, bool& borrowed, uint64_t& va, uint64_t& hash, bool& sv,
+                  std::string* err) {
+        if (const ::ge::TpcKernelSlot* slot = d.executor().tpc_registry().find(name)) {
+            borrowed = true;
+            va       = slot->hbm_va;
+            hash     = slot->code_hash != 0ULL ? slot->code_hash : slot->fnv1a_hash;
+            sv       = slot->image.small_vlm;
+            return true;
+        }
+        std::string le;
+        if (!load_roce_kernel_file(dev, elfs_dir, file, dst, le)) {
+            if (err != nullptr) *err = std::string("mme_attn: ") + le;
+            return false;
+        }
+        borrowed = false;
+        va       = dst.dev_va();
+        hash     = dst.code_hash;
+        sv       = dst.small_vlm;
+        return true;
+    }
+
+    bool ensure_resources(::ge::DirectScalCard& dev, RankDriver& d, const std::string& elfs_dir, std::string* err) {
+        if (gather_va != 0ULL && hbm_scr.valid() && sram_k_va != 0ULL) return true;
+        if (kernels_tried) return false;
+        kernels_tried = true;
+        if (!load_one(dev, d, elfs_dir, "banz_dsv4_kv_gather_bf16", kMmeAttnGatherFile, k_gather, gather_borrowed,
+                      gather_va, gather_hash, gather_sv, err) ||
+            !load_one(dev, d, elfs_dir, "banz_mme_dsa_softmax_bf16", kMmeAttnSoftmaxFile, k_softmax, softmax_borrowed,
+                      softmax_va, softmax_hash, softmax_sv, err) ||
+            !load_one(dev, d, elfs_dir, "banz_mme_prefill_flash_sink_bf16", kMmeAttnMergeFile, k_merge, merge_borrowed,
+                      merge_va, merge_hash, merge_sv, err)) {
+            return false;
+        }
+        const uint64_t sram_base = d.slots()[0];
+        const auto sram_win = dev.query_sram_window();
+        if (sram_base == 0ULL || !sram_win.has_value() || sram_base < sram_win->base ||
+            sram_base + (16ULL << 20u) > sram_win->base + sram_win->bytes) {
+            if (err != nullptr) *err = "mme_attn: insufficient SRAM window";
+            return false;
+        }
+        uint64_t cur = detail::align_up_256(sram_base);
+        sram_k_va     = cur; cur += detail::align_up_256(uint64_t(kMmeAttnDim) * kMmeAttnBk * 2ULL);
+        sram_s_va     = cur; cur += detail::align_up_256(uint64_t(kMmeAttnBk) * kMmeAttnMTile * 4ULL);
+        sram_p_va     = cur; cur += detail::align_up_256(uint64_t(kMmeAttnBk) * kMmeAttnMTile * 2ULL);
+        sram_o_va     = cur; cur += detail::align_up_256(uint64_t(kMmeAttnDim) * kMmeAttnMTile * 4ULL);
+        sram_oacc_va  = cur; cur += detail::align_up_256(uint64_t(kMmeAttnDim) * kMmeAttnMTile * 4ULL);
+        sram_ml_va    = cur; cur += detail::align_up_256(4ULL * kMmeAttnMTile * 4ULL);
+        sram_mlacc_va = cur;
+
+        hbm_scr = dev.alloc_hbm(65536ULL, err);
+        if (!hbm_scr.valid()) return false;
+        u_pb_va     = hbm_scr.dev_va;
+        u_sl_va     = hbm_scr.dev_va + 8192ULL;
+        mask_hbm_va = hbm_scr.dev_va + 16384ULL;
+        dummy_va    = hbm_scr.dev_va + 49152ULL;
+        return true;
+    }
+
+    void clear_chains(::ge::DirectScalCard& dev) noexcept {
+        if (dev.is_open()) {
+            for (auto& kv : chains) {
+                if (kv.second.ch.valid()) dev.free_prepared_chain(kv.second.ch);
+            }
+        }
+        chains.clear();
+    }
+
+    void clear(::ge::DirectScalCard& dev) noexcept {
+        clear_chains(dev);
+        plans.clear();
+        if (dev.is_open()) {
+            if (hbm_scr.valid()) dev.free_hbm(hbm_scr);
+            if (!gather_borrowed && k_gather.text_alloc.valid()) dev.free_hbm(k_gather.text_alloc);
+            if (!softmax_borrowed && k_softmax.text_alloc.valid()) dev.free_hbm(k_softmax.text_alloc);
+            if (!merge_borrowed && k_merge.text_alloc.valid()) dev.free_hbm(k_merge.text_alloc);
+        }
+        hbm_scr = {};
+        k_gather = k_softmax = k_merge = {};
+        gather_va = softmax_va = merge_va = 0ULL;
+        sram_k_va = 0ULL;
+        kernels_tried = false;
+    }
+
+    MmeAttnPlanIndex* plan_for(::ge::DirectScalCard& dev, RankDriver& d, uint64_t arena, const LiveStepBuffers& bufs,
+                               const std::string& elfs_dir, uint32_t rank) {
+        if (!dev.is_open() || dev.scratch_host_ptr() == nullptr || dev.scratch_bytes() < 65536u ||
+            !dev.has_qman_chain_sync() || !bufs.tpc_params_cb) {
+            return nullptr;
+        }
+        uint32_t rows = 0u;
+        for (const OpDispatchRecord& op : d.trace().ops) {
+            if (is_sink_attn_op(op.op_name)) { rows = op.rows; break; }
+        }
+        if (rows < 256u || (rows % kMmeAttnBq) != 0u) return nullptr;
+
+        uint64_t key = 14695981039346656037ULL;
+        key = mix(key, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&d)));
+        key = mix(key, arena);
+        key = mix(key, static_cast<uint64_t>(rows));
+
+        const uint64_t cur_epoch = dev.kernel_epoch();
+        MmeAttnPlanIndex& pi = plans[key];
+        if (pi.attempted && pi.epoch == cur_epoch) return pi.usable ? &pi : nullptr;
+        if (pi.epoch != 0ULL && pi.epoch != cur_epoch) clear_chains(dev);
+        pi.attempted = true;
+        pi.usable    = false;
+        pi.epoch     = cur_epoch;
+        pi.rows      = rows;
+        pi.layers.clear();
+        pi.layer_mask.fill(0u);
+
+        std::string warn_err;
+        if (!ensure_resources(dev, d, elfs_dir, &warn_err)) {
+            if (rank == 0u) std::fprintf(stderr, "[WARN] %s (falling back to TPC attention)\n", warn_err.c_str());
+            return nullptr;
+        }
+
+        const ::ge::MmeShapeKey qk_key{kMmeAttnMTile, kMmeAttnDim, kMmeAttnBk, ::ge::MmeDType::BF16,
+                                       0u, 1u, ::ge::MmeDType::FP32, 1u};
+        const ::ge::MmeShapeKey pv_key{kMmeAttnMTile, kMmeAttnBk, kMmeAttnDim, ::ge::MmeDType::BF16,
+                                       0u, 0u, ::ge::MmeDType::FP32, 1u};
+        auto qk_opt = ::ge::synthesize_gaudi2_mme_template(qk_key);
+        auto pv_opt = ::ge::synthesize_gaudi2_mme_template(pv_key);
+        if (!qk_opt.has_value() || !pv_opt.has_value()) {
+            if (rank == 0u) std::fprintf(stderr, "[WARN] mme_attn: failed to synthesize QK/PV templates\n");
+            return nullptr;
+        }
+        pi.tmpl_qk = std::move(*qk_opt);
+        pi.tmpl_pv = std::move(*pv_opt);
+
+        uint32_t dbg_seen = 0u, dbg_cb_fail = 0u, dbg_sz_fail = 0u, dbg_srf_fail = 0u, dbg_dim_fail = 0u, dbg_zero_fail = 0u;
+        std::string dbg_first;
+        for (const OpDispatchRecord& op : d.trace().ops) {
+            if (op.layer_idx < 0 || static_cast<size_t>(op.layer_idx) >= pi.layer_mask.size()) continue;
+            if (!is_sink_attn_op(op.op_name)) continue;
+            ++dbg_seen;
+            ::ge::TpcLaunchParams p{};
+            if (const ::ge::TpcKernelSlot* slot = d.executor().tpc_registry().find(op.tpc_kernel_name)) {
+                p.kernel_text_hbm_va = slot->hbm_va;
+                p.small_vlm          = slot->image.small_vlm;
+                p.code_hash          = slot->code_hash != 0ULL ? slot->code_hash : slot->fnv1a_hash;
+            } else {
+                p.kernel_text_hbm_va = gather_va; // op is skipped; non-zero satisfies bind check
+            }
+            if (!bufs.tpc_params_cb(op, p, &warn_err)) {
+                ++dbg_cb_fail;
+                if (dbg_first.empty()) dbg_first = "cb_fail:" + op.op_name + ":" + warn_err;
+                continue;
+            }
+            if (p.tensors.size() < 11u || p.srfs.size() < 8u) {
+                ++dbg_sz_fail;
+                if (dbg_first.empty()) dbg_first = "sz_fail:t=" + std::to_string(p.tensors.size()) + ",s=" + std::to_string(p.srfs.size());
+                continue;
+            }
+            if (p.srfs[1] != 3u || p.srfs[4] != 1u || p.srfs[5] != 0u) {
+                ++dbg_srf_fail;
+                if (dbg_first.empty()) dbg_first = "srf_fail:s1=" + std::to_string(p.srfs[1]) + ",s2=" + std::to_string(p.srfs[2]) + ",s4=" + std::to_string(p.srfs[4]) + ",s5=" + std::to_string(p.srfs[5]);
+                continue;
+            }
+            if (p.tensors[0].dim_0_size != kMmeAttnDim || p.tensors[0].dim_1_size != kMmeAttnHq) {
+                ++dbg_dim_fail;
+                if (dbg_first.empty()) dbg_first = "dim_fail:d0=" + std::to_string(p.tensors[0].dim_0_size) + ",d1=" + std::to_string(p.tensors[0].dim_1_size);
+                continue;
+            }
+
+            MmeAttnLayerPlan lp{};
+            lp.layer_idx        = op.layer_idx;
+            lp.rows             = rows;
+            lp.block_tokens     = p.tensors[1].dim_1_size;
+            lp.num_cache_blocks = p.tensors[1].dim_3_size;
+            lp.read_blocks      = p.tensors[3].dim_0_size;
+            lp.list_width       = p.tensors[5].dim_0_size;
+            lp.ring_rows        = p.tensors[9].dim_1_size;
+            lp.ring_slots       = p.tensors[9].dim_3_size;
+            lp.sliding_window   = p.srfs[2];
+            if (lp.block_tokens == 0u || lp.read_blocks == 0u || lp.list_width == 0u ||
+                (lp.sliding_window > 0u && lp.ring_rows == 0u)) {
+                ++dbg_zero_fail;
+                if (dbg_first.empty()) dbg_first = "zero_fail:bt=" + std::to_string(lp.block_tokens) + ",rb=" + std::to_string(lp.read_blocks) + ",lw=" + std::to_string(lp.list_width) + ",sw=" + std::to_string(lp.sliding_window) + ",rr=" + std::to_string(lp.ring_rows);
+                continue;
+            }
+
+            float scale = 0.0f;
+            std::memcpy(&scale, &p.srfs[0], sizeof(scale));
+            const float s_log2e = scale * 1.4426950408889634f;
+            std::memcpy(&lp.scale_log2e_bits, &s_log2e, sizeof(s_log2e));
+
+            lp.q_va         = tensor_va(p.tensors[0]);
+            lp.bt_va        = tensor_va(p.tensors[3]);
+            lp.seq_meta_va  = tensor_va(p.tensors[4]);
+            lp.mask_va      = tensor_va(p.tensors[5]);
+            lp.row_slots_va = tensor_va(p.tensors[10]);
+            lp.k_cache_t    = p.tensors[1];
+            lp.win_cache_t  = p.tensors[9];
+            lp.out_t        = p.tensors[6];
+            lp.attn_sink_t  = p.tensors[8];
+
+            pi.layer_mask[static_cast<size_t>(op.layer_idx)] = 1u;
+            pi.layers.emplace(op.layer_idx, lp);
+        }
+
+        pi.usable = !pi.layers.empty();
+        if (pi.usable && rank == 0u && !logged_active) {
+            logged_active = true;
+            std::fprintf(stderr,
+                         "[INFO] dsv41 mme_attn: enabled (rows=%u, bq=%u, bk=%u, layers=%zu, sram=11.2 MiB)\n",
+                         rows, kMmeAttnBq, kMmeAttnBk, pi.layers.size());
+        }
+        if (!pi.usable && rank == 0u) {
+            std::fprintf(stderr,
+                         "[WARN] mme_attn: 0 layers matched (rows=%u seen=%u cb=%u sz=%u srf=%u dim=%u zero=%u first=%s)\n",
+                         rows, dbg_seen, dbg_cb_fail, dbg_sz_fail, dbg_srf_fail, dbg_dim_fail, dbg_zero_fail,
+                         dbg_first.c_str());
+        }
+        return pi.usable ? &pi : nullptr;
+    }
+
+    void build_tile_ops(const MmeAttnPlanIndex& pi, const MmeAttnLayerPlan& lp, uint32_t q_chunk, uint32_t tile_kind,
+                        std::vector<::ge::ChainOpSpec>& ops) const {
+        const uint32_t q_start = q_chunk * kMmeAttnBq;
+        const bool rst = (tile_kind == 0u || tile_kind == 1u);
+        const bool fin = (tile_kind == 0u || tile_kind == 3u);
+        const uint32_t mf = (rst ? kPfFlagResetAcc : 0u) | (fin ? (kPfFlagFinalize | kPfFlagSink) : 0u);
+        const uint32_t tpcs = banz::kG2DefaultTpcCores;
+        const auto dum = ::ge::make_tpc_tensor_2d(dummy_va, ::ge::kTpcDtFp32, 1u, 1u);
+        const auto k_out_t = ::ge::make_tpc_tensor_2d(sram_k_va, ::ge::kTpcDtBf16, kMmeAttnDim, kMmeAttnBk);
+        const auto s_t     = ::ge::make_tpc_tensor_2d(sram_s_va, ::ge::kTpcDtFp32, kMmeAttnBk, kMmeAttnMTile);
+        const auto p_t     = ::ge::make_tpc_tensor_2d(sram_p_va, ::ge::kTpcDtBf16, kMmeAttnBk, kMmeAttnMTile);
+        const auto o_t     = ::ge::make_tpc_tensor_2d(sram_o_va, ::ge::kTpcDtFp32, kMmeAttnDim, kMmeAttnMTile);
+        const auto oacc_t  = ::ge::make_tpc_tensor_2d(sram_oacc_va, ::ge::kTpcDtFp32, kMmeAttnDim, kMmeAttnMTile);
+        const auto mlt_t   = ::ge::make_tpc_tensor_2d(sram_ml_va, ::ge::kTpcDtFp32, 4u, kMmeAttnMTile);
+        const auto mla_t   = ::ge::make_tpc_tensor_2d(sram_mlacc_va, ::ge::kTpcDtFp32, 2u, kMmeAttnMTile);
+        const auto upb_t   = ::ge::make_tpc_tensor_2d(u_pb_va, ::ge::kTpcDtInt32, kMmeAttnBk, 1u);
+        const auto usl_t   = ::ge::make_tpc_tensor_2d(u_sl_va, ::ge::kTpcDtInt32, kMmeAttnBk, 1u);
+        const auto mask_t  = ::ge::make_tpc_tensor_2d(mask_hbm_va, ::ge::kTpcDtUint32, kMmeAttnMaskW, kMmeAttnBq);
+
+        ops.assign(5u, ::ge::ChainOpSpec{});
+
+        // 0. Gather K_tile [512, 1024] into SRAM.
+        ops[0].engine_group = ::ge::kScalGroupTpc;
+        ops[0].wait_before  = ::ge::ChainBarrierMode::kNone;
+        ops[0].tpc.kernel_text_hbm_va = gather_va;
+        ops[0].tpc.code_hash          = gather_hash;
+        ops[0].tpc.small_vlm          = gather_sv;
+        ops[0].tpc.grid_size[0]       = kMmeAttnBk;
+        ops[0].tpc.grid_size[1]       = 1u;
+        ops[0].tpc.box_size[0]        = (kMmeAttnBk + tpcs - 1u) / tpcs;
+        ops[0].tpc.box_size[1]        = 1u;
+        ops[0].tpc.tensors            = {lp.k_cache_t, lp.win_cache_t, upb_t, usl_t, k_out_t};
+        ops[0].tpc.srfs               = {kMmeAttnBk};
+
+        // 1. MME QK^T: [1024, 512] x [512, 1024] -> FP32 S_tile [1024, 1024].
+        ops[1].engine_group = ::ge::kScalGroupMme;
+        ops[1].wait_before  = ::ge::ChainBarrierMode::kWaitTpc;
+        ops[1].mme_tmpl     = &pi.tmpl_qk;
+        ops[1].mme_addr_a   = lp.q_va + uint64_t(q_start) * kMmeAttnHq * kMmeAttnDim * 2ULL;
+        ops[1].mme_addr_b   = sram_k_va;
+        ops[1].mme_addr_c   = sram_s_va;
+
+        // 2. Bitmask sparse softmax: S_tile -> P_tile + ml_tile (causality baked in mask_u32, flags=0).
+        ops[2].engine_group = ::ge::kScalGroupTpc;
+        ops[2].wait_before  = ::ge::ChainBarrierMode::kWaitMme;
+        ops[2].tpc.kernel_text_hbm_va = softmax_va;
+        ops[2].tpc.code_hash          = softmax_hash;
+        ops[2].tpc.small_vlm          = softmax_sv;
+        ops[2].tpc.grid_size[0]       = kMmeAttnMTile;
+        ops[2].tpc.grid_size[1]       = 1u;
+        ops[2].tpc.box_size[0]        = (kMmeAttnMTile + tpcs - 1u) / tpcs;
+        ops[2].tpc.box_size[1]        = 1u;
+        ops[2].tpc.tensors            = {s_t, mask_t, p_t, mlt_t};
+        ops[2].tpc.srfs               = {kMmeAttnBk, 0u, 0u, kMmeAttnBq, kMmeAttnBk, 0u, kMmeAttnHq, 0u,
+                                         lp.scale_log2e_bits};
+
+        // 3. MME PV: [1024, 1024] x [1024, 512] -> FP32 O_tile [512, 1024].
+        ops[3].engine_group = ::ge::kScalGroupMme;
+        ops[3].wait_before  = ::ge::ChainBarrierMode::kWaitTpc;
+        ops[3].mme_tmpl     = &pi.tmpl_pv;
+        ops[3].mme_addr_a   = sram_p_va;
+        ops[3].mme_addr_b   = sram_k_va;
+        ops[3].mme_addr_c   = sram_o_va;
+
+        // 4. Mode 3 online merge / finalize with PF_FLAG_SINK.
+        ops[4].engine_group = ::ge::kScalGroupTpc;
+        ops[4].wait_before  = ::ge::ChainBarrierMode::kWaitMme;
+        ops[4].tpc.kernel_text_hbm_va = merge_va;
+        ops[4].tpc.code_hash          = merge_hash;
+        ops[4].tpc.small_vlm          = merge_sv;
+        ops[4].tpc.grid_size[0]       = kMmeAttnMTile;
+        ops[4].tpc.grid_size[1]       = 1u;
+        ops[4].tpc.box_size[0]        = (kMmeAttnMTile + tpcs - 1u) / tpcs;
+        ops[4].tpc.box_size[1]        = 1u;
+        ops[4].tpc.tensors            = {o_t, mlt_t, oacc_t, mla_t, fin ? lp.out_t : dum, dum,
+                                         fin ? lp.attn_sink_t : dum, dum};
+        ops[4].tpc.srfs               = {3u, mf, 0u, 0u, kMmeAttnHq, q_start, 0u, lp.rows, 0u, 0u, 0u, 0u, 0u};
+    }
+
+    bool launch_tile(::ge::DirectScalCard& dev, const MmeAttnPlanIndex& pi, const MmeAttnLayerPlan& lp,
+                     uint32_t q_chunk, uint32_t tile_kind, std::string* err) {
+        uint64_t key = 14695981039346656037ULL;
+        key = mix(key, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&pi)));
+        key = mix(key, static_cast<uint64_t>(lp.layer_idx));
+        key = mix(key, static_cast<uint64_t>(q_chunk));
+        key = mix(key, static_cast<uint64_t>(tile_kind));
+        key = mix(key, pi.epoch);
+        if (auto it = chains.find(key); it != chains.end() && it->second.ch.valid()) {
+            it->second.last_use = ++use_tick;
+            return dev.launch_chain_sync(it->second.ch, nullptr, err, 5000.0);
+        }
+        if (chains.size() >= mme_attn_max_ch()) {
+            auto victim = chains.begin();
+            for (auto it = chains.begin(); it != chains.end(); ++it) {
+                if (it->second.last_use < victim->second.last_use) victim = it;
+            }
+            if (victim->second.ch.valid()) dev.free_prepared_chain(victim->second.ch);
+            chains.erase(victim);
+        }
+
+        std::vector<::ge::ChainOpSpec> ops;
+        build_tile_ops(pi, lp, q_chunk, tile_kind, ops);
+
+        const auto opts = CompactMoeCache::default_chain_opts();
+        ChainEntry ent{};
+        ent.last_use = ++use_tick;
+        std::string prep_err;
+        while (!dev.prepare_chain(ops, ent.ch, opts, &prep_err)) {
+            if (chains.empty()) {
+                // Slab full (e.g. after long soak): fall back to allocation-free synchronous launches.
+                for (const auto& op : ops) {
+                    if (op.engine_group == ::ge::kScalGroupTpc) {
+                        if (!dev.launch_tpc_sync(op.tpc, nullptr, err)) return false;
+                    } else {
+                        if (!dev.launch_mme_sync(*op.mme_tmpl, op.mme_addr_a, op.mme_addr_b, op.mme_addr_c, nullptr,
+                                                 err)) {
+                            return false;
+                        }
+                    }
+                }
+                return true;
+            }
+            auto victim = chains.begin();
+            for (auto it = chains.begin(); it != chains.end(); ++it) {
+                if (it->second.last_use < victim->second.last_use) victim = it;
+            }
+            if (victim->second.ch.valid()) dev.free_prepared_chain(victim->second.ch);
+            chains.erase(victim);
+        }
+        auto ins = chains.insert_or_assign(key, std::move(ent)).first;
+        return dev.launch_chain_sync(ins->second.ch, nullptr, err, 5000.0);
+    }
+
+    uint32_t* alloc_tile(uint32_t qc, size_t& out_off) {
+        out_off = slab_used;
+        const size_t need = slab_used + kTileWords;
+        if (tile_slab.size() < need) {
+            tile_slab.resize(std::max(need, tile_slab.size() * 2u + size_t(kTileWords) * 64u));
+        }
+        slab_used = need;
+        uint32_t* b = tile_slab.data() + out_off;
+        std::memset(b + 2048u, 0xFF, 4096u); // usl = -1 (4 KiB)
+        std::memset(b + 4096u, 0x00, 8192u); // mask = 0 (8 KiB)
+        tile_metas.push_back({qc, 0u, out_off});
+        return b;
+    }
+
+    [[maybe_unused]] static uint64_t hash_bytes(const void* data, size_t nbytes) noexcept {
+        // Fast FNV-1a over 64-bit words
+        uint64_t h = 14695981039346656037ULL;
+        const uint8_t* p = static_cast<const uint8_t*>(data);
+        size_t i = 0u;
+        for (; i + 8u <= nbytes; i += 8u) {
+            uint64_t v = 0ULL;
+            std::memcpy(&v, p + i, 8u);
+            h = (h ^ v) * 1099511628211ULL;
+        }
+        for (; i < nbytes; ++i) h = (h ^ p[i]) * 1099511628211ULL;
+        return h;
+    }
+
+    bool run_layer(::ge::DirectScalCard& dev, const MmeAttnPlanIndex& pi, int32_t lid, uint32_t active_rows,
+                   std::string* err) {
+        static const bool prof_on = []() { const char* v = std::getenv("BANZ_DSV41_PROF_STEP"); return v && v[0] == '1'; }();
+        static thread_local double ma_d2h = 0, ma_build = 0, ma_h2d = 0, ma_launch = 0;
+        static thread_local uint64_t ma_ntiles = 0, ma_max_u = 0, ma_qchunks = 0, ma_hits = 0, ma_miss = 0, ma_fast = 0;
+        if (prof_on && lid == 0) {
+            ma_d2h = ma_build = ma_h2d = ma_launch = 0;
+            ma_ntiles = ma_max_u = ma_qchunks = ma_hits = ma_miss = ma_fast = 0;
+        }
+        auto now = []() { return std::chrono::steady_clock::now(); };
+        auto ms  = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+
+        const MmeAttnLayerPlan& lp = pi.layers.at(lid);
+        const uint32_t eff_rows = std::min(active_rows, lp.rows);
+        if (eff_rows == 0u) return true;
+
+        auto t_d0 = prof_on ? now() : std::chrono::steady_clock::time_point{};
+        if (!have_row_slots) {
+            h_row_slots.resize(lp.rows);
+            if (!CompactMoeCache::copy_d2h(dev, lp.row_slots_va, h_row_slots.data(),
+                                           lp.rows * sizeof(int32_t), err)) {
+                return false;
+            }
+            have_row_slots = true;
+        }
+        auto sm_it = step_seq_meta.find(lp.seq_meta_va);
+        if (sm_it == step_seq_meta.end()) {
+            std::vector<int32_t> buf(size_t(eff_rows) * 4u);
+            if (!CompactMoeCache::copy_d2h(dev, lp.seq_meta_va, buf.data(), buf.size() * sizeof(int32_t), err)) {
+                return false;
+            }
+            sm_it = step_seq_meta.emplace(lp.seq_meta_va, std::move(buf)).first;
+        }
+        auto ml_it = step_mask_lists.find(lp.mask_va);
+        if (ml_it == step_mask_lists.end()) {
+            std::vector<int32_t> buf(size_t(eff_rows) * lp.list_width);
+            if (!CompactMoeCache::copy_d2h(dev, lp.mask_va, buf.data(), buf.size() * sizeof(int32_t), err)) {
+                return false;
+            }
+            ml_it = step_mask_lists.emplace(lp.mask_va, std::move(buf)).first;
+        }
+        auto t_d1 = prof_on ? now() : t_d0;
+        if (prof_on) ma_d2h += ms(t_d0, t_d1);
+
+        const auto& seq_meta = sm_it->second;
+        const auto& mask_lst = ml_it->second;
+        const int32_t w = static_cast<int32_t>(lp.sliding_window);
+        bool needs_bt = false;
+        int32_t max_kv_len = 0;
+        for (uint32_t q = 0u; q < eff_rows; ++q) {
+            const int32_t kvl = seq_meta[size_t(q) * 4u + 0u];
+            if (kvl > max_kv_len) max_kv_len = kvl;
+            if (kvl > w) needs_bt = true;
+        }
+        // Reset per-layer slab so working set stays hot in L3 (~3 MB vs 104 MB).
+        tile_metas.clear();
+        slab_used = 0u;
+        const uint64_t ckey = uint64_t(lid);
+        const uint32_t n_qchunks = (eff_rows + kMmeAttnBq - 1u) / kMmeAttnBq;
+        auto cit = step_packed_tiles.end();
+        if (true) {
+            if (prof_on) ++ma_miss;
+            const size_t first_meta = tile_metas.size();
+            uint32_t layer_max_u = 0u;
+            const int32_t rr = static_cast<int32_t>(lp.ring_rows);
+            const int32_t rs = static_cast<int32_t>(lp.ring_slots);
+            const int32_t bt_tok = static_cast<int32_t>(lp.block_tokens);
+            const int32_t n_cb = static_cast<int32_t>(lp.num_cache_blocks);
+            const int32_t rb = static_cast<int32_t>(lp.read_blocks);
+            const bool w_pow2 = (w > 0) && ((w & (w - 1)) == 0);
+            const int32_t w_mask = w - 1;
+            const bool bt_pow2 = (bt_tok > 0) && ((bt_tok & (bt_tok - 1)) == 0);
+            int32_t bt_shift = 0;
+            if (bt_pow2) { while ((1 << bt_shift) < bt_tok) ++bt_shift; }
+            const int32_t bt_mask = bt_tok - 1;
+
+            auto get_bt_row = [&](int32_t slot, uint32_t q_any, const int32_t*& out_ptr) -> bool {
+                const uint64_t bkey = mix(lp.bt_va, static_cast<uint64_t>(uint32_t(slot)));
+                auto bit = step_bt_rows.find(bkey);
+                if (bit == step_bt_rows.end()) {
+                    std::vector<int32_t> rowbuf(lp.read_blocks);
+                    if (!CompactMoeCache::copy_d2h(dev, lp.bt_va + uint64_t(q_any) * lp.read_blocks * 4ULL,
+                                                   rowbuf.data(), rowbuf.size() * 4u, err)) {
+                        return false;
+                    }
+                    bit = step_bt_rows.emplace(bkey, std::move(rowbuf)).first;
+                }
+                out_ptr = bit->second.data();
+                return true;
+            };
+
+            if (w > 0 && static_cast<int32_t>(ring_ep.size()) < rr) {
+                ring_ep.assign(size_t(rr), 0u);
+                ring_uid.assign(size_t(rr), 0u);
+            }
+            const int32_t max_ci = std::max(0, max_kv_len - w);
+            if (needs_bt && max_ci <= 131072 && static_cast<int32_t>(comp_ep.size()) < max_ci) {
+                comp_ep.assign(size_t(max_ci), 0u);
+                comp_uid.assign(size_t(max_ci), 0u);
+            }
+
+            size_t qc_offs[128];
+            for (uint32_t qc = 0u; qc < n_qchunks; ++qc) {
+                const uint32_t q0 = qc * kMmeAttnBq;
+                const uint32_t q1 = std::min(q0 + kMmeAttnBq, eff_rows);
+                const size_t base_meta = tile_metas.size();
+                uint32_t u_tot = 0u;
+                uint32_t n_qc_tiles = 0u;
+
+                // Check if all active queries in [q0, q1) share one slot (enables L1/L2 flat epoch path).
+                int32_t common_slot = -2;
+                uint32_t common_q = q0;
+                bool same_slot = (max_ci <= 131072);
+                for (uint32_t q = q0; q < q1; ++q) {
+                    if (seq_meta[size_t(q) * 4u + 1u] < 0) continue;
+                    const int32_t sl = h_row_slots[q];
+                    if (common_slot == -2) { common_slot = sl; common_q = q; }
+                    else if (sl != common_slot) { same_slot = false; break; }
+                }
+
+                if (same_slot && common_slot >= 0) {
+                    if (prof_on) ++ma_fast;
+                    if (++flat_epoch == 0u) {
+                        std::fill(ring_ep.begin(), ring_ep.end(), 0u);
+                        std::fill(comp_ep.begin(), comp_ep.end(), 0u);
+                        flat_epoch = 1u;
+                    }
+                    const uint32_t ep = flat_epoch;
+                    const int32_t rslot = (w > 0 && common_slot < rs) ? common_slot : -1;
+                    const int32_t ring_pb = ~rslot;
+                    const int32_t* bt_row = nullptr;
+                    uint32_t* rep = ring_ep.data();
+                    uint32_t* ruid = ring_uid.data();
+                    uint32_t* cep = comp_ep.data();
+                    uint32_t* cuid = comp_uid.data();
+
+                    for (uint32_t q = q0; q < q1; ++q) {
+                        const uint32_t ql = q - q0;
+                        const int32_t kv_len = seq_meta[size_t(q) * 4u + 0u];
+                        const int32_t q_pos  = seq_meta[size_t(q) * 4u + 1u];
+                        const int32_t sc     = std::min<int32_t>(seq_meta[size_t(q) * 4u + 3u],
+                                                                 static_cast<int32_t>(lp.list_width));
+                        if (q_pos < 0 || sc <= 0 || kv_len <= 0) continue;
+                        const int32_t qw = (w > 0) ? (w_pow2 ? (q_pos & w_mask) : (q_pos % w)) : 0;
+                        const int32_t qr = (w > 0) ? (q_pos % rr) : 0;
+                        const int32_t* lst = mask_lst.data() + size_t(q) * lp.list_width;
+                        const uint32_t m_row_off = 4096u + ql * kMmeAttnMaskW;
+
+                        for (int32_t s = 0; s < sc; ++s) {
+                            const int32_t e = lst[s];
+                            if (e < 0 || e >= kv_len) continue;
+                            uint32_t uid = 0u;
+                            if (e < w) {
+                                if (e > q_pos || rslot < 0) continue;
+                                int32_t back = w_pow2 ? ((qw - e) & w_mask) : (qw - e + (qw < e ? w : 0));
+                                int32_t row = qr - back;
+                                if (row < 0) row += rr;
+                                if (rep[row] == ep) {
+                                    uid = ruid[row];
+                                } else {
+                                    uid = u_tot++;
+                                    rep[row] = ep;
+                                    ruid[row] = uid;
+                                    const uint32_t ti = uid >> 10u;
+                                    if (ti >= n_qc_tiles) {
+                                        size_t off = 0u;
+                                        while (n_qc_tiles <= ti) {
+                                            alloc_tile(qc, off);
+                                            qc_offs[n_qc_tiles++] = off;
+                                        }
+                                    }
+                                    uint32_t* b = tile_slab.data() + qc_offs[ti];
+                                    const uint32_t loc = uid & 1023u;
+                                    b[loc] = static_cast<uint32_t>(ring_pb);
+                                    b[2048u + loc] = static_cast<uint32_t>(row);
+                                }
+                            } else {
+                                const int32_t ci = e - w;
+                                if (cep[ci] == ep) {
+                                    uid = cuid[ci];
+                                } else {
+                                    const int32_t lb = bt_pow2 ? (ci >> bt_shift) : (ci / bt_tok);
+                                    if (lb >= rb) continue;
+                                    if (bt_row == nullptr) {
+                                        if (!get_bt_row(common_slot, common_q, bt_row)) return false;
+                                    }
+                                    const int32_t phys = bt_row[lb];
+                                    if (phys < 0 || phys >= n_cb) continue;
+                                    const int32_t sl = bt_pow2 ? (ci & bt_mask) : (ci % bt_tok);
+                                    uid = u_tot++;
+                                    cep[ci] = ep;
+                                    cuid[ci] = uid;
+                                    const uint32_t ti = uid >> 10u;
+                                    if (ti >= n_qc_tiles) {
+                                        size_t off = 0u;
+                                        while (n_qc_tiles <= ti) {
+                                            alloc_tile(qc, off);
+                                            qc_offs[n_qc_tiles++] = off;
+                                        }
+                                    }
+                                    uint32_t* b = tile_slab.data() + qc_offs[ti];
+                                    const uint32_t loc = uid & 1023u;
+                                    b[loc] = static_cast<uint32_t>(phys);
+                                    b[2048u + loc] = static_cast<uint32_t>(sl);
+                                }
+                            }
+                            const uint32_t ti = uid >> 10u;
+                            const uint32_t loc = uid & 1023u;
+                            tile_slab[qc_offs[ti] + m_row_off + (loc >> 5u)] |= (1u << (loc & 31u));
+                        }
+                    }
+                } else {
+                    // General multi-slot fallback via epoch-stamped hash table
+                    reset_ht();
+                    for (uint32_t q = q0; q < q1; ++q) {
+                        const uint32_t ql = q - q0;
+                        const int32_t kv_len = seq_meta[size_t(q) * 4u + 0u];
+                        const int32_t q_pos  = seq_meta[size_t(q) * 4u + 1u];
+                        const int32_t sc     = std::min<int32_t>(seq_meta[size_t(q) * 4u + 3u],
+                                                                 static_cast<int32_t>(lp.list_width));
+                        const int32_t slot   = h_row_slots[q];
+                        if (q_pos < 0 || sc <= 0 || kv_len <= 0) continue;
+                        const int32_t qw = (w > 0) ? (q_pos % w) : 0;
+                        const int32_t qr = (w > 0) ? (q_pos % rr) : 0;
+                        const int32_t rslot = (w > 0 && slot >= 0 && slot < rs) ? slot : -1;
+                        const int32_t* bt_row = nullptr;
+                        const int32_t* lst = mask_lst.data() + size_t(q) * lp.list_width;
+                        const uint32_t m_row_off = 4096u + ql * kMmeAttnMaskW;
+
+                        for (int32_t s = 0; s < sc; ++s) {
+                            const int32_t e = lst[s];
+                            if (e < 0 || e >= kv_len) continue;
+                            int32_t pb = 0, sl = -1;
+                            if (e < w) {
+                                if (e <= q_pos && rslot >= 0) {
+                                    int32_t back = qw - e;
+                                    if (back < 0) back += w;
+                                    int32_t row = qr - back;
+                                    if (row < 0) row += rr;
+                                    pb = ~rslot;
+                                    sl = row;
+                                }
+                            } else {
+                                const int32_t ci = e - w;
+                                const int32_t lb = ci / bt_tok;
+                                if (lb < rb) {
+                                    if (bt_row == nullptr) {
+                                        if (!get_bt_row(slot, q, bt_row)) return false;
+                                    }
+                                    const int32_t phys = bt_row[lb];
+                                    if (phys >= 0 && phys < n_cb) { pb = phys; sl = ci % bt_tok; }
+                                }
+                            }
+                            if (sl < 0) continue;
+                            const uint64_t pkey = (static_cast<uint64_t>(static_cast<uint32_t>(pb)) << 32u) |
+                                                  static_cast<uint64_t>(static_cast<uint32_t>(sl));
+                            uint32_t uid = 0u;
+                            const bool added = ht_find_or_insert(pkey, u_tot, uid);
+                            const uint32_t ti = uid >> 10u;
+                            const uint32_t loc = uid & 1023u;
+                            while (n_qc_tiles <= ti) {
+                                size_t off = 0u;
+                                alloc_tile(qc, off);
+                                qc_offs[n_qc_tiles++] = off;
+                            }
+                            if (added) {
+                                ++u_tot;
+                                uint32_t* b = tile_slab.data() + qc_offs[ti];
+                                b[loc] = static_cast<uint32_t>(pb);
+                                b[2048u + loc] = static_cast<uint32_t>(sl);
+                            }
+                            tile_slab[qc_offs[ti] + m_row_off + (loc >> 5u)] |= (1u << (loc & 31u));
+                        }
+                    }
+                }
+                if (n_qc_tiles == 0u) {
+                    size_t off = 0u;
+                    alloc_tile(qc, off);
+                    n_qc_tiles = 1u;
+                }
+                for (uint32_t ti = 0u; ti < n_qc_tiles; ++ti) {
+                    tile_metas[base_meta + ti].kind = (n_qc_tiles == 1u) ? 0u : (ti == 0u ? 1u : (ti + 1u == n_qc_tiles ? 3u : 2u));
+                }
+                if (u_tot > layer_max_u) layer_max_u = u_tot;
+            }
+            cit = step_packed_tiles.insert_or_assign(ckey, CachedTiles{first_meta, tile_metas.size() - first_meta, layer_max_u}).first;
+        } else if (prof_on) {
+            ++ma_hits;
+        }
+        auto t_b1 = prof_on ? now() : t_d1;
+        if (prof_on) {
+            ma_build += ms(t_d1, t_b1);
+            ma_qchunks += n_qchunks;
+            ma_ntiles += cit->second.count;
+            if (cit->second.max_u > ma_max_u) ma_max_u = cit->second.max_u;
+        }
+
+        const size_t first = cit->second.first;
+        const size_t cnt = cit->second.count;
+        for (size_t i = 0u; i < cnt; ++i) {
+            const TileMeta& tm = tile_metas[first + i];
+            auto t_h0 = prof_on ? now() : t_b1;
+            if (!CompactMoeCache::copy_h2d(dev, u_pb_va, tile_slab.data() + tm.slab_off, 24576u, err)) return false;
+            auto t_h1 = prof_on ? now() : t_b1;
+            if (prof_on) ma_h2d += ms(t_h0, t_h1);
+            if (!launch_tile(dev, pi, lp, tm.qc, tm.kind, err)) return false;
+            if (prof_on) ma_launch += ms(t_h1, now());
+        }
+        if (prof_on && lid == 39) {
+            std::fprintf(stderr,
+                         "[PROF_MA] rows=%u eff=%u qchunks=%llu tiles=%llu max_u=%llu hit=%llu miss=%llu fast=%llu "
+                         "d2h=%.1f build=%.1f h2d=%.1f launch=%.1f tot=%.1f ms\n",
+                         lp.rows, eff_rows, static_cast<unsigned long long>(ma_qchunks),
+                         static_cast<unsigned long long>(ma_ntiles), static_cast<unsigned long long>(ma_max_u),
+                         static_cast<unsigned long long>(ma_hits), static_cast<unsigned long long>(ma_miss),
+                         static_cast<unsigned long long>(ma_fast),
+                         ma_d2h, ma_build, ma_h2d, ma_launch, ma_d2h + ma_build + ma_h2d + ma_launch);
+        }
+        return true;
+    }
+};
+
+} // namespace banz::dsv41
+

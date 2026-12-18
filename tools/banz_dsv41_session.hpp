@@ -25,6 +25,7 @@
 #include "banz_dsv41_card.hpp"
 #include "banz_dsv41_compact_moe.hpp"
 #include "banz_dsv41_engram_pool.hpp"
+#include "banz_dsv41_mme_attn.hpp"
 #include "banz_dsv41_meta_batch.hpp"
 #include "banz_dsv41_mtp.hpp"
 #include "banz_dsv41_roce_fp32.hpp"
@@ -48,6 +49,7 @@
 #include <string>
 #include <string_view>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -334,6 +336,7 @@ struct Rank {
     // The FP32 hook slot is let go first (it reads the collective), then this rank's share of the collective: the last
     // rank's share closes it.
     ~Rank() {
+        mme_attn.clear(card.dev());
         compact_moe.clear(card.dev());
         active_idx.clear(card.dev());
         roce_fp32.reset();
@@ -371,6 +374,7 @@ struct Rank {
     std::unique_ptr<dw::EngramGatherPool> engram_pool;  // persistent gather workers for batched engram_rows
     ActiveIdxCache                        active_idx;   // cached active-slot indexer prepared launches
     dw::CompactMoeCache                   compact_moe;  // cached bucketed compact MoE MME chains (prefill)
+    dw::MmeAttnCache                      mme_attn;     // cached MME FlashAttention chains (prefill)
 };
 
 // Chat slots of a rank's KV room (Config::max_slots, at least 1).
@@ -779,6 +783,121 @@ inline bool preexpand_dense_bf16(Rank& r, std::string& err) {
     return true;
 }
 
+inline bool swz_weights_on() noexcept {
+    const char* v = std::getenv("BANZ_DSV41_SWZ_WEIGHTS");
+    return v != nullptr && std::strcmp(v, "1") == 0;
+}
+
+inline bool swizzle_graph_fp4(Rank& r, const ge::LayerGraph& graph, const dw::RoceFp32Kernel& kern,
+                              std::unordered_set<uint64_t>& seen, size_t& count, size_t& launches,
+                              uint64_t& total_bytes, std::string& err) {
+    for (const dw::GemmSource& g : dw::gemm_sources(graph)) {
+        if (g.expand != dw::Expand::Fp4K32) continue;
+        const size_t dot = g.key.rfind('.');
+        const std::string_view op = (dot != std::string::npos && dot + 1u < g.key.size())
+            ? std::string_view(g.key.data() + dot + 1u, g.key.size() - dot - 1u)
+            : std::string_view(g.key);
+        if (op != "dsv4_moe_up" && op != "dsv4_moe_down") continue;
+        bool touched = false;
+        for (const dw::BPiece& p : g.pieces) {
+            const auto wit = r.addrs.sources.find(p.weight);
+            if (wit == r.addrs.sources.end()) continue;
+            if (!seen.insert(wit->second).second) continue;
+            const uint32_t cols = static_cast<uint32_t>(p.cols);
+            const uint32_t rows = static_cast<uint32_t>(p.rows);
+            if (cols == 0u || (cols & 255u) != 0u || rows == 0u) {
+                return (err = "BANZ_DSV41_SWZ_WEIGHTS: unaligned piece " + g.key, false);
+            }
+            const uint32_t bytes_k = cols / 2u;
+            ge::TpcLaunchParams lp{};
+            lp.kernel_text_hbm_va = kern.dev_va();
+            lp.code_hash          = kern.code_hash;
+            lp.small_vlm          = kern.small_vlm;
+            lp.grid_size[0]       = 1u;
+            lp.grid_size[1]       = rows;
+            lp.grid_size[2]       = 1u;
+            lp.box_size[0]        = 1u;
+            lp.box_size[1]        = std::max(1u, (rows + 23u) / 24u);
+            lp.box_size[2]        = 1u;
+            lp.tensors            = {
+                banz::binders::to_block(banz::binders::tensor_2d(wit->second, ge::kTpcDtUint8, bytes_k, rows)),
+            };
+            if (!r.card.dev().launch_tpc_sync(lp, nullptr, &err)) {
+                return (err = "BANZ_DSV41_SWZ_WEIGHTS swizzle " + g.key + ": " + err, false);
+            }
+            total_bytes += uint64_t(bytes_k) * uint64_t(rows);
+            ++launches;
+            touched = true;
+        }
+        if (touched) ++count;
+    }
+    return true;
+}
+
+inline bool swizzle_routed_fp4_weights(Rank& r, std::string& err) {
+    if (!swz_weights_on()) return true;
+    if (r.kernels != Kernels::UnpackSram) {
+        return (err = "BANZ_DSV41_SWZ_WEIGHTS=1 requires BANZ_DSV41_KERNEL_MODE=unpack_sram (rgemv reads linear nibbles)", false);
+    }
+    if (r.cfg == nullptr) return true;
+    const auto t0 = std::chrono::steady_clock::now();
+    dw::RoceFp32Kernel kern{};
+    if (!dw::load_roce_kernel_file(r.card.dev(), r.cfg->elfs, "banz_mxfp4_swizzle_inplace_u8.o", kern, err)) {
+        return (err = "BANZ_DSV41_SWZ_WEIGHTS: " + err, false);
+    }
+    std::unordered_set<uint64_t> seen;
+    size_t count = 0u, launches = 0u;
+    uint64_t total_bytes = 0u;
+    bool ok = swizzle_graph_fp4(r, r.driver.graph(), kern, seen, count, launches, total_bytes, err);
+    if (ok && r.mtp != nullptr) {
+        const auto& spec = r.driver.graph().spec();
+        const uint32_t H = spec.hidden_size;
+        const uint32_t MI = spec.ffn.moe.moe_intermediate_size > 0u ? spec.ffn.moe.moe_intermediate_size : H;
+        size_t mtp_pieces = 0u;
+        auto ew = [](const std::string& s, const char* suf) {
+            const size_t sl = std::strlen(suf);
+            return s.size() >= sl && s.compare(s.size() - sl, sl, suf) == 0;
+        };
+        for (const auto& [name, va] : r.addrs.sources) {
+            if (name.find(".ffn.experts.") == std::string::npos) continue;
+            uint32_t cols = 0u, rows = 0u;
+            if (ew(name, ".w1.weight") || ew(name, ".w3.weight")) { cols = H; rows = MI; }
+            else if (ew(name, ".w2.weight")) { cols = MI; rows = H; }
+            else continue;
+            if (!seen.insert(va).second) continue;
+            const uint32_t bytes_k = cols / 2u;
+            ge::TpcLaunchParams lp{};
+            lp.kernel_text_hbm_va = kern.dev_va();
+            lp.code_hash          = kern.code_hash;
+            lp.small_vlm          = kern.small_vlm;
+            lp.grid_size[0]       = 1u;
+            lp.grid_size[1]       = rows;
+            lp.grid_size[2]       = 1u;
+            lp.box_size[0]        = 1u;
+            lp.box_size[1]        = std::max(1u, (rows + 23u) / 24u);
+            lp.box_size[2]        = 1u;
+            lp.tensors            = {
+                banz::binders::to_block(banz::binders::tensor_2d(va, ge::kTpcDtUint8, bytes_k, rows)),
+            };
+            if (!r.card.dev().launch_tpc_sync(lp, nullptr, &err)) {
+                ok = false;
+                err = "BANZ_DSV41_SWZ_WEIGHTS swizzle MTP " + name + ": " + err;
+                break;
+            }
+            total_bytes += uint64_t(bytes_k) * uint64_t(rows);
+            ++launches;
+            ++mtp_pieces;
+        }
+        if (r.rank == 0u) std::printf("[INFO] rank 0 swizzle MTP added %zu FP4 pieces\n", mtp_pieces);
+    }
+    if (kern.text_alloc.valid()) r.card.dev().free_hbm(kern.text_alloc);
+    if (!ok) return false;
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    std::printf("[INFO] rank %u swizzled %zu FP4 GEMMs (%zu pieces) to SWZ 0x100 in-place (%.2f GiB, %.1f ms)\n",
+                r.rank, count, launches, static_cast<double>(total_bytes) / double(1ull << 30u), ms);
+    return true;
+}
+
 inline bool setup_mtp(Rank& r, const ge::SramWindow& win, std::string& err);
 
 // Compiles every layer, uploads the rank's weights and kernels, the RoPE tables, the KV and the compressor tails of
@@ -808,7 +927,8 @@ inline bool setup_rank(Rank& r, std::string& err) {
                 static_cast<unsigned long long>(r.driver.budget().buffer_bytes >> 10u),
                 r.driver.tile_overlap() ? "on" : "off");
     log_tap(r);
-    return !r.cfg->mtp || setup_mtp(r, *win, err);
+    if (r.cfg->mtp && !setup_mtp(r, *win, err)) return false;
+    return swizzle_routed_fp4_weights(r, err);
 }
 
 // Chained launches are wanted unless BANZ_DSV41_CHAIN=0 (dw::FastPath::chained reads the same switch).
@@ -1467,6 +1587,55 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
             }
         }
     }
+    // Plan mme_attn BEFORE compact_moe so any freshly loaded TPC ELFs bump kernel_epoch
+    // before compact_moe calls prepare_chain (otherwise compact_moe sees stale kernel_epoch).
+    if (dw::mme_attn_on() && r.cfg != nullptr && r.card.dev().is_open()) {
+        if (dw::MmeAttnPlanIndex* ma = r.mme_attn.plan_for(
+                r.card.dev(), d, arena, bufs, r.cfg->elfs, r.rank)) {
+            if (!wrapped_hooks) {
+                saved_hooks   = bufs.op_hooks;
+                wrapped_hooks = true;
+            }
+            uint32_t ma_active_rows = ma->rows;
+            if (const auto pit = in.find("step.positions"); pit != in.end() && (pit->second.size() % 4u) == 0u) {
+                const size_t npos = pit->second.size() / 4u;
+                size_t last_real = 0u;
+                for (size_t j = 0u; j < npos; ++j) {
+                    int32_t pv = -1;
+                    std::memcpy(&pv, pit->second.data() + j * 4u, 4u);
+                    if (pv >= 0) last_real = j + 1u;
+                }
+                ma_active_rows = static_cast<uint32_t>(std::min<size_t>(last_real, ma->rows));
+            }
+            r.mme_attn.begin_step();
+            const auto lmask   = ma->layer_mask;
+            auto orig_skip     = bufs.op_hooks.skip;
+            auto orig_sync     = bufs.op_hooks.sync_after;
+            auto orig_after    = bufs.op_hooks.after;
+            bufs.op_hooks.skip = [orig_skip, lmask](const banz::OpDispatchRecord& rec) -> bool {
+                if (orig_skip && orig_skip(rec)) return true;
+                return rec.layer_idx >= 0 && static_cast<size_t>(rec.layer_idx) < lmask.size() &&
+                       lmask[static_cast<size_t>(rec.layer_idx)] != 0u &&
+                       dw::MmeAttnCache::is_sink_attn_op(rec.op_name);
+            };
+            bufs.op_hooks.sync_after = [orig_sync, lmask](const banz::OpDispatchRecord& rec) -> bool {
+                if (orig_sync && orig_sync(rec)) return true;
+                return rec.layer_idx >= 0 && static_cast<size_t>(rec.layer_idx) < lmask.size() &&
+                       lmask[static_cast<size_t>(rec.layer_idx)] != 0u &&
+                       dw::MmeAttnCache::is_q_rope_op(rec.op_name);
+            };
+            bufs.op_hooks.after = [&r, ma, lmask, ma_active_rows, orig_after](const banz::OpDispatchRecord& rec,
+                                                                              std::string* e) -> bool {
+                if (orig_after && !orig_after(rec, e)) return false;
+                if (rec.layer_idx >= 0 && static_cast<size_t>(rec.layer_idx) < lmask.size() &&
+                    lmask[static_cast<size_t>(rec.layer_idx)] != 0u &&
+                    dw::MmeAttnCache::is_q_rope_op(rec.op_name)) {
+                    return r.mme_attn.run_layer(r.card.dev(), *ma, rec.layer_idx, ma_active_rows, e);
+                }
+                return true;
+            };
+        }
+    }
     if (dw::compact_moe_mme_on() && r.cfg != nullptr && r.card.dev().is_open()) {
         if (dw::CompactMoePlanIndex* cmp = r.compact_moe.plan_for(
                 r.card.dev(), d, arena, bufs, r.cfg->elfs, r.rank, r.cfg->world)) {
@@ -1889,7 +2058,9 @@ inline void log_error(const Rank& r, const std::string& what, const std::string&
 inline bool plan_buckets(Rank& r, uint32_t max_rows, std::string& err) {
     const uint32_t top = top_bucket(max_rows, r.chunk, r.max_bucket);
     bool           ok  = top > 0u || (err = std::to_string(max_rows) + " rows fit no padded row bucket", false);
+    const auto& allowed = allowed_buckets();
     for (const uint32_t rows : banz::kPaddedRowBuckets) {
+        if (!allowed.empty() && std::find(allowed.begin(), allowed.end(), rows) == allowed.end()) continue;
         if (ok && rows > 1u && rows <= top) ok = bucket_of(r, rows, err) != nullptr;
     }
     if (!ok) log_error(r, "row bucket plans up to " + std::to_string(top) + " rows", err);
@@ -2714,4 +2885,6 @@ inline bool mtp_draft(Rank& r, uint32_t slot, int32_t p, int32_t anchor, const s
 }
 
 } // namespace banz::dsv41::session
+
+
 

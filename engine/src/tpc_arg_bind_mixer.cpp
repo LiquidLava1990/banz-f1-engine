@@ -269,7 +269,21 @@ void rule_rope_tail(Rule& r) {
     i32_from_node(r, "inverse", rp != nullptr, rp && rp->inverse ? 1 : 0, 0);
     r.i32_fixed("grouped", grouped);
     i32_from_node(r, "rope_dim", rp != nullptr, rp ? static_cast<int32_t>(rp->rope_dim) : 0, 64);
-    r.space({in->size[1], r.in.rows, in->size[2]});
+    const uint32_t h  = std::max(1u, in->size[1]);
+    const uint32_t nr = std::max(1u, r.in.rows);
+    const uint32_t g  = std::max(1u, in->size[2]);
+    uint32_t bh = 1u, br = 1u, bg = 1u;
+    if (nr >= 24u) {
+        bh = h;
+        br = row_box(nr);
+        bg = g;
+    } else if (nr * g >= 24u) {
+        bh = h;
+        bg = ceil_div(g, std::max(1u, 24u / nr));
+    } else {
+        bh = ceil_div(h, std::max(1u, 24u / (nr * g)));
+    }
+    r.space({h, nr, g}, {bh, br, bg});
 }
 
 // fp8_fake_quant_b32_bf16.c:15 and banz_dsv4_fp4_fake_quant_bf16.c:19: BF16 input and output views of the same dims
@@ -298,8 +312,10 @@ bool fq_node_ok(Rule& r, const char* kernel, const ge::OpActQuantPayload* qp, co
 // Both fake quants: whole rows a member, {128-column chunks, d1, d2} with d2 in up to 24 boxes per d1 slice.
 void fq_space(Rule& r, const TensorArg& in) {
     const uint32_t chunks = ceil_div(in.size[0], 128u);
+    const uint32_t d1     = std::max(1u, in.size[1]);
     const uint32_t d2     = std::max(1u, in.size[2]);
-    r.space({chunks, std::max(1u, in.size[1]), d2}, {chunks, 1u, row_box(d2)});
+    const uint32_t b1     = (d2 >= 24u) ? d1 : ((d1 > 24u) ? ceil_div(d1, std::max(1u, 24u / d2)) : 1u);
+    r.space({chunks, d1, d2}, {chunks, b1, row_box(d2)});
 }
 
 // kernels/src/fp8_fake_quant_b32_bf16.c:1: act_quant(x, 32, "ue8m0") round trip of DeepSeek V4.1 1214 on an
@@ -359,3 +375,4 @@ void register_mixer_rules(std::map<std::string, RuleFn, std::less<>>& t) {
 }
 
 } // namespace banz::binders::detail
+

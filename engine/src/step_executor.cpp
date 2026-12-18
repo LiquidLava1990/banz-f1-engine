@@ -665,7 +665,7 @@ struct ChainVictim {
 
 // The padded row bucket a chain cache key carries in its top byte (LiveDispatch::segment_key).
 uint32_t key_row_bucket(uint64_t key) noexcept {
-    return static_cast<uint32_t>(key >> 56u);
+    return static_cast<uint32_t>(key >> 48u);
 }
 
 // Every kept chain on `device` that nothing but its cache holds (no step has it in flight or in hand).
@@ -3154,7 +3154,7 @@ bool StepExecutor::LiveDispatch::chain_tpc(const OpDispatchRecord& op, ::ge::Cha
 
 // The chain cache key of a segment: padded row bucket, position and length.
 uint64_t StepExecutor::LiveDispatch::segment_key(size_t op_pos, size_t seg_len) const noexcept {
-    return (static_cast<uint64_t>(row_bucket & 0xFFu) << 56u) | (static_cast<uint64_t>(op_pos) << 24u) |
+    return (static_cast<uint64_t>(row_bucket & 0xFFFFu) << 48u) | ((static_cast<uint64_t>(op_pos) & 0xFFFFFFu) << 24u) |
            (static_cast<uint64_t>(seg_len) & 0xFFFFFFu);
 }
 

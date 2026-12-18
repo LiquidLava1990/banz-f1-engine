@@ -16,6 +16,12 @@
 #include "banz_dsv4_lanes.h"
 
 #define HM_BLOCK 8
+#define HM_TBLK 16
+
+static __local__ float64 g_acc[HM_BLOCK * HM_TBLK];
+static __local__ float64 g_sq[HM_TBLK];
+static __local__ float64 g_xv1[HM_TBLK];
+static __local__ float64 g_xv2[HM_TBLK];
 
 typedef struct {
   float64 a0, a1, a2, a3, a4, a5, a6, a7, sq;
@@ -66,6 +72,53 @@ static inline void hm_store(tensor mixes, int t, int j0, hm_acc a) {
   hm_put(mixes, t, j0 + 7, dsv4_all_add(a.a7));
 }
 
+// Tile up to HM_TBLK tokens for one 8-mix block j0, loading each fn[col..col+127, j] once per tile
+// while preserving exact per-lane col = 0, 128, 256, ... accumulation order (bit-exact with hm_sweep).
+static inline void hm_sweep_tile(tensor x, tensor fn, tensor mixes, tensor ms, int t0, int nt, int j0, int width,
+                                 int do_sq) {
+  for (int j = 0; j < HM_BLOCK; ++j) {
+    for (int i = 0; i < nt; ++i) g_acc[j * HM_TBLK + i] = 0.0f;
+  }
+  if (do_sq) {
+    for (int i = 0; i < nt; ++i) g_sq[i] = 0.0f;
+  }
+  for (int col = 0; col < width; col += 128) {
+    for (int i = 0; i < nt; ++i) {
+      const int5 at = {col, t0 + i, 0, 0, 0};
+      const float128 v = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b(at, x), SW_LINEAR);
+      g_xv1[i] = v.v1;
+      g_xv2[i] = v.v2;
+      if (do_sq) {
+        float64 sq = g_sq[i];
+        sq = v_f32_mac_b(v.v1, v.v1, sq, 0);
+        g_sq[i] = v_f32_mac_b(v.v2, v.v2, sq, 0);
+      }
+    }
+    for (int j = 0; j < HM_BLOCK; ++j) {
+      const int5 lo = {col, j0 + j, 0, 0, 0};
+      const int5 hi = {col + 64, j0 + j, 0, 0, 0};
+      const float64 flo = v_f32_ld_tnsr_b(lo, fn);
+      const float64 fhi = v_f32_ld_tnsr_b(hi, fn);
+      const int base = j * HM_TBLK;
+      for (int i = 0; i < nt; ++i) {
+        float64 acc = g_acc[base + i];
+        acc = v_f32_mac_b(g_xv1[i], flo, acc, 0);
+        g_acc[base + i] = v_f32_mac_b(g_xv2[i], fhi, acc, 0);
+      }
+    }
+  }
+  for (int i = 0; i < nt; ++i) {
+    const int t = t0 + i;
+    for (int j = 0; j < HM_BLOCK; ++j) {
+      hm_put(mixes, t, j0 + j, dsv4_all_add(g_acc[j * HM_TBLK + i]));
+    }
+    if (do_sq) {
+      const int5 at = {t, 0, 0, 0, 0};
+      v_f32_st_tnsr_partial(at, ms, dsv4_div(dsv4_all_add(g_sq[i]), (float64)(float)width), 0, 0, 0);
+    }
+  }
+}
+
 void main(tensor x, tensor fn, tensor mixes, tensor ms, int flags) {
   const int5 begin = get_index_space_offset();
   const int5 end = begin + get_index_space_size();
@@ -73,14 +126,25 @@ void main(tensor x, tensor fn, tensor mixes, tensor ms, int flags) {
   const int tokens = get_dim_size(x, 1);
   const int blocks = get_dim_size(fn, 1) / HM_BLOCK;
   if (width <= 0 || (width & 127) != 0 || (int)get_dim_size(fn, 0) != width) return;
-  for (int t = begin[1]; t < end[1] && t < tokens; ++t) {
-    for (int jb = begin[0]; jb < end[0] && jb < blocks; ++jb) {
-      const hm_acc a = hm_sweep(x, fn, t, jb * HM_BLOCK, width);
-      hm_store(mixes, t, jb * HM_BLOCK, a);
-      if ((flags & 1) && jb == 0) {
-        const int5 at = {t, 0, 0, 0, 0};
-        v_f32_st_tnsr_partial(at, ms, dsv4_div(dsv4_all_add(a.sq), (float64)(float)width), 0, 0, 0);
+  const int t_end = end[1] < tokens ? end[1] : tokens;
+  const int b_end = end[0] < blocks ? end[0] : blocks;
+  for (int jb = begin[0]; jb < b_end; ++jb) {
+    const int do_sq = (flags & 1) && (jb == 0);
+    for (int t = begin[1]; t < t_end;) {
+      int nt = t_end - t;
+      if (nt > HM_TBLK) nt = HM_TBLK;
+      if (nt == 1) {
+        const hm_acc a = hm_sweep(x, fn, t, jb * HM_BLOCK, width);
+        hm_store(mixes, t, jb * HM_BLOCK, a);
+        if (do_sq) {
+          const int5 at = {t, 0, 0, 0, 0};
+          v_f32_st_tnsr_partial(at, ms, dsv4_div(dsv4_all_add(a.sq), (float64)(float)width), 0, 0, 0);
+        }
+      } else {
+        hm_sweep_tile(x, fn, mixes, ms, t, nt, jb * HM_BLOCK, width, do_sq);
       }
+      t += nt;
     }
   }
 }
+

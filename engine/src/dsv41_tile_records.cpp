@@ -295,7 +295,14 @@ act::OpRoute expand_route(const TiledGemm& g, size_t i, size_t j) {
     std::vector<act::ParamRoute> params;
     const bool                   fp8 = g.plan.expand == Expand::Fp8Block32;
     for (const char* p : fp8 ? kFp8Params : kFp4Params) params.push_back(act::ParamRoute{p, "", act::Role::External});
-    return act::OpRoute{tile_expand_name(g.op, i, j), expand_kernel(g.plan.expand), std::move(params), {}};
+    std::vector<act::RouteFact> facts;
+    if (!fp8 && (g.op == "dsv4_moe_up" || g.op == "dsv4_moe_down")) {
+        const char* v = std::getenv("BANZ_DSV41_SWZ_WEIGHTS");
+        if (v != nullptr && std::strcmp(v, "1") == 0) {
+            facts.push_back(act::RouteFact{"mode", 256.0, false});
+        }
+    }
+    return act::OpRoute{tile_expand_name(g.op, i, j), expand_kernel(g.plan.expand), std::move(params), std::move(facts)};
 }
 
 // Two layers' tiles of one op agree on everything a route names: rows, loads and the expand kind.

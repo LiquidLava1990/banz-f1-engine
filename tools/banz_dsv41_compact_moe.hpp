@@ -18,6 +18,7 @@
 #include "banz/step_executor.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -44,7 +45,7 @@ inline uint32_t compact_moe_bucket_m() noexcept {
         const char* v = std::getenv("BANZ_DSV41_COMPACT_MOE_M");
         if (v == nullptr || v[0] == '\0') return 64u;
         const unsigned long parsed = std::strtoul(v, nullptr, 10);
-        if (parsed == 16ul || parsed == 32ul || parsed == 64ul || parsed == 128ul) {
+        if (parsed == 16ul || parsed == 32ul || parsed == 64ul || parsed == 128ul || parsed == 256ul || parsed == 512ul) {
             return static_cast<uint32_t>(parsed);
         }
         return 64u;
@@ -692,6 +693,12 @@ struct CompactMoeCache {
 
     bool run_layer(::ge::DirectScalCard& dev, RankDriver& d, const CompactMoePlanIndex& pi, int32_t lid,
                    uint32_t rank, uint32_t world, uint32_t active_rows, std::string* err) {
+        static const bool prof_on = []() { const char* v = std::getenv("BANZ_DSV41_PROF_STEP"); return v && v[0] == '1'; }();
+        static thread_local double p_d2h = 0, p_route = 0, p_h2d = 0, p_chain = 0, p_ovf = 0;
+        static thread_local uint64_t p_ovf_n = 0;
+        if (prof_on && rank == 0u && lid == 0) { p_d2h = p_route = p_h2d = p_chain = p_ovf = 0; p_ovf_n = 0; }
+        auto pt0 = prof_on && rank == 0u ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+        auto pms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
         const CompactMoeLayerPlan& lp = pi.layers.at(lid);
         const size_t n_tk = size_t(lp.rows) * size_t(lp.top_k);
         const uint32_t eff_rows = std::min(active_rows, lp.rows);
@@ -700,6 +707,8 @@ struct CompactMoeCache {
         h_topk_w.resize(n_eff_tk);
         if (!copy_d2h(dev, lp.topk_ids_va, h_topk_ids.data(), n_eff_tk * sizeof(int32_t), err)) return false;
         if (!copy_d2h(dev, lp.topk_w_va, h_topk_w.data(), n_eff_tk * sizeof(float), err)) return false;
+        auto pt1 = prof_on && rank == 0u ? std::chrono::steady_clock::now() : pt0;
+        if (prof_on && rank == 0u) p_d2h += pms(pt0, pt1);
 
         h_bkt_tok.assign(lp.cap, -1);
         h_bkt_w.assign(lp.cap, 0.0f);
@@ -759,11 +768,17 @@ struct CompactMoeCache {
             }
         }
 
+        auto pt2 = prof_on && rank == 0u ? std::chrono::steady_clock::now() : pt1;
+        if (prof_on && rank == 0u) p_route += pms(pt1, pt2);
         if (!copy_h2d(dev, lp.bkt_tok_va, h_bkt_tok.data(), lp.cap * sizeof(int32_t), err)) return false;
         if (!copy_h2d(dev, lp.route_w_va, h_bkt_w.data(), lp.cap * sizeof(float), err)) return false;
         if (!copy_h2d(dev, lp.slot_row_va, h_slot_row.data(), n_tk * sizeof(int32_t), err)) return false;
 
+        auto pt3 = prof_on && rank == 0u ? std::chrono::steady_clock::now() : pt2;
+        if (prof_on && rank == 0u) p_h2d += pms(pt2, pt3);
         if (!dev.launch_chain_sync(lp.chain, nullptr, err, 5000.0)) return false;
+        auto pt4 = prof_on && rank == 0u ? std::chrono::steady_clock::now() : pt3;
+        if (prof_on && rank == 0u) p_chain += pms(pt3, pt4);
 
         if (!h_ovf_chunks.empty()) {
             const ::ge::TpcKernelSlot* swiglu_slot = d.executor().tpc_registry().find("banz_dsv4_swiglu_q32_bf16");
@@ -809,8 +824,19 @@ struct CompactMoeCache {
                 ++ovf_chunks_run;
             }
         }
+        if (prof_on && rank == 0u) {
+            auto pt5 = std::chrono::steady_clock::now();
+            p_ovf += pms(pt4, pt5);
+            p_ovf_n += h_ovf_chunks.size();
+            if (lid == 39) {
+                std::fprintf(stderr, "[PROF_CM] rows=%u eff=%u d2h=%.1f route=%.1f h2d=%.1f chain=%.1f ovf=%.1f ovf_n=%llu tot=%.1f ms\n",
+                             lp.rows, eff_rows, p_d2h, p_route, p_h2d, p_chain, p_ovf,
+                             static_cast<unsigned long long>(p_ovf_n), p_d2h + p_route + p_h2d + p_chain + p_ovf);
+            }
+        }
         return true;
     }
 };
 
 } // namespace banz::dsv41
+

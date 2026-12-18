@@ -264,7 +264,7 @@ struct StepOpHooks {
 
 // Fixed padded decode row buckets of reused plans, prepared launches and chains: the smallest of {1, 4, 8, 16, 24,
 // 32} that holds `rows`; 0 for 0 and `rows` itself above 32 (no bucket; a caller that wanted one notes a fallback).
-inline constexpr std::array<uint32_t, 10> kPaddedRowBuckets{1u, 4u, 8u, 16u, 24u, 32u, 64u, 128u, 256u, 512u};
+inline constexpr std::array<uint32_t, 13> kPaddedRowBuckets{1u, 4u, 8u, 16u, 24u, 32u, 64u, 128u, 256u, 512u, 1024u, 2048u, 4096u};
 uint32_t padded_row_bucket(uint32_t rows) noexcept;
 
 // Process-wide count of slower paths taken than the ones asked for (staged launches in place of prepared ones, no

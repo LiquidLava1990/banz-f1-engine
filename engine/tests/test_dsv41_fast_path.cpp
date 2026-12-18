@@ -356,7 +356,7 @@ void check_dense_parity_flag(const std::string& repo) {
 
 void check_buckets() {
     const std::vector<std::pair<uint32_t, uint32_t>> cases = {{0u, 0u},   {1u, 1u},   {2u, 4u},   {4u, 4u},  {5u, 8u},
-                                                              {9u, 16u},  {17u, 24u}, {25u, 32u}, {32u, 32u}, {40u, 64u}, {64u, 64u}, {65u, 128u}, {128u, 128u}, {200u, 256u}, {256u, 256u}, {300u, 512u}, {512u, 512u}, {600u, 600u}};
+                                                              {9u, 16u},  {17u, 24u}, {25u, 32u}, {32u, 32u}, {40u, 64u}, {64u, 64u}, {65u, 128u}, {128u, 128u}, {200u, 256u}, {256u, 256u}, {300u, 512u}, {512u, 512u}, {600u, 1024u}, {1024u, 1024u}, {1500u, 2048u}, {2048u, 2048u}, {3000u, 4096u}, {4096u, 4096u}, {5000u, 5000u}};
     bool ok = true;
     for (const auto& c : cases) ok = ok && banz::padded_row_bucket(c.first) == c.second;
     check(ok, "rows pad to {1, 4, 8, 16, 24, 32, 64, 128}; 0 stays 0 and past 128 stays exact");
@@ -1483,7 +1483,7 @@ void check_batch_buckets() {
     check(ss::bucket_for(4u, 4u) == 4u && ss::bucket_for(2u, 4u) == 4u && ss::bucket_for(2u, 0u) == 4u &&
               ss::bucket_for(5u, 4u) == 8u && ss::bucket_for(1u, 0u) == 1u && ss::bucket_for(17u, 0u) == 24u,
           "a launch pads to the scheduler's bucket when it holds its rows, else to the smallest bucket that does");
-    check(ss::bucket_for(513u, 0u) == 0u && ss::bucket_for(3u, 600u) == 0u, "no bucket past 512 rows");
+    check(ss::bucket_for(4097u, 0u) == 0u && ss::bucket_for(3u, 5000u) == 0u, "no bucket past 4096 rows");
     std::vector<ss::BatchRow> rows;
     for (uint32_t s = 0; s < 40u; ++s) rows.push_back({s, 9, 1, true});
     std::vector<size_t> all(rows.size());
@@ -1541,7 +1541,7 @@ void check_prefill_chunk_env() {
     set_env("BANZ_DSV41_PREFILL_CHUNK", "16");
     ok = ok && ss::prefill_chunk(c, err) && c == 16u;
     set_env("BANZ_DSV41_PREFILL_CHUNK", "99999999999");
-    ok = ok && ss::prefill_chunk(c, err) && c == 512u;
+    ok = ok && ss::prefill_chunk(c, err) && c == 4096u;
     size_t refused = 0u;
     for (const char* bad : {"0", "", "x", "-4", "12x"}) {
         set_env("BANZ_DSV41_PREFILL_CHUNK", bad);
@@ -2138,7 +2138,7 @@ void check_max_bucket_env() {
     ok      = ok && ss::max_batch_bucket(K::UnpackSram, b, err) && b == 16u;
     ok      = ok && ss::max_batch_bucket(K::Hybrid, b, err) && b == 16u;
     const std::vector<std::pair<const char*, uint32_t>> kept = {
-        {"8", 8u}, {"20", 16u}, {"24", 24u}, {"32", 32u}, {"64", 64u}, {"128", 128u}, {"256", 256u}, {"512", 512u}, {"99999999999", 512u}, {"3", 1u}, {"1", 1u}};
+        {"8", 8u}, {"20", 16u}, {"24", 24u}, {"32", 32u}, {"64", 64u}, {"128", 128u}, {"256", 256u}, {"512", 512u}, {"1024", 1024u}, {"2048", 2048u}, {"4096", 4096u}, {"99999999999", 4096u}, {"3", 1u}, {"1", 1u}};
     for (const auto& [value, want] : kept) {
         set_env("BANZ_DSV41_MAX_BATCH_BUCKET", value);
         ok = ok && ss::max_batch_bucket(K::UnpackSram, b, err) && b == want;

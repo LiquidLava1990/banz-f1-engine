@@ -181,7 +181,7 @@ void rule_dsv4_fp4_rgemv(Rule& r) {
     const std::string alias = alias_of(b, {"x", "w", "scale", "seg", "row_tok", "out"}, 5u);
     if (!alias.empty()) return r.fail("fp4 routed GEMV: " + alias);
     r.i32_fixed("x_by_row", static_cast<int32_t>(by_row));
-    r.space({parts * nh / 32u, 1u, 1u});
+    r.space({parts * nh / 32u, 1u, 1u}, {row_box(parts * nh / 32u), 1u, 1u});
 }
 
 // banz_dsv4_fp4b32_expand_bf16.c (K2): K1's view rules for the FP4 experts. w U8 {K/2, n} (two E2M1 codes a byte),

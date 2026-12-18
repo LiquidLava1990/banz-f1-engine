@@ -114,7 +114,7 @@ void rule_idx_select(Rule& r) {
     r.i32_fixed("use_cand", static_cast<int32_t>(ip->use_cand));
     r.i32_fixed("topk", static_cast<int32_t>(ip->topk));
     r.i32_fixed("mc", static_cast<int32_t>(ip->cand));
-    r.space({1u, t, 1u});
+    r.space({1u, t, 1u}, {1u, row_box(t), 1u});
 }
 
 // K3, {1, R}: the picks in position order into the provider's list: mode 0 the mode 3 list I32 [L > entry0, R]
@@ -136,7 +136,7 @@ void rule_idx_emit(Rule& r) {
     r.i32_fixed("use_cand", static_cast<int32_t>(ip->use_cand));
     r.i32_fixed("entry0", static_cast<int32_t>(ip->entry0));
     r.i32_fixed("voff", static_cast<int32_t>(ip->voff));
-    r.space({1u, t, 1u});
+    r.space({1u, t, 1u}, {1u, row_box(t), 1u});
 }
 
 } // namespace
@@ -148,3 +148,4 @@ void register_dsv41_indexer_rules(std::map<std::string, RuleFn, std::less<>>& t)
 }
 
 } // namespace banz::binders::detail
+
