@@ -54,6 +54,8 @@ RUNNER_ACCEPTED_MAP = {
     "banz_qwen4_runner": bf.ACCEPTED_LEVERS_QWEN4_TP1,
     "banz_qwen4_tp_runner": bf.ACCEPTED_LEVERS_QWEN4_TP,
     "banz_glm53_runner": bf.ACCEPTED_LEVERS_GLM53,
+    "banz_unified_runner": bf.ACCEPTED_LEVERS_QWEN4_TP1 | bf.ACCEPTED_LEVERS_QWEN4_TP | bf.ACCEPTED_LEVERS_GLM53,
+    "banz_dsv41_runner": bf.ACCEPTED_LEVERS_QWEN4_TP1 | bf.ACCEPTED_LEVERS_QWEN4_TP | bf.ACCEPTED_LEVERS_GLM53,
 }
 PRESET_ORDER: Tuple[str, ...] = (
     "ernie_5_5_flash",

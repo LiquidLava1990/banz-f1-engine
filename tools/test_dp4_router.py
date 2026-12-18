@@ -107,7 +107,7 @@ def test_prefix_hash_openai_and_anthropic_multiturn_stability():
 
 def test_p1_1_large_20kb_claude_code_system_prompt_distinct_sessions_and_affinity():
     """internal P1-1: 20 KB identical system prompt + different first user turns MUST NOT collide."""
-    sys_20k = ("You are client running on Banz F1 Gaudi 2. " * 450)[:20480]
+    sys_20k = ("You are client running on Banz F1 Gaudi 2. " * 500)[:20480]
     assert len(sys_20k) == 20480
     tools = [{"name": "Bash"}, {"name": "Read"}, {"name": "Edit"}, {"name": "Grep"}]
 
