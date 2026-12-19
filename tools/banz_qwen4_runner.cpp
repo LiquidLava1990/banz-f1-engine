@@ -7184,6 +7184,18 @@ public:
     uint64_t df2_max_rows_alloc = 0ULL;
     uint32_t df2_bt_attn_stride = 0u;
     uint32_t df2_bt_attn_batch  = 0u;
+    uint64_t df2_bt_attn_slots_hash = 0ULL;
+    uint64_t df2_stat_slots_hash    = 0ULL;
+    static uint64_t q446_slots_hash(uint32_t B, const uint32_t* slot_ids) noexcept {
+        if (!slot_ids) return 0ULL;
+        bool ident = true;
+        for (uint32_t b = 0u; b < B; ++b) { if (slot_ids[b] != b) { ident = false; break; } }
+        if (ident) return 0ULL;
+        uint64_t h = 14695981039346656037ULL;
+        h = (h ^ uint64_t(B)) * 1099511628211ULL;
+        for (uint32_t b = 0u; b < B; ++b) h = (h ^ uint64_t(slot_ids[b] + 1u)) * 1099511628211ULL;
+        return h ? h : 1ULL;
+    }
     uint64_t df2_w_fc = 0, df2_w_hnorm = 0, df2_w_fnorm = 0;
     uint64_t df2_w_hproj = 0, df2_w_pred = 0, df2_w_succ = 0;
     std::array<Df2LayerWeights, kDf2Layers> df2_layers{};
@@ -12082,6 +12094,7 @@ public:
             }
         }
         df2_ring_pos_seq0 = hit.df2_ring_pos;
+        df2_ring_pos_slot[0] = hit.df2_ring_pos;
         return true;
     }
 
@@ -12779,7 +12792,8 @@ public:
         uint32_t kv_rows_per_slot,
         uint32_t max_s,
         bool swizzled,
-        bool fold_slots = false) {
+        bool fold_slots = false,
+        const uint32_t* slot_ids = nullptr) {
         std::vector<ge::TpcLaunchParams> out;
         // [internal Audit TURBO5 P1-3] Fail closed with empty op list whenever destination dequant arena
         // is absent (`dst_deq_va == 0`) or inputs/rows are empty; NEVER emit writes to `s_dummy`!
@@ -12802,8 +12816,8 @@ public:
             const uint64_t so_sc = uint64_t(slot0) * max_s * 8ULL;
             out.push_back(make_one(base_i4_va + so_i4, base_sc_va + so_sc,
                                    dst_deq_va, kv_rows_per_slot));
-        } else if (can_use_per_slot_kv_deq(B, kv_rows_per_slot, max_s)) {
-            if (fold_slots) {
+        } else if (slot_ids != nullptr || can_use_per_slot_kv_deq(B, kv_rows_per_slot, max_s)) {
+            if (slot_ids == nullptr && fold_slots) {
                 if (auto plan = ge::fold_int4_kv(base_i4_va, base_sc_va, dst_deq_va,
                                                 B, kv_rows_per_slot, max_s, 512u)) {
                     out.push_back(make_tpc_params(kern,
@@ -12815,10 +12829,12 @@ public:
             }
             out.reserve(B);
             for (uint32_t b = 0u; b < B; ++b) {
-                const uint64_t row_off = uint64_t(b) * max_s;
-                out.push_back(make_one(base_i4_va + row_off * 256ULL,
-                                       base_sc_va + row_off * 8ULL,
-                                       dst_deq_va + row_off * 1024ULL,
+                const uint32_t sb = slot_ids ? slot_ids[b] : b;
+                const uint64_t src_off = uint64_t(sb) * max_s;
+                const uint64_t dst_off = uint64_t(b) * max_s;
+                out.push_back(make_one(base_i4_va + src_off * 256ULL,
+                                       base_sc_va + src_off * 8ULL,
+                                       dst_deq_va + dst_off * 1024ULL,
                                        kv_rows_per_slot));
             }
         } else {
@@ -20781,10 +20797,17 @@ public:
                         "bpf_gdn_conv", false, timers.gdn_tpc_ms)) return false;
 
                     uint32_t wy_done_t = 0u;
-                    if (levers.wy_prefill && has_wy_ops && ln_b > 1u && ln_b >= levers.wy_min_t) {
+                    static const uint32_t q446_pfb_wy_min_t = [] {
+                        const char* e = std::getenv("BANZ_PF_BATCH_WY_MIN_T");
+                        if (!e || !*e) return 16u;
+                        const long v = std::strtol(e, nullptr, 10);
+                        return (v >= 16 && v <= 4096) ? static_cast<uint32_t>(v) : 16u;
+                    }();
+                    const uint32_t eff_pfb_wy_min = std::min(levers.wy_min_t, q446_pfb_wy_min_t);
+                    if (levers.wy_prefill && has_wy_ops && ln_b > 1u && ln_b >= eff_pfb_wy_min) {
                         const auto wsplit = banz_qwen4_p3::split_qwen4_wy_tail(
                             wy_ctx.has_extra_cache ? wy_ctx.extra_cache : mme_cache,
-                            ln_b, levers.wy_min_t, levers.wy_chunk_size, 16u, 32u);
+                            ln_b, eff_pfb_wy_min, levers.wy_chunk_size, 16u, 32u);
                         if (wsplit.use_wy && wsplit.aligned_t > 0u) {
                             const double t_wy0 = now_ms();
                             const auto tpc_cb = [&](const ge::TpcLaunchParams& tp, const char* tag) {
@@ -20794,7 +20817,7 @@ public:
                             if (wy_ctx.try_run_layer(
                                     card, mme_cache, k_wy_ops.va, has_diag_inv16 ? k_diag_inv16.va : 0ULL,
                                     k_hc_ops.va, k_hc_ops.code_hash, s_dummy,
-                                    wsplit.aligned_t, levers.wy_min_t, wsplit.chunk_size, levers.gdn_diag_inv16,
+                                    wsplit.aligned_t, eff_pfb_wy_min, wsplit.chunk_size, levers.gdn_diag_inv16,
                                     levers.effective_epoch_snapshot(),
                                     16u, 32u, kGdnQkvzDim, 64u, qkv_b, ab_bf_b,
                                     lw.gdn_a_log_f32, lw.gdn_dt_bias_f32, gdn_ssm_state[gs],
@@ -25353,7 +25376,8 @@ public:
     bool df2_draft_block(uint32_t B, const int32_t* anchor_ids, const int32_t* cur_pos_b,
                          int32_t* out_verify_ids, bool use_async_ccb = true,
                          OracleHook* hook = nullptr, const std::string& pfx = "",
-                         uint32_t blk = kDf2BlockSize) {
+                         uint32_t blk = kDf2BlockSize,
+                         const uint32_t* slot_ids = nullptr) {
         if (!df2_ready || B == 0u || B > max_batch || blk < 2u || blk > df2_max_blk_alloc ||
             uint64_t(B) * uint64_t(blk) > df2_max_rows_alloc) return false;
         if (!check_df2_fused_kernel_ready("df2_draft_block")) return false;
@@ -25368,20 +25392,24 @@ public:
         const uint64_t hf_lm_va = compact_tk ? (s_df2_hf + uint64_t(kHidden) * 2ULL) : s_df2_hf;
         const bool use_df2_lm_fp8 = (!hook) && use_lm_head_fp8_for(M_lm, V_df2);
 
-        // Restage wrapped ring attention block table whenever stride/batch layout mismatches `(B, blk)`.
-        const bool need_df2_bt_restage = (B == 1u)
-            ? (df2_bt_attn_stride < blk || df2_bt_attn_batch < 1u)
-            : (df2_bt_attn_stride != blk || df2_bt_attn_batch < B);
+        const uint64_t df2_sh = q446_slots_hash(B, slot_ids);
+        const bool need_df2_bt_restage = (df2_sh != df2_bt_attn_slots_hash) ||
+            ((B == 1u) ? (df2_bt_attn_stride < blk || df2_bt_attn_batch < 1u)
+                       : (df2_bt_attn_stride != blk || df2_bt_attn_batch < B));
         if (need_df2_bt_restage) {
             std::vector<int32_t> bta(size_t(df2_attn_bt_cols) * size_t(M));
-            for (uint32_t s = 0u; s < B; ++s)
+            for (uint32_t s = 0u; s < B; ++s) {
+                const uint32_t sb = slot_ids ? slot_ids[s] : s;
+                if (sb >= max_batch) return false;
                 for (uint32_t r = 0u; r < blk; ++r)
                     for (uint32_t lb = 0u; lb < df2_attn_bt_cols; ++lb)
                         bta[(size_t(s) * blk + r) * df2_attn_bt_cols + lb] =
-                            int32_t(s * kDf2RingBlocks + (lb % kDf2RingBlocks));
+                            int32_t(sb * kDf2RingBlocks + (lb % kDf2RingBlocks));
+            }
             if (!h2d(df2_bt_attn, bta.data(), bta.size() * 4u)) return false;
-            df2_bt_attn_stride = blk;
-            df2_bt_attn_batch  = B;
+            df2_bt_attn_stride     = blk;
+            df2_bt_attn_batch      = B;
+            df2_bt_attn_slots_hash = df2_sh;
         }
 
         // Upload tiny host metadata (bonus, cur_pos, seq_ids, attn meta, topk limits) - dynamic for B <= 32!
@@ -25394,19 +25422,21 @@ public:
             // + 1 dynamic slab h2d! When df2_draft_fused_norm=on, also fill [blk_ids|blk_pos] in the same
             // single H2D slab so `p_df2_sel_build` (1 TPC launch + 1 barrier) is eliminated bit-exactly!
             if (!banz_qwen4_p3_phase3::validate_df2_draft_positions(B, cur_pos_b, df2_max_pos, nullptr, blk)) return false;
-            if (df2_stat_state.needs_upload(B, V_df2, compact_tk, blk)) {
+            if (df2_sh != df2_stat_slots_hash || df2_stat_state.needs_upload(B, V_df2, compact_tk, blk)) {
                 const uint64_t stat_bytes = df2_stat_off_tk_lim + uint64_t(M_lm) * 4ULL;
                 df2_stat_host_buf.assign(static_cast<size_t>(stat_bytes), 0u);
                 auto* seqp = reinterpret_cast<int32_t*>(df2_stat_host_buf.data());
                 for (uint32_t b = 0u; b < B; ++b) {
+                    const uint32_t sb = slot_ids ? slot_ids[b] : b;
                     for (uint32_t r = 0u; r < blk; ++r) {
-                        seqp[size_t(b) * blk + r] = int32_t(b);
+                        seqp[size_t(b) * blk + r] = int32_t(sb);
                     }
                 }
                 auto* limp = reinterpret_cast<int32_t*>(df2_stat_host_buf.data() + df2_stat_off_tk_lim);
                 for (uint32_t r = 0u; r < M_lm; ++r) limp[r] = int32_t(V_df2);
                 if (!h2d(s_df2_stat_slab, df2_stat_host_buf.data(), stat_bytes)) return false;
                 df2_stat_state.mark_uploaded(B, V_df2, compact_tk, blk);
+                df2_stat_slots_hash = df2_sh;
             }
             const uint64_t dyn_bytes = host_filled_blk_meta
                                            ? (df2_dyn_off_bpos + uint64_t(M) * 4ULL)
@@ -25438,7 +25468,7 @@ public:
                 if (cur_pos_b[b] < 0 || uint64_t(cur_pos_b[b]) + blk >= df2_max_pos) return false;
                 for (uint32_t r = 0; r < blk; ++r) {
                     const uint32_t row = b * blk + r;
-                    blk_seq[row] = int32_t(b);
+                    blk_seq[row] = int32_t(slot_ids ? slot_ids[b] : b);
                     meta_v[row * 4 + 0] = cur_pos_b[b] + int32_t(blk); // kv_len
                     meta_v[row * 4 + 1] = cur_pos_b[b] + int32_t(r);   // q_pos (causal!)
                     meta_v[row * 4 + 2] = 0;
@@ -26176,18 +26206,26 @@ public:
                               std::vector<uint16_t>* out_logits_bf16 = nullptr,
                               uint32_t slot0_override = 0u,
                               bool skip_host_argmax = false,
-                              bool force_full_cow = false) {
+                              bool force_full_cow = false,
+                              const uint32_t* slot_ids = nullptr) {
         const uint32_t blk = std::max(1u, std::min(kDf2MaxBlockSize, block_size));
         const uint32_t T = B * blk;
         if (B == 0u || B > kMaxSpecBatchHard || B > max_batch || T > max_m || !async_stream.ready) return false;
         if (!flush_gdn_sram_to_hbm()) return false;
+        const uint64_t ver_sh = q446_slots_hash(B, slot_ids);
+        const bool ver_any_slots = (slot_ids != nullptr && B > 1u && ver_sh != 0ULL);
+        if (ver_any_slots) {
+            for (uint32_t b = 0u; b < B; ++b) {
+                if (slot_ids[b] >= max_batch || slot_ids[b] >= kMaxBatchHard) return false;
+            }
+        }
         if ((B == 1u && (slot0_override >= max_batch || slot0_override >= kMaxBatchHard)) ||
-            (B > 1u && slot0_override != 0u)) {
+            (B > 1u && slot0_override != 0u && !ver_any_slots)) {
             return false;
         }
-        const uint32_t slot0 = (B == 1u) ? slot0_override : 0u;
+        const uint32_t slot0 = (B == 1u) ? (slot_ids ? slot_ids[0] : slot0_override) : 0u;
         for (uint32_t b = 0u; b < B; ++b) {
-            const uint32_t sb = (B == 1u) ? slot0 : b;
+            const uint32_t sb = slot_ids ? slot_ids[b] : ((B == 1u) ? slot0 : b);
             if (blk > gdn_cow_cap(sb)) {
                 std::fprintf(stderr, "[ERROR] forward_verify_block: slot=%u blk=%u > gdn_cow_cap=%u\n",
                              sb, blk, gdn_cow_cap(sb));
@@ -26334,7 +26372,7 @@ public:
         {
             const double t0 = now_ms();
             for (uint32_t b = 0; b < B; ++b) {
-                const uint32_t sb = (B == 1u) ? slot0 : b;
+                const uint32_t sb = slot_ids ? slot_ids[b] : ((B == 1u) ? slot0 : b);
                 int64_t tmp_ctx[2] = {ple_prev_ctx[sb][0], ple_prev_ctx[sb][1]};
                 ple_host.lookup_seq(verify_ids + size_t(b) * blk, blk, tmp_ctx,
                                     ple_bf.data() + size_t(b) * blk * kHidden, nullptr);
@@ -26344,6 +26382,7 @@ public:
 
         const bool kv_rows_fit_i32_v = (uint64_t(max_batch) * uint64_t(max_seq) <= 0x7FFFFFFFULL);
         const bool use_kv_quant_idx_v = has_kv_quant_idx && levers.kv_quant_idx && kv_rows_fit_i32_v;
+        if (ver_any_slots && (!use_kv_quant_idx_v || s_kv_q_pos == 0ULL)) return false;
         if (!use_kv_quant_idx_v && !ensure_kv_qpatch_v8(B, blk)) return false;
         const bool incr_deq_base_v8 =
             (B == 1u) && !use_c5_v8 && !use_fwht && levers.incr_kv_deq &&
@@ -26356,8 +26395,8 @@ public:
         const bool per_slot_deq_v8 = can_use_per_slot_kv_deq(B, kv_bkt, max_seq);
         if (!use_incr_deq_v8 && !use_c5_v8) {
             for (uint32_t b = 0u; b < B; ++b) {
-                const uint32_t sb = (B == 1u) ? slot0 : b;
-                const uint32_t bkt_b = (B == 1u || per_slot_deq_v8) ? kv_bkt : max_seq;
+                const uint32_t sb = slot_ids ? slot_ids[b] : ((B == 1u) ? slot0 : b);
+                const uint32_t bkt_b = (B == 1u || per_slot_deq_v8 || ver_any_slots) ? kv_bkt : max_seq;
                 ensure_kv_scale_tail_zeroed(sb, seq_pos[b] + blk, bkt_b);
             }
         }
@@ -26449,8 +26488,9 @@ public:
             }
             o1_conv_tbl_dirty = true;
         }
+        std::vector<int32_t> kvq_pos_v(ver_any_slots ? T : 0u, -1);
         for (uint32_t b = 0; b < B; ++b) {
-            const uint32_t sb = (B == 1u) ? slot0 : b;
+            const uint32_t sb = slot_ids ? slot_ids[b] : ((B == 1u) ? slot0 : b);
             qsl_v[b] = int32_t(b * blk);
             init_v[b] = (seq_pos[b] > 0u) ? 1 : 0;
             cidx_v[b] = cur_gdn_slot[sb];
@@ -26476,7 +26516,8 @@ public:
                 const uint32_t row = b * blk + r;
                 pos_v[row] = int32_t(seq_pos[b] + r);
                 sl_v[row]  = int32_t(seq_pos[b] + r + 1u);
-                seq_v[row] = int32_t(b);
+                seq_v[row] = int32_t(sb);
+                if (ver_any_slots) kvq_pos_v[row] = int32_t(uint64_t(sb) * max_seq + seq_pos[b] + r);
                 meta_v[row * 4 + 0] = int32_t(seq_pos[b] + blk);
                 meta_v[row * 4 + 1] = int32_t(seq_pos[b] + r);
                 meta_v[row * 4 + 2] = 0;
@@ -26523,6 +26564,7 @@ public:
             };
             stg(s_tok_ids, verify_ids, T * 4u);
             stg(s_positions, pos_v.data(), T * 4u);
+            if (ver_any_slots) stg(s_kv_q_pos, kvq_pos_v.data(), T * 4u);
             if (s_qsa_sl != 0ULL) stg(s_qsa_sl, sl_v.data(), T * 4u);
             stg(s_qsa_meta, meta_v.data(), T * 16u);
             stg(s_gdn_qsl, qsl_v.data(), (B + 1u) * 4u);
@@ -26554,7 +26596,7 @@ public:
                 const auto& pl = runtime_patch.plan();
                 std::vector<banz::patch::SlotSteeringInput> s_in(T);
                 for (uint32_t b = 0u; b < B; ++b) {
-                    const uint32_t sb = (B == 1u) ? slot0 : b;
+                    const uint32_t sb = slot_ids ? slot_ids[b] : ((B == 1u) ? slot0 : b);
                     const auto inp = (sb < kMaxBatchHard) ? slot_steer_input[sb] : banz::patch::SlotSteeringInput{};
                     for (uint32_t r = 0u; r < blk; ++r) s_in[size_t(b) * blk + r] = inp;
                 }
@@ -26588,7 +26630,7 @@ public:
             for (uint32_t qs = 0; qs < 10u; ++qs) {
                 if (!use_kv_quant_idx_v) {
                     for (uint32_t b = 0; b < B; ++b) {
-                        const uint32_t sb = (B == 1u) ? slot0 : b;
+                        const uint32_t sb = slot_ids ? slot_ids[b] : ((B == 1u) ? slot0 : b);
                         const uint64_t row = uint64_t(sb) * max_seq + seq_pos[b];
                         spatch(kv_qpatch_v8_at(blk, qs, 0u, b), qsa_k_int4[qs] + row * 256ULL, qsa_k_scale[qs] + row * 8ULL);
                         spatch(kv_qpatch_v8_at(blk, qs, 1u, b), qsa_v_int4[qs] + row * 256ULL, qsa_v_scale[qs] + row * 8ULL);
@@ -26645,6 +26687,7 @@ public:
         ck = fnv1a_pod(ck, layers[0].attn_hc.hc_norm);
         ck = fnv1a_pod(ck, uint8_t(active_scratch_is_sram));
         ck = fnv1a_pod(ck, slot0);
+        ck = fnv1a_pod(ck, ver_sh);
         ck = fnv1a_pod(ck, B);
         ck = fnv1a_pod(ck, blk);   // [P6-30]
         ck = fnv1a_pod(ck, M_mme); // [P6-19]
@@ -26854,10 +26897,10 @@ public:
             }
             const auto vfb_dk = build_batched_kv_deq_params(
                 k_kv_deq, qsa_k_int4[qs_idx], qsa_k_scale[qs_idx], qsa_k_deq,
-                B, slot0, max_kv, max_seq, int4_kv_swizzled);
+                B, slot0, max_kv, max_seq, int4_kv_swizzled, false, ver_any_slots ? slot_ids : nullptr);
             const auto vfb_dv = build_batched_kv_deq_params(
                 k_kv_deq, qsa_v_int4[qs_idx], qsa_v_scale[qs_idx], qsa_v_deq,
-                B, slot0, max_kv, max_seq, int4_kv_swizzled);
+                B, slot0, max_kv, max_seq, int4_kv_swizzled, false, ver_any_slots ? slot_ids : nullptr);
             if (vfb_dk.empty() || vfb_dv.empty()) return false;
             for (const auto& op : vfb_dk) {
                 if (!sync_tpc(op, "vc5_fb_dk", false, timers.kv_int4_ms)) return false;
@@ -27371,10 +27414,10 @@ public:
                     const bool v_have_deq = (qsa_k_deq != 0ULL && qsa_v_deq != 0ULL);
                     const auto v_dk_ops = build_batched_kv_deq_params(
                         k_kv_deq, qsa_k_int4[qs], qsa_k_scale[qs], v_have_deq ? qsa_k_deq : 0ULL,
-                        B, slot0, kv_bkt, max_seq, int4_kv_swizzled);
+                        B, slot0, kv_bkt, max_seq, int4_kv_swizzled, false, ver_any_slots ? slot_ids : nullptr);
                     const auto v_dv_ops = build_batched_kv_deq_params(
                         k_kv_deq, qsa_v_int4[qs], qsa_v_scale[qs], v_have_deq ? qsa_v_deq : 0ULL,
-                        B, slot0, kv_bkt, max_seq, int4_kv_swizzled);
+                        B, slot0, kv_bkt, max_seq, int4_kv_swizzled, false, ver_any_slots ? slot_ids : nullptr);
 
                     if (use_dense_fp8_v && dense_fp8_w_scale_map.count(lw.qsa_q) != 0u) {
                         // [Wave 24 R4-02] Quantize `s_mixed` ONCE for Q+K+V (-20 quants) & batch FP8 MMEs + post-scales!
@@ -27403,8 +27446,9 @@ public:
                     const bool ovl_qsa_v = levers.verify_sched_overlap && use_qsa_fused && !use_fwht && use_kv_quant_idx_v;
                     const bool ovl_deq_v = ovl_qsa_v && !use_c5_v8 && use_kv_deq_idx_v8;
                     const uint32_t v_tot_rows = (B == 1u) ? max_seq : (max_batch * max_seq);
-                    const uint32_t v_stride   = (B == 1u) ? 0u : max_seq;
-                    const uint32_t v_rps      = (B == 1u) ? 1u : blk;
+                    const uint32_t v_stride   = (B == 1u || ver_any_slots) ? 0u : max_seq;
+                    const uint32_t v_rps      = (B == 1u || ver_any_slots) ? 1u : blk;
+                    const uint64_t v_pos_va   = ver_any_slots ? s_kv_q_pos : s_positions;
                     const uint64_t vk_i4      = (B == 1u) ? (qsa_k_int4[qs] + v_slot_k_off) : qsa_k_int4[qs];
                     const uint64_t vk_sc      = (B == 1u) ? (qsa_k_scale[qs] + v_slot_s_off) : qsa_k_scale[qs];
                     const uint64_t vv_i4      = (B == 1u) ? (qsa_v_int4[qs] + v_slot_k_off) : qsa_v_int4[qs];
@@ -27417,7 +27461,7 @@ public:
                         if (ovl_qsa_v) {
                             // [Wave 4 Cut B] s_qsa_v is already ready (no norm/RoPE/FWHT) and disjoint from Q/K!
                             qnr.push_back(get_or_prep_tpc(build_kv_quant_idx_params(
-                                k_kv_quant_idx, s_qsa_v, s_positions, vv_i4, vv_sc,
+                                k_kv_quant_idx, s_qsa_v, v_pos_va, vv_i4, vv_sc,
                                 T, int4_kv_swizzled, v_tot_rows, v_stride, v_rps)));
                         }
                         if (!evec(qnr)) return false;
@@ -27456,11 +27500,11 @@ public:
                     std::vector<const ge::PreparedLaunch*> gq;
                     if (use_kv_quant_idx_v) {
                         gq.push_back(get_or_prep_tpc(build_kv_quant_idx_params(
-                            k_kv_quant_idx, s_qsa_k, s_positions, vk_i4, vk_sc,
+                            k_kv_quant_idx, s_qsa_k, v_pos_va, vk_i4, vk_sc,
                             T, int4_kv_swizzled, v_tot_rows, v_stride, v_rps)));
                         if (!ovl_qsa_v) {
                             gq.push_back(get_or_prep_tpc(build_kv_quant_idx_params(
-                                k_kv_quant_idx, s_qsa_v, s_positions, vv_i4, vv_sc,
+                                k_kv_quant_idx, s_qsa_v, v_pos_va, vv_i4, vv_sc,
                                 T, int4_kv_swizzled, v_tot_rows, v_stride, v_rps)));
                         } else if (ovl_deq_v) {
                             // [Wave 4 Cut B] V INT4 finished in the previous barrier; overlap V dequant with K quant!
@@ -27971,16 +28015,18 @@ public:
     // Exact 4-subsystem rollback commit for accepted prefix counts `accept_cnt[b] in 1..block_size`:
     bool commit_verify_rollback(uint32_t B, uint32_t* seq_pos, const uint32_t* accept_cnt,
                                 const int32_t* verify_ids, uint32_t block_size = 8u,
-                                uint32_t slot0_override = 0u) {
+                                uint32_t slot0_override = 0u,
+                                const uint32_t* slot_ids = nullptr) {
+        const uint64_t rb_sh = q446_slots_hash(B, slot_ids);
         if (B == 0u || B > kMaxSpecBatchHard || B > max_batch ||
             (B == 1u && (slot0_override >= max_batch || slot0_override >= kMaxBatchHard)) ||
-            (B > 1u && slot0_override != 0u)) {
+            (B > 1u && slot0_override != 0u && rb_sh == 0ULL)) {
             return false;
         }
         const uint32_t blk = std::max(1u, std::min(kDf2MaxBlockSize, block_size));
         for (uint32_t b = 0u; b < B; ++b) {
-            const uint32_t sb = (B == 1u) ? slot0_override : b;
-            if (blk > gdn_cow_cap(sb)) return false;
+            const uint32_t sb = slot_ids ? slot_ids[b] : ((B == 1u) ? slot0_override : b);
+            if (sb >= max_batch || sb >= kMaxBatchHard || blk > gdn_cow_cap(sb)) return false;
         }
         // [Wave 24 R4-04] Lazy CoW exact partial-accept replay: if `lazy_cow_spec=on` skipped
         // intermediate CoW slot `a - 1` (`1 < a < blk`), replay ONLY that single sequence with
@@ -27988,7 +28034,7 @@ public:
         // and `gdn_conv_cow` become 100% bit-exact before O(1) commit!
         if (last_ver_used_lazy_cow) {
             for (uint32_t b = 0u; b < B; ++b) {
-                const uint32_t sb = (B == 1u) ? slot0_override : b;
+                const uint32_t sb = slot_ids ? slot_ids[b] : ((B == 1u) ? slot0_override : b);
                 const uint32_t a = std::max(1u, std::min(blk, accept_cnt[b]));
                 if (last_gdn_cow_slots[sb][a - 1u] < 0) {
                     std::vector<int32_t> dummy_t(a, 0);
@@ -28013,6 +28059,7 @@ public:
             rbk = fnv1a_pod(rbk, B);
             rbk = fnv1a_pod(rbk, blk);
             rbk = fnv1a_pod(rbk, slot0_override);
+            rbk = fnv1a_pod(rbk, rb_sh);
             rbk = fnv1a_pod(rbk, uint8_t(levers.prepared_chain));
             rbk = fnv1a_pod(rbk, uint8_t(levers.pchain_autosig));
             rbk = fnv1a_pod(rbk, uint8_t(levers.pchain_preload));
@@ -28041,7 +28088,7 @@ public:
         std::vector<const ge::PreparedLaunch*> ops;
         if (!have_rb_cached) ops.reserve(size_t(B) * 31u);
         for (uint32_t b = 0; b < B; ++b) {
-            const uint32_t sb = (B == 1u) ? slot0_override : b;
+            const uint32_t sb = slot_ids ? slot_ids[b] : ((B == 1u) ? slot0_override : b);
             const uint32_t a = std::max(1u, std::min(blk, accept_cnt[b]));
             // 1. GDN SSM: O(1) pointer flip (0 bytes copied!)
             cur_gdn_slot[sb] = last_gdn_cow_slots[sb][a - 1u];
@@ -28198,7 +28245,8 @@ public:
                     bta[size_t(r) * df2_attn_bt_cols + lb] = int32_t(lb % kDf2RingBlocks);
             if (!h2d(df2_bt_attn, bta.data(), bta.size() * 4u)) return false;
             df2_bt_attn_stride = blk;
-            df2_bt_attn_batch  = 1u;
+            df2_bt_attn_batch      = 1u;
+            df2_bt_attn_slots_hash = 0ULL;
         }
         const bool host_filled_blk_meta =
             levers.df2_draft_fused_norm && levers.df2_fast_draft &&
@@ -28210,6 +28258,7 @@ public:
             for (uint32_t r = 0u; r < M_lm; ++r) limp[r] = int32_t(V_df2);
             if (!h2d(s_df2_stat_slab, df2_stat_host_buf.data(), stat_bytes)) return false;
             df2_stat_state.mark_uploaded(1u, V_df2, compact_tk, blk);
+            df2_stat_slots_hash = 0ULL;
         }
         const int32_t cp_next = int32_t(next_pos);
         const uint64_t dyn_bytes = host_filled_blk_meta
@@ -35199,6 +35248,14 @@ int main(int argc, char** argv) {
             const long v = std::strtol(e, nullptr, 10);
             return (v >= 0) ? static_cast<uint32_t>(v) : 4096u;
         }();
+        static const bool q446_bdf2_any_slots = [] {
+            const char* e = std::getenv("BANZ_BDF2_ANY_SLOTS");
+            return (!e || !*e) ? true : (std::atoi(e) != 0);
+        }();
+        static const bool q446_mixed_keep_df2 = [] {
+            const char* e = std::getenv("BANZ_MIXED_KEEP_DF2");
+            return (e && *e) ? (std::atoi(e) != 0) : false;
+        }();
         banz::spec::SuffixConfig q444_suf_cfg{};
         q444_suf_cfg.max_depth = 24u;
         q444_suf_cfg.min_match = 2u;
@@ -35709,7 +35766,7 @@ int main(int argc, char** argv) {
                 std::min<uint32_t>(eng.max_batch, kMaxBatchHard),
                 /*allow_partial_prefill_chunk=*/true,
                 eng.levers.effective_batch_prefill_allow_sys_ckpt(),
-                /*allow_df2_decoders=*/false, mixed_budget);
+                /*allow_df2_decoders=*/(eng.levers.batched_dflash2_serve && q446_mixed_keep_df2), mixed_budget);
             eng.note_mixed_plan(plan.can_fuse, plan.reject_reason);
             if (!plan.can_fuse) return false;
             const uint32_t m_bkt = eng.effective_m_bucket(plan.total_tokens);
@@ -35864,7 +35921,7 @@ int main(int argc, char** argv) {
                     while (lo > 0 && mp_df2_keep[size_t(lo - 1)]) --lo;
                     const uint32_t cnt = uint32_t(hi - lo + 1);
                     if (eng.df2_ingest_ctx(cnt, mp_df2_pctx.data() + lo, mp_df2_sctx.data() + lo,
-                                           cnt == 1u, true, nullptr, "", uint32_t(lo))) {
+                                           (cnt == 1u && mp_df2_sctx[size_t(lo)] == 0), true, nullptr, "", uint32_t(lo))) {
                         for (int32_t k = lo; k <= hi; ++k) mp_df2_ingested[size_t(k)] = 1u;
                     }
                     hi = lo - 1;
@@ -36494,7 +36551,8 @@ int main(int argc, char** argv) {
                         // [Wave 24 R57-02] 0.00 ms O(1) PromptLookup hit! Skipped neural DFlash2 draft.
                     } else if (df2_ok_here) {
                         const int32_t cp = int32_t(s.seq_pos);
-                        if (!eng.df2_draft_block(1u, &s.next_tok, &cp, blk, true, nullptr, "", draft_blk)) {
+                        if (!eng.df2_draft_block(1u, &s.next_tok, &cp, blk, true, nullptr, "", draft_blk,
+                                                 (eng.levers.batched_dflash2_serve && sidx != 0u) ? &sidx : nullptr)) {
                             ax.use_df2 = false;
                             if (df2_ring_owner_slot == int32_t(sidx)) df2_ring_owner_slot = -1;
                         } else {
@@ -36702,36 +36760,48 @@ int main(int argc, char** argv) {
                 uint32_t min_cap = Qwen4FastEngine::kDf2MaxBlockSize;
                 uint32_t min_rem_kv = std::numeric_limits<uint32_t>::max();
                 const uint32_t kv_lim = std::min(eng.max_seq, eng.df2_max_pos);
+                std::vector<uint32_t> bdf2_sids(B, 0u);
+                bool bdf2_is_ident = true;
                 for (uint32_t b = 0u; b < B; ++b) {
                     const auto& s = *active[b];
-                    if (s.slot_idx != b || b >= kMaxBatchHard) { bdf2_elig = false; break; }
+                    const uint32_t sb = s.slot_idx;
+                    if (sb >= eng.max_batch || sb >= kMaxBatchHard || (!q446_bdf2_any_slots && sb != b)) {
+                        bdf2_elig = false;
+                        break;
+                    }
+                    bdf2_sids[b] = sb;
+                    if (sb != b) bdf2_is_ident = false;
                     if (q445_bdf2_max_kv > 0u && !eng.kv_direct_int4_layout &&
                         s.seq_pos + 4u >= q445_bdf2_max_kv) {
                         bdf2_elig = false;
                         break;
                     }
-                    const auto& ax = aux[b];
+                    const auto& ax = aux[sb];
                     const bool samp_ok = !s.need_host_sample ||
                                          (ax.lv.spec_sampled_verify && !s.req.vocab_bitmask.has_value());
-                    if (!ax.use_df2 || !samp_ok || eng.df2_ring_pos_slot[b] != s.seq_pos) {
+                    if (!ax.use_df2 || !samp_ok || eng.df2_ring_pos_slot[sb] != s.seq_pos) {
                         bdf2_elig = false;
                         break;
                     }
                     if (s.need_host_sample) bdf2_any_sample = true;
                     else bdf2_all_sample = false;
                     if (ax.lv.dflash2_block_size_auto) bdf2_any_adapt = true;
-                    const uint32_t cap_b = std::min({eng.gdn_cow_cap(b), eng.df2_max_blk_alloc,
+                    const uint32_t cap_b = std::min({eng.gdn_cow_cap(sb), eng.df2_max_blk_alloc,
                                                      ax.lv.effective_df2_max_block_size()});
                     min_cap = std::min(min_cap, cap_b);
                     const uint32_t rem_b = (kv_lim > s.seq_pos) ? (kv_lim - s.seq_pos) : 0u;
                     min_rem_kv = std::min(min_rem_kv, rem_b);
                 }
+                const uint32_t* bdf2_sids_ptr = bdf2_is_ident ? nullptr : bdf2_sids.data();
                 float bdf2_p_sum = 0.0f;
                 uint32_t bdf2_p_n = 0u;
-                for (uint32_t b = 0u; b < B; ++b) {
-                    if (aux[b].df2_blk_tracker.steps >= 2u) {
-                        bdf2_p_sum += aux[b].df2_blk_tracker.p_hat();
-                        ++bdf2_p_n;
+                if (bdf2_elig) {
+                    for (uint32_t b = 0u; b < B; ++b) {
+                        const uint32_t sb = bdf2_sids[b];
+                        if (aux[sb].df2_blk_tracker.steps >= 2u) {
+                            bdf2_p_sum += aux[sb].df2_blk_tracker.p_hat();
+                            ++bdf2_p_n;
+                        }
                     }
                 }
                 const float bdf2_p_hat = (bdf2_p_n > 0u) ? (bdf2_p_sum / float(bdf2_p_n)) : 1.0f;
@@ -36763,9 +36833,10 @@ int main(int argc, char** argv) {
                         for (uint32_t b = 0u; b < B; ++b) {
                             uint32_t pl_bkt = 0u;
                             int32_t* dst_b = blk_pack.data() + size_t(b) * step_blk;
-                            if (aux[b].pl_ring.probe_draft(aux[b].hist, anc[b], dst_b, step_blk, pl_bkt) == 0u ||
+                            const uint32_t sb = bdf2_sids[b];
+                            if (aux[sb].pl_ring.probe_draft(aux[sb].hist, anc[b], dst_b, step_blk, pl_bkt) == 0u ||
                                 pl_bkt < step_blk) {
-                                if (q444_suffix_try_fill(aux[b].hist, anc[b], dst_b, step_blk, pl_bkt, true) == 0u ||
+                                if (q444_suffix_try_fill(aux[sb].hist, anc[b], dst_b, step_blk, pl_bkt, true) == 0u ||
                                     pl_bkt < step_blk) {
                                     all_pl_hit = false;
                                     break;
@@ -36775,21 +36846,23 @@ int main(int argc, char** argv) {
                         }
                     }
                     const bool draft_ok = all_pl_hit || eng.df2_draft_block(
-                        B, anc.data(), cp.data(), blk_pack.data(), true, nullptr, "", step_blk);
+                        B, anc.data(), cp.data(), blk_pack.data(), true, nullptr, "", step_blk, bdf2_sids_ptr);
                     if (draft_ok) {
                         if (!eng.forward_verify_block(blk_pack.data(), B, spos.data(), tout.data(),
                                                       /*do_tap_capture=*/true, /*do_early_ctx_ingest=*/false,
                                                       nullptr, step_blk,
                                                       bdf2_any_sample ? &ver_logits_scratch : nullptr,
-                                                      0u, /*skip_host_argmax=*/bdf2_all_sample)) {
+                                                      0u, /*skip_host_argmax=*/bdf2_all_sample,
+                                                      /*force_full_cow=*/false, bdf2_sids_ptr)) {
                             err_out = "forward_verify_block(batched_df2) failed";
                             return false;
                         }
                         std::vector<int32_t> pctx(T_ver), sctx(T_ver);
                         for (uint32_t b = 0u; b < B; ++b) {
+                            const uint32_t sb = bdf2_sids[b];
                             for (uint32_t r = 0u; r < step_blk; ++r) {
                                 pctx[size_t(b) * step_blk + r] = int32_t(spos[b] + r);
-                                sctx[size_t(b) * step_blk + r] = int32_t(b);
+                                sctx[size_t(b) * step_blk + r] = int32_t(sb);
                             }
                         }
                         const bool ing_ok = eng.df2_ingest_ctx(T_ver, pctx.data(), sctx.data(), false, true);
@@ -36827,7 +36900,7 @@ int main(int argc, char** argv) {
                                 acc[b] = a_b;
                             }
                         }
-                        if (!eng.commit_verify_rollback(B, spos.data(), acc.data(), blk_pack.data(), step_blk, 0u)) {
+                        if (!eng.commit_verify_rollback(B, spos.data(), acc.data(), blk_pack.data(), step_blk, 0u, bdf2_sids_ptr)) {
                             err_out = "commit_verify_rollback(batched_df2) failed";
                             return false;
                         }
@@ -36835,15 +36908,16 @@ int main(int argc, char** argv) {
                         eng.write_stats.note_step(banz::spec::WritePath::kSpecBatch, T_ver, step_dt);
                         for (uint32_t b = 0u; b < B; ++b) {
                             auto& s = *active[b];
-                            auto& ax = aux[b];
+                            const uint32_t sb = bdf2_sids[b];
+                            auto& ax = aux[sb];
                             const int32_t* blk_b = blk_pack.data() + size_t(b) * step_blk;
                             const uint32_t a_b = acc[b];
                             s.spec_draft_k = step_blk - 1u;
                             s.seq_pos = spos[b];
-                            if (b == 0u) eng.cur_seq_pos = spos[b];
+                            if (sb == 0u) eng.cur_seq_pos = spos[b];
                             if (ing_ok) {
-                                eng.df2_ring_pos_slot[b] = spos[b];
-                                if (b == 0u) eng.df2_ring_pos_seq0 = spos[b];
+                                eng.df2_ring_pos_slot[sb] = spos[b];
+                                if (sb == 0u) eng.df2_ring_pos_seq0 = spos[b];
                             } else {
                                 ax.use_df2 = false;
                             }
