@@ -82,6 +82,7 @@ struct BatchRow {
     bool     want_logits = false;
     bool     want_greedy = false;
     bool     want_topk   = false;
+    bool     want_tap    = true;
 };
 
 // Multi-row step interface consumed by BatchLoop (protocol v2).
@@ -1515,13 +1516,17 @@ private:
             const sched::ScheduledPrefill& pf = plan.prefills[i];
             const ActiveReq&               ar = active_[pf.slot_id];
             const bool need_full_if_want      = (ar.req.sampling.temperature > 1e-6f) || prefix_reuse_on();
+            const uint64_t prompt_len         = static_cast<uint64_t>(ar.req.prompt_ids.size());
+            constexpr uint64_t kMtpTapKeep    = 160ULL;
             for (uint32_t k = 0u; k < pf.chunk_len; ++k) {
                 const uint32_t off         = pf.start_offset + k;
                 const bool     want        = pf.is_final_chunk && (k + 1u == pf.chunk_len);
                 const bool     need_full   = want && need_full_if_want;
                 const bool     need_greedy = want && !need_full;
+                const bool     need_tap    = (uint64_t(off) + kMtpTapKeep >= prompt_len);
                 if (want) pf_logit_idx[i] = rows.size();
-                rows.push_back(BatchRow{pf.slot_id, int32_t(off), ar.req.prompt_ids[off], need_full, need_greedy});
+                rows.push_back(
+                    BatchRow{pf.slot_id, int32_t(off), ar.req.prompt_ids[off], need_full, need_greedy, false, need_tap});
             }
         }
         return true;

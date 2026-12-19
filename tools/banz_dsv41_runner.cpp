@@ -187,7 +187,7 @@ bool dispatch_session_batch(RankT& r, const std::vector<sv::BatchRow>& rows, uin
     srows.reserve(rows.size());
     for (const sv::BatchRow& row : rows) {
         srows.push_back(ss::BatchRow{row.slot_id, row.position, row.token, row.want_logits, row.want_greedy,
-                                     row.want_topk});
+                                     row.want_topk, row.want_tap});
     }
     return ss::step_batch(r, srows.data(), srows.size(), padded_bucket, zero_overhead_sync,
                           rank_shards, err, rank_argmax, rank_topk);
@@ -475,9 +475,11 @@ private:
     // Rank 0's DSpark tap sink: the collapsed hidden tap of the launch rows `fed` names (ascending; grouped into
     // contiguous row runs so mixed decode+prefill launches do not D2H unused middle prefill rows).
     ss::TapSink tap_logger(ss::Rank& r) {
-        return [this, &card = r.card](
+        auto rows_buf = std::make_shared<std::vector<uint16_t>>();
+        return [this, &card = r.card, rows_buf](
                    const dw::RankDriver& d, uint64_t arena, const std::vector<ss::TapRow>& fed, std::string& err) {
             if (fed.empty()) return true;
+            std::vector<uint16_t>& rows = *rows_buf;
             for (size_t i = 0u; i < fed.size();) {
                 size_t j = i + 1u;
                 while (j < fed.size() && fed[j].row <= fed[j - 1u].row + 1u) ++j;
@@ -485,7 +487,6 @@ private:
                 const uint32_t        last  = fed[j - 1u].row;
                 if (last < first) return false;
                 const uint32_t        n = last + 1u - first;
-                std::vector<uint16_t> rows;
                 if (!ss::read_hidden_tap_card(card, d, arena, first, n, rows, err)) return false;
                 const size_t width = rows.size() / n;
                 for (size_t k = i; k < j; ++k) {

@@ -168,6 +168,7 @@ struct BatchRow {
     bool     want_logits = false;
     bool     want_greedy = false;
     bool     want_topk   = false;
+    bool     want_tap    = true;
 };
 
 struct RankTopkCand {
@@ -3720,6 +3721,7 @@ inline std::vector<TapRow> launch_tap_rows(const BatchRow* rows, const Launch& l
     std::vector<TapRow> out;
     for (size_t j = 0; j < l.at.size(); ++j) {
         const BatchRow& w = rows[l.at[j]];
+        if (!w.want_tap) continue;
         if (int64_t(w.position) + dw::mtp::kDefaultMtpRingSize > newest[w.slot_id]) {
             out.push_back({uint32_t(j), w.slot_id, w.position});
         }
@@ -3938,7 +3940,7 @@ inline bool read_hidden_tap_card(ct::Card& card, const dw::RankDriver& d, uint64
     const size_t total_bytes = row * n;
     auto&        dev         = card.dev();
     out.resize(size_t(n) * taps * hidden);
-    std::vector<uint16_t> one;
+    thread_local std::vector<uint16_t> one;
 
     const size_t half_bytes = (dev.scratch_bytes() / 2u) & ~size_t(4095u);
     const bool   can_pipe   = dev.scratch_host_ptr() != nullptr && dev.scratch_dev_va() != 0ULL && half_bytes >= row;
