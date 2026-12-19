@@ -7364,8 +7364,16 @@ public:
     bool         has_gdn_ns_fast = false;
     LoadedKernel k_moe_swsc_fast{};   // optional zero-spill SwiGLU + 4x scatter ELF
     bool         has_moe_swsc_fast = false;
-    LoadedKernel k_wy_unpack_fast{};  // [Q4.3] optional 1-launch fused WY unpack ELF
+    LoadedKernel k_moe_bkt_tpc{};     // [Q4.20] optional 24-TPC exact MoE bucketizer ELF
+    bool         has_moe_bkt_tpc = false;
+    LoadedKernel k_moe_gat_fast{};    // [Q4.22] optional 2048B-burst gather ELF
+    bool         has_moe_gat_fast = false;
+    LoadedKernel k_wy_unpack_fast{};
+    LoadedKernel k_wy_m45_fast{};
+    bool         has_wy_m45_fast = false;  // [Q4.3] optional 1-launch fused WY unpack ELF
     bool         has_wy_unpack_fast = false;
+    LoadedKernel k_ssm_copy_fast{};
+    bool         has_ssm_copy_fast = false;
     LoadedKernel k_diag_inv16{};      // gdn_diag_inv16_bf16.o
     LoadedKernel k_fused_norm_f8{};   // banz_fused_norm_hc_f8.o (zero-barrier FP8_143 fuse)
     LoadedKernel k_gdn_slim{};        // banz_decode_slim_kda_bf16.o (<24 KiB slim decode ELF)
@@ -12357,10 +12365,18 @@ public:
         {
             const char* env_ms = std::getenv("BANZ_MOE_SWSC_ELF");
             if (env_ms && env_ms[0]) add_opt(&k_moe_swsc_fast, env_ms, "qwen4_moe_fast_ops", &has_moe_swsc_fast);
+            const char* env_mb = std::getenv("BANZ_MOE_BKT_TPC_ELF");
+            if (env_mb && env_mb[0]) add_opt(&k_moe_bkt_tpc, env_mb, "qwen4_moe_bkt_tpc", &has_moe_bkt_tpc);
+            const char* env_mg = std::getenv("BANZ_MOE_GAT_ELF");
+            if (env_mg && env_mg[0]) add_opt(&k_moe_gat_fast, env_mg, "qwen4_moe_gat_fast", &has_moe_gat_fast);
         }
         {
             const char* env_wu = std::getenv("BANZ_WY_UNPACK_ELF");
             if (env_wu && env_wu[0]) add_opt(&k_wy_unpack_fast, env_wu, "qwen4_wy_unpack_fast", &has_wy_unpack_fast);
+            const char* env_m45 = std::getenv("BANZ_WY_M45_ELF");
+            if (env_m45 && env_m45[0]) add_opt(&k_wy_m45_fast, env_m45, "qwen4_wy_m45_fast", &has_wy_m45_fast);
+            const char* env_sc = std::getenv("BANZ_SSM_COPY_ELF");
+            if (env_sc && env_sc[0]) add_opt(&k_ssm_copy_fast, env_sc, "qwen4_ssm_copy_fast", &has_ssm_copy_fast);
         }
         add_opt_multi(&k_diag_inv16,    "",                       "gdn_diag_inv16_bf16.o",       "gdn_diag_inv16_bf16",       &has_diag_inv16);
         add_opt_multi(&k_fused_norm_f8, p3_fused_norm_f8_elf_path,"banz_fused_norm_hc_f8.o",     "banz_fused_norm_hc_f8",     &has_fused_norm_f8);
@@ -12370,7 +12386,11 @@ public:
         add_opt_multi(&k_vocab_bitmask, "",                       "apply_vocab_bitmask.o",       "apply_vocab_bitmask",       &has_vocab_bitmask);
         add_opt_multi(&k_mme_attn_tile, "",                       "banz_mme_attn_tile_bf16.o",   "banz_mme_attn_tile_bf16",   &has_mme_attn_tile);
         add_opt_multi(&k_mme_attn_fast_f8, p6_mme_attn_fast_f8_elf_path, "banz_mme_attn_tile_fast_f8.o", "banz_mme_attn_tile_fast_f8", &has_mme_attn_fast_f8);
-        add_opt_multi(&k_mme_prefill_flash, p5_mme_flash_elf_path, "banz_mme_prefill_flash_bf16.o", "banz_mme_prefill_flash_bf16", &has_mme_prefill_flash);
+        if (const char* fe = std::getenv("BANZ_PF_FLASH_ELF"); fe && fe[0]) {
+            add_opt_multi(&k_mme_prefill_flash, fe, "banz_mme_prefill_flash_bf16.o", "banz_mme_prefill_flash_bf16", &has_mme_prefill_flash);
+        } else {
+            add_opt_multi(&k_mme_prefill_flash, p5_mme_flash_elf_path, "banz_mme_prefill_flash_bf16.o", "banz_mme_prefill_flash_bf16", &has_mme_prefill_flash);
+        }
         add_opt_multi(&k_mme_prefill_flash_sm1p, "",              "banz_mme_prefill_flash_sm1p_bf16.o", "banz_mme_prefill_flash_sm1p_bf16", &has_mme_prefill_flash_sm1p);
         add_opt_multi(&k_kv_quant_idx,  "",                       "banz_int4_kv_quant_idx_bf16.o", "banz_int4_kv_quant_idx_bf16", &has_kv_quant_idx);
         add_opt_multi(&k_kv_deq_idx,    "",                       "banz_int4_kv_dequant_idx_bf16.o", "banz_int4_kv_dequant_idx_bf16", &has_kv_deq_idx);
@@ -13191,6 +13211,7 @@ public:
         if (va == k_ple_conv_d3.va) return tpc_write_mask_from_outputs(2u, 3u);
         if (va == k_conv1d.va)     return tpc_write_mask_from_outputs(3u, 4u, 5u);
         if (has_conv1d_pf && va == k_conv1d_pf.va) return tpc_write_mask_from_outputs(3u);
+        if (has_ssm_copy_fast && va == k_ssm_copy_fast.va) return tpc_write_mask_from_outputs(1u);
         if (va == k_gdn.va || (has_gdn_slim && va == k_gdn_slim.va)) {
             return tpc_write_mask_from_outputs(11u, 12u);
         }
@@ -15776,11 +15797,22 @@ public:
                 if (wm && wm[0]) wy_ctx.wy_fast_modes = static_cast<uint32_t>(std::atoi(wm));
                 std::fprintf(stderr, "[INIT] WY fast GDN C=64 ACTIVE va=0x%llx modes=%u\n", (unsigned long long)wy_ctx.wy_fast_va, wy_ctx.wy_fast_modes);
             }
+            if (has_wy_m45_fast && k_wy_m45_fast.va != 0ULL) {
+                wy_ctx.wy_m45_va = k_wy_m45_fast.va;
+                std::fprintf(stderr, "[INIT] WY m45 fast ACTIVE va=0x%llx\n", (unsigned long long)wy_ctx.wy_m45_va);
+            }
             if (has_wy_unpack_fast && k_wy_unpack_fast.va != 0ULL) {
                 wy_ctx.wy_unpack_va = k_wy_unpack_fast.va;
                 wy_ctx.wy_unpack_hash = k_wy_unpack_fast.code_hash;
-                std::fprintf(stderr, "[INIT] WY unpack 1-launch ACTIVE va=0x%llx\n",
-                             (unsigned long long)wy_ctx.wy_unpack_va);
+                wy_ctx.wy_unpack_v2 = (std::getenv("BANZ_WY_UNPACK_V2") && std::getenv("BANZ_WY_UNPACK_V2")[0] == '1');
+                std::fprintf(stderr, "[INIT] WY unpack 1-launch ACTIVE va=0x%llx v2=%d\n",
+                             (unsigned long long)wy_ctx.wy_unpack_va, int(wy_ctx.wy_unpack_v2));
+            }
+            if (has_ssm_copy_fast && k_ssm_copy_fast.va != 0ULL) {
+                wy_ctx.ssm_copy_va = k_ssm_copy_fast.va;
+                wy_ctx.ssm_copy_hash = k_ssm_copy_fast.code_hash;
+                std::fprintf(stderr, "[INIT] WY ssm_copy_fast ACTIVE va=0x%llx\n",
+                             (unsigned long long)wy_ctx.ssm_copy_va);
             }
             wy_ctx.pool_headroom_bytes = uint64_t(levers.wy_pool_headroom_mib) << 20;
             wy_ctx.pool_free_bytes = [this] { return async_stream.hbm_shared_snapshot().free_bytes; };
@@ -19536,9 +19568,10 @@ public:
                         wy_ctx.has_extra_cache ? wy_ctx.extra_cache : mme_cache,
                         T, levers.wy_min_t, levers.wy_chunk_size, 16u, 32u);
                 }
+                static const bool pf_conv_all_t = (std::getenv("BANZ_PF_CONV_ALL_T") && std::getenv("BANZ_PF_CONV_ALL_T")[0] == '1');
                 const bool use_fast_conv = pf_fast_conv && has_conv1d_pf && !(hook && hook->active) &&
-                                           T >= 256u && have_wy_cand && wsplit.use_wy &&
-                                           wsplit.aligned_t == T && use_wy_batch_cb;
+                                           T >= (pf_conv_all_t ? 64u : 256u) && have_wy_cand && wsplit.use_wy &&
+                                           (pf_conv_all_t || wsplit.aligned_t == T) && use_wy_batch_cb;
                 if (use_fast_conv) {
                     const uint32_t n_tc = (T + pf_conv_chunk - 1u) / pf_conv_chunk;
                     uint32_t cb0 = 1u, cb1 = 1u;
@@ -19552,6 +19585,7 @@ public:
                         {1u, has_init, pf_conv_chunk, kGdnQkvDim},
                         {64u, n_tc, 1, 1, 1}, {cb0, cb1, 1, 1, 1}),
                         "pf_gdn_conv", false, timers.gdn_tpc_ms)) return false;
+                    gdn_qkv_in_hnorm = true;
                     if (log_pf_bk2) bk2_gconv += (now_ms() - _t_gc0);
                 } else {
                     if (!run_orig_conv()) return false;
@@ -19587,6 +19621,7 @@ public:
                         if (log_pf_bk2) bk2_gwy += _dwy;
                     } else if (use_fast_conv) {
                         if (!run_orig_conv()) return false;
+                        gdn_qkv_in_hnorm = false;
                     }
                 }
                 if (wy_done_t < T) {
@@ -19611,13 +19646,15 @@ public:
                         qsl_va = s_gdn_qsl_tail;
                         init_va = s_gdn_init_tail;
                     }
-                    const uint64_t qkv_off = uint64_t(wy_done_t) * kGdnQkvzDim * 2ULL;
-                    const uint64_t ab_off  = uint64_t(wy_done_t) * 64ULL * 4ULL;
-                    const uint64_t out_off = uint64_t(wy_done_t) * kGdnZDim * 2ULL;
+                    const uint64_t qkv_base   = gdn_qkv_in_hnorm ? s_h_norm : s_qkvz;
+                    const uint32_t qkv_stride = gdn_qkv_in_hnorm ? kGdnQkvDim : kGdnQkvzDim;
+                    const uint64_t qkv_off    = uint64_t(wy_done_t) * qkv_stride * 2ULL;
+                    const uint64_t ab_off     = uint64_t(wy_done_t) * 64ULL * 4ULL;
+                    const uint64_t out_off    = uint64_t(wy_done_t) * kGdnZDim * 2ULL;
                     if (!sync_tpc(make_tpc_params(k_gdn,
-                        {make_tpc_3d_strided(s_qkvz + qkv_off, ge::kTpcDtBf16, 128u, 16u, rem_t, 128u, kGdnQkvzDim),
-                         make_tpc_3d_strided(s_qkvz + qkv_off + 2048ULL * 2ULL, ge::kTpcDtBf16, 128u, 16u, rem_t, 128u, kGdnQkvzDim),
-                         make_tpc_3d_strided(s_qkvz + qkv_off + 4096ULL * 2ULL, ge::kTpcDtBf16, 128u, 32u, rem_t, 128u, kGdnQkvzDim),
+                        {make_tpc_3d_strided(qkv_base + qkv_off, ge::kTpcDtBf16, 128u, 16u, rem_t, 128u, qkv_stride),
+                         make_tpc_3d_strided(qkv_base + qkv_off + 2048ULL * 2ULL, ge::kTpcDtBf16, 128u, 16u, rem_t, 128u, qkv_stride),
+                         make_tpc_3d_strided(qkv_base + qkv_off + 4096ULL * 2ULL, ge::kTpcDtBf16, 128u, 32u, rem_t, 128u, qkv_stride),
                          make_tpc_2d_strided(s_ab_f32 + ab_off, ge::kTpcDtFp32, 32u, rem_t, 64u),
                          make_tpc_2d_strided(s_ab_f32 + ab_off + 32ULL * 4ULL, ge::kTpcDtFp32, 32u, rem_t, 64u),
                          make_tpc_1d(lw.gdn_a_log_f32, ge::kTpcDtFp32, 32u),
@@ -20085,6 +20122,10 @@ public:
                 const double t_moe0 = now_ms();
                 moe_mme_ctx.fast_swsc_va = has_moe_swsc_fast ? k_moe_swsc_fast.va : 0ULL;
                 moe_mme_ctx.fast_swsc_hash = has_moe_swsc_fast ? k_moe_swsc_fast.code_hash : 0ULL;
+                moe_mme_ctx.bkt_tpc_va = has_moe_bkt_tpc ? k_moe_bkt_tpc.va : 0ULL;
+                moe_mme_ctx.bkt_tpc_hash = has_moe_bkt_tpc ? k_moe_bkt_tpc.code_hash : 0ULL;
+                moe_mme_ctx.gat_fast_va = has_moe_gat_fast ? k_moe_gat_fast.va : 0ULL;
+                moe_mme_ctx.gat_fast_hash = has_moe_gat_fast ? k_moe_gat_fast.code_hash : 0ULL;
                 ran_mme_moe_pf = moe_mme_ctx.try_run_layer(
                     card, has_fp8_mme ? fp8_mme_cache : mme_cache,
                     k_moe_mme_ops.va, k_moe_mme_ops.code_hash,
@@ -20398,6 +20439,7 @@ public:
                 (unsigned long long)moe_mme_ctx.bk_m_tot_sum,
                 (unsigned long long)moe_mme_ctx.bk_sram_layers,
                 (unsigned long long)moe_mme_ctx.ecb_cache_hits, (unsigned long long)moe_mme_ctx.ecb_cache_misses);
+            std::fprintf(stderr, "[MOE-BK-SUB] d2h=%.1f plan=%.1f gu_wait=%.1f gu_copy=%.1f L=%llu\n", moe_mme_ctx.bk_d2h_only_ms, moe_mme_ctx.bk_plan_only_ms, moe_mme_ctx.bk_ecb_wait_ms, moe_mme_ctx.bk_ecb_copy_ms, (unsigned long long)moe_mme_ctx.bk_layers);
         }
         return true;
     }
@@ -21069,6 +21111,10 @@ public:
                 const double t_moe0 = now_ms();
                 moe_mme_ctx.fast_swsc_va = has_moe_swsc_fast ? k_moe_swsc_fast.va : 0ULL;
                 moe_mme_ctx.fast_swsc_hash = has_moe_swsc_fast ? k_moe_swsc_fast.code_hash : 0ULL;
+                moe_mme_ctx.bkt_tpc_va = has_moe_bkt_tpc ? k_moe_bkt_tpc.va : 0ULL;
+                moe_mme_ctx.bkt_tpc_hash = has_moe_bkt_tpc ? k_moe_bkt_tpc.code_hash : 0ULL;
+                moe_mme_ctx.gat_fast_va = has_moe_gat_fast ? k_moe_gat_fast.va : 0ULL;
+                moe_mme_ctx.gat_fast_hash = has_moe_gat_fast ? k_moe_gat_fast.code_hash : 0ULL;
                 ran_mme_moe_pf = moe_mme_ctx.try_run_layer(
                     card, has_fp8_mme ? fp8_mme_cache : mme_cache,
                     k_moe_mme_ops.va, k_moe_mme_ops.code_hash,
@@ -21369,18 +21415,55 @@ public:
                 }
                 if (contig_prefix == b && slot_ids[b] == b) ++contig_prefix;
             }
-            const bool is_contig = (contig_prefix == B);
+            is_contig_slots = (contig_prefix == B);
             const bool is_async_early =
                 (decode_mode == ExecMode::AsyncSerial || decode_mode == ExecMode::AsyncOverlap) &&
                 async_stream.ready;
             const bool can_compact_slot =
-                !is_contig && levers.effective_compact_slot_decode() &&
+                !is_contig_slots && levers.effective_compact_slot_decode() &&
                 dummy_slot_mask == 0ULL && is_async_early && all_distinct_valid &&
                 has_kv_quant_idx && levers.kv_quant_idx &&
                 (uint64_t(max_batch) * uint64_t(max_seq) <= 0x7FFFFFFFULL);
             if (can_compact_slot) {
-                // [Wave 23] Compact slot_map[B] batched decode: eliminates 126 ms serial B=1 cliff!
                 compact_slot_mode = true;
+            }
+        }
+        static const bool env_o1_bgt1_dec =
+            ((std::getenv("BANZ_O1_CONV_B_GT_1") && std::getenv("BANZ_O1_CONV_B_GT_1")[0] == '1') ||
+             (std::getenv("BANZ_O1_CONV_DEC_BGT1") && std::getenv("BANZ_O1_CONV_DEC_BGT1")[0] == '1'));
+        const bool dec_o1_bgt1 = env_o1_bgt1_dec && levers.o1_conv1d_cow && (B > 1u) &&
+                                 is_contig_slots && !compact_slot_mode &&
+                                 has_gdn_decode && k_gdn_decode.valid() && levers.gdn_mega_24tpc &&
+                                 (conv_slot_pool.total_slots > max_batch) && (s_conv_cow_b_tbl != 0ULL);
+        if (B > 1u && !dec_o1_bgt1) {
+            if (compact_slot_mode && env_o1_bgt1_dec) {
+                static uint32_t csm_log = 0u;
+                if (csm_log < 3u) {
+                    ++csm_log;
+                    std::fprintf(stderr, "[O1-CONV-Q410] materialize for compact_slot_mode B=%u\n", B);
+                }
+            }
+            if (!materialize_o1_conv_canonical_all()) return false;
+        }
+        if (dec_o1_bgt1) {
+            static uint32_t dec_log = 0u;
+            if (dec_log < 3u) {
+                ++dec_log;
+                std::fprintf(stderr, "[O1-CONV-Q410] dec_o1_bgt1 ACTIVE B=%u\n", B);
+            }
+            const uint32_t k_tbl = gdn_cow_table_stride();
+            const uint32_t st = k_tbl + 1u;
+            std::vector<int32_t> cbt(size_t(B) * st, -1);
+            for (uint32_t b = 0u; b < B; ++b) {
+                const uint32_t sb = (slot_ids != nullptr) ? slot_ids[b] : b;
+                cbt[size_t(b) * st + k_tbl] = (sb < kMaxBatchHard) ? conv_slot_pool.cur_slot[sb] : int32_t(sb);
+            }
+            if (!h2d(s_conv_cow_b_tbl, cbt.data(), cbt.size() * 4ULL)) return false;
+        }
+        if (custom_slots && B > 1u) {
+            const bool is_contig = is_contig_slots;
+            if (compact_slot_mode) {
+                // [Wave 23] Compact slot_map[B] batched decode: eliminates 126 ms serial B=1 cliff!
             } else if (!is_contig) {
                 if (dummy_slot_mask != 0ULL) return false; // Fail closed: dummy padding requires contiguous [0..B-1]
                 const bool try_tk = (out_topk64_vals != nullptr && out_topk64_ids != nullptr &&

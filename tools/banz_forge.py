@@ -98,11 +98,11 @@ MME_BATCH_ROWS_P7: Tuple[int, ...] = (
 )
 SHORTLIST_VOCAB_SIZE: int = 32768
 CANONICAL_KV_BLOCK_TOKENS: int = 128
-# 126 mapped kernels, 4 diagnostic companions and 13 runner variants in kernels/src, plus 7 standalone kernels.
-ELF_CATALOG_TOTAL: int = 143
+# 126 mapped kernels, 4 diagnostic companions and 23 runner variants in kernels/src, plus 7 standalone kernels.
+ELF_CATALOG_TOTAL: int = 153
 ELF_CATALOG_TOTAL_W16: int = 85
 ELF_CATALOG_TOTAL_W20: int = 98
-ELF_CATALOG_TOTAL_W23: int = 150
+ELF_CATALOG_TOTAL_W23: int = 160
 DEFAULT_TPC_KERNELS_DIR = REPO_ROOT / "tpc_kernels"
 
 # Standalone Direct-SCAL TPC-C kernels in tpc_kernels/.
@@ -363,6 +363,46 @@ RUNNER_VARIANT_KERNELS: Dict[str, Tuple[str, str]] = {
     "qwen4_moe_fast_ops_v3.c": (
         "banz_moe_mme_ops_bf16.c",
         "Q4.5 0-ULP bit-exact SwiGLU + 8x-pipelined scatter-add MoE kernel; banz_qwen4_runner only",
+    ),
+    "qwen4_conv1d_pf_bf16_v9.c": (
+        "causal_conv1d_bf16.c",
+        "Q4.19 0-ULP exact parallel Conv1d prefill kernel (T=3659 68.6->29.2 ms, T=1432 25.9->8.0 ms); banz_qwen4_runner only",
+    ),
+    "qwen4_flash_v3_h5.c": (
+        "banz_mme_prefill_flash_bf16.c",
+        "Q4.19 0-ULP compile-time deg-5 Horner Qwen4 FlashAttention prefill kernel (PIPE8 INT4 paged); banz_qwen4_runner only",
+    ),
+    "qwen4_gdn_norm_sig_fast_v3ex.c": (
+        "rms_norm_bf16.c",
+        "Q4.23b 0-ULP fused GDN RMSNorm + exact sigmoid_mul with pre-broadcast g_gns_inv[8] (g_norm 13.5->12.8 ms/4K); banz_qwen4_runner only",
+    ),
+    "qwen4_hc_mean_v1e_lateh.c": (
+        "qwen4_hc_ops_bf16.c",
+        "Q4.24 0-ULP zero-spill HC gated mean4 kernel with late h0/h1 loads after exact sigmoid; banz_qwen4_runner only",
+    ),
+    "qwen4_moe_fast_ops_v6.c": (
+        "banz_moe_mme_ops_bf16.c",
+        "Q4.21b 0-ULP 512B-burst scatter-add (SC_COLS=2) + clean SwiGLU MoE kernel (scat 29.2->23.3 ms/L=160); banz_qwen4_runner only",
+    ),
+    "qwen4_moe_gat_fast.c": (
+        "banz_moe_mme_ops_bf16.c",
+        "Q4.22 0-ULP 2048B-burst gather + 4x-unrolled count MoE kernel (gat 32.7->20.8 ms/L=160, 1.57x); banz_qwen4_runner only",
+    ),
+    "qwen4_ssm_copy_fast.c": (
+        "banz_wy_prefill_ops_bf16.c",
+        "Q4.15 0-ULP zero-spill WY SSM unpad copy kernel (unpad 5.2->3.8 ms/L=120); banz_qwen4_runner only",
+    ),
+    "qwen4_wy_m45_fast.c": (
+        "banz_wy_prefill_ops_bf16.c",
+        "Q4.14 0-ULP fast WY Mode 4/5/6 GDN prefill kernel (run 242.2->220.8 ms/L=120); banz_qwen4_runner only",
+    ),
+    "qwen4_wy_unpack_v2.c": (
+        "qwen4_hc_ops_bf16.c",
+        "Q4.10 0-ULP fused WY unpack v2 kernel; banz_qwen4_runner only",
+    ),
+    "qwen4_wy_v5b_cdg.c": (
+        "banz_wy_prefill_ops_bf16.c",
+        "Q4.23b 0-ULP compile-time dg WY C=64 GDN prefill kernel (g_wy 77.7->76.0 ms/4K, run 186.7->181.5 ms/L=120); banz_qwen4_runner only",
     ),
 }
 
@@ -4658,6 +4698,13 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
             'export BANZ_PF_SH_ASYNC_PRE="${BANZ_PF_SH_ASYNC_PRE:-1}"',
             'export BANZ_PF_FA_WAVE_OVL="${BANZ_PF_FA_WAVE_OVL:-2}"',
             'export BANZ_WY_FAST_MODES="${BANZ_WY_FAST_MODES:-3}"',
+            'export BANZ_WY_UNPACK_V2="${BANZ_WY_UNPACK_V2:-1}"',
+            'export BANZ_PF_HC_PN_BOX4="${BANZ_PF_HC_PN_BOX4:-1}"',
+            'export BANZ_PF_CONV_ALL_T="${BANZ_PF_CONV_ALL_T:-1}"',
+            'export BANZ_PF_CONV_CHUNK="${BANZ_PF_CONV_CHUNK:-512}"',
+            'export BANZ_MOE_ECB_ZC="${BANZ_MOE_ECB_ZC:-1}"',
+            'export BANZ_MOE_FASTPIPE_SLIM="${BANZ_MOE_FASTPIPE_SLIM:-1}"',
+            'export BANZ_MOE_PLAN_FLAT="${BANZ_MOE_PLAN_FLAT:-1}"',
             'export BANZ_QWEN4_MAX_C5_ENTRIES="${BANZ_QWEN4_MAX_C5_ENTRIES:-40}"',
             'export BANZ_QWEN4_MAX_C5_MIB="${BANZ_QWEN4_MAX_C5_MIB:-64}"',
             'export BANZ_PREFIX_CACHE_SLOTS="${BANZ_PREFIX_CACHE_SLOTS:-512}"',

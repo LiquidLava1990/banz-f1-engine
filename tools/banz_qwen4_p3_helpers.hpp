@@ -47,6 +47,13 @@
 #include "banz_wy_prefill.hpp"
 
 #include <algorithm>
+#include <atomic>
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#define BANZ_CPU_PAUSE() _mm_pause()
+#else
+#define BANZ_CPU_PAUSE() ((void)0)
+#endif
 #include <array>
 #include <atomic>
 #include <cctype>
@@ -2410,8 +2417,8 @@ inline void plan_qwen4_moe_buckets_fast(uint32_t num_tokens,
     out.top_k      = top_k;
     out.buckets.clear();
     const size_t total_r = static_cast<size_t>(num_tokens) * top_k;
-    out.tok_slot.assign(total_r, -1);
-    out.tok_w.assign(total_r, 0.0f);
+    out.tok_slot.resize(total_r);
+    out.tok_w.resize(total_r);
     out.slot_tok.clear();
     out.slot_exp.clear();
     out.slot_rw.clear();
@@ -2425,25 +2432,11 @@ inline void plan_qwen4_moe_buckets_fast(uint32_t num_tokens,
             ++sc.counts[static_cast<uint32_t>(e)];
         }
     }
-    sc.offsets.resize(static_cast<size_t>(num_experts) + 1u);
-    sc.offsets[0] = 0u;
-    for (uint32_t e = 0u; e < num_experts; ++e) {
-        sc.offsets[e + 1u] = sc.offsets[e] + sc.counts[e];
-    }
-    sc.cursor = sc.offsets;
-    const uint32_t valid_r = sc.offsets[num_experts];
-    sc.route_idx.resize(valid_r);
-    for (size_t r = 0u; r < total_r; ++r) {
-        const int32_t e = route_expert[r];
-        if (e >= 0 && static_cast<uint32_t>(e) < num_experts) {
-            sc.route_idx[sc.cursor[static_cast<uint32_t>(e)]++] = static_cast<uint32_t>(r);
-        }
-    }
-
+    // [Q4.12C] Single sequential scatter pass (zero route_idx, zero random tok_slot/tok_w RMW, pad-only fill!)
     sc.grps.clear();
     if (sc.grps.capacity() < num_experts) sc.grps.reserve(num_experts);
     bool std_pow2 = true;
-    uint32_t bin_cnt[9]{}; // 256, 128, 64, 32, 16, 8, 4, 2, 1
+    uint32_t bin_cnt[9]{};
     auto mp_bin = [](uint32_t mp) noexcept -> int {
         switch (mp) {
             case 256u: return 0;
@@ -2460,15 +2453,15 @@ inline void plan_qwen4_moe_buckets_fast(uint32_t num_tokens,
     };
     for (uint32_t e = 0u; e < num_experts; ++e) {
         uint32_t rem = sc.counts[e];
-        uint32_t off = sc.offsets[e];
+        uint32_t part = 0u;
         while (rem > 0u) {
             const uint32_t take = std::min(rem, max_bucket_m);
             const uint32_t mp = banz_moe_mme::pick_bucket_m(take, allow_m1_m2, max_bucket_m);
-            sc.grps.push_back(FastMoeBucketScratch::RawGrp{e, off, take, mp});
+            sc.grps.push_back(FastMoeBucketScratch::RawGrp{e, part, take, mp});
             const int bi = mp_bin(mp);
             if (bi >= 0) ++bin_cnt[bi];
             else         std_pow2 = false;
-            off += take;
+            ++part;
             rem -= take;
         }
     }
@@ -2485,38 +2478,89 @@ inline void plan_qwen4_moe_buckets_fast(uint32_t num_tokens,
         } else {
             std::stable_sort(sc.grps.begin(), sc.grps.end(),
                              [](const auto& a, const auto& b) noexcept {
-                                 return (a.mp != b.mp) ? (a.mp > b.mp) : (a.e < b.e);
+                                 return (a.mp != b.mp) ? (a.mp > b.mp) : ((a.e != b.e) ? (a.e < b.e) : (a.off < b.off));
                              });
         }
     }
 
+    const size_t n_grp = ordered->size();
+    out.buckets.resize(n_grp);
+    thread_local std::vector<int32_t> e_head, e_tail, g_next;
+    thread_local std::vector<uint32_t> e_cur_sl, e_cur_rem, e_cur_g;
+    e_head.assign(num_experts, -1);
+    e_tail.assign(num_experts, -1);
+    g_next.assign(n_grp, -1);
+    e_cur_sl.resize(num_experts);
+    e_cur_rem.resize(num_experts);
+    e_cur_g.resize(num_experts);
+
     uint32_t m_tot = 0u;
-    out.buckets.reserve(ordered->size());
-    for (const auto& g : *ordered) {
+    for (size_t gi = 0u; gi < n_grp; ++gi) {
+        const auto& g = (*ordered)[gi];
         banz_moe_mme::ExpertBucket eb{};
         eb.expert_id  = g.e;
         eb.slot_start = m_tot;
         eb.count      = g.cnt;
         eb.m_pad      = g.mp;
-        out.buckets.push_back(eb);
+        out.buckets[gi] = eb;
+        if (e_head[g.e] < 0) {
+            e_head[g.e]    = int32_t(gi);
+            e_tail[g.e]    = int32_t(gi);
+            e_cur_g[g.e]   = uint32_t(gi);
+            e_cur_sl[g.e]  = m_tot;
+            e_cur_rem[g.e] = g.cnt;
+        } else {
+            g_next[size_t(e_tail[g.e])] = int32_t(gi);
+            e_tail[g.e] = int32_t(gi);
+        }
         m_tot += g.mp;
     }
     out.m_tot = m_tot;
-    out.slot_tok.assign(m_tot, -1);
-    out.slot_exp.assign(m_tot, -1);
-    out.slot_rw.assign(m_tot, 0.0f);
-    for (size_t gi = 0u; gi < ordered->size(); ++gi) {
-        const auto& g = (*ordered)[gi];
-        const uint32_t base = out.buckets[gi].slot_start;
-        for (uint32_t j = 0u; j < g.cnt; ++j) {
-            const uint32_t r = sc.route_idx[g.off + j];
-            const uint32_t sl = base + j;
-            out.slot_tok[sl] = static_cast<int32_t>(r / top_k);
-            out.slot_exp[sl] = static_cast<int32_t>(g.e);
-            out.slot_rw[sl]  = route_weight[r];
-            out.tok_slot[r]  = static_cast<int32_t>(sl);
-            out.tok_w[r]     = route_weight[r];
+    out.slot_tok.resize(m_tot);
+    out.slot_exp.resize(m_tot);
+    out.slot_rw.resize(m_tot);
+    // Fill ONLY padding slots [base + cnt .. base + mp - 1]
+    for (size_t gi = 0u; gi < n_grp; ++gi) {
+        const auto& eb = out.buckets[gi];
+        if (eb.count < eb.m_pad) {
+            const uint32_t p0 = eb.slot_start + eb.count;
+            const uint32_t pn = eb.m_pad - eb.count;
+            std::fill_n(out.slot_tok.data() + p0, pn, -1);
+            std::fill_n(out.slot_exp.data() + p0, pn, -1);
+            std::fill_n(out.slot_rw.data()  + p0, pn, 0.0f);
         }
+    }
+    // Sequential pass over r = 0..total_r-1 (fast tok_idx tracking avoids integer divide!)
+    int32_t* __restrict__ sl_tok_p = out.slot_tok.data();
+    int32_t* __restrict__ sl_exp_p = out.slot_exp.data();
+    float*   __restrict__ sl_rw_p  = out.slot_rw.data();
+    int32_t* __restrict__ tk_sl_p  = out.tok_slot.data();
+    float*   __restrict__ tk_w_p   = out.tok_w.data();
+    uint32_t tok_i = 0u, k_i = 0u;
+    for (size_t r = 0u; r < total_r; ++r) {
+        const int32_t e = route_expert[r];
+        if (e >= 0 && static_cast<uint32_t>(e) < num_experts) {
+            const uint32_t eu = static_cast<uint32_t>(e);
+            uint32_t rem = e_cur_rem[eu];
+            if (rem == 0u) {
+                const int32_t ng = g_next[e_cur_g[eu]];
+                e_cur_g[eu] = uint32_t(ng);
+                e_cur_sl[eu] = out.buckets[size_t(ng)].slot_start;
+                rem = out.buckets[size_t(ng)].count;
+            }
+            const uint32_t sl = e_cur_sl[eu]++;
+            e_cur_rem[eu] = rem - 1u;
+            const float w = route_weight[r];
+            sl_tok_p[sl] = int32_t(tok_i);
+            sl_exp_p[sl] = e;
+            sl_rw_p[sl]  = w;
+            tk_sl_p[r]   = int32_t(sl);
+            tk_w_p[r]    = w;
+        } else {
+            tk_sl_p[r] = -1;
+            tk_w_p[r]  = 0.0f;
+        }
+        if (++k_i == top_k) { k_i = 0u; ++tok_i; }
     }
 }
 
@@ -2577,8 +2621,15 @@ public:
     bool                          pool_ready      = false;
     bool                          warned_fallback = false;
     ge::HbmAlloc                  scratch{};
+    ge::HbmAlloc                  bkt_tmp_hbm{};
     uint64_t                      fast_swsc_va    = 0ULL;
     uint64_t                      fast_swsc_hash  = 0ULL;
+    uint64_t                      bkt_tpc_va      = 0ULL;
+    uint64_t                      bkt_tpc_hash    = 0ULL;
+    uint64_t                      gat_fast_va     = 0ULL;
+    uint64_t                      gat_fast_hash   = 0ULL;
+    std::vector<int32_t>          bkt_cnt_host;
+    std::vector<uint8_t>          bkt_h2d_host;
     uint64_t                      last_gu_ops     = 0ULL;
     uint64_t                      last_dn_ops     = 0ULL;
     uint64_t                      layers_dispatched = 0ULL;
@@ -2586,6 +2637,10 @@ public:
     uint64_t                      ecb_cache_misses = 0ULL;
     double                                            bk_d2h_plan_ms      = 0.0;
     double                                            bk_ecb_build_ms     = 0.0;
+    double                                            bk_d2h_only_ms      = 0.0;
+    double                                            bk_plan_only_ms     = 0.0;
+    double                                            bk_ecb_wait_ms      = 0.0;
+    double                                            bk_ecb_copy_ms      = 0.0;
     double                                            bk_h2d_ms           = 0.0;
     double                                            bk_gather_ms        = 0.0;
     double                                            bk_deq_gu_ms        = 0.0;
@@ -2624,12 +2679,16 @@ public:
         std::condition_variable cv_done;
         std::thread thr;
         EcbJob job{};
-        bool has_job = false;
-        bool done = true;
-        bool ok = false;
-        bool stopping = false;
+        std::atomic<uint32_t> state{0u}; // 0=idle/done, 1=work, 2=stop
+        std::atomic<bool> ok_flag{false};
+        std::atomic<bool> sleeping_work{false};
+        std::atomic<bool> sleeping_done{false};
         std::vector<uint8_t> gu_raw;
         std::vector<uint8_t> dn_raw;
+        static inline bool use_spin() noexcept {
+            static const bool s = (std::getenv("BANZ_MOE_ECB_SPIN") && std::getenv("BANZ_MOE_ECB_SPIN")[0] == '1');
+            return s;
+        }
         void start() {
             if (thr.joinable()) return;
             gu_raw.reserve(2u * 1024u * 1024u);
@@ -2637,10 +2696,9 @@ public:
             thr = std::thread([this]() { loop(); });
         }
         void stop() noexcept {
+            state.store(2u, std::memory_order_release);
             {
                 std::lock_guard<std::mutex> lk(mu);
-                stopping = true;
-                has_job = false;
             }
             cv_work.notify_all();
             if (thr.joinable()) thr.join();
@@ -2648,39 +2706,60 @@ public:
         ~EcbWorker() { stop(); }
         void loop() {
             for (;;) {
-                EcbJob cur{};
-                {
-                    std::unique_lock<std::mutex> lk(mu);
-                    cv_work.wait(lk, [this]() { return stopping || has_job; });
-                    if (stopping) return;
-                    cur = job;
-                    has_job = false;
+                uint32_t st = state.load(std::memory_order_acquire);
+                if (st == 0u && use_spin()) {
+                    for (int sp = 0; sp < 80000; ++sp) {
+                        BANZ_CPU_PAUSE();
+                        st = state.load(std::memory_order_acquire);
+                        if (st != 0u) break;
+                    }
                 }
+                if (st == 0u) {
+                    sleeping_work.store(true, std::memory_order_seq_cst);
+                    st = state.load(std::memory_order_acquire);
+                    if (st == 0u) {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv_work.wait(lk, [this]() { return state.load(std::memory_order_acquire) != 0u; });
+                        st = state.load(std::memory_order_acquire);
+                    }
+                    sleeping_work.store(false, std::memory_order_release);
+                }
+                if (st == 2u) return;
+                EcbJob cur = job;
                 const bool r = banz_moe_mme::build_batched_mme_static_image(
                     *cur.ops, *cur.bopts, *cur.raw, *cur.d, *cur.s, *cur.e, *cur.ss, cur.err);
-                {
+                ok_flag.store(r, std::memory_order_relaxed);
+                state.store(0u, std::memory_order_release);
+                if (sleeping_done.load(std::memory_order_seq_cst)) {
                     std::lock_guard<std::mutex> lk(mu);
-                    ok = r;
-                    done = true;
+                    cv_done.notify_one();
                 }
-                cv_done.notify_one();
             }
         }
         void submit(const EcbJob& j) {
             start();
-            {
+            job = j;
+            ok_flag.store(false, std::memory_order_relaxed);
+            state.store(1u, std::memory_order_release);
+            if (sleeping_work.load(std::memory_order_seq_cst)) {
                 std::lock_guard<std::mutex> lk(mu);
-                job = j;
-                done = false;
-                ok = false;
-                has_job = true;
+                cv_work.notify_one();
             }
-            cv_work.notify_one();
         }
         bool wait() {
-            std::unique_lock<std::mutex> lk(mu);
-            cv_done.wait(lk, [this]() { return done; });
-            return ok;
+            if (use_spin()) {
+                for (int sp = 0; sp < 200000; ++sp) {
+                    if (state.load(std::memory_order_acquire) == 0u) return ok_flag.load(std::memory_order_relaxed);
+                    BANZ_CPU_PAUSE();
+                }
+            }
+            sleeping_done.store(true, std::memory_order_seq_cst);
+            if (state.load(std::memory_order_acquire) != 0u) {
+                std::unique_lock<std::mutex> lk(mu);
+                cv_done.wait(lk, [this]() { return state.load(std::memory_order_acquire) == 0u; });
+            }
+            sleeping_done.store(false, std::memory_order_release);
+            return ok_flag.load(std::memory_order_relaxed);
         }
     };
     std::unique_ptr<EcbWorker> ecb_worker;
@@ -2751,6 +2830,7 @@ public:
         bank.by_key.clear();
         if (re_gu_img.valid()) { pool.free_image(re_gu_img); re_gu_cap = 0u; }
         if (re_dn_img.valid()) { pool.free_image(re_dn_img); re_dn_cap = 0u; }
+        if (bkt_tmp_hbm.valid()) card.free_hbm(bkt_tmp_hbm);
         if (scratch.valid()) card.free_hbm(scratch);
         pool_ready = false;
     }
@@ -2917,27 +2997,125 @@ public:
         const ge::MmeDescriptorCache& cache = has_extra_cache ? extra_cache : primary_cache;
         const size_t total_routes = static_cast<size_t>(T) * top_k;
         const uint64_t r_bytes = static_cast<uint64_t>(total_routes) * 4ULL;
+        static const bool moe_fastpipe_slim_env =
+            (std::getenv("BANZ_MOE_FASTPIPE_SLIM") && std::getenv("BANZ_MOE_FASTPIPE_SLIM")[0] == '1');
+        static const bool _fp_eh = (std::getenv("BANZ_MOE_ECB_HOST") && std::getenv("BANZ_MOE_ECB_HOST")[0] == '1');
+        static const bool _fp_ae = (std::getenv("BANZ_MOE_ASYNC_ECB") && std::getenv("BANZ_MOE_ASYNC_ECB")[0] == '1');
+        static const bool _fp_dp = (std::getenv("BANZ_MOE_DUAL_PIPE") && std::getenv("BANZ_MOE_DUAL_PIPE")[0] == '1');
+        const bool _fp_is_sram_bf = (opts.scale_mode == banz_moe_mme::BlockScaleMode::kSramBf16Dequant);
+        const uint64_t _fp_max_deq_e = std::max(uint64_t(H) * uint64_t(I_local) * 4ULL, uint64_t(I_local) * uint64_t(H) * 2ULL);
+        const bool _fp_sram_deq_impossible =
+            (opts.sram_deq_va == 0ULL) || (T >= 128u && opts.sram_deq_bytes < _fp_max_deq_e * 16ULL);
+        const bool try_slim_fp =
+            moe_fastpipe_slim_env && use_fast_patch && _fp_is_sram_bf &&
+            _fp_sram_deq_impossible && !opts.is_decode && !opts.rmw_bf16_add &&
+            !opts.dual_out_03ff && !use_ext_swiglu_bf16 && (_fp_eh || _fp_ae || _fp_dp);
         auto& h_ids = fast_sc.h_ids;
         auto& h_w   = fast_sc.h_w;
-        h_ids.resize(total_routes);
-        h_w.resize(total_routes);
-        // [P6-16] Coalesce adjacent topk_ids + topk_w into 1 D2H PDMA when closely spaced.
-        const bool can_coal_d2h =
-            use_fast_patch && (topk_w_va > topk_ids_va) &&
-            ((topk_w_va - topk_ids_va) >= r_bytes) &&
-            ((topk_w_va - topk_ids_va) + r_bytes <= r_bytes * 2ULL + 65536ULL) &&
-            (card.scratch_bytes() == 0ULL || (topk_w_va - topk_ids_va) + r_bytes <= card.scratch_bytes());
-        if (can_coal_d2h) {
-            const uint64_t gap = topk_w_va - topk_ids_va;
-            const size_t span = static_cast<size_t>(gap + r_bytes);
-            if (fast_sc.d2h_slab.size() < span) fast_sc.d2h_slab.resize(span);
-            if (!d2h_fn(fast_sc.d2h_slab.data(), topk_ids_va, span)) return false;
-            std::memcpy(h_ids.data(), fast_sc.d2h_slab.data(), static_cast<size_t>(r_bytes));
-            std::memcpy(h_w.data(), fast_sc.d2h_slab.data() + gap, static_cast<size_t>(r_bytes));
-        } else {
-            if (!d2h_fn(h_ids.data(), topk_ids_va, total_routes * sizeof(int32_t))) return false;
-            if (!d2h_fn(h_w.data(), topk_w_va, total_routes * sizeof(float))) return false;
+        const int32_t* ids_ptr = nullptr;
+        static const uint32_t bkt_env_max = []() -> uint32_t {
+            const char* s = std::getenv("BANZ_MOE_MAX_BUCKET_M");
+            if (!s || !s[0]) return banz_moe_mme::kDefaultMaxBucketM;
+            const int v = std::atoi(s);
+            return (v >= 128 && v <= 512) ? uint32_t(v) : banz_moe_mme::kDefaultMaxBucketM;
+        }();
+        const bool can_tpc_bkt =
+            try_slim_fp && (bkt_tpc_va != 0ULL) && (bkt_env_max == 256u) &&
+            (T >= 128u) && (T <= 4096u) && (num_experts > 0u) && (num_experts <= 256u) &&
+            (top_k > 0u) && (top_k <= 16u);
+        bool used_tpc_bkt = false;
+        constexpr uint32_t kBktParts = 24u;
+        constexpr uint32_t kBktStride = 257u;
+        constexpr uint64_t kBktCntBytes = uint64_t(kBktStride) * kBktParts * 4ULL;
+        constexpr uint64_t kBktBaseOff = 32768ULL;
+        constexpr uint64_t kBktTmpNeed = 65536ULL;
+        uint32_t bkt_n_parts_base = 0u;
+        uint64_t bkt_pad_off = 0ULL;
+        uint64_t bkt_h2d_bytes = 0ULL;
+        if (can_tpc_bkt) {
+            if (!bkt_tmp_hbm.valid() || bkt_tmp_hbm.bytes < kBktTmpNeed) {
+                if (bkt_tmp_hbm.valid()) card.free_hbm(bkt_tmp_hbm);
+                bkt_tmp_hbm = card.alloc_hbm(kBktTmpNeed);
+            }
+            if (bkt_tmp_hbm.valid()) {
+                ge::TpcLaunchParams tp0{};
+                tp0.kernel_text_hbm_va = bkt_tpc_va;
+                tp0.code_hash = bkt_tpc_hash;
+                tp0.small_vlm = false;
+                const auto dum_i = ge::make_tpc_tensor_2d(dummy_va, ge::kTpcDtInt32, 16u, 1u);
+                tp0.tensors = {
+                    banz_moe_mme::make_tpc_tensor(topk_ids_va, ge::kTpcDtInt32, uint32_t(total_routes)),
+                    ge::make_tpc_tensor_2d(bkt_tmp_hbm.dev_va, ge::kTpcDtInt32, kBktStride, kBktParts),
+                    dum_i, dum_i, dum_i, dum_i
+                };
+                tp0.srfs = {0u, T, top_k, num_experts, kBktParts, 0u, 0u};
+                tp0.grid_size[0] = kBktParts;
+                tp0.box_size[0]  = 1u;
+                if (!run_tpc_fn(tp0, "moe_bkt_cnt")) return false;
+                bkt_cnt_host.resize(size_t(kBktStride) * kBktParts);
+                if (!d2h_fn(bkt_cnt_host.data(), bkt_tmp_hbm.dev_va, size_t(kBktCntBytes))) return false;
+                uint32_t bad_sum = 0u;
+                fast_sc.counts.assign(num_experts, 0u);
+                for (uint32_t p = 0u; p < kBktParts; ++p) {
+                    const int32_t* row = bkt_cnt_host.data() + size_t(p) * kBktStride;
+                    for (uint32_t e = 0u; e < num_experts; ++e) {
+                        fast_sc.counts[e] += static_cast<uint32_t>(row[e]);
+                    }
+                    bad_sum += static_cast<uint32_t>(row[256]);
+                }
+                if (bad_sum == 0u) {
+                    used_tpc_bkt = true;
+                }
+                static int dbg_cnt = 0;
+                if (dbg_cnt < 2) {
+                    ++dbg_cnt;
+                    uint32_t csum = 0u;
+                    for (uint32_t e = 0u; e < num_experts; ++e) csum += fast_sc.counts[e];
+                    std::fprintf(stderr, "[BKT-DBG] T=%u routes=%zu bad=%u csum=%u used=%d va=0x%llx\n",
+                                 T, total_routes, bad_sum, csum, used_tpc_bkt ? 1 : 0, (unsigned long long)bkt_tpc_va);
+                }
+            } else {
+                static bool dbg_af = false;
+                if (!dbg_af) { dbg_af = true; std::fprintf(stderr, "[BKT-DBG] alloc_hbm(65536) FAILED\n"); }
+            }
+        } else if (bkt_tpc_va != 0ULL) {
+            static bool dbg_skip = false;
+            if (!dbg_skip && T >= 128u) {
+                dbg_skip = true;
+                std::fprintf(stderr, "[BKT-DBG] SKIP slim=%d max_bkt=%u T=%u E=%u K=%u\n",
+                             try_slim_fp ? 1 : 0, bkt_env_max, T, num_experts, top_k);
+            }
         }
+        if (used_tpc_bkt) {
+            // counts already computed on TPC!
+        } else if (try_slim_fp) {
+            if (fast_sc.d2h_slab.size() < size_t(r_bytes)) fast_sc.d2h_slab.resize(size_t(r_bytes));
+            if (!d2h_fn(fast_sc.d2h_slab.data(), topk_ids_va, size_t(r_bytes))) return false;
+            ids_ptr = reinterpret_cast<const int32_t*>(fast_sc.d2h_slab.data());
+        } else {
+            h_ids.resize(total_routes);
+            h_w.resize(total_routes);
+            // [P6-16] Coalesce adjacent topk_ids + topk_w into 1 D2H PDMA when closely spaced.
+            const bool can_coal_d2h =
+                use_fast_patch && (topk_w_va > topk_ids_va) &&
+                ((topk_w_va - topk_ids_va) >= r_bytes) &&
+                ((topk_w_va - topk_ids_va) + r_bytes <= r_bytes * 2ULL + 65536ULL) &&
+                (card.scratch_bytes() == 0ULL || (topk_w_va - topk_ids_va) + r_bytes <= card.scratch_bytes());
+            if (can_coal_d2h) {
+                const uint64_t gap = topk_w_va - topk_ids_va;
+                const size_t span = static_cast<size_t>(gap + r_bytes);
+                if (fast_sc.d2h_slab.size() < span) fast_sc.d2h_slab.resize(span);
+                if (!d2h_fn(fast_sc.d2h_slab.data(), topk_ids_va, span)) return false;
+                std::memcpy(h_ids.data(), fast_sc.d2h_slab.data(), static_cast<size_t>(r_bytes));
+                std::memcpy(h_w.data(), fast_sc.d2h_slab.data() + gap, static_cast<size_t>(r_bytes));
+            } else {
+                if (!d2h_fn(h_ids.data(), topk_ids_va, total_routes * sizeof(int32_t))) return false;
+                if (!d2h_fn(h_w.data(), topk_w_va, total_routes * sizeof(float))) return false;
+            }
+            ids_ptr = h_ids.data();
+        }
+        const double mbk_t_d2h = mbk_now();
+        bk_d2h_only_ms += (mbk_t_d2h - mbk_t0);
         if (!sh_async_pre && launch_shared_async_fn) {
             if (launch_shared_async_fn()) sh_async_inflight = true;
         }
@@ -2951,7 +3129,211 @@ public:
         }();
         const uint32_t max_bkt_m = opts.is_decode ? banz_moe_mme::kDefaultMaxBucketM : env_max_bkt;
         const bool allow_m1_m2 = opts.is_decode || (T <= 16u);
-        if (use_fast_patch) {
+        bool slim_all_valid = true;
+        if (try_slim_fp) {
+            // [Q4.15] Fastpipe-only slim bucket planner: counts + groups + checks all_valid,
+            // skips dead slot_exp / slot_rw / tok_w, writes slot_tok + tok_slot straight to h2d_slab!
+            plan.num_tokens = T;
+            plan.top_k      = top_k;
+            plan.buckets.clear();
+            plan.m_tot      = 0u;
+            if (!used_tpc_bkt) {
+                fast_sc.counts.assign(num_experts, 0u);
+                uint32_t* __restrict__ cnt_p = fast_sc.counts.data();
+                uint32_t bad_mask = 0u;
+                size_t r = 0u;
+                for (; r + 3u < total_routes; r += 4u) {
+                    const uint32_t e0 = static_cast<uint32_t>(ids_ptr[r + 0u]);
+                    const uint32_t e1 = static_cast<uint32_t>(ids_ptr[r + 1u]);
+                    const uint32_t e2 = static_cast<uint32_t>(ids_ptr[r + 2u]);
+                    const uint32_t e3 = static_cast<uint32_t>(ids_ptr[r + 3u]);
+                    if (__builtin_expect((e0 | e1 | e2 | e3) < num_experts, 1)) {
+                        ++cnt_p[e0]; ++cnt_p[e1]; ++cnt_p[e2]; ++cnt_p[e3];
+                    } else {
+                        if (e0 < num_experts) ++cnt_p[e0]; else bad_mask = 1u;
+                        if (e1 < num_experts) ++cnt_p[e1]; else bad_mask = 1u;
+                        if (e2 < num_experts) ++cnt_p[e2]; else bad_mask = 1u;
+                        if (e3 < num_experts) ++cnt_p[e3]; else bad_mask = 1u;
+                    }
+                }
+                for (; r < total_routes; ++r) {
+                    const uint32_t e0 = static_cast<uint32_t>(ids_ptr[r]);
+                    if (e0 < num_experts) ++cnt_p[e0]; else bad_mask = 1u;
+                }
+                if (bad_mask) slim_all_valid = false;
+                if (!slim_all_valid) {
+                    h_w.resize(total_routes);
+                    if (!d2h_fn(h_w.data(), topk_w_va, total_routes * sizeof(float))) return false;
+                }
+            }
+            fast_sc.grps.clear();
+            if (fast_sc.grps.capacity() < num_experts) fast_sc.grps.reserve(num_experts);
+            bool std_pow2 = true;
+            uint32_t bin_cnt[9]{};
+            auto mp_bin = [](uint32_t mp) noexcept -> int {
+                switch (mp) {
+                    case 256u: return 0; case 128u: return 1; case 64u: return 2;
+                    case 32u: return 3;  case 16u: return 4;  case 8u: return 5;
+                    case 4u: return 6;   case 2u: return 7;   case 1u: return 8;
+                    default: return -1;
+                }
+            };
+            for (uint32_t e = 0u; e < num_experts; ++e) {
+                uint32_t rem = fast_sc.counts[e];
+                uint32_t part = 0u;
+                while (rem > 0u) {
+                    const uint32_t take = std::min(rem, max_bkt_m);
+                    const uint32_t mp = banz_moe_mme::pick_bucket_m(take, allow_m1_m2, max_bkt_m);
+                    fast_sc.grps.push_back(FastMoeBucketScratch::RawGrp{e, part, take, mp});
+                    const int bi = mp_bin(mp);
+                    if (bi >= 0) ++bin_cnt[bi]; else std_pow2 = false;
+                    ++part;
+                    rem -= take;
+                }
+            }
+            const std::vector<FastMoeBucketScratch::RawGrp>* ordered = &fast_sc.grps;
+            if (fast_sc.grps.size() > 1u) {
+                if (std_pow2) {
+                    uint32_t bin_off[9]{};
+                    for (int b = 1; b < 9; ++b) bin_off[b] = bin_off[b - 1] + bin_cnt[b - 1];
+                    fast_sc.sorted_grps.resize(fast_sc.grps.size());
+                    for (const auto& g : fast_sc.grps) fast_sc.sorted_grps[bin_off[mp_bin(g.mp)]++] = g;
+                    ordered = &fast_sc.sorted_grps;
+                } else {
+                    std::stable_sort(fast_sc.grps.begin(), fast_sc.grps.end(),
+                                     [](const auto& a, const auto& b) noexcept {
+                                         return (a.mp != b.mp) ? (a.mp > b.mp) : ((a.e != b.e) ? (a.e < b.e) : (a.off < b.off));
+                                     });
+                }
+            }
+            const size_t n_grp = ordered->size();
+            plan.buckets.resize(n_grp);
+            if (used_tpc_bkt) {
+                uint32_t m_tot_s = 0u;
+                uint32_t max_pt = 0u;
+                for (size_t gi = 0u; gi < n_grp; ++gi) {
+                    const auto& g = (*ordered)[gi];
+                    plan.buckets[gi] = banz_moe_mme::ExpertBucket{g.e, m_tot_s, g.cnt, g.mp};
+                    if (g.off > max_pt) max_pt = g.off;
+                    m_tot_s += g.mp;
+                }
+                plan.m_tot = m_tot_s;
+                bkt_n_parts_base = max_pt + 1u;
+                const uint64_t base_bytes = uint64_t(bkt_n_parts_base) * 256ULL * 4ULL;
+                bkt_pad_off = align_up_256(base_bytes);
+                const uint64_t pad_bytes = uint64_t(n_grp) * 2ULL * 4ULL;
+                bkt_h2d_bytes = bkt_pad_off + align_up_256(std::max<uint64_t>(256ULL, pad_bytes));
+                if (bkt_h2d_bytes > kBktTmpNeed - kBktBaseOff) return false;
+                if (bkt_h2d_host.size() < size_t(bkt_h2d_bytes)) bkt_h2d_host.resize(size_t(bkt_h2d_bytes));
+                int32_t* base_p = reinterpret_cast<int32_t*>(bkt_h2d_host.data());
+                int32_t* pad_p  = reinterpret_cast<int32_t*>(bkt_h2d_host.data() + bkt_pad_off);
+                for (size_t gi = 0u; gi < n_grp; ++gi) {
+                    const auto& g = (*ordered)[gi];
+                    const auto& eb = plan.buckets[gi];
+                    base_p[size_t(g.off) * 256u + size_t(g.e)] = int32_t(eb.slot_start);
+                    pad_p[gi * 2u + 0u] = int32_t(eb.slot_start + eb.count);
+                    pad_p[gi * 2u + 1u] = int32_t(eb.m_pad - eb.count);
+                }
+            } else {
+            struct SlimCur { uint32_t sl, rem, g; int32_t tail; };
+            thread_local std::vector<SlimCur> e_cur;
+            thread_local std::vector<int32_t> g_next;
+            e_cur.resize(num_experts);
+            for (uint32_t e = 0u; e < num_experts; ++e) e_cur[e].tail = -1;
+            g_next.assign(n_grp, -1);
+            uint32_t m_tot_s = 0u;
+            for (size_t gi = 0u; gi < n_grp; ++gi) {
+                const auto& g = (*ordered)[gi];
+                plan.buckets[gi] = banz_moe_mme::ExpertBucket{g.e, m_tot_s, g.cnt, g.mp};
+                auto& ec = e_cur[g.e];
+                if (ec.tail < 0) {
+                    ec.sl = m_tot_s; ec.rem = g.cnt; ec.g = uint32_t(gi); ec.tail = int32_t(gi);
+                } else {
+                    g_next[size_t(ec.tail)] = int32_t(gi);
+                    ec.tail = int32_t(gi);
+                }
+                m_tot_s += g.mp;
+            }
+            plan.m_tot = m_tot_s;
+            const uint64_t s_o_tok_slot = align_up_256(std::max<uint64_t>(256ULL, uint64_t(m_tot_s) * 4ULL));
+            const uint64_t s_o_exp_ids  = s_o_tok_slot + align_up_256(std::max<uint64_t>(256ULL, total_routes * 4ULL));
+            const uint64_t s_o_tok_w    = s_o_exp_ids + align_up_256(std::max<uint64_t>(256ULL, uint64_t(n_grp) * 4ULL));
+            const uint64_t s_need = slim_all_valid ? s_o_tok_w : (s_o_tok_w + align_up_256(std::max<uint64_t>(256ULL, total_routes * 4ULL)));
+            if (fast_sc.h2d_slab.size() < size_t(s_need)) fast_sc.h2d_slab.resize(size_t(s_need));
+            int32_t* __restrict__ sl_tok_p = reinterpret_cast<int32_t*>(fast_sc.h2d_slab.data());
+            int32_t* __restrict__ tk_sl_p  = reinterpret_cast<int32_t*>(fast_sc.h2d_slab.data() + s_o_tok_slot);
+            float*   __restrict__ tk_w_p   = slim_all_valid ? nullptr : reinterpret_cast<float*>(fast_sc.h2d_slab.data() + s_o_tok_w);
+            for (size_t gi = 0u; gi < n_grp; ++gi) {
+                const auto& eb = plan.buckets[gi];
+                if (eb.count < eb.m_pad) std::fill_n(sl_tok_p + eb.slot_start + eb.count, eb.m_pad - eb.count, -1);
+            }
+            uint32_t tok_i = 0u, k_i = 0u;
+            if (slim_all_valid) {
+                static const bool plan_fast_flat = !(std::getenv("BANZ_MOE_PLAN_FLAT") && std::getenv("BANZ_MOE_PLAN_FLAT")[0] == '0');
+                bool any_split = false;
+                if (plan_fast_flat && num_experts <= 512u) {
+                    for (size_t gi = 0u; gi < n_grp; ++gi) {
+                        if (g_next[gi] >= 0) { any_split = true; break; }
+                    }
+                }
+                if (plan_fast_flat && !any_split && num_experts <= 512u) {
+                    uint32_t e_sl[512];
+                    for (size_t gi = 0u; gi < n_grp; ++gi) e_sl[plan.buckets[gi].expert_id] = plan.buckets[gi].slot_start;
+                    size_t r = 0u;
+                    for (uint32_t t = 0u; t < T; ++t) {
+                        const int32_t ti = int32_t(t);
+                        for (uint32_t k = 0u; k < top_k; ++k, ++r) {
+                            const uint32_t sl = e_sl[static_cast<uint32_t>(ids_ptr[r])]++;
+                            sl_tok_p[sl] = ti;
+                            tk_sl_p[r]   = int32_t(sl);
+                        }
+                    }
+                } else {
+                    size_t r = 0u;
+                    for (uint32_t t = 0u; t < T; ++t) {
+                        const int32_t ti = int32_t(t);
+                        for (uint32_t k = 0u; k < top_k; ++k, ++r) {
+                            const uint32_t eu = static_cast<uint32_t>(ids_ptr[r]);
+                            auto& ec = e_cur[eu];
+                            if (__builtin_expect(ec.rem == 0u, 0)) {
+                                const int32_t ng = g_next[ec.g];
+                                ec.g = uint32_t(ng);
+                                ec.sl = plan.buckets[size_t(ng)].slot_start;
+                                ec.rem = plan.buckets[size_t(ng)].count;
+                            }
+                            const uint32_t sl = ec.sl++;
+                            --ec.rem;
+                            sl_tok_p[sl] = ti;
+                            tk_sl_p[r]   = int32_t(sl);
+                        }
+                    }
+                }
+            } else {
+                for (size_t r = 0u; r < total_routes; ++r) {
+                    const int32_t e = ids_ptr[r];
+                    if (e >= 0 && static_cast<uint32_t>(e) < num_experts) {
+                        const uint32_t eu = static_cast<uint32_t>(e);
+                        auto& ec = e_cur[eu];
+                        if (ec.rem == 0u) {
+                            const int32_t ng = g_next[ec.g];
+                            ec.g = uint32_t(ng);
+                            ec.sl = plan.buckets[size_t(ng)].slot_start;
+                            ec.rem = plan.buckets[size_t(ng)].count;
+                        }
+                        const uint32_t sl = ec.sl++;
+                        --ec.rem;
+                        sl_tok_p[sl] = int32_t(tok_i);
+                        tk_sl_p[r]   = int32_t(sl);
+                        tk_w_p[r]    = h_w[r];
+                    } else {
+                        tk_sl_p[r] = -1;
+                        tk_w_p[r]  = 0.0f;
+                    }
+                    if (++k_i == top_k) { k_i = 0u; ++tok_i; }
+                }
+            }
+            }
+        } else if (use_fast_patch) {
             plan_qwen4_moe_buckets_fast(T, top_k, num_experts, h_ids.data(), h_w.data(),
                                         allow_m1_m2, max_bkt_m,
                                         /*sort_by_mpad=*/true, fast_sc, plan);
@@ -2971,6 +3353,7 @@ public:
         const uint64_t in_eb = is_sram_bf ? 2ULL : 1ULL;
         const uint32_t n_act = static_cast<uint32_t>(plan.buckets.size());
         const double mbk_t_plan = mbk_now();
+        bk_plan_only_ms += (mbk_t_plan - mbk_t_d2h);
         bk_d2h_plan_ms += (mbk_t_plan - mbk_t0);
 
         // Compute scratch footprint and lazily grow reusable HBM arena.
@@ -2981,11 +3364,13 @@ public:
             return r;
         };
         const uint64_t o_slot_tok = alloc_off(m_tot * 4ULL);
-        const uint64_t o_slot_exp = alloc_off(m_tot * 4ULL);
-        const uint64_t o_slot_rw  = alloc_off(m_tot * 4ULL);
+        const uint64_t o_slot_exp = try_slim_fp ? 0ULL : alloc_off(m_tot * 4ULL);
+        const uint64_t o_slot_rw  = try_slim_fp ? 0ULL : alloc_off(m_tot * 4ULL);
         const uint64_t o_tok_slot = alloc_off(total_routes * 4ULL);
-        const uint64_t o_tok_w    = alloc_off(total_routes * 4ULL);
+        const uint64_t o_tok_w    = try_slim_fp ? 0ULL : alloc_off(total_routes * 4ULL);
         const uint64_t o_exp_ids  = alloc_off(uint64_t(n_act) * 4ULL);
+        const uint64_t o_tok_w_sl = (try_slim_fp && !slim_all_valid) ? alloc_off(total_routes * 4ULL) : 0ULL;
+        const uint64_t o_tok_w_eff = try_slim_fp ? o_tok_w_sl : o_tok_w;
         const uint64_t o_x_sc     = alloc_off(m_tot * 4ULL);
         const uint64_t o_mid_sc   = alloc_off(m_tot * 4ULL);
         const uint64_t o_x_bkt    = alloc_off(m_tot * H * in_eb);
@@ -3000,7 +3385,7 @@ public:
         const uint64_t exp_gu_bf  = uint64_t(H) * gu_n * 2ULL;
         const uint64_t exp_dn_bf  = uint64_t(I_local) * H * 2ULL;
         const uint64_t max_deq_e  = std::max(exp_gu_bf, exp_dn_bf);
-        const bool use_sram_deq   = is_sram_bf && (opts.sram_deq_va != 0ULL) &&
+        const bool use_sram_deq   = !try_slim_fp && is_sram_bf && (opts.sram_deq_va != 0ULL) &&
                                     (opts.sram_deq_bytes >= uint64_t(n_act) * max_deq_e);
         static const bool moe_ecb_host = (std::getenv("BANZ_MOE_ECB_HOST") && std::getenv("BANZ_MOE_ECB_HOST")[0] == '1');
         static const bool moe_async_ecb = (std::getenv("BANZ_MOE_ASYNC_ECB") && std::getenv("BANZ_MOE_ASYNC_ECB")[0] == '1');
@@ -3047,7 +3432,7 @@ public:
         const uint64_t v_slot_exp = sb + o_slot_exp;
         const uint64_t v_slot_rw  = sb + o_slot_rw;
         const uint64_t v_tok_slot = sb + o_tok_slot;
-        const uint64_t v_tok_w    = sb + o_tok_w;
+        const uint64_t v_tok_w    = sb + o_tok_w_eff;
         const uint64_t v_exp_ids  = sb + o_exp_ids;
         const uint64_t v_x_sc     = sb + o_x_sc;
         const uint64_t v_mid_sc   = sb + o_mid_sc;
@@ -3121,14 +3506,25 @@ public:
             auto& dn_ops = re_dn_ops;
             gu_ops.clear(); dn_ops.clear();
             gu_ops.reserve(n_act); dn_ops.reserve(n_act);
+            const ge::MmeDescriptorTemplate* gu_lut[33]{};
+            const ge::MmeDescriptorTemplate* dn_lut[33]{};
             for (uint32_t i = 0u; i < n_act; ++i) {
                 const auto& b = plan.buckets[i];
                 const uint32_t u_idx = do_dedup ? fast_sc.bucket_uniq_idx[i] : i;
-                const ge::MmeShapeKey gk{b.m_pad, H, gu_n, ge::MmeDType::BF16, 0u, geom.trans_b, ge::MmeDType::BF16, 1u};
-                const ge::MmeShapeKey dk{b.m_pad, I_local, H, ge::MmeDType::BF16, 0u, geom.trans_b, ge::MmeDType::BF16, 1u};
-                const auto* gt = bank.get_or_load(cache, gk);
-                const auto* dt = bank.get_or_load(cache, dk);
-                if (!gt || !dt) return false;
+                const ge::MmeDescriptorTemplate* gt = nullptr;
+                const ge::MmeDescriptorTemplate* dt = nullptr;
+                const bool lut_ok = (b.m_pad >= 16u && b.m_pad <= 512u && (b.m_pad & 15u) == 0u);
+                const uint32_t li = lut_ok ? (b.m_pad >> 4u) : 0u;
+                if (lut_ok && gu_lut[li] && dn_lut[li]) {
+                    gt = gu_lut[li]; dt = dn_lut[li];
+                } else {
+                    const ge::MmeShapeKey gk{b.m_pad, H, gu_n, ge::MmeDType::BF16, 0u, geom.trans_b, ge::MmeDType::BF16, 1u};
+                    const ge::MmeShapeKey dk{b.m_pad, I_local, H, ge::MmeDType::BF16, 0u, geom.trans_b, ge::MmeDType::BF16, 1u};
+                    gt = bank.get_or_load(cache, gk);
+                    dt = bank.get_or_load(cache, dk);
+                    if (!gt || !dt) return false;
+                    if (lut_ok) { gu_lut[li] = gt; dn_lut[li] = dt; }
+                }
                 gu_ops.push_back(banz_moe_mme::MmeOpItem{gt,
                     v_x_bkt + uint64_t(b.slot_start) * H * 2ULL,
                     v_deq_gu + uint64_t(u_idx) * gu_stride,
@@ -3137,6 +3533,29 @@ public:
                     v_mid_bkt + uint64_t(b.slot_start) * I_local * 2ULL,
                     v_deq_dn + uint64_t(u_idx) * dn_stride,
                     v_dn_bkt + uint64_t(b.slot_start) * H * 2ULL, 0ULL, false, false});
+            }
+            static const bool moe_ecb_sort = (std::getenv("BANZ_MOE_ECB_SORT") && std::getenv("BANZ_MOE_ECB_SORT")[0] == '1');
+            if (moe_ecb_sort && n_act > 1u) {
+                static thread_local std::vector<banz_moe_mme::MmeOpItem> s_gu, s_dn;
+                std::array<uint32_t, 34> cnt{};
+                for (uint32_t i = 0u; i < n_act; ++i) {
+                    const uint32_t mp = plan.buckets[i].m_pad;
+                    const uint32_t bi = (mp >= 16u && mp <= 512u && (mp & 15u) == 0u) ? (33u - (mp >> 4u)) : 0u;
+                    ++cnt[bi];
+                }
+                std::array<uint32_t, 34> off{};
+                uint32_t acc = 0u;
+                for (size_t bi = 0u; bi < cnt.size(); ++bi) { off[bi] = acc; acc += cnt[bi]; }
+                s_gu.resize(n_act); s_dn.resize(n_act);
+                for (uint32_t i = 0u; i < n_act; ++i) {
+                    const uint32_t mp = plan.buckets[i].m_pad;
+                    const uint32_t bi = (mp >= 16u && mp <= 512u && (mp & 15u) == 0u) ? (33u - (mp >> 4u)) : 0u;
+                    const uint32_t p = off[bi]++;
+                    s_gu[p] = gu_ops[i];
+                    s_dn[p] = dn_ops[i];
+                }
+                gu_ops.swap(s_gu);
+                dn_ops.swap(s_dn);
             }
             // Build GU static ECB on persistent 1-thread worker while GPU runs H2D+gather+deq_gu!
             if (moe_ecb_worker && !ecb_worker) ecb_worker = std::make_unique<EcbWorker>();
@@ -3172,19 +3591,51 @@ public:
                 });
             }
             // Coalesced routing tables H2D
-            const uint64_t h2d_end = o_exp_ids + uint64_t(h_exp_ids.size()) * 4ULL;
-            auto& slab = fast_sc.h2d_slab;
-            if (slab.size() < size_t(h2d_end)) slab.resize(size_t(h2d_end));
-            std::memcpy(slab.data() + o_slot_tok, plan.slot_tok.data(), plan.slot_tok.size() * 4u);
-            std::memcpy(slab.data() + o_slot_exp, plan.slot_exp.data(), plan.slot_exp.size() * 4u);
-            std::memcpy(slab.data() + o_slot_rw,  plan.slot_rw.data(),  plan.slot_rw.size() * 4u);
-            std::memcpy(slab.data() + o_tok_slot, plan.tok_slot.data(), plan.tok_slot.size() * 4u);
-            std::memcpy(slab.data() + o_tok_w,    plan.tok_w.data(),    plan.tok_w.size() * 4u);
-            if (!h_exp_ids.empty()) std::memcpy(slab.data() + o_exp_ids, h_exp_ids.data(), h_exp_ids.size() * 4u);
-            const double tp_h0 = mbk_now();
-            if (!h2d_fn(slab.data(), sb, size_t(h2d_end))) return false;
+            double tp_h0 = mbk_now();
+            if (used_tpc_bkt) {
+                if (!h2d_fn(bkt_h2d_host.data(), bkt_tmp_hbm.dev_va + kBktBaseOff, size_t(bkt_h2d_bytes))) return false;
+                if (!h_exp_ids.empty()) {
+                    if (!h2d_fn(h_exp_ids.data(), sb + o_exp_ids, h_exp_ids.size() * 4u)) return false;
+                }
+            } else {
+                const uint64_t h2d_end = (try_slim_fp && !slim_all_valid)
+                    ? (o_tok_w_sl + total_routes * 4ULL)
+                    : (o_exp_ids + uint64_t(h_exp_ids.size()) * 4ULL);
+                auto& slab = fast_sc.h2d_slab;
+                if (slab.size() < size_t(h2d_end)) slab.resize(size_t(h2d_end));
+                if (!try_slim_fp) {
+                    std::memcpy(slab.data() + o_slot_tok, plan.slot_tok.data(), plan.slot_tok.size() * 4u);
+                    std::memcpy(slab.data() + o_slot_exp, plan.slot_exp.data(), plan.slot_exp.size() * 4u);
+                    std::memcpy(slab.data() + o_slot_rw,  plan.slot_rw.data(),  plan.slot_rw.size() * 4u);
+                    std::memcpy(slab.data() + o_tok_slot, plan.tok_slot.data(), plan.tok_slot.size() * 4u);
+                    std::memcpy(slab.data() + o_tok_w,    plan.tok_w.data(),    plan.tok_w.size() * 4u);
+                }
+                if (!h_exp_ids.empty()) std::memcpy(slab.data() + o_exp_ids, h_exp_ids.data(), h_exp_ids.size() * 4u);
+                tp_h0 = mbk_now();
+                if (!h2d_fn(slab.data(), sb, size_t(h2d_end))) return false;
+            }
             const double tp_h1 = mbk_now();
             bk_h2d_ms += (tp_h1 - tp_h0);
+            if (used_tpc_bkt) {
+                ge::TpcLaunchParams tp1{};
+                tp1.kernel_text_hbm_va = bkt_tpc_va;
+                tp1.code_hash = bkt_tpc_hash;
+                tp1.small_vlm = false;
+                tp1.tensors = {
+                    banz_moe_mme::make_tpc_tensor(topk_ids_va, ge::kTpcDtInt32, uint32_t(total_routes)),
+                    ge::make_tpc_tensor_2d(bkt_tmp_hbm.dev_va, ge::kTpcDtInt32, kBktStride, kBktParts),
+                    ge::make_tpc_tensor_2d(bkt_tmp_hbm.dev_va + kBktBaseOff, ge::kTpcDtInt32, 256u, bkt_n_parts_base),
+                    banz_moe_mme::make_tpc_tensor(v_slot_tok, ge::kTpcDtInt32, uint32_t(m_tot)),
+                    banz_moe_mme::make_tpc_tensor(v_tok_slot, ge::kTpcDtInt32, uint32_t(total_routes)),
+                    ge::make_tpc_tensor_2d(bkt_tmp_hbm.dev_va + kBktBaseOff + bkt_pad_off, ge::kTpcDtInt32, 2u, uint32_t(n_act))
+                };
+                tp1.srfs = {1u, T, top_k, num_experts, kBktParts, n_act, bkt_n_parts_base};
+                tp1.grid_size[0] = kBktParts;
+                tp1.box_size[0]  = 1u;
+                if (!run_tpc_fn(tp1, "moe_bkt_scat")) return false;
+                const double tp_b1 = mbk_now();
+                bk_gather_ms += (tp_b1 - tp_h1);
+            }
             if (sh_async_inflight && wait_shared_async_fn) {
                 const bool swok = wait_shared_async_fn();
                 sh_async_inflight = false;
@@ -3201,9 +3652,11 @@ public:
                     banz_moe_mme::make_tpc_tensor(v_x_bkt, ge::kTpcDtUint8, 2u * H, static_cast<uint32_t>(m_tot)),
                     dum, dum,
                 };
+                const uint64_t gat_va = (gat_fast_va != 0ULL && ((2u * H) & 255u) == 0u) ? gat_fast_va : moe_ops_va;
+                const uint64_t gat_hh = (gat_va == gat_fast_va) ? gat_fast_hash : moe_ops_hash;
                 if (!run_tpc_fn(banz_moe_mme::make_moe_ops_params(
-                        moe_ops_va, ts, 0, static_cast<int32_t>(2u * H), static_cast<int32_t>(m_tot), 0,
-                        /*flags=*/4, 0.0f, static_cast<uint32_t>(m_tot), 1u, 1u, mb0, 1u, 1u, moe_ops_hash),
+                        gat_va, ts, 0, static_cast<int32_t>(2u * H), static_cast<int32_t>(m_tot), 0,
+                        /*flags=*/4, 0.0f, static_cast<uint32_t>(m_tot), 1u, 1u, mb0, 1u, 1u, gat_hh),
                         "moe_mme_gather_bf16")) return false;
             }
             const double tp_g1 = mbk_now();
@@ -3227,9 +3680,12 @@ public:
             } else {
                 if (!banz_moe_mme::build_batched_mme_static_image(gu_ops, bopts, gu_raw, gu_d, gu_s, gu_e, gu_ss, &err)) return false;
             }
+            const double tp_ew1 = mbk_now();
+            bk_ecb_wait_ms += (tp_ew1 - tp_dgu1);
             if (!stage_reusable_image(card, re_gu_img, re_gu_cap, re_gu_base_ca, re_gu_is_hbm,
                                       gu_raw, gu_d, gu_s, gu_e, gu_ss, use_hbm_ecb, &err)) return false;
             const double tp_e1 = mbk_now();
+            bk_ecb_copy_ms += (tp_e1 - tp_ew1);
             bk_ecb_build_ms += (tp_e1 - tp_dgu1);
             // Stage 2+4a: Overlap MME gate_up (compute0 {MME}) || TPC deq_dn_m1 (compute1 {TPC})!
             if (do_dual_ovl) {
@@ -3302,7 +3758,7 @@ public:
                 const std::array<ge::BlockTpcTensor, 6> ts = {
                     ge::make_tpc_tensor_2d(v_dn_bkt, ge::kTpcDtBf16, H, static_cast<uint32_t>(m_tot)),
                     ge::make_tpc_tensor_2d(v_tok_slot, ge::kTpcDtInt32, top_k, T),
-                    ge::make_tpc_tensor_2d(v_tok_w, ge::kTpcDtFp32, top_k, T),
+                    ge::make_tpc_tensor_2d((try_slim_fp && slim_all_valid) ? topk_w_va : v_tok_w, ge::kTpcDtFp32, top_k, T),
                     banz_moe_mme::make_tpc_tensor(v_mid_sc, ge::kTpcDtFp32, static_cast<uint32_t>(m_tot)),
                     ge::make_tpc_tensor_2d(out_bf16_va, ge::kTpcDtBf16, H, T),
                     dum,
@@ -3858,9 +4314,13 @@ public:
     double                    tot_run_ms          = 0.0;
     double                    tot_unpad_ms        = 0.0;
     uint64_t                  wy_fast_va          = 0ULL;
+    uint64_t                  wy_m45_va           = 0ULL;
     uint32_t                  wy_fast_modes       = 3u;
     uint64_t                  wy_unpack_va        = 0ULL;
     uint64_t                  wy_unpack_hash      = 0ULL;
+    bool                      wy_unpack_v2        = false;
+    uint64_t                  ssm_copy_va         = 0ULL;
+    uint64_t                  ssm_copy_hash       = 0ULL;
 
     uint64_t cached_plan_bytes() const noexcept {
         uint64_t total = 0ULL;
@@ -4092,6 +4552,7 @@ public:
         kvas.wy_ops_va     = wy_ops_va;
         kvas.diag_inv16_va = diag_inv16_va;
         kvas.wy_fast_va    = wy_fast_va;
+        kvas.wy_m45_va     = wy_m45_va;
         kvas.wy_fast_modes = wy_fast_modes;
 
         banz_wy::WyIoAddrs io{};
@@ -4301,8 +4762,25 @@ public:
                 plan_lru.erase(pkey);
                 plan_cache.erase(pit);
             } else if (use_padded_hv) {
+                auto copy_ssm_out = [&]() -> bool {
+                    if (ssm_copy_va != 0ULL && ssm_rows > 0u) {
+                        ge::TpcLaunchParams sp{};
+                        sp.kernel_text_hbm_va = ssm_copy_va;
+                        sp.code_hash          = ssm_copy_hash;
+                        sp.small_vlm          = false;
+                        sp.tensors = {
+                            banz_moe_mme::make_tpc_tensor(vssm_pad, ge::kTpcDtBf16, 256u, ssm_rows, 1u, 256u),
+                            banz_moe_mme::make_tpc_tensor(ssm_slot_va, ge::kTpcDtBf16, 256u, ssm_rows, 1u, 256u),
+                        };
+                        sp.srfs = {ssm_rows};
+                        const uint32_t sb1 = std::max(1u, (ssm_rows + 23u) / 24u);
+                        set_tpc_grid_box(sp, 1u, ssm_rows, 1u, 1u, sb1, 1u);
+                        return run_tpc_fn(sp, "wy_unpad_ssm_out_fast");
+                    }
+                    return copy_bf16(vssm_pad, 256u, 256u, ssm_slot_va, 256u, ssm_rows, "wy_unpad_ssm_out");
+                };
                 ok = copy_bf16(vout_pad, v_dim, v_pad_dim, out_va, v_dim, T, "wy_unpad_out") &&
-                     copy_bf16(vssm_pad, 256u, 256u, ssm_slot_va, 256u, ssm_rows, "wy_unpad_ssm_out");
+                     copy_ssm_out();
                 tot_unpad_ms += (wy_now_ms() - tw2);
             }
             if (ok) {

@@ -330,7 +330,7 @@ def test_wave16_83_elf_catalog_and_all_10_preset_lever_plans() -> None:
     assert inv85["wave16_missing"] == []
     assert inv85["wave16_unaccounted"] == []
     assert inv85["wave16_mapped_on_disk_count"] == 7
-    assert inv85["total_c_source_count"] == 150
+    assert inv85["total_c_source_count"] == 160
     assert inv85["catalog_85_complete"] is True
     assert inv85["catalog_83_complete"] is True
 

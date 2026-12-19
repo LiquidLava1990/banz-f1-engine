@@ -188,7 +188,8 @@ struct WyKernelVas {
     uint64_t diag_inv16_va  = 0ULL; // Optional gdn_diag_inv16_bf16.o (.text HBM VA)
     uint64_t kda_causal_va  = 0ULL; // Optional kda_prefill_causal_bf16.o (.text HBM VA, for KDA C=64)
     uint64_t wy_ops_hilo_va = 0ULL; // Optional banz_wy_prefill_ops_hilo_bf16.o (required iff cfg.state_hilo_fp32)
-    uint64_t wy_fast_va     = 0ULL; // Optional vectorized GDN C=64 Mode0/Mode1 fast ELF
+    uint64_t wy_fast_va     = 0ULL;
+    uint64_t wy_m45_va      = 0ULL; // Optional vectorized GDN C=64 Mode0/Mode1 fast ELF
     uint32_t wy_fast_modes  = 3u;   // Bitmask: 1=Mode0, 2=Mode1, 3=both
 };
 
@@ -938,6 +939,7 @@ inline bool build_plan(ge::DirectScalCard& card,
                                   (cfg.delta_hilo ? kWyFlagDeltaHilo : 0u) |
                                   (cfg.full_hilo ? kWyFlagFullHilo : 0u);
         auto td = make_wy_tp(4u, C, chunk_rows, 0u, 0u, 0u, d4_flags, 0.0f, 0.0f, chunk_rows, 1u);
+        if (kvas.wy_m45_va != 0ULL && !is_kda && d4_flags == 0u) td.kernel_text_hbm_va = kvas.wy_m45_va;
         td.tensors[0] = make_tpc_tensor_nd(L.u_buf + off_ck_aux, aux_tpc_dt,      128u, chunk_rows);
         td.tensors[1] = make_tpc_tensor_nd(L.wh_buf,             io_tpc_dt,       128u, chunk_rows);
         td.tensors[2] = make_tpc_tensor_nd(L.delta + off_ck,     ge::kTpcDtBf16,  128u, chunk_rows);
@@ -994,6 +996,7 @@ inline bool build_plan(ge::DirectScalCard& card,
         const ge::TpcTensorDataType dh_tpc_dt = cfg.dh_fp32 ? ge::kTpcDtFp32 : ge::kTpcDtBf16;
         auto tu = make_wy_tp(5u, C, HV, c, is_kda ? 1u : 0u, is_last ? io.slot : 0u, uflags,
                              0.0f, 0.0f, 128u, HV);
+        if (kvas.wy_m45_va != 0ULL && !is_kda && (uflags & ~1u) == 0u) tu.kernel_text_hbm_va = kvas.wy_m45_va;
         tu.tensors[0] = make_tpc_tensor_nd(L.h_f32, ge::kTpcDtFp32, 128u, 128u, HV);
         tu.tensors[1] = make_tpc_tensor_nd(L.dh_buf, dh_tpc_dt, 128u, 128u, HV);
         tu.tensors[2] = is_kda
@@ -1056,6 +1059,7 @@ inline bool build_plan(ge::DirectScalCard& card,
                                   (cfg.delta_hilo ? kWyFlagDeltaHilo : 0u) |
                                   (cfg.full_hilo ? kWyFlagFullHilo : 0u);
         auto to = make_wy_tp(6u, C, HV, io.start, seq_end, nc, o6_flags, 0.0f, 0.0f, HV, nc);
+        if (kvas.wy_m45_va != 0ULL && !is_kda && o6_flags == 0u) to.kernel_text_hbm_va = kvas.wy_m45_va;
         to.tensors[0] = make_tpc_tensor_nd(L.o_inter, io_tpc_dt,      128u, C, b_ch);
         to.tensors[1] = make_tpc_tensor_nd(L.o_intra, aux_tpc_dt,     128u, C, b_ch);
         to.tensors[2] = make_tpc_tensor_nd(io.out,    ge::kTpcDtBf16, 128u, HV, io.t_total);
