@@ -163,7 +163,34 @@ struct BatchRow {
     int32_t  position    = 0;
     int32_t  token       = 0;
     bool     want_logits = false;
+    bool     want_greedy = false;
 };
+
+// Per-rank partial greedy argmax over one vocab shard (lowest local ID on ties, fail-closed on NaN/+inf).
+struct RankArgmax {
+    float    best_val      = -std::numeric_limits<float>::infinity();
+    int32_t  best_local_id = -1;
+    bool     any_nan       = false;
+    uint32_t shard_elems   = 0u;
+};
+
+inline RankArgmax scan_argmax_shard(const float* p, size_t n) noexcept {
+    RankArgmax out{};
+    out.shard_elems = static_cast<uint32_t>(n);
+    for (size_t i = 0u; i < n; ++i) {
+        const float v = p[i];
+        if (std::isnan(v) || (std::isinf(v) && v > 0.0f)) {
+            out.any_nan = true;
+            continue;
+        }
+        if (!std::isfinite(v)) continue;
+        if (out.best_local_id < 0 || v > out.best_val) {
+            out.best_val      = v;
+            out.best_local_id = static_cast<int32_t>(i);
+        }
+    }
+    return out;
+}
 
 // One padded row bucket's step on a rank (step_batch): its own driver compiled at the bucket's launch rows with the
 // rank's kernels (RankDriver::share_kernels), its views (the rank's KV pool, index key pools, compressor tails and
@@ -2759,12 +2786,14 @@ inline bool logit_row(uint64_t bytes, uint32_t rows, uint32_t j, uint64_t& off, 
     return true;
 }
 
-// The runs of consecutive launch rows that want logits: {first launch row, rows}; rows without want_logits (a
-// prefill chunk's earlier rows) are never read back.
-inline std::vector<std::pair<size_t, size_t>> logit_runs(const BatchRow* rows, const Launch& l) {
+// The runs of consecutive launch rows that want logits or greedy argmax: {first launch row, rows}; rows without
+// either (a prefill chunk's earlier rows) are never read back.
+inline std::vector<std::pair<size_t, size_t>> logit_runs(const BatchRow* rows, const Launch& l,
+                                                         bool include_greedy = false) {
     std::vector<std::pair<size_t, size_t>> runs;
     for (size_t j = 0; j < l.at.size(); ++j) {
-        if (!rows[l.at[j]].want_logits) continue;
+        const BatchRow& w = rows[l.at[j]];
+        if (!w.want_logits && !(include_greedy && w.want_greedy)) continue;
         if (!runs.empty() && runs.back().first + runs.back().second == j) {
             ++runs.back().second;
         } else {
@@ -2774,23 +2803,36 @@ inline std::vector<std::pair<size_t, size_t>> logit_runs(const BatchRow* rows, c
     return runs;
 }
 
-// Each wanted row's logits shard, a run of wanted launch rows in one copy; every other row's cleared.
+// Each wanted row's logits shard (and/or local argmax when `argmax_out` is set), a run of wanted launch rows in one
+// copy; every other row's cleared.
 inline bool read_batch_logits(Rank& r, const BucketPlan& b, const BatchRow* rows, const Launch& l,
-                              std::vector<std::vector<float>>& out, std::string& err) {
+                              std::vector<std::vector<float>>& out, std::string& err,
+                              std::vector<RankArgmax>* argmax_out = nullptr) {
     const act::PlannedBuffer* buf = b.driver.activation_plan().find("step.logits");
     uint64_t                  off = 0u, len = 0u;
     if (buf == nullptr || !logit_row(buf->bytes, l.bucket, 0u, off, len)) {
         return (err = "step.logits of " + std::to_string(l.bucket) + " launch rows is not planned a row each", false);
     }
-    for (const size_t i : l.at) out[i].clear();
-    for (const auto& [first, count] : logit_runs(rows, l)) {
-        std::vector<float> run(count * len / 4u);
+    const size_t shard_elems = static_cast<size_t>(len / 4u);
+    for (const size_t i : l.at) {
+        out[i].clear();
+        if (argmax_out != nullptr && i < argmax_out->size()) (*argmax_out)[i] = RankArgmax{};
+    }
+    for (const auto& [first, count] : logit_runs(rows, l, argmax_out != nullptr)) {
+        std::vector<float> run(count * shard_elems);
         if (!r.card.get(b.arena + buf->offset + first * len, run.data(), run.size() * 4u, err)) {
             return (err = "step.logits read back: " + err, false);
         }
         for (size_t k = 0; k < count; ++k) {
-            const auto from = run.begin() + std::ptrdiff_t(k * len / 4u);
-            out[l.at[first + k]].assign(from, from + std::ptrdiff_t(len / 4u));
+            const size_t    idx     = l.at[first + k];
+            const float*    row_ptr = run.data() + k * shard_elems;
+            const BatchRow& w       = rows[idx];
+            if (w.want_greedy && argmax_out != nullptr && idx < argmax_out->size()) {
+                (*argmax_out)[idx] = scan_argmax_shard(row_ptr, shard_elems);
+            }
+            if (w.want_logits) {
+                out[idx].assign(row_ptr, row_ptr + shard_elems);
+            }
         }
     }
     return true;
@@ -2798,20 +2840,32 @@ inline bool read_batch_logits(Rank& r, const BucketPlan& b, const BatchRow* rows
 
 // One row on the rank's one row plan (step_slot, the live step, the tap sink when set, its logits shard when wanted):
 // the m = 1 path.
-inline bool step_row(Rank& r, const BatchRow& w, std::vector<float>& logits, std::string& err) {
+inline bool step_row(Rank& r, const BatchRow& w, std::vector<float>& logits, std::string& err,
+                     RankArgmax* argmax_out = nullptr) {
     Inputs in;
     if (!step_slot(r, w.slot_id, w.position, w.token, in, err) || !execute(r, in, collective(r), err)) return false;
     if (r.tap_sink && !r.tap_sink(r.driver, r.arena, {TapRow{0u, w.slot_id, w.position}}, err)) return false;
-    if (w.want_logits) return read_logits(r, logits, err);
+    if (argmax_out != nullptr) *argmax_out = RankArgmax{};
+    const bool need_read = w.want_logits || (w.want_greedy && argmax_out != nullptr);
+    if (need_read) {
+        if (!read_logits(r, logits, err)) return false;
+        if (w.want_greedy && argmax_out != nullptr) {
+            *argmax_out = scan_argmax_shard(logits.data(), logits.size());
+        }
+        if (!w.want_logits) logits.clear();
+        return true;
+    }
     logits.clear();
     return true;
 }
 
 // Rows `at` one at a time on the one row plan, in order.
 inline bool step_rows(Rank& r, const BatchRow* rows, const std::vector<size_t>& at,
-                      std::vector<std::vector<float>>& out, std::string& err) {
+                      std::vector<std::vector<float>>& out, std::string& err,
+                      std::vector<RankArgmax>* argmax_out = nullptr) {
     for (const size_t i : at) {
-        if (!step_row(r, rows[i], out[i], err)) return false;
+        RankArgmax* am = (argmax_out != nullptr && i < argmax_out->size()) ? &(*argmax_out)[i] : nullptr;
+        if (!step_row(r, rows[i], out[i], err, am)) return false;
     }
     return true;
 }
@@ -2854,11 +2908,15 @@ inline std::vector<TapRow> launch_tap_rows(const BatchRow* rows, const Launch& l
 // One launch on its bucket's plan (a one row bucket on the one row plan): tables, seq_meta and lists, step inputs,
 // the live step with one collective a layer for every row, the tap sink when set, then the wanted rows' logits.
 inline bool step_launch(Rank& r, const BatchRow* rows, const Launch& l, std::vector<std::vector<float>>& out,
-                        std::string& err) {
+                        std::string& err, std::vector<RankArgmax>* argmax_out = nullptr) {
     if (l.bucket == 0u || l.at.empty() || l.at.size() > l.bucket) {
         return (err = std::to_string(l.at.size()) + " rows fit no padded row bucket", false);
     }
-    if (l.bucket == 1u) return step_row(r, rows[l.at[0]], out[l.at[0]], err);
+    if (l.bucket == 1u) {
+        const size_t idx = l.at[0];
+        RankArgmax*  am  = (argmax_out != nullptr && idx < argmax_out->size()) ? &(*argmax_out)[idx] : nullptr;
+        return step_row(r, rows[idx], out[idx], err, am);
+    }
     static const bool sl_prof = []() { const char* v = std::getenv("BANZ_DSV41_PROF_STEP"); return v && v[0] == '1'; }();
     const bool do_p = sl_prof && r.rank == 0u;
     using clk = std::chrono::steady_clock;
@@ -2877,7 +2935,7 @@ inline bool step_launch(Rank& r, const BatchRow* rows, const Launch& l, std::vec
     const auto t4 = do_p ? clk::now() : t0;
     if (r.tap_sink && !r.tap_sink(b->driver, b->arena, launch_tap_rows(rows, l), err)) return false;
     const auto t5 = do_p ? clk::now() : t0;
-    const bool ok = read_batch_logits(r, *b, rows, l, out, err);
+    const bool ok = read_batch_logits(r, *b, rows, l, out, err, argmax_out);
     if (do_p) {
         const auto t6 = clk::now();
         std::fprintf(stderr, "[PROF_SL] b=%u rows=%zu tbl=%.1f meta=%.1f in=%.1f exec=%.1f tap=%.1f log=%.1f tot=%.1f ms\n",
@@ -2904,29 +2962,35 @@ inline std::string batch_label(const Rank& r, size_t n_rows, uint32_t padded_buc
 // indexer, at any position): rows whose slot may not run batched (chunk_refusal) step alone after the launches (slots
 // are independent, each slot's rows keep their order) and count one fallback a step.
 inline bool step_batched(Rank& r, const BatchRow* rows, size_t n, uint32_t padded, std::vector<std::vector<float>>& out,
-                         std::string& err) {
+                         std::string& err, std::vector<RankArgmax>* argmax_out = nullptr) {
     const uint32_t positions = std::max(r.cfg->positions, kWindow);
     if (!check_rows(rows, n, slots_of(r), positions, err)) return false;
     const BatchSplit          split = split_rows(rows, n, slots_of(r));
     const std::vector<Launch> all   = launches(rows, split.batched, padded, chunk_limits(r.views, r.chunk, r.max_bucket));
     if (!split.serial.empty()) banz::note_fallback("batch_step", split.why);
     for (size_t i = 0; i < all.size(); ++i) {
-        if (!step_launch(r, rows, all[i], out, err)) return (err = launch_label(all[i], i, all.size()) + ": " + err, false);
+        if (!step_launch(r, rows, all[i], out, err, argmax_out)) {
+            return (err = launch_label(all[i], i, all.size()) + ": " + err, false);
+        }
     }
-    return step_rows(r, rows, split.serial, out, err);
+    return step_rows(r, rows, split.serial, out, err, argmax_out);
 }
 
 // The rows of step_batch, run: one row with no bucket past 1 on step_slot as is; under BANZ_DSV41_BATCH_STEP=1 in
 // batched launches (step_batched), else one at a time.
 inline bool run_batch(Rank& r, const BatchRow* rows, size_t n_rows, uint32_t padded_bucket,
-                      std::vector<std::vector<float>>& logits_shards, std::string& err) {
-    if (n_rows == 1u && padded_bucket <= 1u) return step_row(r, rows[0], logits_shards[0], err);
+                      std::vector<std::vector<float>>& logits_shards, std::string& err,
+                      std::vector<RankArgmax>* argmax_out = nullptr) {
+    if (n_rows == 1u && padded_bucket <= 1u) {
+        RankArgmax* am = (argmax_out != nullptr && !argmax_out->empty()) ? &(*argmax_out)[0] : nullptr;
+        return step_row(r, rows[0], logits_shards[0], err, am);
+    }
     if (!batch_step_on()) {
         std::vector<size_t> all(n_rows);
         for (size_t i = 0; i < n_rows; ++i) all[i] = i;
-        return step_rows(r, rows, all, logits_shards, err);
+        return step_rows(r, rows, all, logits_shards, err, argmax_out);
     }
-    return step_batched(r, rows, n_rows, padded_bucket, logits_shards, err);
+    return step_batched(r, rows, n_rows, padded_bucket, logits_shards, err, argmax_out);
 }
 
 // `n_rows` rows (the scheduler's batch) on the rank: logits_shards gets a shard a row, empty for a row without
@@ -2934,11 +2998,16 @@ inline bool run_batch(Rank& r, const BatchRow* rows, size_t n_rows, uint32_t pad
 // an [ERROR] line naming the rank, the rows and the bucket before it returns. `zero_overhead_sync` is the scheduler's
 // hint; the launches sync as the one row step does (BANZ_ASYNC_CHAIN).
 inline bool step_batch(Rank& r, const BatchRow* rows, size_t n_rows, uint32_t padded_bucket, bool zero_overhead_sync,
-                       std::vector<std::vector<float>>& logits_shards, std::string& err) {
+                       std::vector<std::vector<float>>& logits_shards, std::string& err,
+                       std::vector<RankArgmax>* argmax_out = nullptr) {
     (void)zero_overhead_sync;
     if (rows == nullptr || n_rows == 0u) err = "a batched step needs at least one row";
-    if (rows != nullptr && n_rows > 0u) logits_shards.resize(n_rows);
-    const bool ok = rows != nullptr && n_rows > 0u && run_batch(r, rows, n_rows, padded_bucket, logits_shards, err);
+    if (rows != nullptr && n_rows > 0u) {
+        logits_shards.resize(n_rows);
+        if (argmax_out != nullptr) argmax_out->assign(n_rows, RankArgmax{});
+    }
+    const bool ok = rows != nullptr && n_rows > 0u &&
+                    run_batch(r, rows, n_rows, padded_bucket, logits_shards, err, argmax_out);
     if (!ok) log_error(r, batch_label(r, n_rows, padded_bucket), err);
     return ok;
 }

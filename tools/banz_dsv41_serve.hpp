@@ -69,6 +69,7 @@ struct BatchRow {
     int32_t  position    = 0;
     int32_t  token       = 0;
     bool     want_logits = false;
+    bool     want_greedy = false;
 };
 
 // Multi-row step interface consumed by BatchLoop (protocol v2).
@@ -81,6 +82,30 @@ public:
                             bool zero_overhead_sync,
                             std::vector<std::vector<float>>& logits_out,
                             std::string& err) = 0;
+    // Multi-row step that also returns pre-reduced greedy argmax tokens (`greedy_out[i]`, -1 if not requested
+    // or non-finite) for rows with `want_greedy == true`, avoiding full-vocab gather on TP ranks.
+    virtual bool step_batch_greedy(const std::vector<BatchRow>& rows,
+                                   uint32_t padded_bucket,
+                                   bool zero_overhead_sync,
+                                   std::vector<std::vector<float>>& logits_out,
+                                   std::vector<int32_t>& greedy_out,
+                                   std::string& err) {
+        std::vector<BatchRow> req = rows;
+        for (BatchRow& r : req) {
+            if (r.want_greedy) r.want_logits = true;
+        }
+        if (!step_batch(req, padded_bucket, zero_overhead_sync, logits_out, err)) return false;
+        greedy_out.assign(rows.size(), -1);
+        for (size_t i = 0u; i < rows.size(); ++i) {
+            if (!rows[i].want_greedy) continue;
+            if (i < logits_out.size() && !logits_out[i].empty()) {
+                const auto it = std::max_element(logits_out[i].begin(), logits_out[i].end());
+                if (std::isfinite(*it)) greedy_out[i] = int32_t(it - logits_out[i].begin());
+            }
+            if (!rows[i].want_logits && i < logits_out.size()) logits_out[i].clear();
+        }
+        return true;
+    }
     virtual uint64_t free_hbm_bytes() const = 0;
     // The deepest speculative verify a slot takes back (session::max_verify_depth); 0: no verify (the default).
     virtual uint32_t max_verify_depth() const { return 0u; }
@@ -212,6 +237,29 @@ public:
         lane.accepted = v.num_accepted;
         stats_.drafted += lane.drafts.size();
         stats_.accepted += v.num_accepted;
+        stats_.verifies += 1u;
+        return true;
+    }
+
+    // Zero-gather greedy verify using per-rank pre-reduced argmax token IDs.
+    bool accept_greedy(SpecLane& lane, const std::vector<int32_t>& greedy_tokens, std::string& err) {
+        const size_t rows = lane.drafts.size() + 1u;
+        if (lane.first_row + rows > greedy_tokens.size()) {
+            return (err = "verify of slot " + std::to_string(lane.slot) + ": rows past the step's greedy tokens", false);
+        }
+        uint32_t accepted = 0u;
+        while (accepted < lane.drafts.size()) {
+            const int32_t tok = greedy_tokens[lane.first_row + accepted];
+            if (tok < 0) return (err = "verify of slot " + std::to_string(lane.slot) + ": non-finite logits", false);
+            if (tok != lane.drafts[accepted]) break;
+            ++accepted;
+        }
+        if (greedy_tokens[lane.first_row + accepted] < 0) {
+            return (err = "verify of slot " + std::to_string(lane.slot) + ": non-finite logits", false);
+        }
+        lane.accepted = accepted;
+        stats_.drafted += lane.drafts.size();
+        stats_.accepted += accepted;
         stats_.verifies += 1u;
         return true;
     }
@@ -728,9 +776,10 @@ public:
         std::vector<size_t>             pf_logit_idx;
         if (!build_rows(plan, rows, pf_logit_idx, err)) return fail_all(err);
         std::vector<std::vector<float>> logits;
-        if (!dispatch_batch(plan, rows, logits, err)) return fail_all(err);
-        if (!apply_decode_outputs(logits)) return false;
-        if (!apply_prefill_outputs(plan, logits, pf_logit_idx)) return false;
+        std::vector<int32_t>            greedy_tokens;
+        if (!dispatch_batch(plan, rows, logits, greedy_tokens, err)) return fail_all(err);
+        if (!apply_decode_outputs(rows, logits, greedy_tokens)) return false;
+        if (!apply_prefill_outputs(plan, rows, logits, greedy_tokens, pf_logit_idx)) return false;
         emit_queued_heartbeats(false);
         ++steps_;
         return true;
@@ -999,12 +1048,19 @@ private:
         for (const sched::ScheduledDecode& d : plan.decodes) {
             const ActiveReq& ar = active_[d.slot_id];
             SpecLane         lane{d.slot_id, d.position, ar.pending_token, {}, rows.size(), 0u};
-            const uint32_t   room  = spec_ == nullptr ? 0u : draft_room(d.slot_id, d.position);
-            const uint32_t   depth = spec_ == nullptr ? 0u : spec_->depth(active, room, ar.req.sampling);
+            const uint32_t   room      = spec_ == nullptr ? 0u : draft_room(d.slot_id, d.position);
+            const uint32_t   depth     = spec_ == nullptr ? 0u : spec_->depth(active, room, ar.req.sampling);
+            const bool       is_greedy = !(ar.req.sampling.temperature > 1e-6f);
             if (depth == 0u) {
-                rows.push_back(BatchRow{d.slot_id, d.position, lane.anchor, true});
-            } else if (!spec_->propose(lane, depth, rows, err)) {
-                return false;
+                rows.push_back(BatchRow{d.slot_id, d.position, lane.anchor, !is_greedy, is_greedy});
+            } else {
+                if (!spec_->propose(lane, depth, rows, err)) return false;
+                if (is_greedy) {
+                    for (size_t j = lane.first_row; j < rows.size(); ++j) {
+                        rows[j].want_logits = false;
+                        rows[j].want_greedy = true;
+                    }
+                }
             }
             lanes_.push_back(std::move(lane));
         }
@@ -1019,11 +1075,14 @@ private:
         for (size_t i = 0u; i < plan.prefills.size(); ++i) {
             const sched::ScheduledPrefill& pf = plan.prefills[i];
             const ActiveReq&               ar = active_[pf.slot_id];
+            const bool need_full_if_want      = (ar.req.sampling.temperature > 1e-6f) || prefix_reuse_on();
             for (uint32_t k = 0u; k < pf.chunk_len; ++k) {
-                const uint32_t off  = pf.start_offset + k;
-                const bool     want = pf.is_final_chunk && (k + 1u == pf.chunk_len);
+                const uint32_t off         = pf.start_offset + k;
+                const bool     want        = pf.is_final_chunk && (k + 1u == pf.chunk_len);
+                const bool     need_full   = want && need_full_if_want;
+                const bool     need_greedy = want && !need_full;
                 if (want) pf_logit_idx[i] = rows.size();
-                rows.push_back(BatchRow{pf.slot_id, int32_t(off), ar.req.prompt_ids[off], want});
+                rows.push_back(BatchRow{pf.slot_id, int32_t(off), ar.req.prompt_ids[off], need_full, need_greedy});
             }
         }
         return true;
@@ -1032,35 +1091,44 @@ private:
     bool dispatch_batch(const sched::StepPlan& plan,
                         const std::vector<BatchRow>& rows,
                         std::vector<std::vector<float>>& logits,
+                        std::vector<int32_t>& greedy_tokens,
                         std::string& err) {
         size_t n_dec = 0u;  // the decode rows: every lane's anchor and drafts
         for (const SpecLane& l : lanes_) n_dec += 1u + l.drafts.size();
         const size_t n_pf = rows.size() - n_dec;
         if (prefill_batch_size_ == 0u || n_pf <= size_t(prefill_batch_size_)) {
-            return stepper_.step_batch(rows, plan.padded_decode_bucket, plan.zos.zero_overhead_sync, logits, err);
+            return stepper_.step_batch_greedy(rows, plan.padded_decode_bucket, plan.zos.zero_overhead_sync,
+                                              logits, greedy_tokens, err);
         }
         logits.assign(rows.size(), {});
+        greedy_tokens.assign(rows.size(), -1);
         size_t pos = 0u;
         while (pos < rows.size()) {
             const size_t take = (pos == 0u) ? (n_dec + size_t(prefill_batch_size_)) : size_t(prefill_batch_size_);
             const size_t end  = std::min(rows.size(), pos + take);
             std::vector<BatchRow> chunk(rows.begin() + std::ptrdiff_t(pos), rows.begin() + std::ptrdiff_t(end));
             std::vector<std::vector<float>> chunk_logits;
+            std::vector<int32_t>            chunk_greedy;
             const uint32_t bucket = pos == 0u ? plan.padded_decode_bucket : 0u;
             const bool     zos    = pos == 0u && plan.zos.zero_overhead_sync;
-            if (!stepper_.step_batch(chunk, bucket, zos, chunk_logits, err)) return false;
-            if (chunk_logits.size() != chunk.size()) {
-                return (err = "step_batch returned mismatched logit count", false);
+            if (!stepper_.step_batch_greedy(chunk, bucket, zos, chunk_logits, chunk_greedy, err)) return false;
+            if (chunk_logits.size() != chunk.size() || chunk_greedy.size() != chunk.size()) {
+                return (err = "step_batch_greedy returned mismatched output count", false);
             }
-            for (size_t i = 0u; i < chunk.size(); ++i) logits[pos + i] = std::move(chunk_logits[i]);
+            for (size_t i = 0u; i < chunk.size(); ++i) {
+                logits[pos + i]        = std::move(chunk_logits[i]);
+                greedy_tokens[pos + i] = chunk_greedy[i];
+            }
             pos = end;
         }
         return true;
     }
 
-    bool apply_decode_outputs(const std::vector<std::vector<float>>& logits) {
+    bool apply_decode_outputs(const std::vector<BatchRow>& rows,
+                              const std::vector<std::vector<float>>& logits,
+                              const std::vector<int32_t>& greedy_tokens) {
         for (SpecLane& lane : lanes_) {
-            if (!apply_lane(lane, logits)) return false;
+            if (!apply_lane(lane, rows, logits, greedy_tokens)) return false;
         }
         return true;
     }
@@ -1072,24 +1140,35 @@ private:
 
     // One decode slot's rows: the anchor's pick alone, or a verify's kept drafts and the target's next pick, each a
     // committed position; then, while the request goes on, the rejected rows taken back.
-    bool apply_lane(SpecLane& lane, const std::vector<std::vector<float>>& logits) {
+    bool apply_lane(SpecLane& lane, const std::vector<BatchRow>& rows,
+                    const std::vector<std::vector<float>>& logits,
+                    const std::vector<int32_t>& greedy_tokens) {
         const uint32_t sid = lane.slot;
         const uint64_t id  = active_[sid].req.id;
         std::string    err;
-        if (!lane.drafts.empty() && !spec_->accept(lane, logits, err)) return fail_all(err);
+        const bool use_greedy = lane.first_row < rows.size() && rows[lane.first_row].want_greedy;
+        if (!lane.drafts.empty()) {
+            const bool ok = use_greedy ? spec_->accept_greedy(lane, greedy_tokens, err)
+                                       : spec_->accept(lane, logits, err);
+            if (!ok) return fail_all(err);
+        }
         for (uint32_t i = 0; i <= lane.accepted; ++i) {
             const int32_t tok = i == 0u ? lane.anchor : lane.drafts[i - 1u];
             sched_.commit_decode(sid);
             slot_tokens_[sid].push_back(tok);
             if (spec_ != nullptr) active_[sid].tail.push(tok);
-            if (!handle_sampled(sid, logits[lane.first_row + i])) return false;
+            const bool ok = use_greedy ? handle_sampled_greedy(sid, greedy_tokens[lane.first_row + i])
+                                       : handle_sampled(sid, logits[lane.first_row + i]);
+            if (!ok) return false;
             if (!live(sid, id)) return true;
         }
         return lane.drafts.empty() || spec_->settle(lane, active_[sid].tail, err) || fail_all(err);
     }
 
     bool apply_prefill_outputs(const sched::StepPlan& plan,
+                               const std::vector<BatchRow>& rows,
                                const std::vector<std::vector<float>>& logits,
+                               const std::vector<int32_t>& greedy_tokens,
                                const std::vector<size_t>& pf_logit_idx) {
         for (size_t i = 0u; i < plan.prefills.size(); ++i) {
             const sched::ScheduledPrefill& pf = plan.prefills[i];
@@ -1111,27 +1190,23 @@ private:
                 ar.prefill_end  = Clock::now();
                 ar.prefill_done = true;
                 slot_cached_prompt_len_[pf.slot_id] = static_cast<uint32_t>(ar.req.prompt_ids.size());
-                slot_prompt_end_logits_[pf.slot_id] = logits[pf_logit_idx[i]];
+                const size_t ridx = pf_logit_idx[i];
                 if (spec_ != nullptr) ar.tail.reset(ar.req.prompt_ids);
-                if (!handle_sampled(pf.slot_id, logits[pf_logit_idx[i]])) return false;
+                if (ridx < rows.size() && rows[ridx].want_greedy) {
+                    slot_prompt_end_logits_[pf.slot_id].clear();
+                    if (!handle_sampled_greedy(pf.slot_id, greedy_tokens[ridx])) return false;
+                } else {
+                    slot_prompt_end_logits_[pf.slot_id] = logits[ridx];
+                    if (!handle_sampled(pf.slot_id, logits[ridx])) return false;
+                }
             }
         }
         return true;
     }
 
-    bool handle_sampled(uint32_t sid, const std::vector<float>& logits) {
-        ActiveReq& ar = active_[sid];
-        if (inbox_.cancelled(ar.req.id)) {
-            emit_cancel(ar.req.id, ar.v2_frame, ar.thinking, ar.stats);
-            inbox_.clear_cancel(ar.req.id);
-            slot_tokens_[sid].clear();
-            slot_cached_prompt_len_[sid] = 0u;
-            slot_prompt_end_logits_[sid].clear();
-            release_slot(sid, false);
-            return true;
-        }
+    bool handle_pick(uint32_t sid, const Pick& k) {
+        ActiveReq&    ar  = active_[sid];
         const int32_t pos = sched_.slot(sid).last_pos;
-        const Pick    k   = sample(logits, ar.req.sampling, ar.stats.output_tokens);
         if (k.token < 0) return fail_all("non-finite logits at position " + std::to_string(pos));
         record_token_timing(ar.stats, ar.start);
         const bool was = ar.thinking;
@@ -1150,6 +1225,35 @@ private:
         wire_.put(p3::format_token_jsonl(ar.req.id, k.token, "", was, k.prob, k.logprob, false, ar.v2_frame));
         ar.pending_token = k.token;
         return true;
+    }
+
+    bool handle_sampled_greedy(uint32_t sid, int32_t tok) {
+        ActiveReq& ar = active_[sid];
+        if (inbox_.cancelled(ar.req.id)) {
+            emit_cancel(ar.req.id, ar.v2_frame, ar.thinking, ar.stats);
+            inbox_.clear_cancel(ar.req.id);
+            slot_tokens_[sid].clear();
+            slot_cached_prompt_len_[sid] = 0u;
+            slot_prompt_end_logits_[sid].clear();
+            release_slot(sid, false);
+            return true;
+        }
+        return handle_pick(sid, tok < 0 ? Pick{} : Pick{tok, 1.0, 0.0});
+    }
+
+    bool handle_sampled(uint32_t sid, const std::vector<float>& logits) {
+        ActiveReq& ar = active_[sid];
+        if (inbox_.cancelled(ar.req.id)) {
+            emit_cancel(ar.req.id, ar.v2_frame, ar.thinking, ar.stats);
+            inbox_.clear_cancel(ar.req.id);
+            slot_tokens_[sid].clear();
+            slot_cached_prompt_len_[sid] = 0u;
+            slot_prompt_end_logits_[sid].clear();
+            release_slot(sid, false);
+            return true;
+        }
+        const Pick k = sample(logits, ar.req.sampling, ar.stats.output_tokens);
+        return handle_pick(sid, k);
     }
 
     void release_slot(uint32_t sid, bool count_done) {
