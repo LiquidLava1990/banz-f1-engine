@@ -15,6 +15,7 @@
 #include <chrono>
 #include <array>
 #include <condition_variable>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <cstdint>
@@ -151,6 +152,7 @@ struct MmeAttnCache {
     std::vector<int32_t>                             h_row_slots;
     bool                                             have_row_slots = false;
     std::unordered_map<uint64_t, HostSeqMetaView>    host_seq_meta;
+    std::unordered_map<uint64_t, HostSeqMetaView>    host_mask_lists;
     std::unordered_map<uint64_t, std::vector<int32_t>> step_seq_meta;
     std::unordered_map<uint64_t, std::vector<int32_t>> step_mask_lists;
     // Keyed by (bt_va, slot): 1 row of block_tables per unique active slot.
@@ -181,6 +183,70 @@ struct MmeAttnCache {
         uint32_t              max_u = 0u;
         uint64_t              fast_cnt = 0u;
     };
+    struct BuildThreadPool {
+        std::mutex              mu;
+        std::condition_variable cv_work;
+        std::condition_variable cv_done;
+        std::vector<std::thread> workers;
+        std::function<void(uint32_t, uint32_t, uint32_t)> fn;
+        uint64_t gen       = 0u;
+        uint32_t n_qchunks = 0u;
+        uint32_t n_thr     = 1u;
+        uint32_t remaining = 0u;
+        bool     stop      = false;
+
+        explicit BuildThreadPool(uint32_t num_workers) {
+            workers.reserve(num_workers);
+            for (uint32_t t = 1u; t <= num_workers; ++t) {
+                workers.emplace_back([this, t]() {
+                    uint64_t seen = 0u;
+                    for (;;) {
+                        std::unique_lock<std::mutex> lk(mu);
+                        cv_work.wait(lk, [&]() { return stop || gen != seen; });
+                        if (stop) break;
+                        seen = gen;
+                        const uint32_t cur_n   = n_thr;
+                        const uint32_t cur_nqc = n_qchunks;
+                        auto           task    = fn;
+                        lk.unlock();
+                        if (t < cur_n && task) {
+                            const uint32_t b = (cur_nqc * t) / cur_n;
+                            const uint32_t e = (cur_nqc * (t + 1u)) / cur_n;
+                            task(t, b, e);
+                            lk.lock();
+                            if (--remaining == 0u) cv_done.notify_one();
+                        }
+                    }
+                });
+            }
+        }
+        ~BuildThreadPool() {
+            {
+                const std::lock_guard<std::mutex> lk(mu);
+                stop = true;
+            }
+            cv_work.notify_all();
+            for (auto& th : workers) {
+                if (th.joinable()) th.join();
+            }
+        }
+        void run(uint32_t threads, uint32_t nqc, const std::function<void(uint32_t, uint32_t, uint32_t)>& task) {
+            {
+                const std::lock_guard<std::mutex> lk(mu);
+                fn        = task;
+                n_thr     = threads;
+                n_qchunks = nqc;
+                remaining = threads - 1u;
+                ++gen;
+            }
+            cv_work.notify_all();
+            task(0u, 0u, nqc / threads);
+            std::unique_lock<std::mutex> lk(mu);
+            cv_done.wait(lk, [&]() { return remaining == 0u; });
+            fn = nullptr;
+        }
+    };
+    std::unique_ptr<BuildThreadPool> build_pool;
     std::vector<BuildWorkerScratch> build_workers;
     struct SharedLayerTiles {
         std::vector<TileMeta> metas;
@@ -240,6 +306,7 @@ struct MmeAttnCache {
         ++step_gen;
         have_row_slots = false;
         host_seq_meta.clear();
+        host_mask_lists.clear();
         step_seq_meta.clear();
         step_mask_lists.clear();
         step_bt_rows.clear();
@@ -249,9 +316,22 @@ struct MmeAttnCache {
         slab_used = 0u;
     }
 
+    void set_host_row_slots(const int32_t* ptr, size_t n) {
+        if (ptr != nullptr && n > 0u) {
+            h_row_slots.assign(ptr, ptr + n);
+            have_row_slots = true;
+        }
+    }
+
     void set_host_seq_meta(uint64_t meta_va, const int32_t* ptr, size_t ints) {
         if (meta_va != 0ULL && ptr != nullptr && ints > 0u) {
             host_seq_meta[meta_va] = HostSeqMetaView{ptr, ints};
+        }
+    }
+
+    void set_host_mask_list(uint64_t mask_va, const int32_t* ptr, size_t ints) {
+        if (mask_va != 0ULL && ptr != nullptr && ints > 0u) {
+            host_mask_lists[mask_va] = HostSeqMetaView{ptr, ints};
         }
     }
 
@@ -807,18 +887,6 @@ struct MmeAttnCache {
             }
             seq_meta = sm_it->second.data();
         }
-        auto ml_it = step_mask_lists.find(lp.mask_va);
-        if (ml_it == step_mask_lists.end()) {
-            std::vector<int32_t> buf(size_t(eff_rows) * lp.list_width);
-            if (!CompactMoeCache::copy_d2h(dev, lp.mask_va, buf.data(), buf.size() * sizeof(int32_t), err)) {
-                return false;
-            }
-            ml_it = step_mask_lists.emplace(lp.mask_va, std::move(buf)).first;
-        }
-        auto t_d1 = prof_on ? now() : t_d0;
-        if (prof_on) ma_d2h += ms(t_d0, t_d1);
-
-        const auto& mask_lst = ml_it->second;
         const int32_t w = static_cast<int32_t>(lp.sliding_window);
         bool needs_bt = false;
         int32_t max_kv_len = 0;
@@ -838,6 +906,30 @@ struct MmeAttnCache {
         }
         const uint32_t n_qchunks = (eff_rows + kMmeAttnBq - 1u) / kMmeAttnBq;
         auto cit = step_packed_tiles.find(ckey);
+        const int32_t* mask_ptr = nullptr;
+        if (cit == step_packed_tiles.end()) {
+            const size_t need_ints = size_t(eff_rows) * lp.list_width;
+            if (!needs_bt) {
+                auto hml_it = host_mask_lists.find(lp.mask_va);
+                if (hml_it != host_mask_lists.end() && hml_it->second.ints >= need_ints) {
+                    mask_ptr = hml_it->second.ptr;
+                }
+            }
+            if (mask_ptr == nullptr) {
+                auto ml_it = step_mask_lists.find(lp.mask_va);
+                if (ml_it == step_mask_lists.end()) {
+                    std::vector<int32_t> buf(need_ints);
+                    if (!CompactMoeCache::copy_d2h(dev, lp.mask_va, buf.data(), buf.size() * sizeof(int32_t), err)) {
+                        return false;
+                    }
+                    ml_it = step_mask_lists.emplace(lp.mask_va, std::move(buf)).first;
+                }
+                mask_ptr = ml_it->second.data();
+            }
+        }
+        auto t_d1 = prof_on ? now() : t_d0;
+        if (prof_on) ma_d2h += ms(t_d0, t_d1);
+
         if (cit == step_packed_tiles.end()) {
             if (prof_on) ++ma_miss;
             const size_t first_meta = tile_metas.size();
@@ -987,7 +1079,7 @@ struct MmeAttnCache {
                             if (q_pos < 0 || sc <= 0 || kv_len <= 0) continue;
                             const int32_t qw = (w > 0) ? (w_pow2 ? (q_pos & w_mask) : (q_pos % w)) : 0;
                             const int32_t qr = (w > 0) ? (q_pos % rr) : 0;
-                            const int32_t* lst = mask_lst.data() + size_t(q) * lp.list_width;
+                            const int32_t* lst = mask_ptr + size_t(q) * lp.list_width;
                             const uint32_t m_row_off = 4096u + ql * kMmeAttnMaskW;
 
                             for (int32_t s = 0; s < sc; ++s) {
@@ -1064,7 +1156,7 @@ struct MmeAttnCache {
                             const int32_t qr = (w > 0) ? (q_pos % rr) : 0;
                             const int32_t rslot = (w > 0 && slot >= 0 && slot < rs) ? slot : -1;
                             const int32_t* bt_row = (needs_bt && slot >= 0) ? w_lookup_bt(slot) : nullptr;
-                            const int32_t* lst = mask_lst.data() + size_t(q) * lp.list_width;
+                            const int32_t* lst = mask_ptr + size_t(q) * lp.list_width;
                             const uint32_t m_row_off = 4096u + ql * kMmeAttnMaskW;
 
                             for (int32_t s = 0; s < sc; ++s) {
@@ -1132,15 +1224,8 @@ struct MmeAttnCache {
             if (n_thr == 1u) {
                 run_worker(0u, 0u, n_qchunks);
             } else {
-                std::vector<std::thread> thrs;
-                thrs.reserve(n_thr - 1u);
-                for (uint32_t t = 1u; t < n_thr; ++t) {
-                    const uint32_t b = (n_qchunks * t) / n_thr;
-                    const uint32_t e = (n_qchunks * (t + 1u)) / n_thr;
-                    thrs.emplace_back(run_worker, t, b, e);
-                }
-                run_worker(0u, 0u, n_qchunks / n_thr);
-                for (auto& th : thrs) th.join();
+                if (!build_pool) build_pool = std::make_unique<BuildThreadPool>(7u);
+                build_pool->run(n_thr, n_qchunks, run_worker);
             }
 
             for (uint32_t t = 0u; t < n_thr; ++t) {
@@ -1204,14 +1289,32 @@ struct MmeAttnCache {
             auto flush_batch = [&]() -> bool {
                 if (batch_ch.empty()) return true;
                 auto t_h0 = prof_on ? now() : t_b1;
-                // Coalesce contiguous used slots into minimal H2D transfers (typically 1-2 per layer).
+                // Coalesce contiguous used slots directly into pinned scratch_host_ptr() with async PDMA + 1 CG wait.
+                auto* sb = static_cast<uint8_t*>(dev.scratch_host_ptr());
+                const uint64_t s_dev = dev.scratch_dev_va();
+                const uint64_t s_cap = dev.scratch_bytes();
+                const bool can_async = (sb != nullptr && s_dev != 0ULL && uint64_t(kTotalSlots) * kSlotBytes <= s_cap);
+                uint64_t s_off = 0u;
+                uint64_t last_tgt = 0u;
+                bool pending_h2d = false;
                 uint32_t s = 0u;
                 while (s < kTotalSlots) {
                     if (!used[s]) { ++s; continue; }
                     uint32_t e = s + 1u;
                     while (e < kTotalSlots && used[e]) ++e;
                     const uint32_t run = e - s;
-                    if (run == 1u) {
+                    const uint64_t run_bytes = uint64_t(run) * kSlotBytes;
+                    if (can_async) {
+                        for (uint32_t k = 0u; k < run; ++k) {
+                            std::memcpy(sb + s_off + uint64_t(k) * kSlotBytes, run_slab + slot_off[s + k], kSlotBytes);
+                        }
+                        if (!dev.submit_pdma_async(::ge::kPdmaHost2Dev, hbm_scr.dev_va + uint64_t(s) * kSlotBytes,
+                                                   s_dev + s_off, run_bytes, &last_tgt, err)) {
+                            return false;
+                        }
+                        s_off += run_bytes;
+                        pending_h2d = true;
+                    } else if (run == 1u) {
                         if (!CompactMoeCache::copy_h2d(dev, hbm_scr.dev_va + uint64_t(s) * kSlotBytes,
                                                        run_slab + slot_off[s], kSlotBytes, err)) {
                             return false;
@@ -1228,6 +1331,9 @@ struct MmeAttnCache {
                         }
                     }
                     s = e;
+                }
+                if (pending_h2d && !dev.wait_pdma_cg(::ge::kPdmaHost2Dev, last_tgt, 5000.0, err)) {
+                    return false;
                 }
                 auto t_h1 = prof_on ? now() : t_b1;
                 if (prof_on) ma_h2d += ms(t_h0, t_h1);

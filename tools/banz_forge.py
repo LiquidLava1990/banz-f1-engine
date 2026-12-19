@@ -4624,10 +4624,46 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
         'export BANZ_CHAIN_DELTA_COMPACTION="${BANZ_CHAIN_DELTA_COMPACTION:-1}"',
         'export BANZ_CHAIN_HOST_SPILL="${BANZ_CHAIN_HOST_SPILL:-1}"',
         'export BANZ_DSV41_ROCE_SINGLE_LINK_BYTES="${BANZ_DSV41_ROCE_SINGLE_LINK_BYTES:-262144}"',
+        "# Auto-mount 512 MiB SCAL host_shared pool when available (0 HBM cost -> 712 MiB chain pool, 0 evictions).",
+        'if [ -z "${BANZ_DSV41_SCAL_CFG:-}" ] && [ -f "/mnt/fastmodels/banz-f1/deploy/dsv41/scal-ep4-direct.json" ]; then',
+        '  export BANZ_DSV41_SCAL_CFG="/mnt/fastmodels/banz-f1/deploy/dsv41/scal-ep4-direct.json"',
+        "fi",
         "# NO-GO env lock: keep host 4-way striped sampler (BANZ_GLM53_DEVICE_SAMPLER=1 proven slower).",
         "unset BANZ_GLM53_DEVICE_SAMPLER || true",
         "",
     ]
+    if runner_name == "banz_qwen4_runner":
+        lines.extend([
+            'export BANZ_PF_SH_ASYNC="${BANZ_PF_SH_ASYNC:-1}"',
+            'export BANZ_PREFIX_CACHE_SLOTS="${BANZ_PREFIX_CACHE_SLOTS:-512}"',
+        ])
+    if bool(traits.get("engram_enabled")) or safe_attn == "mla" or runner_name == "banz_dsv41_runner":
+        lines.extend([
+            "# Proven MoE + MLA + Engram Day-1 speed stack (zero-alloc batched ovf, 6-bank MME attn, async FP32 RS+AG, prefix reuse).",
+            'export BANZ_DSV41_BATCH_STEP="${BANZ_DSV41_BATCH_STEP:-1}"',
+            'export BANZ_DSV41_BUCKETS="${BANZ_DSV41_BUCKETS:-1,8,32,128,2048}"',
+            'export BANZ_DSV41_COMPACT_MOE_MME="${BANZ_DSV41_COMPACT_MOE_MME:-1}"',
+            'export BANZ_DSV41_COMPACT_MOE_ARENA="${BANZ_DSV41_COMPACT_MOE_ARENA:-1}"',
+            'export BANZ_DSV41_COMPACT_MOE_M="${BANZ_DSV41_COMPACT_MOE_M:-128}"',
+            'export BANZ_DSV41_BATCH_OVF="${BANZ_DSV41_BATCH_OVF:-1}"',
+            'export BANZ_DSV41_MME_ATTN="${BANZ_DSV41_MME_ATTN:-1}"',
+            'export BANZ_DSV41_MME_ATTN_MAX_CH="${BANZ_DSV41_MME_ATTN_MAX_CH:-8192}"',
+            'export BANZ_DSV41_SHARED_MME_ATTN="${BANZ_DSV41_SHARED_MME_ATTN:-1}"',
+            'export BANZ_DSV41_SWZ_WEIGHTS="${BANZ_DSV41_SWZ_WEIGHTS:-1}"',
+            'export BANZ_DSV41_FP32_RS_AG="${BANZ_DSV41_FP32_RS_AG:-1}"',
+            'export BANZ_DSV41_ASYNC_FFN_AR="${BANZ_DSV41_ASYNC_FFN_AR:-1}"',
+            'export BANZ_DSV41_ASYNC_FFN_AR_MIN_BYTES="${BANZ_DSV41_ASYNC_FFN_AR_MIN_BYTES:-131072}"',
+            'export BANZ_DSV41_WB_AR="${BANZ_DSV41_WB_AR:-1}"',
+            'export BANZ_DSV41_ROCE_MIN_BYTES="${BANZ_DSV41_ROCE_MIN_BYTES:-65536}"',
+            'export BANZ_DSV41_PREFIX_REUSE="${BANZ_DSV41_PREFIX_REUSE:-1}"',
+            'export BANZ_DSV41_ACTIVE_IDX_SLOTS="${BANZ_DSV41_ACTIVE_IDX_SLOTS:-1}"',
+            'export BANZ_DSV41_SKIP_SLOT_ZERO="${BANZ_DSV41_SKIP_SLOT_ZERO:-1}"',
+            'export BANZ_DSV41_MERGE_ROUTED_RUNS="${BANZ_DSV41_MERGE_ROUTED_RUNS:-1}"',
+            'export BANZ_DSV41_SHARED_ENGRAM="${BANZ_DSV41_SHARED_ENGRAM:-1}"',
+            'export BANZ_DSV41_ENGRAM_THREADS="${BANZ_DSV41_ENGRAM_THREADS:-16}"',
+            'export BANZ_DSV41_MTP_MAX_SLOTS="${BANZ_DSV41_MTP_MAX_SLOTS:-8}"',
+            'export BANZ_DSV41_CHAIN_SLAB_MIB="${BANZ_DSV41_CHAIN_SLAB_MIB:-200}"',
+        ])
     if (plan.get("env_locks") or {}).get("BANZ_QWEN4_HC_WDOWN_SPLIT2") == "1":
         lines.append('export BANZ_QWEN4_HC_WDOWN_SPLIT2="${BANZ_QWEN4_HC_WDOWN_SPLIT2:-1}"')
     fw_v13_eligible = (

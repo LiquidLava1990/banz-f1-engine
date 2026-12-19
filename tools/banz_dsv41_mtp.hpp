@@ -174,22 +174,20 @@ struct MarkovWalkResult {
     bool                          stopped_on_eos        = false;
 };
 
-// Sequential greedy low-rank Markov walk over per-step candidate rows [depth][k_in], reusing banz::spec::draw_walk
-// with a unit projection vector so the pair term equals dot(tables.pred[prev], tables.succ[cand]).
-// Early-stops before emitting step `s` when cfg.confidence_threshold > 0 and confidence_probs[s] is below threshold
-// (or non-finite). Early-stops immediately after emitting step `s` when eos_token >= 0 and draft_tok == eos_token.
-inline MarkovWalkResult greedy_markov_walk_candidates(const MtpConfig& cfg, const spec::PairTables& tables,
+// Sequential low-rank Markov walk over per-step candidate rows [depth][k_in], supporting both greedy and
+// sampled (`shape.temperature > 0`) draws via banz::spec::draw_walk so the returned q_rows feed verify_chain.
+inline MarkovWalkResult sample_markov_walk_candidates(const MtpConfig& cfg, const spec::PairTables& tables,
                                                       const int32_t* cand_ids, const float* unary_logits,
                                                       uint32_t k_in, uint32_t depth, int32_t anchor_token,
+                                                      const spec::SampleShape& shape, spec::DrawKey key = {},
+                                                      uint64_t base_pos = 0u,
                                                       std::span<const float> confidence_probs = {},
-                                                      int32_t eos_token = -1, spec::DrawKey key = {},
-                                                      uint64_t base_pos = 0u) {
+                                                      int32_t eos_token = -1) {
     MarkovWalkResult out{};
     const uint32_t   steps = std::min(depth, cfg.block_size);
     if (steps == 0u || !tables.ready() || k_in == 0u || cand_ids == nullptr || unary_logits == nullptr) return out;
 
     const std::vector<float> unit_proj(tables.rank, 1.0f);
-    const spec::SampleShape  greedy_shape{};
     const bool               check_conf = std::isfinite(cfg.confidence_threshold) && cfg.confidence_threshold > 0.0f;
 
     out.tokens.reserve(steps);
@@ -214,7 +212,7 @@ inline MarkovWalkResult greedy_markov_walk_candidates(const MtpConfig& cfg, cons
             k_in,
         };
         std::array<int32_t, 1> guess{-1};
-        const uint32_t drawn = spec::draw_walk(tables, row, 1u, prev, greedy_shape, key, base_pos + s, guess, step_q);
+        const uint32_t drawn = spec::draw_walk(tables, row, 1u, prev, shape, key, base_pos + s, guess, step_q);
         if (drawn == 0u || guess[0] < 0 || step_q.empty()) break;
 
         out.tokens.push_back(guess[0]);
@@ -227,6 +225,21 @@ inline MarkovWalkResult greedy_markov_walk_candidates(const MtpConfig& cfg, cons
         }
     }
     return out;
+}
+
+// Sequential greedy low-rank Markov walk over per-step candidate rows [depth][k_in], reusing banz::spec::draw_walk
+// with a unit projection vector so the pair term equals dot(tables.pred[prev], tables.succ[cand]).
+// Early-stops before emitting step `s` when cfg.confidence_threshold > 0 and confidence_probs[s] is below threshold
+// (or non-finite). Early-stops immediately after emitting step `s` when eos_token >= 0 and draft_tok == eos_token.
+inline MarkovWalkResult greedy_markov_walk_candidates(const MtpConfig& cfg, const spec::PairTables& tables,
+                                                      const int32_t* cand_ids, const float* unary_logits,
+                                                      uint32_t k_in, uint32_t depth, int32_t anchor_token,
+                                                      std::span<const float> confidence_probs = {},
+                                                      int32_t eos_token = -1, spec::DrawKey key = {},
+                                                      uint64_t base_pos = 0u) {
+    const spec::SampleShape greedy_shape{};
+    return sample_markov_walk_candidates(cfg, tables, cand_ids, unary_logits, k_in, depth, anchor_token, greedy_shape,
+                                         key, base_pos, confidence_probs, eos_token);
 }
 
 // Sequential greedy low-rank Markov walk over dense unary logits [depth][tables.vocab], reusing banz::spec::draw_walk

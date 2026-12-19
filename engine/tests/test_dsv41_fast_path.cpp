@@ -4238,8 +4238,9 @@ void check_mtp_inputs(const std::string& repo) {
               in["step.row_slots"] == ss::raw_bytes(std::vector<int32_t>{2, 2, 2, 2}) &&
               in["step.tap"].size() == 4u * width * 2u && in["step.tap"][3u * width * 2u] == 3u,
           "a 3 row commit on the 4 row plan repeats its last row: " + err);
-    check(ss::commit_plan(m, 17u) == nullptr && !ss::mtp_commit_inputs(*four, 4u, 2u, 50, 5u, tap.data(), in, err),
-          "17 rows have no commit plan and 5 rows do not fit the 4 row plan");
+    check(ss::commit_plan(m, ss::kMtpCommitRows.back() + 1u) == nullptr &&
+              !ss::mtp_commit_inputs(*four, 4u, 2u, 50, 5u, tap.data(), in, err),
+          "rows past largest commit plan have no commit plan and 5 rows do not fit the 4 row plan");
     const bool d = ss::mtp_draft_inputs(*m.draft, 4u, 1u, 90, 777, in, err);
     check(d && in["step.token_ids"] == ss::raw_bytes(std::vector<int32_t>{777, 128799, 128799, 128799, 128799}) &&
               in["step.positions"] == ss::raw_bytes(std::vector<int32_t>{90, 91, 92, 93, 94}) &&

@@ -33,6 +33,7 @@ DEFAULT_BASE_URL = "http://127.0.0.1:18275"
 DEFAULT_MODEL = "deepseek_v4.1_flash_1214"
 CHARS_PER_TOKEN = 4.0
 CARD6_NAME_GLOB = "ai-trading-*-hpu"
+CARD6_NAME_GLOBS = ("ai-trading-*-hpu", "desk-*")
 CARD6_ACCEL_DEVICE = "/dev/accel/accel1"
 CARD6_UVERBS_DEVICE = "/dev/infiniband/uverbs4"
 CARD6_DEVICES = (CARD6_ACCEL_DEVICE, CARD6_UVERBS_DEVICE)
@@ -564,13 +565,13 @@ def compute_metrics_delta(
 
 
 def _is_trading_card6_name(name: str) -> bool:
-    """Return True if a container name matches the rotating Card-6 trading glob."""
-    return fnmatch.fnmatchcase(name, CARD6_NAME_GLOB)
+    """Return True if a container name matches the rotating Card-6 trading globs."""
+    return any(fnmatch.fnmatchcase(name, pat) for pat in CARD6_NAME_GLOBS)
 
 
 def _container_uses_card6(item: dict[str, Any], name: str) -> bool:
     """Return True if a running docker inspect object targets Card 6 (module 6, accel1, or uverbs4)."""
-    if _is_trading_card6_name(name):
+    if fnmatch.fnmatchcase(name, CARD6_NAME_GLOB):
         return True
     devices = (item.get("HostConfig") or {}).get("Devices") or []
     for dev in devices:

@@ -149,6 +149,47 @@ struct FedTail {
     }
 };
 
+// A sampled token with its probability under the sampler (greedy: the softmax of the whole vocab).
+struct Pick {
+    int32_t token   = -1;
+    double  prob    = 1.0;
+    double  logprob = 0.0;
+};
+
+// The `k` best ids of `logits`, best first, the lower id on ties.
+inline std::vector<int32_t> best_ids(const std::vector<float>& logits, size_t k) {
+    std::vector<int32_t> ids(logits.size());
+    std::iota(ids.begin(), ids.end(), 0);
+    k = std::min(k, ids.size());
+    std::partial_sort(ids.begin(), ids.begin() + std::ptrdiff_t(k), ids.end(), [&](int32_t a, int32_t b) {
+        return logits[size_t(a)] > logits[size_t(b)] || (logits[size_t(a)] == logits[size_t(b)] && a < b);
+    });
+    ids.resize(k);
+    return ids;
+}
+
+// Batched multi-slot draft / commit descriptors (w74A batched MTP + w74B lossless sampled MTP).
+struct DraftReq {
+    uint32_t                slot     = 0u;
+    int32_t                 p        = 0;
+    int32_t                 anchor   = 0;
+    uint32_t                depth    = 0u;
+    banz::spec::SampleShape shape{};
+    banz::spec::DrawKey     key{};
+    uint64_t                base_pos = 0u;
+};
+
+struct DraftOut {
+    std::vector<int32_t>                tokens;
+    std::vector<banz::spec::SparseDist> q_rows;
+};
+
+struct CommitReq {
+    uint32_t slot = 0u;
+    int32_t  p    = 0;
+    uint32_t kept = 0u;
+};
+
 // Where drafts come from: the on-card DSpark stages (Wave 13) or a test's fake.
 class DraftSource {
 public:
@@ -158,6 +199,24 @@ public:
                        std::string& err) = 0;
     // A verify kept `kept` fed rows of slot `slot` from position `p` (the anchor's): their hidden tap rows commit.
     virtual bool commit(uint32_t slot, int32_t p, uint32_t kept, std::string& err) = 0;
+
+    // Batched multi-slot draft (defaults to serial `draft()` for unit tests / fake drafters).
+    virtual bool draft_batch(const std::vector<DraftReq>& reqs, std::vector<DraftOut>& outs, std::string& err) {
+        outs.assign(reqs.size(), DraftOut{});
+        for (size_t i = 0u; i < reqs.size(); ++i) {
+            if (reqs[i].depth == 0u) continue;
+            if (!draft(reqs[i].slot, reqs[i].p, reqs[i].anchor, reqs[i].depth, outs[i].tokens, err)) return false;
+        }
+        return true;
+    }
+
+    // Batched multi-slot commit (defaults to serial `commit()` for unit tests / fake drafters).
+    virtual bool commit_batch(const std::vector<CommitReq>& reqs, std::string& err) {
+        for (const CommitReq& r : reqs) {
+            if (!commit(r.slot, r.p, r.kept, err)) return false;
+        }
+        return true;
+    }
 };
 
 struct SpecStats {
@@ -174,18 +233,33 @@ inline std::string format_mtp_stats(const SpecStats& s) {
 // One slot's verify in a step: its anchor at `position`, the drafts after it (rows first_row .. first_row + drafts)
 // and, once verified, how many drafts the target kept.
 struct SpecLane {
-    uint32_t             slot      = 0u;
-    int32_t              position  = 0;
-    int32_t              anchor    = 0;
-    std::vector<int32_t> drafts;
-    size_t               first_row = 0u;
-    uint32_t             accepted  = 0u;
+    uint32_t                            slot      = 0u;
+    int32_t                             position  = 0;
+    int32_t                             anchor    = 0;
+    std::vector<int32_t>                drafts;
+    size_t                              first_row = 0u;
+    uint32_t                            accepted  = 0u;
+    std::vector<banz::spec::SparseDist> q_rows;
+    std::vector<Pick>                   sampled_picks;
 };
 
-// The greedy verify of DSpark drafts over a BatchStepper: a slot's anchor and drafts in one step_batch, every row's
-// logits, mtp::verify_draft_greedy, the kept prefix emitted, the rejected rows taken back (rollback_slot) and the kept
-// rows committed to the drafter. Exact: every emitted token is the target's own greedy pick of a row whose fed history
-// is the kept sequence, so the output is token for token the plain greedy decode's.
+// Helper: SamplingParams -> banz::spec::SampleShape.
+inline banz::spec::SampleShape to_sample_shape(const p3::SamplingParams& sp) noexcept {
+    banz::spec::SampleShape s{};
+    s.temperature = sp.temperature;
+    s.top_k       = sp.top_k;
+    s.top_p       = sp.top_p;
+    return s;
+}
+
+inline banz::spec::DrawKey make_draw_key(uint64_t req_id, const p3::SamplingParams& sp) noexcept {
+    banz::spec::DrawKey k{};
+    k.seed = sp.seed;
+    k.lane = static_cast<uint32_t>(req_id ^ (req_id >> 32u));
+    return k;
+}
+
+// The greedy and lossless-sampled verify of DSpark drafts over a BatchStepper.
 class SpecDecoder {
 public:
     SpecDecoder(BatchStepper& stepper, DraftSource& draft, mtp::MtpConfig cfg)
@@ -194,9 +268,9 @@ public:
     bool             on() const noexcept { return cfg_.mode != mtp::MtpMode::Off; }
     const SpecStats& stats() const noexcept { return stats_; }
 
-    // Drafts for a greedy request among `active` decoding slots with room for `room` more fed rows past its anchor.
+    // Drafts for a request (greedy or lossless sampled when penalties are off) among `active` decoding slots.
     uint32_t depth(uint32_t active, uint32_t room, const p3::SamplingParams& sp) const {
-        if (!on() || sp.temperature > 1e-6f) return 0u;
+        if (!on() || sp.has_penalties()) return 0u;
         static const uint32_t max_slots = []() -> uint32_t {
             const char* v = std::getenv("BANZ_DSV41_MTP_MAX_SLOTS");
             if (v == nullptr || v[0] == '\0') return 0u;
@@ -212,12 +286,51 @@ public:
     // logits at consecutive positions.
     bool propose(SpecLane& lane, uint32_t depth, std::vector<BatchRow>& rows, std::string& err) {
         lane.drafts.clear();
+        lane.q_rows.clear();
+        lane.sampled_picks.clear();
         if (depth > 0u && !draft_.draft(lane.slot, lane.position, lane.anchor, depth, lane.drafts, err)) return false;
         if (lane.drafts.size() > depth) lane.drafts.resize(depth);
         lane.first_row = rows.size();
         rows.push_back(BatchRow{lane.slot, lane.position, lane.anchor, true});
         for (size_t i = 0; i < lane.drafts.size(); ++i) {
             rows.push_back(BatchRow{lane.slot, lane.position + int32_t(i + 1u), lane.drafts[i], true});
+        }
+        return true;
+    }
+
+    // Batched multi-slot propose: runs all requesting lanes in one DraftSource::draft_batch call.
+    bool propose_batch(std::vector<SpecLane>& lanes, const std::vector<size_t>& draft_indices,
+                       const std::vector<DraftReq>& reqs, std::vector<BatchRow>& rows, std::string& err) {
+        std::vector<DraftOut> outs;
+        if (!reqs.empty() && !draft_.draft_batch(reqs, outs, err)) return false;
+        if (outs.size() != reqs.size()) return (err = "draft_batch returned mismatched output count", false);
+        std::vector<int32_t> lane_to_req(lanes.size(), -1);
+        for (size_t i = 0u; i < draft_indices.size(); ++i) {
+            lane_to_req[draft_indices[i]] = static_cast<int32_t>(i);
+        }
+        for (size_t li = 0u; li < lanes.size(); ++li) {
+            SpecLane& lane = lanes[li];
+            lane.drafts.clear();
+            lane.q_rows.clear();
+            lane.sampled_picks.clear();
+            const int32_t ri = lane_to_req[li];
+            if (ri >= 0) {
+                DraftOut& o = outs[size_t(ri)];
+                const uint32_t cap = reqs[size_t(ri)].depth;
+                if (o.tokens.size() > cap) {
+                    o.tokens.resize(cap);
+                    if (o.q_rows.size() > cap) o.q_rows.resize(cap);
+                }
+                lane.drafts = std::move(o.tokens);
+                lane.q_rows = std::move(o.q_rows);
+                const bool is_greedy = reqs[size_t(ri)].shape.greedy();
+                lane.first_row = rows.size();
+                rows.push_back(BatchRow{lane.slot, lane.position, lane.anchor, !is_greedy, is_greedy});
+                for (size_t j = 0u; j < lane.drafts.size(); ++j) {
+                    rows.push_back(BatchRow{lane.slot, lane.position + int32_t(j + 1u), lane.drafts[j],
+                                            !is_greedy, is_greedy});
+                }
+            }
         }
         return true;
     }
@@ -264,12 +377,88 @@ public:
         return true;
     }
 
+    // Lossless rejection-sampled verify for temperature > 0 matching sample()'s exact top-64 BF16 distribution.
+    bool accept_sampled(SpecLane& lane, const std::vector<std::vector<float>>& logits,
+                        const p3::SamplingParams& sp, const banz::spec::DrawKey& key, uint64_t base_pos,
+                        std::string& err) {
+        const size_t rows = lane.drafts.size() + 1u;
+        if (lane.first_row + rows > logits.size() || logits[lane.first_row].empty()) {
+            return (err = "sampled verify of slot " + std::to_string(lane.slot) + ": rows past the step's logits",
+                    false);
+        }
+        banz_topk::TopkSamplingParams tp{};
+        tp.temperature = sp.temperature;
+        tp.top_k       = sp.top_k;
+        tp.top_p       = sp.top_p;
+        tp.min_p       = sp.min_p;
+        tp.seed        = sp.seed;
+
+        std::vector<banz::spec::SparseDist> p_rows(rows);
+        std::array<banz_topk::TopkCandidate, kSampleTopK> cands{};
+        std::array<int32_t, kSampleTopK> dist_ids{};
+        std::array<double, kSampleTopK>  dist_probs{};
+        for (size_t r = 0u; r < rows; ++r) {
+            const std::vector<float>& row = logits[lane.first_row + r];
+            if (row.empty() || !std::isfinite(*std::max_element(row.begin(), row.end()))) {
+                return (err = "sampled verify of slot " + std::to_string(lane.slot) + ": non-finite logits", false);
+            }
+            const std::vector<int32_t> top = best_ids(row, kSampleTopK);
+            for (size_t j = 0u; j < top.size(); ++j) {
+                cands[j] = {banz_topk::f32_to_bf16_rne(row[size_t(top[j])]), top[j]};
+            }
+            const uint32_t n = banz_topk::topk64_distribution(cands.data(), uint32_t(top.size()), tp,
+                                                              dist_ids.data(), dist_probs.data());
+            if (n == 0u) {
+                return (err = "sampled verify of slot " + std::to_string(lane.slot) + ": empty target distribution",
+                        false);
+            }
+            p_rows[r].ids.assign(dist_ids.begin(), dist_ids.begin() + std::ptrdiff_t(n));
+            p_rows[r].probs.assign(dist_probs.begin(), dist_probs.begin() + std::ptrdiff_t(n));
+        }
+        const std::span<const banz::spec::SparseDist> q_span =
+            (lane.q_rows.size() == lane.drafts.size()) ? std::span<const banz::spec::SparseDist>(lane.q_rows)
+                                                       : std::span<const banz::spec::SparseDist>{};
+        const banz::spec::ChainResult res = banz::spec::verify_chain(p_rows, q_span, lane.drafts, key, base_pos);
+        if (res.next < 0) {
+            return (err = "sampled verify of slot " + std::to_string(lane.slot) + ": verify_chain failed", false);
+        }
+        lane.accepted = res.kept;
+        lane.sampled_picks.clear();
+        lane.sampled_picks.reserve(size_t(res.kept) + 1u);
+        auto make_pick = [](int32_t tok, const banz::spec::SparseDist& p) noexcept {
+            const double pr = p.prob_of(tok);
+            const double lp = pr > 0.0 ? std::log(pr) : -std::numeric_limits<double>::infinity();
+            return Pick{tok, pr, lp};
+        };
+        for (uint32_t i = 0u; i < res.kept; ++i) {
+            lane.sampled_picks.push_back(make_pick(lane.drafts[i], p_rows[i]));
+        }
+        lane.sampled_picks.push_back(make_pick(res.next, p_rows[res.kept]));
+        stats_.drafted += lane.drafts.size();
+        stats_.accepted += res.kept;
+        stats_.verifies += 1u;
+        return true;
+    }
+
     // After the lane's tokens were emitted and `tail` holds its kept fed tokens: the rejected rows taken back, then
     // the kept rows committed to the drafter.
     bool settle(const SpecLane& lane, const FedTail& tail, std::string& err) {
         const bool rejected = lane.accepted < lane.drafts.size();
         if (rejected && !stepper_.rollback_slot(lane.slot, tail.tokens, tail.fed, err)) return false;
         return draft_.commit(lane.slot, lane.position, lane.accepted + 1u, err);
+    }
+
+    // Batched multi-slot settle: rolls back rejected slots and runs ONE DraftSource::commit_batch call.
+    bool settle_batch(const std::vector<std::pair<const SpecLane*, const FedTail*>>& settled, std::string& err) {
+        if (settled.empty()) return true;
+        std::vector<CommitReq> creqs;
+        creqs.reserve(settled.size());
+        for (const auto& [lane, tail] : settled) {
+            const bool rejected = lane->accepted < lane->drafts.size();
+            if (rejected && !stepper_.rollback_slot(lane->slot, tail->tokens, tail->fed, err)) return false;
+            creqs.push_back(CommitReq{lane->slot, lane->position, lane->accepted + 1u});
+        }
+        return draft_.commit_batch(creqs, err);
     }
 
     // One slot's verify step (protocol v1): propose, step_batch, accept, `tail` advanced over the kept tokens, settle.
@@ -281,6 +470,29 @@ public:
             !accept(lane, logits, err)) {
             return false;
         }
+        tail.push(lane.anchor);
+        for (uint32_t i = 0; i < lane.accepted; ++i) tail.push(lane.drafts[i]);
+        return settle(lane, tail, err);
+    }
+
+    // One slot's sampled verify step (protocol v1, temperature > 0).
+    bool verify_sampled(SpecLane& lane, uint32_t depth, const p3::SamplingParams& sp,
+                        const banz::spec::DrawKey& key, uint64_t base_pos, FedTail& tail,
+                        std::vector<std::vector<float>>& logits, std::string& err) {
+        std::vector<SpecLane>       lanes{lane};
+        std::vector<BatchRow>       brows;
+        const std::vector<DraftReq> dreqs = {
+            DraftReq{lane.slot, lane.position, lane.anchor, depth, to_sample_shape(sp), key, base_pos}};
+        if (!propose_batch(lanes, {0u}, dreqs, brows, err) ||
+            !stepper_.step_batch(brows, 0u, false, logits, err)) {
+            return false;
+        }
+        lane = std::move(lanes[0]);
+        if (lane.drafts.empty()) {
+            tail.push(lane.anchor);
+            return true;
+        }
+        if (!accept_sampled(lane, logits, sp, key, base_pos, err)) return false;
         tail.push(lane.anchor);
         for (uint32_t i = 0; i < lane.accepted; ++i) tail.push(lane.drafts[i]);
         return settle(lane, tail, err);
@@ -482,25 +694,6 @@ private:
     std::atomic<bool>                closed_{false};
 };
 
-// A sampled token with its probability under the sampler (greedy: the softmax of the whole vocab).
-struct Pick {
-    int32_t token   = -1;
-    double  prob    = 1.0;
-    double  logprob = 0.0;
-};
-
-// The `k` best ids of `logits`, best first, the lower id on ties.
-inline std::vector<int32_t> best_ids(const std::vector<float>& logits, size_t k) {
-    std::vector<int32_t> ids(logits.size());
-    std::iota(ids.begin(), ids.end(), 0);
-    k = std::min(k, ids.size());
-    std::partial_sort(ids.begin(), ids.begin() + std::ptrdiff_t(k), ids.end(), [&](int32_t a, int32_t b) {
-        return logits[size_t(a)] > logits[size_t(b)] || (logits[size_t(a)] == logits[size_t(b)] && a < b);
-    });
-    ids.resize(k);
-    return ids;
-}
-
 // Greedy: the first maximum (model.py argmax). Runner does not emit per-token logprobs, so skip the 129K exp() loop.
 inline Pick greedy(const std::vector<float>& logits) {
     if (logits.empty()) return Pick{};
@@ -682,8 +875,20 @@ private:
             picks.push_back(sample(logits, req.sampling, stats_.output_tokens));
             return true;
         }
-        SpecLane                        lane{0u, q, anchor, {}, 0u, 0u};
+        SpecLane                        lane{0u, q, anchor, {}, 0u, 0u, {}, {}};
         std::vector<std::vector<float>> rows;
+        if (req.sampling.temperature > 1e-6f) {
+            const banz::spec::DrawKey key = make_draw_key(req.id, req.sampling);
+            if (!spec_->verify_sampled(lane, depth, req.sampling, key, stats_.output_tokens, tail, rows, err)) {
+                return false;
+            }
+            if (lane.drafts.empty()) {
+                picks.push_back(sample(rows[0], req.sampling, stats_.output_tokens));
+            } else {
+                picks = std::move(lane.sampled_picks);
+            }
+            return true;
+        }
         if (!spec_->verify(lane, depth, tail, rows, err)) return false;
         for (uint32_t i = 0; i <= lane.accepted; ++i) {
             picks.push_back(sample(rows[i], req.sampling, stats_.output_tokens + i));
@@ -1041,29 +1246,34 @@ private:
         return uint32_t(std::min<uint64_t>(left > 0u ? left - 1u : 0u, ahead));
     }
 
-    // Each decode slot's lane (lanes_): its anchor row, then its drafts when speculation is on and there is room.
+    // Each decode slot's lane (lanes_): batches all speculative drafts into ONE DraftSource::draft_batch call.
     bool decode_rows(const sched::StepPlan& plan, std::vector<BatchRow>& rows, std::string& err) {
         lanes_.clear();
         const uint32_t active = uint32_t(plan.decodes.size());
+        std::vector<size_t>   draft_indices;
+        std::vector<DraftReq> draft_reqs;
+        lanes_.reserve(active);
+        draft_indices.reserve(active);
+        draft_reqs.reserve(active);
         for (const sched::ScheduledDecode& d : plan.decodes) {
             const ActiveReq& ar = active_[d.slot_id];
-            SpecLane         lane{d.slot_id, d.position, ar.pending_token, {}, rows.size(), 0u};
+            SpecLane         lane{d.slot_id, d.position, ar.pending_token, {}, rows.size(), 0u, {}, {}};
             const uint32_t   room      = spec_ == nullptr ? 0u : draft_room(d.slot_id, d.position);
             const uint32_t   depth     = spec_ == nullptr ? 0u : spec_->depth(active, room, ar.req.sampling);
             const bool       is_greedy = !(ar.req.sampling.temperature > 1e-6f);
-            if (depth == 0u) {
-                rows.push_back(BatchRow{d.slot_id, d.position, lane.anchor, !is_greedy, is_greedy});
-            } else {
-                if (!spec_->propose(lane, depth, rows, err)) return false;
-                if (is_greedy) {
-                    for (size_t j = lane.first_row; j < rows.size(); ++j) {
-                        rows[j].want_logits = false;
-                        rows[j].want_greedy = true;
-                    }
-                }
-            }
+            const size_t     li        = lanes_.size();
             lanes_.push_back(std::move(lane));
+            if (depth == 0u) {
+                lanes_[li].first_row = rows.size();
+                rows.push_back(BatchRow{d.slot_id, d.position, ar.pending_token, !is_greedy, is_greedy});
+            } else {
+                draft_indices.push_back(li);
+                draft_reqs.push_back(DraftReq{d.slot_id, d.position, ar.pending_token, depth,
+                                              to_sample_shape(ar.req.sampling),
+                                              make_draw_key(ar.req.id, ar.req.sampling), ar.stats.output_tokens});
+            }
         }
+        if (!draft_reqs.empty() && !spec_->propose_batch(lanes_, draft_indices, draft_reqs, rows, err)) return false;
         return true;
     }
 
@@ -1127,8 +1337,14 @@ private:
     bool apply_decode_outputs(const std::vector<BatchRow>& rows,
                               const std::vector<std::vector<float>>& logits,
                               const std::vector<int32_t>& greedy_tokens) {
+        std::vector<std::pair<const SpecLane*, const FedTail*>> to_settle;
+        to_settle.reserve(lanes_.size());
         for (SpecLane& lane : lanes_) {
-            if (!apply_lane(lane, rows, logits, greedy_tokens)) return false;
+            if (!apply_lane(lane, rows, logits, greedy_tokens, to_settle)) return false;
+        }
+        if (!to_settle.empty() && spec_ != nullptr) {
+            std::string err;
+            if (!spec_->settle_batch(to_settle, err)) return fail_all(err);
         }
         return true;
     }
@@ -1139,17 +1355,21 @@ private:
     }
 
     // One decode slot's rows: the anchor's pick alone, or a verify's kept drafts and the target's next pick, each a
-    // committed position; then, while the request goes on, the rejected rows taken back.
+    // committed position; surviving speculative lanes are queued in `to_settle` for one batched settle_batch call.
     bool apply_lane(SpecLane& lane, const std::vector<BatchRow>& rows,
                     const std::vector<std::vector<float>>& logits,
-                    const std::vector<int32_t>& greedy_tokens) {
+                    const std::vector<int32_t>& greedy_tokens,
+                    std::vector<std::pair<const SpecLane*, const FedTail*>>& to_settle) {
         const uint32_t sid = lane.slot;
         const uint64_t id  = active_[sid].req.id;
         std::string    err;
         const bool use_greedy = lane.first_row < rows.size() && rows[lane.first_row].want_greedy;
         if (!lane.drafts.empty()) {
-            const bool ok = use_greedy ? spec_->accept_greedy(lane, greedy_tokens, err)
-                                       : spec_->accept(lane, logits, err);
+            const bool ok = use_greedy
+                                ? spec_->accept_greedy(lane, greedy_tokens, err)
+                                : spec_->accept_sampled(lane, logits, active_[sid].req.sampling,
+                                                        make_draw_key(id, active_[sid].req.sampling),
+                                                        active_[sid].stats.output_tokens, err);
             if (!ok) return fail_all(err);
         }
         for (uint32_t i = 0; i <= lane.accepted; ++i) {
@@ -1157,12 +1377,19 @@ private:
             sched_.commit_decode(sid);
             slot_tokens_[sid].push_back(tok);
             if (spec_ != nullptr) active_[sid].tail.push(tok);
-            const bool ok = use_greedy ? handle_sampled_greedy(sid, greedy_tokens[lane.first_row + i])
-                                       : handle_sampled(sid, logits[lane.first_row + i]);
+            bool ok = false;
+            if (use_greedy) {
+                ok = handle_sampled_greedy(sid, greedy_tokens[lane.first_row + i]);
+            } else if (!lane.sampled_picks.empty()) {
+                ok = handle_sampled_pick(sid, lane.sampled_picks[i]);
+            } else {
+                ok = handle_sampled(sid, logits[lane.first_row + i]);
+            }
             if (!ok) return false;
             if (!live(sid, id)) return true;
         }
-        return lane.drafts.empty() || spec_->settle(lane, active_[sid].tail, err) || fail_all(err);
+        if (!lane.drafts.empty()) to_settle.push_back({&lane, &active_[sid].tail});
+        return true;
     }
 
     bool apply_prefill_outputs(const sched::StepPlan& plan,
@@ -1239,6 +1466,20 @@ private:
             return true;
         }
         return handle_pick(sid, tok < 0 ? Pick{} : Pick{tok, 1.0, 0.0});
+    }
+
+    bool handle_sampled_pick(uint32_t sid, const Pick& k) {
+        ActiveReq& ar = active_[sid];
+        if (inbox_.cancelled(ar.req.id)) {
+            emit_cancel(ar.req.id, ar.v2_frame, ar.thinking, ar.stats);
+            inbox_.clear_cancel(ar.req.id);
+            slot_tokens_[sid].clear();
+            slot_cached_prompt_len_[sid] = 0u;
+            slot_prompt_end_logits_[sid].clear();
+            release_slot(sid, false);
+            return true;
+        }
+        return handle_pick(sid, k);
     }
 
     bool handle_sampled(uint32_t sid, const std::vector<float>& logits) {

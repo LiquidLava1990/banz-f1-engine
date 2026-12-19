@@ -704,10 +704,31 @@ struct CompactMoeCache {
         const size_t n_tk = size_t(lp.rows) * size_t(lp.top_k);
         const uint32_t eff_rows = std::min(active_rows, lp.rows);
         const size_t n_eff_tk = size_t(eff_rows) * size_t(lp.top_k);
-        h_topk_ids.resize(n_eff_tk);
-        h_topk_w.resize(n_eff_tk);
-        if (!copy_d2h(dev, lp.topk_ids_va, h_topk_ids.data(), n_eff_tk * sizeof(int32_t), err)) return false;
-        if (!copy_d2h(dev, lp.topk_w_va, h_topk_w.data(), n_eff_tk * sizeof(float), err)) return false;
+        const size_t ids_bytes = n_eff_tk * sizeof(int32_t);
+        const size_t w_bytes   = n_eff_tk * sizeof(float);
+        const size_t w_off     = (ids_bytes + 63u) & ~size_t(63u);
+        const int32_t* topk_ids_ptr = nullptr;
+        const float*   topk_w_ptr   = nullptr;
+        if (dev.scratch_host_ptr() != nullptr && dev.scratch_dev_va() != 0ULL && w_off + w_bytes <= dev.scratch_bytes()) {
+            uint64_t tgt = 0u;
+            if (!dev.submit_pdma_async(::ge::kPdmaDev2Host, dev.scratch_dev_va(), lp.topk_ids_va, ids_bytes,
+                                       &tgt, err) ||
+                !dev.submit_pdma_async(::ge::kPdmaDev2Host, dev.scratch_dev_va() + w_off, lp.topk_w_va, w_bytes,
+                                       &tgt, err) ||
+                !dev.wait_pdma_cg(::ge::kPdmaDev2Host, tgt, 5000.0, err)) {
+                return false;
+            }
+            const auto* sb = static_cast<const uint8_t*>(dev.scratch_host_ptr());
+            topk_ids_ptr   = reinterpret_cast<const int32_t*>(sb);
+            topk_w_ptr     = reinterpret_cast<const float*>(sb + w_off);
+        } else {
+            h_topk_ids.resize(n_eff_tk);
+            h_topk_w.resize(n_eff_tk);
+            if (!copy_d2h(dev, lp.topk_ids_va, h_topk_ids.data(), ids_bytes, err)) return false;
+            if (!copy_d2h(dev, lp.topk_w_va, h_topk_w.data(), w_bytes, err)) return false;
+            topk_ids_ptr = h_topk_ids.data();
+            topk_w_ptr   = h_topk_w.data();
+        }
         auto pt1 = prof_on && rank == 0u ? std::chrono::steady_clock::now() : pt0;
         if (prof_on && rank == 0u) p_d2h += pms(pt0, pt1);
 
@@ -719,7 +740,7 @@ struct CompactMoeCache {
         bool any_ovf = false;
 
         for (size_t tk = 0u; tk < n_eff_tk; ++tk) {
-            const int32_t eid = h_topk_ids[tk];
+            const int32_t eid = topk_ids_ptr[tk];
             if (eid < 0) continue;
             const uint32_t ueid = static_cast<uint32_t>(eid);
             if ((ueid % world) != rank) continue;
@@ -727,7 +748,7 @@ struct CompactMoeCache {
             if (l >= lp.n_local) continue;
             const uint32_t c = h_counts[l]++;
             const int32_t tok = static_cast<int32_t>(tk / lp.top_k);
-            const float w = h_topk_w[tk];
+            const float w = topk_w_ptr[tk];
             if (c < lp.m_exp) {
                 const uint32_t row = l * lp.m_exp + c;
                 h_bkt_tok[row] = tok;
@@ -771,9 +792,34 @@ struct CompactMoeCache {
 
         auto pt2 = prof_on && rank == 0u ? std::chrono::steady_clock::now() : pt1;
         if (prof_on && rank == 0u) p_route += pms(pt1, pt2);
-        if (!copy_h2d(dev, lp.bkt_tok_va, h_bkt_tok.data(), lp.cap * sizeof(int32_t), err)) return false;
-        if (!copy_h2d(dev, lp.route_w_va, h_bkt_w.data(), lp.cap * sizeof(float), err)) return false;
-        if (!copy_h2d(dev, lp.slot_row_va, h_slot_row.data(), n_tk * sizeof(int32_t), err)) return false;
+        {
+            const size_t b_tok = lp.cap * sizeof(int32_t);
+            const size_t b_w   = lp.cap * sizeof(float);
+            const size_t b_sr  = n_tk * sizeof(int32_t);
+            const size_t off_w  = (b_tok + 63u) & ~size_t(63u);
+            const size_t off_sr = (off_w + b_w + 63u) & ~size_t(63u);
+            if (dev.scratch_host_ptr() != nullptr && dev.scratch_dev_va() != 0ULL &&
+                off_sr + b_sr <= dev.scratch_bytes()) {
+                auto* sb = static_cast<uint8_t*>(dev.scratch_host_ptr());
+                std::memcpy(sb, h_bkt_tok.data(), b_tok);
+                std::memcpy(sb + off_w, h_bkt_w.data(), b_w);
+                std::memcpy(sb + off_sr, h_slot_row.data(), b_sr);
+                uint64_t tgt = 0u;
+                if (!dev.submit_pdma_async(::ge::kPdmaHost2Dev, lp.bkt_tok_va, dev.scratch_dev_va(), b_tok,
+                                           &tgt, err) ||
+                    !dev.submit_pdma_async(::ge::kPdmaHost2Dev, lp.route_w_va, dev.scratch_dev_va() + off_w,
+                                           b_w, &tgt, err) ||
+                    !dev.submit_pdma_async(::ge::kPdmaHost2Dev, lp.slot_row_va, dev.scratch_dev_va() + off_sr,
+                                           b_sr, &tgt, err) ||
+                    !dev.wait_pdma_cg(::ge::kPdmaHost2Dev, tgt, 5000.0, err)) {
+                    return false;
+                }
+            } else {
+                if (!copy_h2d(dev, lp.bkt_tok_va, h_bkt_tok.data(), b_tok, err)) return false;
+                if (!copy_h2d(dev, lp.route_w_va, h_bkt_w.data(), b_w, err)) return false;
+                if (!copy_h2d(dev, lp.slot_row_va, h_slot_row.data(), b_sr, err)) return false;
+            }
+        }
 
         auto pt3 = prof_on && rank == 0u ? std::chrono::steady_clock::now() : pt2;
         if (prof_on && rank == 0u) p_h2d += pms(pt2, pt3);
@@ -809,8 +855,26 @@ struct CompactMoeCache {
                     std::memcpy(h_bkt_tok.data() + base, h_ovf_chunks[c].tok.data(), lp.m_exp * sizeof(int32_t));
                     std::memcpy(h_bkt_w.data() + base, h_ovf_chunks[c].w.data(), lp.m_exp * sizeof(float));
                 }
-                if (!copy_h2d(dev, lp.bkt_tok_va, h_bkt_tok.data(), total_ovf * sizeof(int32_t), err)) return false;
-                if (!copy_h2d(dev, lp.route_w_va, h_bkt_w.data(), total_ovf * sizeof(float), err)) return false;
+                const size_t ob_tok = total_ovf * sizeof(int32_t);
+                const size_t ob_w   = total_ovf * sizeof(float);
+                const size_t o_off  = (ob_tok + 63u) & ~size_t(63u);
+                if (dev.scratch_host_ptr() != nullptr && dev.scratch_dev_va() != 0ULL &&
+                    o_off + ob_w <= dev.scratch_bytes()) {
+                    auto* sb = static_cast<uint8_t*>(dev.scratch_host_ptr());
+                    std::memcpy(sb, h_bkt_tok.data(), ob_tok);
+                    std::memcpy(sb + o_off, h_bkt_w.data(), ob_w);
+                    uint64_t tgt = 0u;
+                    if (!dev.submit_pdma_async(::ge::kPdmaHost2Dev, lp.bkt_tok_va, dev.scratch_dev_va(),
+                                               ob_tok, &tgt, err) ||
+                        !dev.submit_pdma_async(::ge::kPdmaHost2Dev, lp.route_w_va,
+                                               dev.scratch_dev_va() + o_off, ob_w, &tgt, err) ||
+                        !dev.wait_pdma_cg(::ge::kPdmaHost2Dev, tgt, 5000.0, err)) {
+                        return false;
+                    }
+                } else {
+                    if (!copy_h2d(dev, lp.bkt_tok_va, h_bkt_tok.data(), ob_tok, err)) return false;
+                    if (!copy_h2d(dev, lp.route_w_va, h_bkt_w.data(), ob_w, err)) return false;
+                }
 
                 std::vector<::ge::ChainOpSpec> ovf_ops;
                 ovf_ops.reserve(size_t(n_ovf) * 8u + 4u);

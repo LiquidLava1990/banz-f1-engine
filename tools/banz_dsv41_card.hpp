@@ -61,6 +61,75 @@ public:
         }
         return true;
     }
+    // Batched async H2D through the card's 16 MiB pinned staging buffer (packs multiple small/medium
+    // transfers into 64B-aligned slices and issues 1 single PDMA CG wait per scratch fill).
+    struct PutSlice {
+        uint64_t    dst_va = 0u;
+        const void* src    = nullptr; // nullptr => zero-fill `bytes`
+        uint64_t    bytes  = 0u;
+    };
+    bool put_batch(const std::vector<PutSlice>& slices, std::string& err) {
+        if (slices.empty()) return true;
+        auto* host_base = static_cast<uint8_t*>(card_.scratch_host_ptr());
+        const uint64_t dev_base = card_.scratch_dev_va();
+        const uint64_t cap      = card_.scratch_bytes();
+        if (host_base == nullptr || dev_base == 0ULL || cap == 0ULL) {
+            Bytes zeros;
+            for (const PutSlice& s : slices) {
+                if (s.bytes == 0u) continue;
+                const void* p = s.src;
+                if (p == nullptr) {
+                    zeros.assign(size_t(s.bytes), 0u);
+                    p = zeros.data();
+                }
+                if (!put(s.dst_va, p, s.bytes, err)) return false;
+            }
+            return true;
+        }
+        uint64_t off         = 0u;
+        uint64_t last_target = 0u;
+        bool     pending     = false;
+        auto flush = [&]() -> bool {
+            if (!pending) return true;
+            if (!card_.wait_pdma_cg(ge::kPdmaHost2Dev, last_target, 5000.0, &err)) return false;
+            pending = false;
+            off     = 0u;
+            return true;
+        };
+        for (const PutSlice& s : slices) {
+            if (s.bytes == 0u) continue;
+            if (s.bytes > cap) {
+                if (!flush()) return false;
+                if (s.src != nullptr) {
+                    if (!put(s.dst_va, s.src, s.bytes, err)) return false;
+                } else {
+                    for (uint64_t z = 0u; z < s.bytes; z += cap) {
+                        const uint64_t n = std::min<uint64_t>(cap, s.bytes - z);
+                        std::memset(host_base, 0, size_t(n));
+                        if (!card_.memcpy_h2d(s.dst_va + z, dev_base, n, nullptr, &err)) return false;
+                    }
+                }
+                continue;
+            }
+            const uint64_t aligned = (off + 63u) & ~uint64_t(63u);
+            if (aligned + s.bytes > cap) {
+                if (!flush()) return false;
+            }
+            const uint64_t cur = pending ? ((off + 63u) & ~uint64_t(63u)) : 0u;
+            if (s.src != nullptr) {
+                std::memcpy(host_base + cur, s.src, size_t(s.bytes));
+            } else {
+                std::memset(host_base + cur, 0, size_t(s.bytes));
+            }
+            if (!card_.submit_pdma_async(ge::kPdmaHost2Dev, s.dst_va, dev_base + cur, s.bytes,
+                                         &last_target, &err)) {
+                return false;
+            }
+            off     = cur + s.bytes;
+            pending = true;
+        }
+        return flush();
+    }
     bool get(uint64_t va, void* dst, uint64_t bytes, std::string& err) {
         for (uint64_t off = 0u; off < bytes; off += card_.scratch_bytes()) {
             const uint64_t n = std::min<uint64_t>(card_.scratch_bytes(), bytes - off);
@@ -109,9 +178,10 @@ inline std::vector<int32_t> iota_positions(uint32_t first, uint32_t count) {
 }
 
 // Every StepIn buffer of the plan from `in`, byte counts checked (an empty entry is zeros of the planned size); a
-// StepIn without an entry is refused by name.
+// StepIn without an entry is refused by name. Batches all StepIn H2D PDMAs into 1 CG wait via scratch_host_ptr().
 inline bool fill_inputs(Card& card, const act::ActivationPlan& plan, uint64_t arena, const Inputs& in, std::string& err) {
-    Bytes zeros;
+    std::vector<Card::PutSlice> slices;
+    slices.reserve(24u);
     for (const act::PlannedBuffer& b : plan.buffers) {
         if (b.kind != act::Role::StepIn) continue;
         const auto it = in.find(b.name);
@@ -121,14 +191,9 @@ inline bool fill_inputs(Card& card, const act::ActivationPlan& plan, uint64_t ar
                               std::to_string(b.bytes) + " B",
                     false);
         }
-        const uint8_t* host = it->second.data();
-        if (it->second.empty()) {
-            zeros.assign(b.bytes, 0u);
-            host = zeros.data();
-        }
-        if (!card.put(arena + b.offset, host, b.bytes, err)) return false;
+        slices.push_back(Card::PutSlice{arena + b.offset, it->second.empty() ? nullptr : it->second.data(), b.bytes});
     }
-    return true;
+    return card.put_batch(slices, err);
 }
 
 // True when a buffer first written after `b`'s last use shares its arena bytes (its values are gone at the end).

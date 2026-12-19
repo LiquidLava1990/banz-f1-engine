@@ -199,9 +199,10 @@ inline RankArgmax scan_argmax_shard(const float* p, size_t n) noexcept {
 struct BucketPlan {
     dw::StepViews                   views;   // before the driver: its External provider points here, so it outlives it
     dw::RankDriver                  driver;
-    std::unique_ptr<meta::MetaSlab> slab;     // each sink layer's {4, rows} seq_meta and own {list_width, rows} list
-    uint64_t                        meta_va = 0u;
-    uint64_t                        arena   = 0u;
+    std::unique_ptr<meta::MetaSlab> slab;        // each sink layer's {4, rows} seq_meta and own {list_width, rows} list
+    uint64_t                        slab_dev_va = 0u; // PMMU host mapping of slab->data() for zero-copy H2D DMA
+    uint64_t                        meta_va     = 0u;
+    uint64_t                        arena       = 0u;
     std::vector<int32_t>            table_slots;  // a slot a launch row, -1 a padding row; empty before the first write
     std::vector<dw::TableWrite>     table_bufs;   // persistent host staging buffers (zero mmap/munmap on slot switch)
 };
@@ -225,31 +226,48 @@ struct RoceFp32Mesh {
 
 // ---- DSpark / MTP on the cards (Config::mtp; BANZ_DSV41_NEXTN above 0) ----
 
-// The commit plans' launch rows (a commit of n rows runs on the smallest that holds it) and the draft plan's (one
-// draft block: the anchor, then the noise ids).
-inline constexpr std::array<uint32_t, 4> kMtpCommitRows = {1u, 4u, 8u, 16u};
-inline constexpr uint32_t                kMtpDraftRows  = dw::mtp::kDefaultMtpBlockSize;
+// The commit plans' launch rows (a commit of n rows runs on the smallest that holds it) and the draft plans'
+// (5 rows for single-slot, plus batched multi-slot plans 20 and 40 for up to 8 concurrent decode slots).
+inline constexpr std::array<uint32_t, 6> kMtpCommitRows     = {1u, 4u, 8u, 16u, 32u, 64u};
+inline constexpr std::array<uint32_t, 2> kMtpDraftBatchRows = {20u, 40u};
+inline constexpr uint32_t                kMtpDraftRows      = dw::mtp::kDefaultMtpBlockSize;
 // The draft list (dw::MtpRing::draft_lists): the window's ring rows, then every draft row.
 inline constexpr uint32_t kMtpListWidth = dw::mtp::kDefaultMtpSlidingWindow + kMtpDraftRows;
 
 // One DSpark plan of a rank: its driver (a commit or the draft graph), its views (the rank's rings with this plan's own
-// read tables, seq_meta and list), its arena and the chat slot its tables were last written for (-1 none).
+// read tables, seq_meta and list), its arena and the chat slot(s) its tables were last written for.
 struct MtpPlan {
     dw::StepViews  views;  // before the driver: its External provider points here, so it outlives it
     dw::RankDriver driver;
     uint64_t       arena      = 0u;
     uint32_t       rows       = 0u;
     int64_t        table_slot = -1;
+    std::vector<int32_t>                                      table_slots;
+    std::vector<dw::TableWrite>                               table_bufs;
+    std::unordered_map<uint32_t, std::vector<dw::TableWrite>> slot_tables_cache;
 };
 
 // A rank's DSpark state: the three stages' rings of every chat slot (one pool, mtp_kv_layout paged), the commit plans
-// by kMtpCommitRows and the draft plan.
+// by kMtpCommitRows, the single-slot draft plan (5 rows), and batched multi-slot draft plans (20, 40 rows).
 struct MtpRank {
     dw::StepViews                         views;  // the rings' views paged for every slot; tables, meta and lists unset
     dw::KvPoolLayout                      pool;   // one slot's layout
     uint64_t                              pool_va = 0u;
     std::vector<std::unique_ptr<MtpPlan>> commits;
     std::unique_ptr<MtpPlan>              draft;
+    std::vector<std::unique_ptr<MtpPlan>> batch_drafts;
+};
+
+struct MtpCommitRow {
+    uint32_t        slot     = 0u;
+    int32_t         position = 0;
+    const uint16_t* tap      = nullptr;
+};
+
+struct MtpDraftItem {
+    uint32_t slot     = 0u;
+    int32_t  position = 0;
+    int32_t  anchor   = 0;
 };
 
 // One launch row of a backbone step the DSpark hidden tap logs: its launch row, chat slot and position.
@@ -382,6 +400,14 @@ struct Rank {
         mme_attn.clear(card.dev());
         compact_moe.clear(card.dev());
         active_idx.clear(card.dev());
+        if (card.dev().is_open()) {
+            for (auto& kv : buckets) {
+                if (kv.second && kv.second->slab_dev_va != 0ULL) {
+                    card.dev().unmap_host(kv.second->slab_dev_va);
+                    kv.second->slab_dev_va = 0ULL;
+                }
+            }
+        }
         if (wb_ar_dev_va != 0ULL && card.dev().is_open()) {
             card.dev().unmap_host(wb_ar_dev_va);
             wb_ar_dev_va = 0ULL;
@@ -1720,6 +1746,11 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
                 ma_active_rows = static_cast<uint32_t>(std::min<size_t>(last_real, ma->rows));
             }
             r.mme_attn.begin_step();
+            if (const auto rit = in.find("step.row_slots"); rit != in.end() && (rit->second.size() % 4u) == 0u) {
+                r.mme_attn.set_host_row_slots(
+                    reinterpret_cast<const int32_t*>(rit->second.data()),
+                    rit->second.size() / sizeof(int32_t));
+            }
             for (const auto& bkv : r.buckets) {
                 const BucketPlan* bp = bkv.second.get();
                 if (bp != nullptr && bp->arena == arena && bp->slab != nullptr) {
@@ -1729,6 +1760,12 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
                             bp->views.kv[i].meta_va,
                             reinterpret_cast<const int32_t*>(bp->slab->data() + sl.seq_meta_offset),
                             sl.seq_meta_bytes / sizeof(int32_t));
+                        if (i < r.list_slice.size() && r.list_slice[i] == i && sl.mask_bytes > 0u) {
+                            r.mme_attn.set_host_mask_list(
+                                bp->views.kv[i].mask_va,
+                                reinterpret_cast<const int32_t*>(bp->slab->data() + sl.mask_offset),
+                                sl.mask_bytes / sizeof(int32_t));
+                        }
                     }
                     break;
                 }
@@ -2266,6 +2303,10 @@ inline std::unique_ptr<BucketPlan> make_bucket(Rank& r, uint32_t rows, std::stri
     if (!ok) return (err = std::to_string(rows) + " row bucket: " + err, nullptr);
     b->arena = r.card.alloc(b->driver.activation_plan().arena_bytes, err);
     if (b->arena == 0u) return (err = std::to_string(rows) + " row bucket arena: " + err, nullptr);
+    if (b->slab != nullptr && b->slab->mapped_size() > 0u) {
+        std::string merr;
+        b->slab_dev_va = r.card.dev().map_host(b->slab->data(), b->slab->mapped_size(), &merr);
+    }
     const bool compact = o.kernel_mode == dw::KernelMode::Rgemv;
     std::printf("[INFO] rank %u planned the %u row bucket: %zu records, arena %llu B%s\n", r.rank, rows,
                 b->driver.trace().ops.size(), static_cast<unsigned long long>(b->driver.activation_plan().arena_bytes),
@@ -2346,11 +2387,14 @@ inline bool point_batch_tables(Rank& r, BucketPlan& b, const std::vector<int32_t
     std::vector<int32_t> prev_slots = std::move(b.table_slots);
     b.table_slots.clear();  // a write failing part way leaves no slot pattern that would skip the rewrite
     const size_t copy_rows = (first_init || active_end == 0u) ? nrows : active_end;
+    std::vector<ct::Card::PutSlice> slices;
+    slices.reserve(b.table_bufs.size());
     for (const dw::TableWrite& w : b.table_bufs) {
         const size_t per_row = nrows > 0u ? (w.values.size() / nrows) : 0u;
         const size_t bytes   = copy_rows * per_row * 4u;
-        if (bytes > 0u && !r.card.put(w.va, w.values.data(), bytes, err)) return (err = "batch tables: " + err, false);
+        if (bytes > 0u) slices.push_back(ct::Card::PutSlice{w.va, w.values.data(), bytes});
     }
+    if (!r.card.put_batch(slices, err)) return (err = "batch tables: " + err, false);
     if (!first_init && prev_slots.size() == nrows && copy_rows < nrows) {
         for (size_t j = 0; j < copy_rows; ++j) prev_slots[j] = slots[j];
         b.table_slots = std::move(prev_slots);
@@ -2496,6 +2540,9 @@ inline bool write_batch_meta(Rank& r, BucketPlan& b, const std::vector<int32_t>&
                     }
                 }
             }
+        }
+        if (b.slab_dev_va != 0ULL) {
+            return r.card.dev().memcpy_h2d(b.meta_va, b.slab_dev_va, b.slab->size(), nullptr, &err);
         }
         return r.card.put(b.meta_va, b.slab->data(), b.slab->size(), err);
     }
@@ -3123,6 +3170,50 @@ inline bool read_hidden_tap(const dw::RankDriver& d, uint64_t arena, uint32_t fi
     return true;
 }
 
+// Fast zero-alloc card path for read_hidden_tap: D2Hs directly into pinned 16 MiB scratch_host_ptr() when it fits,
+// avoiding 31.5 MiB heap alloc + memcpy per 2K chunk on rank 0.
+inline bool read_hidden_tap_card(ct::Card& card, const dw::RankDriver& d, uint64_t arena, uint32_t first, uint32_t n,
+                                 std::vector<uint16_t>& out, std::string& err) {
+    const uint32_t hc = d.graph().spec().residual.hc_mult, hidden = d.graph().spec().hidden_size;
+    const size_t   taps = d.tap_buffers().size(), row = size_t(hc) * hidden * 2u;
+    if (taps == 0u || n == 0u || first + n > d.rows()) {
+        return (err = "hidden tap rows " + std::to_string(first) + " + " + std::to_string(n) + " of " +
+                      std::to_string(d.rows()) + " (" + std::to_string(taps) + " taps)",
+                false);
+    }
+    const size_t total_bytes = row * n;
+    auto&        dev         = card.dev();
+    const bool   use_scratch = dev.scratch_host_ptr() != nullptr && dev.scratch_dev_va() != 0ULL &&
+                               total_bytes <= dev.scratch_bytes();
+    out.resize(size_t(n) * taps * hidden);
+    std::vector<uint8_t>  raw;
+    std::vector<uint16_t> one;
+    if (!use_scratch) raw.resize(total_bytes);
+    for (size_t t = 0; t < taps; ++t) {
+        const act::PlannedBuffer* b = d.activation_plan().find(d.tap_buffers()[t]);
+        if (b == nullptr || b->bytes != row * d.rows()) return (err = "tap " + d.tap_buffers()[t] + " off shape", false);
+        const uint8_t* src_ptr = nullptr;
+        if (use_scratch) {
+            if (!dev.memcpy_d2h(dev.scratch_dev_va(), arena + b->offset + row * first, total_bytes, nullptr, &err)) {
+                return (err = "tap " + d.tap_buffers()[t] + ": " + err, false);
+            }
+            src_ptr = static_cast<const uint8_t*>(dev.scratch_host_ptr());
+        } else {
+            if (!card.get(arena + b->offset + row * first, raw.data(), total_bytes, err)) {
+                return (err = "tap " + d.tap_buffers()[t] + ": " + err, false);
+            }
+            src_ptr = raw.data();
+        }
+        if (!dw::collapse_hc_rows(src_ptr, total_bytes, n, hc, hidden, one, &err)) {
+            return (err = "tap " + d.tap_buffers()[t] + ": " + err, false);
+        }
+        for (size_t j = 0; j < n; ++j) {
+            std::memcpy(out.data() + (j * taps + t) * hidden, one.data() + j * hidden, size_t(hidden) * 2u);
+        }
+    }
+    return true;
+}
+
 // ---- DSpark / MTP plans and steps (Config::mtp; setup_mtp, mtp_commit, mtp_draft) ----
 //
 // Every stage keeps its own window ring a chat slot (mtp::kDefaultMtpRingSize rows, position p at row p % ring), its
@@ -3202,6 +3293,13 @@ inline bool build_mtp(Rank& r, const dw::DriverOptions& one, const TakeFn& take,
         !plan_mtp(r, m, take, *m.draft, err)) {
         return (err = "DSpark draft plan: " + err, false);
     }
+    for (const uint32_t rows : kMtpDraftBatchRows) {
+        m.batch_drafts.push_back(std::make_unique<MtpPlan>());
+        if (!m.batch_drafts.back()->driver.compile(mtp_options(one, dw::GraphKind::MtpDraft, rows), &err) ||
+            !plan_mtp(r, m, take, *m.batch_drafts.back(), err)) {
+            return (err = "DSpark " + std::to_string(rows) + " row batch draft plan: " + err, false);
+        }
+    }
     for (const uint32_t rows : kMtpCommitRows) {
         m.commits.push_back(std::make_unique<MtpPlan>());
         if (!m.commits.back()->driver.compile(mtp_options(one, dw::GraphKind::MtpCommit, rows), &err) ||
@@ -3223,18 +3321,31 @@ inline bool setup_mtp(Rank& r, const ge::SramWindow& win, std::string& err) {
     auto         m    = std::make_unique<MtpRank>();
     const TakeFn take = [&r, &err](uint64_t bytes) { return ct::put_new(r.card, Bytes(size_t(bytes), 0u), err); };
     if (!build_mtp(r, options(r, win), take, *m, err) || !arm_mtp(r, *m->draft, err)) return false;
+    for (const std::unique_ptr<MtpPlan>& bd : m->batch_drafts) {
+        if (!arm_mtp(r, *bd, err)) return false;
+    }
     for (const std::unique_ptr<MtpPlan>& c : m->commits) {
         if (!arm_mtp(r, *c, err)) return false;
     }
-    std::printf("[INFO] rank %u DSpark planned: draft %zu records (arena %llu B), commits of %u to %u rows, rings %llu "
+    std::printf("[INFO] rank %u DSpark planned: draft %zu records (arena %llu B, batch drafts up to %u rows), commits of %u to %u rows, rings %llu "
                 "B for %u slots\n",
                 r.rank, m->draft->driver.trace().ops.size(),
-                static_cast<unsigned long long>(m->draft->driver.activation_plan().arena_bytes), kMtpCommitRows.front(),
+                static_cast<unsigned long long>(m->draft->driver.activation_plan().arena_bytes),
+                kMtpDraftBatchRows.back(), kMtpCommitRows.front(),
                 kMtpCommitRows.back(),
                 static_cast<unsigned long long>(uint64_t(m->pool.rows) * m->views.kv.front().kv_row * 2u * slots_of(r)),
                 slots_of(r));
     r.mtp = std::move(m);
     return true;
+}
+
+// The draft plan of the fewest rows holding `total_rows`; nullptr past the largest.
+inline MtpPlan* draft_plan(MtpRank& m, uint32_t total_rows) {
+    if (m.draft != nullptr && m.draft->rows >= total_rows) return m.draft.get();
+    for (const std::unique_ptr<MtpPlan>& p : m.batch_drafts) {
+        if (p->rows >= total_rows) return p.get();
+    }
+    return nullptr;
 }
 
 // The commit plan of the fewest rows holding `n` rows; nullptr past the largest.
@@ -3252,25 +3363,39 @@ inline Bytes identity_pre(uint32_t hc) {
     return raw_bytes(pre);
 }
 
-// The step inputs of a commit of `n` rows (n >= 1) of chat slot `slot` from position `first` on plan `p`: each row's
-// tap ({taps x hidden} BF16 rows of `tap`), position and slot, and the identity pre mix the norms bind unread. Rows
-// past `n` repeat the last row: the same KV to the same ring row.
+// The step inputs of a commit of `n` rows (n >= 1) of chat slot `slot` from position `first` on plan `p`: direct flat
+// packing (avoids per-row Inputs maps and merge_rows allocations).
 inline bool mtp_commit_inputs(const MtpPlan& p, uint32_t hc, uint32_t slot, int32_t first, uint32_t n,
                               const uint16_t* tap, Inputs& in, std::string& err) {
     const size_t width = dw::mtp::kDefaultMtpConcatHidden;
     if (n == 0u || n > p.rows || tap == nullptr) {
         return (err = "DSpark commit of " + std::to_string(n) + " rows on a plan of " + std::to_string(p.rows), false);
     }
-    std::vector<Inputs> per_row(p.rows);
-    for (uint32_t j = 0; j < p.rows; ++j) {
-        const uint32_t        k = std::min(j, n - 1u);
-        std::vector<uint16_t> row(tap + size_t(k) * width, tap + size_t(k + 1u) * width);
-        per_row[j] = {{"step.tap", raw_bytes(row)},
-                      {"step.positions", raw_bytes(std::vector<int32_t>{first + int32_t(k)})},
-                      {"step.row_slots", raw_bytes(std::vector<int32_t>{int32_t(slot)})},
-                      {"step.ffn_pre", identity_pre(hc)}};
+    const uint32_t rows   = p.rows;
+    const uint32_t hc_eff = std::max(1u, hc);
+    const act::PlannedBuffer* pre_pb = p.driver.activation_plan().find("step.ffn_pre");
+    const size_t pre_rows = (pre_pb != nullptr && pre_pb->bytes == size_t(hc_eff) * 4u) ? 1u : size_t(rows);
+    Bytes tap_b(size_t(rows) * width * 2u);
+    Bytes pos_b(size_t(rows) * 4u);
+    Bytes slot_b(size_t(rows) * 4u);
+    Bytes pre_b(pre_rows * hc_eff * 4u, 0u);
+    auto* pos_i  = reinterpret_cast<int32_t*>(pos_b.data());
+    auto* slot_i = reinterpret_cast<int32_t*>(slot_b.data());
+    auto* pre_f  = reinterpret_cast<float*>(pre_b.data());
+    for (uint32_t j = 0; j < rows; ++j) {
+        const uint32_t k = std::min(j, n - 1u);
+        std::memcpy(tap_b.data() + size_t(j) * width * 2u, tap + size_t(k) * width, width * 2u);
+        pos_i[j]  = first + int32_t(k);
+        slot_i[j] = int32_t(slot);
     }
-    return merge_rows(per_row, p.driver.activation_plan(), in, err);
+    // step.ffn_pre is row-fastest {pre_rows, hc} (copy 0 = 1.0f, copies 1..hc-1 = 0.0f).
+    for (size_t j = 0; j < pre_rows; ++j) pre_f[j] = 1.0f;
+    in.clear();
+    in["step.tap"]       = std::move(tap_b);
+    in["step.positions"] = std::move(pos_b);
+    in["step.row_slots"] = std::move(slot_b);
+    in["step.ffn_pre"]   = std::move(pre_b);
+    return true;
 }
 
 // The step inputs of the draft block at position `p` of chat slot `slot` on plan `d`: the anchor then the noise ids
@@ -3284,20 +3409,133 @@ inline bool mtp_draft_inputs(const MtpPlan& d, uint32_t hc, uint32_t slot, int32
     return merge_rows(per_row, d.driver.activation_plan(), in, err);
 }
 
-// Plan `p`'s read tables pointed at chat slot `slot` for every launch row (dw::batch_slot_tables), written only when
-// the slot changes.
+// Plan `p`'s read tables pointed at chat slot `slot` for every launch row (dw::batch_slot_tables), cached per slot and
+// uploaded via batched async PDMA (fixes 100% miss rate and 48 sync PDMAs/step on B=8 MTP).
 inline bool mtp_tables(Rank& r, MtpPlan& p, uint32_t slot, std::string& err) {
     if (p.table_slot == int64_t(slot)) return true;
-    std::vector<dw::TableWrite> writes;
-    if (!dw::batch_slot_tables(p.views, r.mtp->pool, std::vector<int32_t>(p.rows, int32_t(slot)), writes, &err)) {
-        return false;
+    auto it = p.slot_tables_cache.find(slot);
+    if (it == p.slot_tables_cache.end()) {
+        std::vector<dw::TableWrite> writes;
+        if (!dw::batch_slot_tables(p.views, r.mtp->pool, std::vector<int32_t>(p.rows, int32_t(slot)), writes, &err)) {
+            return false;
+        }
+        it = p.slot_tables_cache.emplace(slot, std::move(writes)).first;
     }
-    for (const dw::TableWrite& w : writes) {
-        if (!r.card.put(w.va, w.values.data(), w.values.size() * 4u, err)) {
-            return (err = "DSpark tables: " + err, false);
+    std::vector<ct::Card::PutSlice> slices;
+    slices.reserve(it->second.size());
+    for (const dw::TableWrite& w : it->second) {
+        if (!w.values.empty()) slices.push_back(ct::Card::PutSlice{w.va, w.values.data(), w.values.size() * 4u});
+    }
+    if (!r.card.put_batch(slices, err)) return (err = "DSpark tables: " + err, false);
+    p.table_slot = slot;
+    p.table_slots.clear();
+    return true;
+}
+
+// Mixed-slot read tables for a batched DSpark draft plan (caches last `row_slots` pattern, uploads via 1 async PDMA).
+inline bool mtp_batch_tables(Rank& r, MtpPlan& p, const std::vector<int32_t>& row_slots, std::string& err) {
+    if (p.table_slots == row_slots) return true;
+    if (!dw::batch_slot_tables(p.views, r.mtp->pool, row_slots, p.table_bufs, &err)) return false;
+    std::vector<ct::Card::PutSlice> slices;
+    slices.reserve(p.table_bufs.size());
+    for (const dw::TableWrite& w : p.table_bufs) {
+        if (!w.values.empty()) slices.push_back(ct::Card::PutSlice{w.va, w.values.data(), w.values.size() * 4u});
+    }
+    if (!r.card.put_batch(slices, err)) return (err = "DSpark batch tables: " + err, false);
+    p.table_slots = row_slots;
+    p.table_slot  = -1;
+    return true;
+}
+
+// Batched multi-slot hidden tap commit: packs up to `kMtpCommitRows.back()` (64) mixed-slot `{slot, pos, tap}` rows
+// into one flat launch (padding rows get pos=-1, slot=-1 so kv_win_write and rope skip them safely).
+inline bool mtp_commit_batch(Rank& r, const std::vector<MtpCommitRow>& items, std::string& err) {
+    if (items.empty()) return true;
+    MtpPlan* p = r.mtp == nullptr ? nullptr : commit_plan(*r.mtp, uint32_t(items.size()));
+    if (p == nullptr) {
+        return (err = "DSpark batch commit of " + std::to_string(items.size()) + " rows has no plan", false);
+    }
+    const size_t width  = dw::mtp::kDefaultMtpConcatHidden;
+    const uint32_t rows = p->rows;
+    const uint32_t hc_eff = std::max(1u, p->driver.graph().spec().residual.hc_mult);
+    const act::PlannedBuffer* pre_pb = p->driver.activation_plan().find("step.ffn_pre");
+    const size_t pre_rows = (pre_pb != nullptr && pre_pb->bytes == size_t(hc_eff) * 4u) ? 1u : size_t(rows);
+    Bytes tap_b(size_t(rows) * width * 2u, 0u);
+    Bytes pos_b(size_t(rows) * 4u);
+    Bytes slot_b(size_t(rows) * 4u);
+    Bytes pre_b(pre_rows * hc_eff * 4u, 0u);
+    auto* pos_i  = reinterpret_cast<int32_t*>(pos_b.data());
+    auto* slot_i = reinterpret_cast<int32_t*>(slot_b.data());
+    auto* pre_f  = reinterpret_cast<float*>(pre_b.data());
+    for (uint32_t j = 0; j < rows; ++j) {
+        if (j < items.size()) {
+            if (items[j].tap == nullptr) return (err = "DSpark batch commit missing tap pointer", false);
+            std::memcpy(tap_b.data() + size_t(j) * width * 2u, items[j].tap, width * 2u);
+            pos_i[j]  = items[j].position;
+            slot_i[j] = int32_t(items[j].slot);
+        } else {
+            pos_i[j]  = -1;
+            slot_i[j] = -1;
         }
     }
-    p.table_slot = slot;
+    for (size_t j = 0; j < pre_rows; ++j) pre_f[j] = 1.0f;
+    Inputs in;
+    in["step.tap"]       = std::move(tap_b);
+    in["step.positions"] = std::move(pos_b);
+    in["step.row_slots"] = std::move(slot_b);
+    in["step.ffn_pre"]   = std::move(pre_b);
+    return execute_on(r, p->driver, p->arena, in, collective_on(r, p->driver, p->arena), err);
+}
+
+// Direct flat step input packing for a batched multi-slot DSpark draft launch (avoids per-row maps & merge_rows).
+inline bool mtp_draft_batch_inputs(const MtpPlan& d, uint32_t hc, uint32_t slots,
+                                   const std::vector<MtpDraftItem>& items, Inputs& in, std::string& err) {
+    const uint32_t rows   = d.rows;
+    const uint32_t hc_eff = std::max(1u, hc);
+    const size_t   active = items.size() * size_t(kMtpDraftRows);
+    if (active == 0u || active > rows) {
+        return (err = "DSpark batch draft of " + std::to_string(active) + " rows past plan " + std::to_string(rows),
+                false);
+    }
+    const auto& plan = d.driver.activation_plan();
+    Bytes tok_b(size_t(rows) * 4u, 0u);
+    Bytes pos_b(size_t(rows) * 4u);
+    Bytes slot_b(size_t(rows) * 4u);
+    auto* tok_i  = reinterpret_cast<int32_t*>(tok_b.data());
+    auto* pos_i  = reinterpret_cast<int32_t*>(pos_b.data());
+    auto* slot_i = reinterpret_cast<int32_t*>(slot_b.data());
+    for (size_t idx = 0u; idx < items.size(); ++idx) {
+        const size_t base = idx * size_t(kMtpDraftRows);
+        for (uint32_t j = 0u; j < kMtpDraftRows; ++j) {
+            tok_i[base + j]  = (j == 0u) ? items[idx].anchor : mtp::kDefaultNoiseId;
+            pos_i[base + j]  = items[idx].position + int32_t(j);
+            slot_i[base + j] = int32_t(items[idx].slot);
+        }
+    }
+    for (size_t r = active; r < rows; ++r) {
+        tok_i[r]  = 0;
+        pos_i[r]  = -1;
+        slot_i[r] = int32_t(slots);
+    }
+    in.clear();
+    for (const act::PlannedBuffer& pb : plan.buffers) {
+        if (pb.kind != act::Role::StepIn) continue;
+        if (pb.name == "step.token_ids") {
+            in[pb.name] = std::move(tok_b);
+        } else if (pb.name == "step.positions") {
+            in[pb.name] = std::move(pos_b);
+        } else if (pb.name == "step.row_slots") {
+            in[pb.name] = std::move(slot_b);
+        } else if (pb.name == "step.ffn_pre") {
+            const size_t pre_rows = (pb.bytes == size_t(hc_eff) * 4u) ? 1u : size_t(rows);
+            Bytes pre_b(pre_rows * hc_eff * 4u, 0u);
+            auto* pre_f = reinterpret_cast<float*>(pre_b.data());
+            for (size_t j = 0u; j < pre_rows; ++j) pre_f[j] = 1.0f;
+            in[pb.name] = std::move(pre_b);
+        } else {
+            in[pb.name] = Bytes(pb.bytes, 0u);
+        }
+    }
     return true;
 }
 
@@ -3442,20 +3680,23 @@ struct MtpCand {
 struct RankMtpTopK {
     uint32_t             shard_elems = 0u;
     uint32_t             k           = 0u;
-    std::vector<MtpCand> rows;  // [kMtpDraftRows * k], padded with id = -1 when < k finite entries
+    uint32_t             num_rows    = kMtpDraftRows;
+    std::vector<MtpCand> rows;  // [num_rows * k], padded with id = -1 when < k finite entries
 };
 
-inline void extract_rank_mtp_topk(const float* logits, size_t shard_elems, uint32_t k, RankMtpTopK& out) {
+inline void extract_rank_mtp_topk_rows(const float* logits, uint32_t num_rows, size_t shard_elems, uint32_t k,
+                                       RankMtpTopK& out) {
     out.shard_elems = static_cast<uint32_t>(shard_elems);
     out.k           = k;
-    out.rows.assign(size_t(kMtpDraftRows) * k, MtpCand{});
-    if (k == 0u || shard_elems == 0u) return;
+    out.num_rows    = num_rows;
+    out.rows.assign(size_t(num_rows) * k, MtpCand{});
+    if (k == 0u || shard_elems == 0u || num_rows == 0u) return;
     const auto worse = [](const MtpCand& a, const MtpCand& b) noexcept {
         return a.val > b.val || (a.val == b.val && a.id < b.id);
     };
     std::vector<MtpCand> heap;
     heap.reserve(k);
-    for (uint32_t s = 0u; s < kMtpDraftRows; ++s) {
+    for (uint32_t s = 0u; s < num_rows; ++s) {
         heap.clear();
         const float* row = logits + size_t(s) * shard_elems;
         for (size_t i = 0u; i < shard_elems; ++i) {
@@ -3479,15 +3720,23 @@ inline void extract_rank_mtp_topk(const float* logits, size_t shard_elems, uint3
     }
 }
 
-inline bool mtp_walk_topk(const mtp::MtpConfig& cfg, const banz::spec::PairTables& pairs,
-                          const std::vector<RankMtpTopK>& parts, size_t vocab, int32_t anchor,
-                          uint32_t depth, uint32_t k, std::vector<int32_t>& out, std::string& err) {
-    out.clear();
+inline void extract_rank_mtp_topk(const float* logits, size_t shard_elems, uint32_t k, RankMtpTopK& out) {
+    extract_rank_mtp_topk_rows(logits, kMtpDraftRows, shard_elems, k, out);
+}
+
+inline bool mtp_walk_topk_slice(const mtp::MtpConfig& cfg, const banz::spec::PairTables& pairs,
+                                const std::vector<RankMtpTopK>& parts, uint32_t row_offset, size_t vocab,
+                                int32_t anchor, uint32_t depth, uint32_t k, const banz::spec::SampleShape& shape,
+                                banz::spec::DrawKey key, uint64_t base_pos, mtp::MarkovWalkResult& out,
+                                std::string& err) {
+    out = mtp::MarkovWalkResult{};
     if (parts.empty()) return (err = "no draft topk parts", false);
+    const uint32_t steps = std::min(depth, kMtpDraftRows);
     size_t total_vocab = 0u;
     for (size_t rank = 0u; rank < parts.size(); ++rank) {
         if (parts[rank].shard_elems == 0u || parts[rank].k != k ||
-            parts[rank].rows.size() != size_t(kMtpDraftRows) * k) {
+            row_offset + kMtpDraftRows > parts[rank].num_rows ||
+            parts[rank].rows.size() != size_t(parts[rank].num_rows) * k) {
             return (err = "rank " + std::to_string(rank) + " returned malformed draft topk", false);
         }
         total_vocab += parts[rank].shard_elems;
@@ -3497,7 +3746,6 @@ inline bool mtp_walk_topk(const mtp::MtpConfig& cfg, const banz::spec::PairTable
                       std::to_string(vocab),
                 false);
     }
-    const uint32_t steps = std::min(depth, kMtpDraftRows);
     if (steps == 0u || k == 0u) return true;
     const auto better = [](const MtpCand& a, const MtpCand& b) noexcept {
         return a.val > b.val || (a.val == b.val && a.id < b.id);
@@ -3510,7 +3758,7 @@ inline bool mtp_walk_topk(const mtp::MtpConfig& cfg, const banz::spec::PairTable
         merged.clear();
         size_t base_id = 0u;
         for (size_t rank = 0u; rank < parts.size(); ++rank) {
-            const MtpCand* src = parts[rank].rows.data() + size_t(s) * k;
+            const MtpCand* src = parts[rank].rows.data() + size_t(row_offset + s) * k;
             for (uint32_t j = 0u; j < k; ++j) {
                 if (src[j].id < 0) continue;
                 merged.push_back(MtpCand{src[j].val, static_cast<int32_t>(base_id) + src[j].id});
@@ -3525,7 +3773,80 @@ inline bool mtp_walk_topk(const mtp::MtpConfig& cfg, const banz::spec::PairTable
             unary[row_off + i] = merged[i].val;
         }
     }
-    out = mtp::greedy_markov_walk_candidates(cfg, pairs, ids.data(), unary.data(), k, steps, anchor).tokens;
+    out = mtp::sample_markov_walk_candidates(cfg, pairs, ids.data(), unary.data(), k, steps, anchor, shape, key,
+                                             base_pos);
+    return true;
+}
+
+inline bool mtp_walk_topk(const mtp::MtpConfig& cfg, const banz::spec::PairTables& pairs,
+                          const std::vector<RankMtpTopK>& parts, size_t vocab, int32_t anchor,
+                          uint32_t depth, uint32_t k, std::vector<int32_t>& out, std::string& err) {
+    mtp::MarkovWalkResult res;
+    if (!mtp_walk_topk_slice(cfg, pairs, parts, 0u, vocab, anchor, depth, k, banz::spec::SampleShape{},
+                             banz::spec::DrawKey{}, 0u, res, err)) {
+        return false;
+    }
+    out = std::move(res.tokens);
+    return true;
+}
+
+// Batched multi-slot DSpark draft block: runs K slots (5*K active rows) in a single batched draft launch
+// (20 or 40 rows), D2Hs only the 5*K active logit rows into scratch_host_ptr(), and extracts per-rank top-k.
+inline bool mtp_draft_batch_topk(Rank& r, const std::vector<MtpDraftItem>& items, const std::vector<int32_t>& meta,
+                                 const std::vector<int32_t>& list, uint32_t k, RankMtpTopK& topk_out,
+                                 std::string& err) {
+    if (items.empty()) return (err = "DSpark batch draft: no items", false);
+    const uint32_t active_rows = uint32_t(items.size()) * kMtpDraftRows;
+    MtpPlan* d = r.mtp == nullptr ? nullptr : draft_plan(*r.mtp, active_rows);
+    if (d == nullptr || d->views.kv.empty()) {
+        return (err = "DSpark batch draft: no plan for " + std::to_string(active_rows) + " rows", false);
+    }
+    const dw::DenseKvVa& kv = d->views.kv.front();
+    if (meta.size() != 4u * size_t(active_rows) || list.size() != size_t(kv.list_width) * active_rows) {
+        return (err = "DSpark batch draft: seq_meta or list off " + std::to_string(active_rows) + " rows", false);
+    }
+    std::vector<int32_t> row_slots(d->rows, -1);
+    for (size_t idx = 0u; idx < items.size(); ++idx) {
+        for (uint32_t j = 0u; j < kMtpDraftRows; ++j) row_slots[idx * kMtpDraftRows + j] = int32_t(items[idx].slot);
+    }
+    std::vector<int32_t> pad_meta(4u * size_t(d->rows), 0);
+    std::memcpy(pad_meta.data(), meta.data(), meta.size() * 4u);
+    for (uint32_t row = active_rows; row < d->rows; ++row) {
+        pad_meta[size_t(row) * 4u + 1u] = -1;
+    }
+    std::vector<int32_t> pad_list(size_t(kv.list_width) * d->rows, -1);
+    std::memcpy(pad_list.data(), list.data(), list.size() * 4u);
+
+    std::vector<ct::Card::PutSlice> ml_slices = {
+        ct::Card::PutSlice{kv.meta_va, pad_meta.data(), pad_meta.size() * 4u},
+        ct::Card::PutSlice{kv.mask_va, pad_list.data(), pad_list.size() * 4u},
+    };
+    Inputs in;
+    const bool ok = mtp_batch_tables(r, *d, row_slots, err) && r.card.put_batch(ml_slices, err) &&
+                    mtp_draft_batch_inputs(*d, d->driver.graph().spec().residual.hc_mult, slots_of(r), items, in, err) &&
+                    execute_on(r, d->driver, d->arena, in, collective_on(r, d->driver, d->arena), err);
+    if (!ok) return false;
+    const act::PlannedBuffer* buf = d->driver.activation_plan().find("step.logits");
+    uint64_t off = 0u, len = 0u;
+    if (buf == nullptr || !logit_row(buf->bytes, d->rows, 0u, off, len)) {
+        return (err = "DSpark batch draft: step.logits not planned for " + std::to_string(d->rows) + " rows", false);
+    }
+    const size_t   shard_elems = size_t(len / 4u);
+    const uint64_t copy_bytes  = uint64_t(active_rows) * len;
+    auto&          dev         = r.card.dev();
+    if (dev.scratch_host_ptr() != nullptr && dev.scratch_dev_va() != 0ULL && copy_bytes <= dev.scratch_bytes()) {
+        if (!dev.memcpy_d2h(dev.scratch_dev_va(), d->arena + buf->offset, copy_bytes, nullptr, &err)) {
+            return (err = "DSpark batch draft logits read back: " + err, false);
+        }
+        extract_rank_mtp_topk_rows(reinterpret_cast<const float*>(dev.scratch_host_ptr()), active_rows, shard_elems, k,
+                                   topk_out);
+        return true;
+    }
+    std::vector<float> tmp(size_t(copy_bytes / 4u));
+    if (!r.card.get(d->arena + buf->offset, tmp.data(), copy_bytes, err)) {
+        return (err = "DSpark batch draft logits read back: " + err, false);
+    }
+    extract_rank_mtp_topk_rows(tmp.data(), active_rows, shard_elems, k, topk_out);
     return true;
 }
 

@@ -43,9 +43,12 @@ public:
             slices_.push_back(slice);
         }
         size_ = align_up(cursor);
-        storage_.assign(checked_add(size_, kMetaAlignment - 1u), 0u);
+        // Page-align storage base and pad mapped size to 4096 B so DirectScalCard::map_host() can DMA zero-copy.
+        constexpr size_t kPageAlign = 4096u;
+        mapped_size_ = (checked_add(size_, kPageAlign - 1u) / kPageAlign) * kPageAlign;
+        storage_.assign(checked_add(mapped_size_, kPageAlign - 1u), 0u);
         const uintptr_t raw = reinterpret_cast<uintptr_t>(storage_.data());
-        base_offset_ = (kMetaAlignment - (raw % kMetaAlignment)) % kMetaAlignment;
+        base_offset_ = (kPageAlign - (raw % kPageAlign)) % kPageAlign;
     }
 
     MetaSlab(const MetaSlab&) = delete;
@@ -56,6 +59,7 @@ public:
     uint8_t* data() noexcept { return storage_.data() + base_offset_; }
     const uint8_t* data() const noexcept { return storage_.data() + base_offset_; }
     size_t size() const noexcept { return size_; }
+    size_t mapped_size() const noexcept { return mapped_size_; }
     size_t layers() const noexcept { return slices_.size(); }
     const LayerSlice& slice(size_t index) const { return slices_.at(index); }
 
@@ -88,6 +92,7 @@ private:
     std::vector<uint8_t>    storage_;
     size_t                  base_offset_ = 0u;
     size_t                  size_        = 0u;
+    size_t                  mapped_size_ = 0u;
 };
 
 } // namespace banz::dsv41::meta

@@ -129,7 +129,9 @@ bool has_indexer_elfs(const std::string& elf_dir) {
 static_assert(sv::kTailTokens == dw::kEngramMaxNgram - 1u, "a fed tail holds the n-gram look back");
 
 struct Work {
-    enum class Order : uint8_t { Step, StepBatch, Reset, Rollback, MtpCommit, MtpDraft, MtpDraftTopK, Quit };
+    enum class Order : uint8_t {
+        Step, StepBatch, Reset, Rollback, MtpCommit, MtpCommitBatch, MtpDraft, MtpDraftTopK, MtpDraftBatchTopK, Quit
+    };
 
     Order                            order              = Order::Step;
     uint32_t                         slot               = 0u;
@@ -142,10 +144,12 @@ struct Work {
     bool                             zero_overhead_sync = false;
     std::span<const int32_t>         tail{};         // Rollback: the slot's last kept tokens
     uint64_t                         committed = 0u; // Rollback: the slot's kept positions
-    uint32_t                         count     = 0u;       // MtpCommit: tap rows
+    uint32_t                         count     = 0u;       // MtpCommit: tap rows; MtpDraftTopK: k
     const uint16_t*                  tap       = nullptr;  // MtpCommit: {count, taps x hidden} BF16
     const std::vector<int32_t>*      meta      = nullptr;  // MtpDraft: every draft row's seq_meta
     const std::vector<int32_t>*      list      = nullptr;  // MtpDraft: every draft row's list
+    const std::vector<ss::MtpCommitRow>* commit_rows = nullptr; // MtpCommitBatch: mixed-slot commit rows
+    const std::vector<ss::MtpDraftItem>* draft_items = nullptr; // MtpDraftBatchTopK: mixed-slot draft items
 };
 
 // A chat slot's DSpark state on the host: the hidden tap rows its backbone steps fed (rank 0 logs them) and its rings'
@@ -234,6 +238,14 @@ public:
         return run(w, err);
     }
 
+    // DSpark batched multi-slot commit (up to 64 mixed-slot tap rows in one launch).
+    bool mtp_commit_batch(const std::vector<ss::MtpCommitRow>& rows, std::string& err) {
+        if (rows.empty()) return true;
+        Work w{Work::Order::MtpCommitBatch, 0u, 0, 0, false};
+        w.commit_rows = &rows;
+        return run(w, err);
+    }
+
     // DSpark: the draft block of slot `slot` at `p` after `anchor` on every rank; leaves each rank's
     // logits shard in `mtp_shards_` so the caller can read via `mtp_shards_ref()` with zero copy.
     bool mtp_draft_inplace(uint32_t slot, int32_t p, int32_t anchor, const std::vector<int32_t>& meta,
@@ -254,6 +266,17 @@ public:
         w.count = k;
         w.meta  = &meta;
         w.list  = &list;
+        return run(w, err);
+    }
+
+    // DSpark batched multi-slot parallel top-k draft (up to 8 slots / 40 rows in one launch).
+    bool mtp_draft_batch_topk_inplace(const std::vector<ss::MtpDraftItem>& items, const std::vector<int32_t>& meta,
+                                      const std::vector<int32_t>& list, uint32_t k, std::string& err) {
+        Work w{Work::Order::MtpDraftBatchTopK, 0u, 0, 0, true};
+        w.count       = k;
+        w.meta        = &meta;
+        w.list        = &list;
+        w.draft_items = &items;
         return run(w, err);
     }
 
@@ -423,12 +446,12 @@ private:
     // Rank 0's DSpark tap sink: the collapsed hidden tap of the launch rows `fed` names (ascending; one read of their
     // span, ss::read_hidden_tap) logged by chat slot and position.
     ss::TapSink tap_logger(ss::Rank& r) {
-        return [this, copy = banz::dsv41::cardtool::host_copy(r.card)](
+        return [this, &card = r.card](
                    const dw::RankDriver& d, uint64_t arena, const std::vector<ss::TapRow>& fed, std::string& err) {
             if (fed.empty()) return true;
             const uint32_t        first = fed.front().row, n = fed.back().row + 1u - first;
             std::vector<uint16_t> rows;
-            if (fed.back().row < first || !ss::read_hidden_tap(d, arena, first, n, copy, rows, err)) return false;
+            if (fed.back().row < first || !ss::read_hidden_tap_card(card, d, arena, first, n, rows, err)) return false;
             const size_t width = rows.size() / n;
             for (const ss::TapRow& t : fed) {
                 MtpSlot* s = mtp_slot(t.slot);
@@ -447,7 +470,15 @@ private:
     static bool apply_mtp(ss::Rank& r, const Work& w, std::vector<float>& shard, ss::RankMtpTopK& topk_out,
                           std::string& err) {
         if (w.order == Work::Order::MtpCommit) return ss::mtp_commit(r, w.slot, w.position, w.count, w.tap, err);
+        if (w.order == Work::Order::MtpCommitBatch) {
+            if (w.commit_rows == nullptr) return (err = "DSpark batch commit missing rows", false);
+            return ss::mtp_commit_batch(r, *w.commit_rows, err);
+        }
         if (w.meta == nullptr || w.list == nullptr) return (err = "DSpark draft work missing its lists", false);
+        if (w.order == Work::Order::MtpDraftBatchTopK) {
+            if (w.draft_items == nullptr) return (err = "DSpark batch draft missing items", false);
+            return ss::mtp_draft_batch_topk(r, *w.draft_items, *w.meta, *w.list, w.count, topk_out, err);
+        }
         if (w.order == Work::Order::MtpDraftTopK) {
             return ss::mtp_draft_topk(r, w.slot, w.position, w.token, *w.meta, *w.list, w.count, topk_out, err);
         }
@@ -460,8 +491,9 @@ private:
                       ss::RankMtpTopK& mtp_topk, std::string& err) {
         if (w.order == Work::Order::Reset) return ss::reset_slot(r, w.slot, err);
         if (w.order == Work::Order::Rollback) return ss::rollback_slot(r, w.slot, w.tail, w.committed, err);
-        if (w.order == Work::Order::MtpCommit || w.order == Work::Order::MtpDraft ||
-            w.order == Work::Order::MtpDraftTopK) {
+        if (w.order == Work::Order::MtpCommit || w.order == Work::Order::MtpCommitBatch ||
+            w.order == Work::Order::MtpDraft || w.order == Work::Order::MtpDraftTopK ||
+            w.order == Work::Order::MtpDraftBatchTopK) {
             return apply_mtp(r, w, mtp_shard, mtp_topk, err);
         }
         if (w.order == Work::Order::StepBatch) {
@@ -748,12 +780,180 @@ public:
         return flush(slot, *s, p + int32_t(kept), err);
     }
 
+    // Batched multi-slot draft: flushes uncommitted tap rows across all slots in ONE commit batch, then runs
+    // up to 8 slots (40 rows) per single batched draft launch and extracts greedy or sampled Markov walks.
+    bool draft_batch(const std::vector<sv::DraftReq>& reqs, std::vector<sv::DraftOut>& outs,
+                     std::string& err) override {
+        outs.assign(reqs.size(), sv::DraftOut{});
+        if (reqs.empty()) return true;
+        std::vector<std::pair<uint32_t, int32_t>> to_flush;
+        to_flush.reserve(reqs.size());
+        std::vector<size_t> ready;
+        ready.reserve(reqs.size());
+        for (size_t i = 0u; i < reqs.size(); ++i) {
+            const sv::DraftReq& r = reqs[i];
+            if (r.depth == 0u) continue;
+            MtpSlot* s = crew_.mtp_slot(r.slot);
+            if (s == nullptr) { skip("slot " + std::to_string(r.slot) + " has no DSpark state"); continue; }
+            if (r.p < 0 || uint64_t(r.p) + ss::kMtpDraftRows > positions_) continue;
+            to_flush.push_back({r.slot, r.p});
+            ready.push_back(i);
+        }
+        if (ready.empty()) return true;
+        if (!flush_batch(to_flush, err)) return false;
+
+        // Fast single-slot path: reuse the 5-row draft plan directly with zero padding.
+        if (ready.size() == 1u) {
+            const size_t        idx = ready[0];
+            const sv::DraftReq& r   = reqs[idx];
+            MtpSlot*            s   = crew_.mtp_slot(r.slot);
+            std::vector<int32_t> meta, list;
+            std::string          why;
+            if (!s->ring.draft_lists(r.p, ss::kMtpDraftRows, ss::kMtpListWidth, meta, list, &why)) return skip(why);
+            if (!crew_.mtp_draft_topk_inplace(r.slot, r.p, r.anchor, meta, list, kWalkCandidates, err)) return false;
+            s->ring.drafted(r.p, ss::kMtpDraftRows);
+            sv::mtp::MarkovWalkResult wres;
+            if (!ss::mtp_walk_topk_slice(cfg_, tables_.pairs(), crew_.mtp_topk_ref(), 0u, crew_.vocab(), r.anchor,
+                                         r.depth, kWalkCandidates, r.shape, r.key, r.base_pos, wres, why)) {
+                return skip(why);
+            }
+            outs[idx].tokens = std::move(wres.tokens);
+            outs[idx].q_rows = std::move(wres.q_rows);
+            return true;
+        }
+
+        const size_t max_slots_per_launch = std::max<size_t>(1u, ss::kMtpDraftBatchRows.back() / ss::kMtpDraftRows);
+        std::vector<ss::MtpDraftItem> items;
+        std::vector<size_t>           chunk_req_idx;
+        std::vector<int32_t>          meta_all, list_all, meta_one, list_one;
+        for (size_t off = 0u; off < ready.size(); off += max_slots_per_launch) {
+            const size_t end = std::min(ready.size(), off + max_slots_per_launch);
+            items.clear();
+            chunk_req_idx.clear();
+            meta_all.clear();
+            list_all.clear();
+            for (size_t j = off; j < end; ++j) {
+                const size_t        idx = ready[j];
+                const sv::DraftReq& r   = reqs[idx];
+                MtpSlot*            s   = crew_.mtp_slot(r.slot);
+                std::string         why;
+                meta_one.clear();
+                list_one.clear();
+                if (!s->ring.draft_lists(r.p, ss::kMtpDraftRows, ss::kMtpListWidth, meta_one, list_one, &why)) {
+                    skip(why);
+                    continue;
+                }
+                items.push_back(ss::MtpDraftItem{r.slot, r.p, r.anchor});
+                chunk_req_idx.push_back(idx);
+                meta_all.insert(meta_all.end(), meta_one.begin(), meta_one.end());
+                list_all.insert(list_all.end(), list_one.begin(), list_one.end());
+            }
+            if (items.empty()) continue;
+            if (items.size() == 1u) {
+                const size_t        idx = chunk_req_idx[0];
+                const sv::DraftReq& r   = reqs[idx];
+                MtpSlot*            s   = crew_.mtp_slot(r.slot);
+                if (!crew_.mtp_draft_topk_inplace(r.slot, r.p, r.anchor, meta_all, list_all, kWalkCandidates, err)) {
+                    return false;
+                }
+                s->ring.drafted(r.p, ss::kMtpDraftRows);
+                sv::mtp::MarkovWalkResult wres;
+                std::string why;
+                if (!ss::mtp_walk_topk_slice(cfg_, tables_.pairs(), crew_.mtp_topk_ref(), 0u, crew_.vocab(), r.anchor,
+                                             r.depth, kWalkCandidates, r.shape, r.key, r.base_pos, wres, why)) {
+                    skip(why);
+                    continue;
+                }
+                outs[idx].tokens = std::move(wres.tokens);
+                outs[idx].q_rows = std::move(wres.q_rows);
+                continue;
+            }
+            if (!crew_.mtp_draft_batch_topk_inplace(items, meta_all, list_all, kWalkCandidates, err)) return false;
+            for (size_t k = 0u; k < items.size(); ++k) {
+                const size_t        idx = chunk_req_idx[k];
+                const sv::DraftReq& r   = reqs[idx];
+                MtpSlot*            s   = crew_.mtp_slot(r.slot);
+                s->ring.drafted(r.p, ss::kMtpDraftRows);
+                sv::mtp::MarkovWalkResult wres;
+                std::string why;
+                if (!ss::mtp_walk_topk_slice(cfg_, tables_.pairs(), crew_.mtp_topk_ref(),
+                                             uint32_t(k) * ss::kMtpDraftRows, crew_.vocab(), r.anchor, r.depth,
+                                             kWalkCandidates, r.shape, r.key, r.base_pos, wres, why)) {
+                    skip(why);
+                    continue;
+                }
+                outs[idx].tokens = std::move(wres.tokens);
+                outs[idx].q_rows = std::move(wres.q_rows);
+            }
+        }
+        return true;
+    }
+
+    // Batched multi-slot commit: applies ring rollback cuts per slot and flushes all kept tap rows in <=64-row launches.
+    bool commit_batch(const std::vector<sv::CommitReq>& reqs, std::string& err) override {
+        if (reqs.empty()) return true;
+        std::vector<std::pair<uint32_t, int32_t>> to_flush;
+        to_flush.reserve(reqs.size());
+        for (const sv::CommitReq& r : reqs) {
+            MtpSlot* s = crew_.mtp_slot(r.slot);
+            if (s == nullptr || r.kept == 0u || r.p < 0) {
+                skip("a commit of " + std::to_string(r.kept) + " rows");
+                continue;
+            }
+            const dw::mtp::KvRollbackPlan cut = dw::mtp::compute_kv_rollback_plan(
+                uint32_t(r.p), std::min(r.kept, ss::kMtpDraftRows), ss::kMtpDraftRows, s->ring.window(),
+                s->ring.ring());
+            if (!cut.valid) { skip(cut.error); continue; }
+            s->ring.taken_back(cut);
+            to_flush.push_back({r.slot, r.p + int32_t(r.kept)});
+        }
+        return flush_batch(to_flush, err);
+    }
+
 private:
     bool skip(const std::string& why) {
         if (!warned_) {
             std::fprintf(stderr, "[WARN] DSpark: no drafts (%s); later refusals are not logged\n", why.c_str());
         }
         warned_ = true;
+        return true;
+    }
+
+    // Gathers uncommitted tap rows across all requested `{slot, end}` pairs and commits in <= 64-row batched launches.
+    bool flush_batch(const std::vector<std::pair<uint32_t, int32_t>>& reqs, std::string& err) {
+        if (reqs.empty()) return true;
+        if (reqs.size() == 1u) {
+            MtpSlot* s = crew_.mtp_slot(reqs[0].first);
+            return s == nullptr ? true : flush(reqs[0].first, *s, reqs[0].second, err);
+        }
+        const uint32_t max_rows = ss::kMtpCommitRows.back();
+        std::vector<ss::MtpCommitRow> all;
+        for (const auto& [slot, end] : reqs) {
+            MtpSlot* s = crew_.mtp_slot(slot);
+            if (s == nullptr) continue;
+            for (const auto& [first, n] : dw::mtp_commit_runs(s->ring, s->taps, end, max_rows)) {
+                for (uint32_t j = 0u; j < n; ++j) {
+                    const int32_t   pos = first + int32_t(j);
+                    const uint16_t* ptr = s->taps.row(pos);
+                    if (ptr == nullptr) {
+                        return (err = "DSpark batch commit missing tap of slot " + std::to_string(slot) + " at " +
+                                      std::to_string(pos),
+                                false);
+                    }
+                    all.push_back(ss::MtpCommitRow{slot, pos, ptr});
+                }
+            }
+        }
+        if (all.empty()) return true;
+        std::vector<ss::MtpCommitRow> chunk;
+        for (size_t off = 0u; off < all.size(); off += max_rows) {
+            const size_t end = std::min(all.size(), off + max_rows);
+            chunk.assign(all.begin() + std::ptrdiff_t(off), all.begin() + std::ptrdiff_t(end));
+            if (!crew_.mtp_commit_batch(chunk, err)) return false;
+            for (const ss::MtpCommitRow& item : chunk) {
+                if (MtpSlot* s = crew_.mtp_slot(item.slot)) s->ring.committed(item.position, 1u);
+            }
+        }
         return true;
     }
 

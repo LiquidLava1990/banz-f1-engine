@@ -25,6 +25,9 @@
 #include <tuple>
 #include <unordered_map>
 #include <utility>
+#if defined(__AVX512F__)
+#include <immintrin.h>
+#endif
 
 namespace banz::dsv41 {
 namespace {
@@ -1052,7 +1055,33 @@ bool collapse_hc_rows(const uint8_t* raw, size_t bytes, uint32_t rows, uint32_t 
             const uint8_t* p2 = p1 + h_bytes;
             const uint8_t* p3 = p2 + h_bytes;
             uint16_t* dst = out.data() + r * hidden;
-            for (size_t c = 0; c < hidden; ++c) {
+            size_t c = 0u;
+#if defined(__AVX512F__)
+            const __m512  v_quarter = _mm512_set1_ps(0.25f);
+            const __m512i v_7fff    = _mm512_set1_epi32(0x7FFF);
+            const __m512i v_one     = _mm512_set1_epi32(1);
+            const __m512i v_qnan    = _mm512_set1_epi32(0x40);
+            for (; c + 16u <= hidden; c += 16u) {
+                auto load16_f32 = [](const uint8_t* p) noexcept -> __m512 {
+                    __m256i u16 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
+                    __m512i u32 = _mm512_slli_epi32(_mm512_cvtepu16_epi32(u16), 16);
+                    return _mm512_castsi512_ps(u32);
+                };
+                __m512 a   = load16_f32(p0 + c * 2u);
+                __m512 b   = load16_f32(p1 + c * 2u);
+                __m512 x   = load16_f32(p2 + c * 2u);
+                __m512 d   = load16_f32(p3 + c * 2u);
+                __m512 avg = _mm512_mul_ps(_mm512_add_ps(_mm512_add_ps(_mm512_add_ps(a, b), x), d), v_quarter);
+                __m512i bits = _mm512_castps_si512(avg);
+                __mmask16 nan_m = _mm512_cmp_ps_mask(avg, avg, _CMP_UNORD_Q);
+                __m512i lsb   = _mm512_and_si512(_mm512_srli_epi32(bits, 16), v_one);
+                __m512i r_res = _mm512_srli_epi32(_mm512_add_epi32(_mm512_add_epi32(bits, v_7fff), lsb), 16);
+                __m512i n_res = _mm512_or_si512(_mm512_srli_epi32(bits, 16), v_qnan);
+                __m512i fin   = _mm512_mask_blend_epi32(nan_m, r_res, n_res);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + c), _mm512_cvtepi32_epi16(fin));
+            }
+#endif
+            for (; c < hidden; ++c) {
                 const float sum = ((bf16_to_f32(load_u16(p0 + c * 2u)) + bf16_to_f32(load_u16(p1 + c * 2u))) +
                                    bf16_to_f32(load_u16(p2 + c * 2u))) + bf16_to_f32(load_u16(p3 + c * 2u));
                 dst[c] = f32_to_bf16(sum * 0.25f);
