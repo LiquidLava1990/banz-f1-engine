@@ -67,12 +67,21 @@ public:
     virtual uint64_t free_hbm_bytes() const = 0;
 };
 
+struct TopkRow {
+    std::array<banz_topk::TopkCandidate, kSampleTopK> cands{};
+    uint32_t                                         count = 0u;
+    bool                                             valid = false;
+};
+
+inline std::vector<int32_t> best_ids(const std::vector<float>& logits, size_t k);
+
 struct BatchRow {
     uint32_t slot_id     = 0u;
     int32_t  position    = 0;
     int32_t  token       = 0;
     bool     want_logits = false;
     bool     want_greedy = false;
+    bool     want_topk   = false;
 };
 
 // Multi-row step interface consumed by BatchLoop (protocol v2).
@@ -104,6 +113,38 @@ public:
             if (i < logits_out.size() && !logits_out[i].empty()) {
                 const auto it = std::max_element(logits_out[i].begin(), logits_out[i].end());
                 if (std::isfinite(*it)) greedy_out[i] = int32_t(it - logits_out[i].begin());
+            }
+            if (!rows[i].want_logits && i < logits_out.size()) logits_out[i].clear();
+        }
+        return true;
+    }
+    // Multi-row step that also returns pre-reduced top-64 BF16 candidates (`topk_out[i]`) for rows with
+    // `want_topk == true`, avoiding full-vocab gather across TP ranks for T > 0 sampled decode & MTP verify.
+    virtual bool step_batch_reduced(const std::vector<BatchRow>& rows,
+                                    uint32_t padded_bucket,
+                                    bool zero_overhead_sync,
+                                    std::vector<std::vector<float>>& logits_out,
+                                    std::vector<int32_t>& greedy_out,
+                                    std::vector<TopkRow>& topk_out,
+                                    std::string& err) {
+        std::vector<BatchRow> req = rows;
+        for (BatchRow& r : req) {
+            if (r.want_topk) r.want_logits = true;
+        }
+        if (!step_batch_greedy(req, padded_bucket, zero_overhead_sync, logits_out, greedy_out, err)) return false;
+        topk_out.assign(rows.size(), TopkRow{});
+        for (size_t i = 0u; i < rows.size(); ++i) {
+            if (!rows[i].want_topk) continue;
+            if (i < logits_out.size() && !logits_out[i].empty()) {
+                const std::vector<float>& row = logits_out[i];
+                if (std::isfinite(*std::max_element(row.begin(), row.end()))) {
+                    const std::vector<int32_t> top = best_ids(row, kSampleTopK);
+                    topk_out[i].count = static_cast<uint32_t>(std::min<size_t>(top.size(), kSampleTopK));
+                    for (uint32_t j = 0u; j < topk_out[i].count; ++j) {
+                        topk_out[i].cands[j] = {banz_topk::f32_to_bf16_rne(row[size_t(top[j])]), top[j]};
+                    }
+                    topk_out[i].valid = (topk_out[i].count > 0u);
+                }
             }
             if (!rows[i].want_logits && i < logits_out.size()) logits_out[i].clear();
         }
@@ -400,10 +441,10 @@ public:
                 lane.q_rows = std::move(o.q_rows);
                 const bool is_greedy = reqs[size_t(ri)].shape.greedy();
                 lane.first_row = rows.size();
-                rows.push_back(BatchRow{lane.slot, lane.position, lane.anchor, !is_greedy, is_greedy});
+                rows.push_back(BatchRow{lane.slot, lane.position, lane.anchor, false, is_greedy, !is_greedy});
                 for (size_t j = 0u; j < lane.drafts.size(); ++j) {
                     rows.push_back(BatchRow{lane.slot, lane.position + int32_t(j + 1u), lane.drafts[j],
-                                            !is_greedy, is_greedy});
+                                            false, is_greedy, !is_greedy});
                 }
             }
         }
@@ -482,6 +523,64 @@ public:
                 cands[j] = {banz_topk::f32_to_bf16_rne(row[size_t(top[j])]), top[j]};
             }
             const uint32_t n = banz_topk::topk64_distribution(cands.data(), uint32_t(top.size()), tp,
+                                                              dist_ids.data(), dist_probs.data());
+            if (n == 0u) {
+                return (err = "sampled verify of slot " + std::to_string(lane.slot) + ": empty target distribution",
+                        false);
+            }
+            p_rows[r].ids.assign(dist_ids.begin(), dist_ids.begin() + std::ptrdiff_t(n));
+            p_rows[r].probs.assign(dist_probs.begin(), dist_probs.begin() + std::ptrdiff_t(n));
+        }
+        const std::span<const banz::spec::SparseDist> q_span =
+            (lane.q_rows.size() == lane.drafts.size()) ? std::span<const banz::spec::SparseDist>(lane.q_rows)
+                                                       : std::span<const banz::spec::SparseDist>{};
+        const banz::spec::ChainResult res = banz::spec::verify_chain(p_rows, q_span, lane.drafts, key, base_pos);
+        if (res.next < 0) {
+            return (err = "sampled verify of slot " + std::to_string(lane.slot) + ": verify_chain failed", false);
+        }
+        lane.accepted = res.kept;
+        lane.sampled_picks.clear();
+        lane.sampled_picks.reserve(size_t(res.kept) + 1u);
+        auto make_pick = [](int32_t tok, const banz::spec::SparseDist& p) noexcept {
+            const double pr = p.prob_of(tok);
+            const double lp = pr > 0.0 ? std::log(pr) : -std::numeric_limits<double>::infinity();
+            return Pick{tok, pr, lp};
+        };
+        for (uint32_t i = 0u; i < res.kept; ++i) {
+            lane.sampled_picks.push_back(make_pick(lane.drafts[i], p_rows[i]));
+        }
+        lane.sampled_picks.push_back(make_pick(res.next, p_rows[res.kept]));
+        stats_.drafted += lane.drafts.size();
+        stats_.accepted += res.kept;
+        stats_.verifies += 1u;
+        return true;
+    }
+
+    // Zero-gather lossless rejection-sampled verify using per-rank pre-reduced top-64 BF16 candidates.
+    bool accept_sampled_topk(SpecLane& lane, const std::vector<TopkRow>& topk_rows,
+                             const p3::SamplingParams& sp, const banz::spec::DrawKey& key, uint64_t base_pos,
+                             std::string& err) {
+        const size_t rows = lane.drafts.size() + 1u;
+        if (lane.first_row + rows > topk_rows.size()) {
+            return (err = "sampled verify of slot " + std::to_string(lane.slot) + ": rows past the step's topk rows",
+                    false);
+        }
+        banz_topk::TopkSamplingParams tp{};
+        tp.temperature = sp.temperature;
+        tp.top_k       = sp.top_k;
+        tp.top_p       = sp.top_p;
+        tp.min_p       = sp.min_p;
+        tp.seed        = sp.seed;
+
+        std::vector<banz::spec::SparseDist> p_rows(rows);
+        std::array<int32_t, kSampleTopK> dist_ids{};
+        std::array<double, kSampleTopK>  dist_probs{};
+        for (size_t r = 0u; r < rows; ++r) {
+            const TopkRow& tr = topk_rows[lane.first_row + r];
+            if (!tr.valid || tr.count == 0u) {
+                return (err = "sampled verify of slot " + std::to_string(lane.slot) + ": non-finite logits", false);
+            }
+            const uint32_t n = banz_topk::topk64_distribution(tr.cands.data(), tr.count, tp,
                                                               dist_ids.data(), dist_probs.data());
             if (n == 0u) {
                 return (err = "sampled verify of slot " + std::to_string(lane.slot) + ": empty target distribution",
@@ -797,6 +896,19 @@ inline Pick sample(const std::vector<float>& logits, const p3::SamplingParams& s
     return o.token_id < 0 || o.score_nan ? Pick{} : Pick{o.token_id, o.prob, o.logprob};
 }
 
+// Zero-gather sampled pick from pre-reduced top-64 BF16 candidates (bit-exact with sample()).
+inline Pick sample_from_topk(const TopkRow& tr, const p3::SamplingParams& sp, uint64_t step) {
+    if (!tr.valid || tr.count == 0u) return Pick{};
+    banz_topk::TopkSamplingParams tp;
+    tp.temperature = sp.temperature;
+    tp.top_k       = sp.top_k;
+    tp.top_p       = sp.top_p;
+    tp.min_p       = sp.min_p;
+    tp.seed        = sp.seed;
+    const banz_topk::TopkSampleOutcome o = banz_topk::sample_from_topk64(tr.cands.data(), tr.count, tp, step);
+    return o.token_id < 0 || o.score_nan ? Pick{} : Pick{o.token_id, o.prob, o.logprob};
+}
+
 // Why a request cannot run (empty when it can).
 inline std::string refusal(const p3::StdioGenerateReq& req, uint32_t max_positions, size_t vocab) {
     if (req.prompt_ids.empty()) return "empty prompt";
@@ -1082,8 +1194,9 @@ public:
         if (!build_rows(plan, rows, pf_logit_idx, err)) return fail_all(err);
         std::vector<std::vector<float>> logits;
         std::vector<int32_t>            greedy_tokens;
-        if (!dispatch_batch(plan, rows, logits, greedy_tokens, err)) return fail_all(err);
-        if (!apply_decode_outputs(rows, logits, greedy_tokens)) return false;
+        std::vector<TopkRow>            topk_rows;
+        if (!dispatch_batch(plan, rows, logits, greedy_tokens, topk_rows, err)) return fail_all(err);
+        if (!apply_decode_outputs(rows, logits, greedy_tokens, topk_rows)) return false;
         if (!apply_prefill_outputs(plan, rows, logits, greedy_tokens, pf_logit_idx)) return false;
         emit_queued_heartbeats(false);
         ++steps_;
@@ -1381,7 +1494,7 @@ private:
             lanes_.push_back(std::move(lane));
             if (depth == 0u) {
                 lanes_[li].first_row = rows.size();
-                rows.push_back(BatchRow{d.slot_id, d.position, ar.pending_token, !is_greedy, is_greedy});
+                rows.push_back(BatchRow{d.slot_id, d.position, ar.pending_token, false, is_greedy, !is_greedy});
             } else {
                 draft_indices.push_back(li);
                 draft_reqs.push_back(DraftReq{d.slot_id, d.position, ar.pending_token, depth,
@@ -1418,16 +1531,18 @@ private:
                         const std::vector<BatchRow>& rows,
                         std::vector<std::vector<float>>& logits,
                         std::vector<int32_t>& greedy_tokens,
+                        std::vector<TopkRow>& topk_rows,
                         std::string& err) {
         size_t n_dec = 0u;  // the decode rows: every lane's anchor and drafts
         for (const SpecLane& l : lanes_) n_dec += 1u + l.drafts.size();
         const size_t n_pf = rows.size() - n_dec;
         if (prefill_batch_size_ == 0u || n_pf <= size_t(prefill_batch_size_)) {
-            return stepper_.step_batch_greedy(rows, plan.padded_decode_bucket, plan.zos.zero_overhead_sync,
-                                              logits, greedy_tokens, err);
+            return stepper_.step_batch_reduced(rows, plan.padded_decode_bucket, plan.zos.zero_overhead_sync,
+                                               logits, greedy_tokens, topk_rows, err);
         }
         logits.assign(rows.size(), {});
         greedy_tokens.assign(rows.size(), -1);
+        topk_rows.assign(rows.size(), TopkRow{});
         size_t pos = 0u;
         while (pos < rows.size()) {
             const size_t take = (pos == 0u) ? (n_dec + size_t(prefill_batch_size_)) : size_t(prefill_batch_size_);
@@ -1435,15 +1550,20 @@ private:
             std::vector<BatchRow> chunk(rows.begin() + std::ptrdiff_t(pos), rows.begin() + std::ptrdiff_t(end));
             std::vector<std::vector<float>> chunk_logits;
             std::vector<int32_t>            chunk_greedy;
+            std::vector<TopkRow>            chunk_topk;
             const uint32_t bucket = pos == 0u ? plan.padded_decode_bucket : 0u;
             const bool     zos    = pos == 0u && plan.zos.zero_overhead_sync;
-            if (!stepper_.step_batch_greedy(chunk, bucket, zos, chunk_logits, chunk_greedy, err)) return false;
-            if (chunk_logits.size() != chunk.size() || chunk_greedy.size() != chunk.size()) {
-                return (err = "step_batch_greedy returned mismatched output count", false);
+            if (!stepper_.step_batch_reduced(chunk, bucket, zos, chunk_logits, chunk_greedy, chunk_topk, err)) {
+                return false;
+            }
+            if (chunk_logits.size() != chunk.size() || chunk_greedy.size() != chunk.size() ||
+                chunk_topk.size() != chunk.size()) {
+                return (err = "step_batch_reduced returned mismatched output count", false);
             }
             for (size_t i = 0u; i < chunk.size(); ++i) {
                 logits[pos + i]        = std::move(chunk_logits[i]);
                 greedy_tokens[pos + i] = chunk_greedy[i];
+                topk_rows[pos + i]     = chunk_topk[i];
             }
             pos = end;
         }
@@ -1452,11 +1572,12 @@ private:
 
     bool apply_decode_outputs(const std::vector<BatchRow>& rows,
                               const std::vector<std::vector<float>>& logits,
-                              const std::vector<int32_t>& greedy_tokens) {
+                              const std::vector<int32_t>& greedy_tokens,
+                              const std::vector<TopkRow>& topk_rows) {
         std::vector<std::pair<const SpecLane*, const FedTail*>> to_settle;
         to_settle.reserve(lanes_.size());
         for (SpecLane& lane : lanes_) {
-            if (!apply_lane(lane, rows, logits, greedy_tokens, to_settle)) return false;
+            if (!apply_lane(lane, rows, logits, greedy_tokens, topk_rows, to_settle)) return false;
         }
         if (!to_settle.empty() && spec_ != nullptr) {
             std::string err;
@@ -1475,17 +1596,23 @@ private:
     bool apply_lane(SpecLane& lane, const std::vector<BatchRow>& rows,
                     const std::vector<std::vector<float>>& logits,
                     const std::vector<int32_t>& greedy_tokens,
+                    const std::vector<TopkRow>& topk_rows,
                     std::vector<std::pair<const SpecLane*, const FedTail*>>& to_settle) {
         const uint32_t sid = lane.slot;
         const uint64_t id  = active_[sid].req.id;
         std::string    err;
         const bool use_greedy = lane.first_row < rows.size() && rows[lane.first_row].want_greedy;
+        const bool use_topk   = lane.first_row < rows.size() && rows[lane.first_row].want_topk;
         if (!lane.drafts.empty()) {
             const bool ok = use_greedy
                                 ? spec_->accept_greedy(lane, greedy_tokens, err)
-                                : spec_->accept_sampled(lane, logits, active_[sid].req.sampling,
-                                                        make_draw_key(id, active_[sid].req.sampling),
-                                                        active_[sid].stats.output_tokens, err);
+                                : (use_topk
+                                       ? spec_->accept_sampled_topk(lane, topk_rows, active_[sid].req.sampling,
+                                                                    make_draw_key(id, active_[sid].req.sampling),
+                                                                    active_[sid].stats.output_tokens, err)
+                                       : spec_->accept_sampled(lane, logits, active_[sid].req.sampling,
+                                                               make_draw_key(id, active_[sid].req.sampling),
+                                                               active_[sid].stats.output_tokens, err));
             if (!ok) return fail_all(err);
         }
         for (uint32_t i = 0; i <= lane.accepted; ++i) {
@@ -1498,6 +1625,8 @@ private:
                 ok = handle_sampled_greedy(sid, greedy_tokens[lane.first_row + i]);
             } else if (!lane.sampled_picks.empty()) {
                 ok = handle_sampled_pick(sid, lane.sampled_picks[i]);
+            } else if (use_topk) {
+                ok = handle_sampled_topk(sid, topk_rows[lane.first_row + i]);
             } else {
                 ok = handle_sampled(sid, logits[lane.first_row + i]);
             }
@@ -1610,6 +1739,21 @@ private:
             return true;
         }
         const Pick k = sample(logits, ar.req.sampling, ar.stats.output_tokens);
+        return handle_pick(sid, k);
+    }
+
+    bool handle_sampled_topk(uint32_t sid, const TopkRow& tr) {
+        ActiveReq& ar = active_[sid];
+        if (inbox_.cancelled(ar.req.id)) {
+            emit_cancel(ar.req.id, ar.v2_frame, ar.thinking, ar.stats);
+            inbox_.clear_cancel(ar.req.id);
+            slot_tokens_[sid].clear();
+            slot_cached_prompt_len_[sid] = 0u;
+            slot_prompt_end_logits_[sid].clear();
+            release_slot(sid, false);
+            return true;
+        }
+        const Pick k = sample_from_topk(tr, ar.req.sampling, ar.stats.output_tokens);
         return handle_pick(sid, k);
     }
 

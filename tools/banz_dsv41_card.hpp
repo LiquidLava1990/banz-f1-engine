@@ -64,9 +64,10 @@ public:
     // Batched async H2D through the card's 16 MiB pinned staging buffer (packs multiple small/medium
     // transfers into 64B-aligned slices and issues 1 single PDMA CG wait per scratch fill).
     struct PutSlice {
-        uint64_t    dst_va = 0u;
-        const void* src    = nullptr; // nullptr => zero-fill `bytes`
-        uint64_t    bytes  = 0u;
+        uint64_t    dst_va     = 0u;
+        const void* src        = nullptr; // nullptr => zero-fill `bytes` (ignored when src_dev_va != 0)
+        uint64_t    bytes      = 0u;
+        uint64_t    src_dev_va = 0ULL;    // optional already-mapped host dev VA for direct zero-copy PDMA
     };
     bool put_batch(const std::vector<PutSlice>& slices, std::string& err) {
         if (slices.empty()) return true;
@@ -98,6 +99,14 @@ public:
         };
         for (const PutSlice& s : slices) {
             if (s.bytes == 0u) continue;
+            if (s.src_dev_va != 0ULL) {
+                if (!card_.submit_pdma_async(ge::kPdmaHost2Dev, s.dst_va, s.src_dev_va, s.bytes,
+                                             &last_target, &err)) {
+                    return false;
+                }
+                pending = true;
+                continue;
+            }
             if (s.bytes > cap) {
                 if (!flush()) return false;
                 if (s.src != nullptr) {
@@ -179,11 +188,18 @@ inline std::vector<int32_t> iota_positions(uint32_t first, uint32_t count) {
 
 // Every StepIn buffer of the plan from `in`, byte counts checked (an empty entry is zeros of the planned size); a
 // StepIn without an entry is refused by name. Batches all StepIn H2D PDMAs into 1 CG wait via scratch_host_ptr().
-inline bool fill_inputs(Card& card, const act::ActivationPlan& plan, uint64_t arena, const Inputs& in, std::string& err) {
+inline bool fill_inputs(Card& card, const act::ActivationPlan& plan, uint64_t arena, const Inputs& in, std::string& err,
+                        const std::unordered_map<std::string, uint64_t>* dev_va_overrides = nullptr) {
     std::vector<Card::PutSlice> slices;
     slices.reserve(24u);
     for (const act::PlannedBuffer& b : plan.buffers) {
         if (b.kind != act::Role::StepIn) continue;
+        if (dev_va_overrides != nullptr) {
+            if (const auto oit = dev_va_overrides->find(b.name); oit != dev_va_overrides->end() && oit->second != 0ULL) {
+                slices.push_back(Card::PutSlice{arena + b.offset, nullptr, b.bytes, oit->second});
+                continue;
+            }
+        }
         const auto it = in.find(b.name);
         if (it == in.end()) return (err = "no host bytes for step input " + b.name, false);
         if (!it->second.empty() && it->second.size() != b.bytes) {
@@ -191,7 +207,7 @@ inline bool fill_inputs(Card& card, const act::ActivationPlan& plan, uint64_t ar
                               std::to_string(b.bytes) + " B",
                     false);
         }
-        slices.push_back(Card::PutSlice{arena + b.offset, it->second.empty() ? nullptr : it->second.data(), b.bytes});
+        slices.push_back(Card::PutSlice{arena + b.offset, it->second.empty() ? nullptr : it->second.data(), b.bytes, 0ULL});
     }
     return card.put_batch(slices, err);
 }

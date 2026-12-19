@@ -26,6 +26,9 @@
 #include <thread>
 #include <unordered_map>
 #include <vector>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 namespace banz::dsv41 {
 
@@ -160,6 +163,11 @@ struct MmeAttnCache {
     std::unordered_map<uint64_t, HostSeqMetaView>    host_mask_lists;
     std::unordered_map<uint64_t, std::vector<int32_t>> step_seq_meta;
     std::vector<int32_t>                               scratch_mask_buf;
+    // Zero-copy PMMU-mapped THP host buffer for lp.mask_va D2H (eliminates 16 MiB split + 17.83 MiB CPU memcpy/layer).
+    void*                                              mask_dma_host   = nullptr;
+    uint64_t                                           mask_dma_dev_va = 0ULL;
+    size_t                                             mask_dma_bytes  = 0u;
+    bool                                               mask_dma_failed = false;
     // Keyed by (bt_va, slot): 1 row of block_tables per unique active slot.
     std::unordered_map<uint64_t, std::vector<int32_t>> step_bt_rows;
 
@@ -483,11 +491,23 @@ struct MmeAttnCache {
         clear_chains(dev);
         plans.clear();
         if (dev.is_open()) {
+            if (mask_dma_dev_va != 0ULL) {
+                dev.unmap_host(mask_dma_dev_va);
+                mask_dma_dev_va = 0ULL;
+            }
             if (hbm_scr.valid()) dev.free_hbm(hbm_scr);
             if (!gather_borrowed && k_gather.text_alloc.valid()) dev.free_hbm(k_gather.text_alloc);
             if (!softmax_borrowed && k_softmax.text_alloc.valid()) dev.free_hbm(k_softmax.text_alloc);
             if (!merge_borrowed && k_merge.text_alloc.valid()) dev.free_hbm(k_merge.text_alloc);
         }
+#if defined(__linux__)
+        if (mask_dma_host != nullptr && mask_dma_bytes > 0u) {
+            ::munmap(mask_dma_host, mask_dma_bytes);
+            mask_dma_host  = nullptr;
+            mask_dma_bytes = 0u;
+        }
+#endif
+        mask_dma_failed = false;
         hbm_scr = {};
         k_gather = k_softmax = k_merge = {};
         gather_va = softmax_va = merge_va = 0ULL;
@@ -988,28 +1008,62 @@ struct MmeAttnCache {
         const uint32_t n_qchunks = (eff_rows + kMmeAttnBq - 1u) / kMmeAttnBq;
         auto cit = step_packed_tiles.find(ckey);
         const int32_t* mask_ptr = nullptr;
+        auto read_mask_direct = [&](uint64_t src_va, size_t ints, const int32_t*& out_ptr) -> bool {
+            const size_t nbytes = ints * sizeof(int32_t);
+#if defined(__linux__)
+            if (!mask_dma_failed && dev.is_open() && nbytes > 0u) {
+                if (mask_dma_bytes < nbytes) {
+                    if (mask_dma_dev_va != 0ULL) {
+                        dev.unmap_host(mask_dma_dev_va);
+                        mask_dma_dev_va = 0ULL;
+                    }
+                    if (mask_dma_host != nullptr && mask_dma_bytes > 0u) {
+                        ::munmap(mask_dma_host, mask_dma_bytes);
+                        mask_dma_host  = nullptr;
+                        mask_dma_bytes = 0u;
+                    }
+                    constexpr size_t kMinMaskBytes = 20ULL << 20u;
+                    const size_t alloc_b = (std::max(nbytes, kMinMaskBytes) + ((2ULL << 20u) - 1u)) & ~((2ULL << 20u) - 1u);
+                    void* p = ::mmap(nullptr, alloc_b, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                    if (p != MAP_FAILED) {
+                        (void)::madvise(p, alloc_b, MADV_HUGEPAGE);
+                        std::memset(p, 0, alloc_b);
+                        std::string merr;
+                        const uint64_t dva = dev.map_host(p, alloc_b, &merr);
+                        if (dva != 0ULL) {
+                            mask_dma_host   = p;
+                            mask_dma_dev_va = dva;
+                            mask_dma_bytes  = alloc_b;
+                        } else {
+                            ::munmap(p, alloc_b);
+                            mask_dma_failed = true;
+                        }
+                    } else {
+                        mask_dma_failed = true;
+                    }
+                }
+                if (mask_dma_dev_va != 0ULL && mask_dma_bytes >= nbytes) {
+                    if (!dev.memcpy_d2h(mask_dma_dev_va, src_va, nbytes, nullptr, err)) return false;
+                    out_ptr = static_cast<const int32_t*>(mask_dma_host);
+                    return true;
+                }
+            }
+#endif
+            if (scratch_mask_buf.size() < ints) scratch_mask_buf.resize(ints);
+            if (!CompactMoeCache::copy_d2h(dev, src_va, scratch_mask_buf.data(), nbytes, err)) return false;
+            out_ptr = scratch_mask_buf.data();
+            return true;
+        };
         if (cit == step_packed_tiles.end()) {
             const size_t need_ints = size_t(eff_rows) * lp.list_width;
             if (needs_bt) {
-                // Reuse one persistent host buffer across all index-source layers and steps (avoids ~151 MiB/step
-                // heap mmap/munmap page-fault churn); ring entries [0..w-1] are synthesized in parallel workers.
-                if (scratch_mask_buf.size() < need_ints) scratch_mask_buf.resize(need_ints);
-                if (!CompactMoeCache::copy_d2h(dev, lp.mask_va, scratch_mask_buf.data(),
-                                               need_ints * sizeof(int32_t), err)) {
-                    return false;
-                }
-                mask_ptr = scratch_mask_buf.data();
+                if (!read_mask_direct(lp.mask_va, need_ints, mask_ptr)) return false;
             } else if (w == 0) {
                 auto hml_it = host_mask_lists.find(lp.mask_va);
                 if (hml_it != host_mask_lists.end() && hml_it->second.ints >= need_ints) {
                     mask_ptr = hml_it->second.ptr;
                 } else {
-                    if (scratch_mask_buf.size() < need_ints) scratch_mask_buf.resize(need_ints);
-                    if (!CompactMoeCache::copy_d2h(dev, lp.mask_va, scratch_mask_buf.data(),
-                                                   need_ints * sizeof(int32_t), err)) {
-                        return false;
-                    }
-                    mask_ptr = scratch_mask_buf.data();
+                    if (!read_mask_direct(lp.mask_va, need_ints, mask_ptr)) return false;
                 }
             }
         }

@@ -167,7 +167,78 @@ struct BatchRow {
     int32_t  token       = 0;
     bool     want_logits = false;
     bool     want_greedy = false;
+    bool     want_topk   = false;
 };
+
+struct RankTopkCand {
+    float   val = -std::numeric_limits<float>::infinity();
+    int32_t id  = -1;
+};
+
+// Per-rank partial top-64 over one vocab shard (lowest local ID on ties, matches std::max_element + best_ids).
+struct RankTopkRow {
+    static constexpr uint32_t    kMaxK = 64u;
+    std::array<RankTopkCand, 64> cands{};
+    uint32_t                     count        = 0u;
+    uint32_t                     shard_elems  = 0u;
+    bool                         first_is_nan = false;
+};
+
+inline RankTopkRow scan_topk64_shard(const float* p, size_t n) noexcept {
+    RankTopkRow out{};
+    out.shard_elems  = static_cast<uint32_t>(n);
+    out.first_is_nan = (n > 0u && std::isnan(p[0]));
+    if (n == 0u) return out;
+    const auto worse = [](const RankTopkCand& a, const RankTopkCand& b) noexcept {
+        return a.val > b.val || (a.val == b.val && a.id < b.id);
+    };
+    RankTopkCand* h = out.cands.data();
+    size_t        sz = 0u;
+    size_t        i  = 0u;
+    for (; i < n && sz < RankTopkRow::kMaxK; ++i) {
+        const float x = p[i];
+        if (std::isnan(x)) continue;
+        h[sz++] = RankTopkCand{x, static_cast<int32_t>(i)};
+    }
+    if (sz == RankTopkRow::kMaxK) {
+        std::make_heap(h, h + sz, worse);
+        float min_val = h[0].val;
+#if defined(__AVX2__)
+        __m256 vmin = _mm256_set1_ps(min_val);
+        for (; i + 8u <= n; i += 8u) {
+            const __m256 v = _mm256_loadu_ps(p + i);
+            int mask = _mm256_movemask_ps(_mm256_cmp_ps(v, vmin, _CMP_GE_OQ));
+            while (mask != 0) {
+                const int bit = __builtin_ctz(static_cast<unsigned>(mask));
+                mask &= (mask - 1);
+                const size_t idx = i + static_cast<size_t>(bit);
+                const float  x   = p[idx];
+                const int32_t id = static_cast<int32_t>(idx);
+                if (x > h[0].val || (x == h[0].val && id < h[0].id)) {
+                    std::pop_heap(h, h + sz, worse);
+                    h[sz - 1u] = RankTopkCand{x, id};
+                    std::push_heap(h, h + sz, worse);
+                    min_val = h[0].val;
+                    vmin    = _mm256_set1_ps(min_val);
+                }
+            }
+        }
+#endif
+        for (; i < n; ++i) {
+            const float x = p[i];
+            if (!(x >= min_val)) continue;
+            const int32_t id = static_cast<int32_t>(i);
+            if (x > h[0].val || (x == h[0].val && id < h[0].id)) {
+                std::pop_heap(h, h + sz, worse);
+                h[sz - 1u] = RankTopkCand{x, id};
+                std::push_heap(h, h + sz, worse);
+                min_val = h[0].val;
+            }
+        }
+    }
+    out.count = static_cast<uint32_t>(sz);
+    return out;
+}
 
 // Per-rank partial greedy argmax over one vocab shard (lowest local ID on ties, fail-closed on NaN/+inf).
 struct RankArgmax {
@@ -441,6 +512,10 @@ struct Rank {
             card.dev().unmap_host(wb_ar_dev_va);
             wb_ar_dev_va = 0ULL;
         }
+        if (shared_eg_dev_va != 0ULL && card.dev().is_open()) {
+            card.dev().unmap_host(shared_eg_dev_va);
+            shared_eg_dev_va = 0ULL;
+        }
 #if defined(__linux__)
         if (wb_ar_host != nullptr && wb_ar_bytes > 0u) {
             ::munmap(wb_ar_host, wb_ar_bytes);
@@ -491,6 +566,11 @@ struct Rank {
     uint64_t                              wb_ar_dev_va = 0ULL;    // card device VA mapped via map_host()
     size_t                                wb_ar_bytes  = 0u;
     Inputs                                cached_batch_in;        // persistent StepIn buffers (zero mmap/munmap churn)
+    void*                                 shared_eg_host_ptr = nullptr; // borrowed from SharedEngramState
+    uint64_t                              shared_eg_dev_va   = 0ULL;    // card device VA mapped via map_host()
+    size_t                                shared_eg_bytes    = 0u;
+    bool                                  shared_eg_map_fail = false;
+    std::unordered_map<std::string, uint64_t> step_in_dev_va;     // optional zero-copy dev VA overrides for fill_inputs
 };
 
 // Chat slots of a rank's KV room (Config::max_slots, at least 1).
@@ -1629,7 +1709,10 @@ inline bool launch_active_idx_op(
 
 inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs& in, dw::CollectiveCb cb,
                        std::string& err) {
-    if (!ct::fill_inputs(r.card, d.activation_plan(), arena, in, err)) return false;
+    if (!ct::fill_inputs(r.card, d.activation_plan(), arena, in, err,
+                         r.step_in_dev_va.empty() ? nullptr : &r.step_in_dev_va)) {
+        return false;
+    }
     banz::LiveStepBuffers& bufs = d.step_buffers(arena);
     banz::StepOpHooks      saved_hooks{};
     bool                   wrapped_hooks = false;
@@ -2068,10 +2151,10 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
         r.roce->has_deterministic_reduce_fp32_hook()) {
         static const size_t async_min_bytes = []() noexcept -> size_t {
             const char* v = std::getenv("BANZ_DSV41_ASYNC_FFN_AR_MIN_BYTES");
-            if (v == nullptr || v[0] == '\0') return 262144u;
+            if (v == nullptr || v[0] == '\0') return 131072u;
             char* end = nullptr;
             const unsigned long long n = std::strtoull(v, &end, 10);
-            return (end != v && *end == '\0') ? static_cast<size_t>(n) : 262144u;
+            return (end != v && *end == '\0') ? static_cast<size_t>(n) : 131072u;
         }();
         static const size_t roce_min_bytes = []() noexcept -> size_t {
             const char* v = std::getenv("BANZ_DSV41_ROCE_MIN_BYTES");
@@ -2890,6 +2973,25 @@ struct SharedEngramState {
     std::string                               err;
     std::shared_ptr<const SharedEngramRows>   rows;
     std::unique_ptr<dw::EngramGatherPool>     pool;
+    // Zero-copy 2-slot ping-pong THP host buffer mapped once per rank via dev.map_host().
+    void*                                     dma_host_ptr     = nullptr;
+    size_t                                    dma_bytes        = 0u;
+    size_t                                    dma_slot_stride  = 0u;
+    size_t                                    dma_layer_stride = 0u;
+    uint32_t                                  dma_layers       = 0u;
+    uint32_t                                  active_slot      = 0u;
+    bool                                      dma_ready        = false;
+    bool                                      dma_failed       = false;
+
+    ~SharedEngramState() {
+#if defined(__linux__)
+        if (dma_host_ptr != nullptr && dma_bytes > 0u) {
+            ::munmap(dma_host_ptr, dma_bytes);
+            dma_host_ptr = nullptr;
+            dma_bytes    = 0u;
+        }
+#endif
+    }
 
     static std::shared_ptr<SharedEngramState> for_crew(const void* crew_key) {
         static std::mutex g_mu;
@@ -2921,6 +3023,7 @@ inline uint32_t engram_threads() {
 
 inline bool batch_inputs(Rank& r, const BatchRow* rows, const Launch& l, const act::ActivationPlan& plan, Inputs& in,
                          std::string& err) {
+    r.step_in_dev_va.clear();
     const size_t        n = l.at.size();
     if (n >= 2u && r.cfg != nullptr && r.cfg->engram != nullptr && r.cfg->engram->tables().layers() > 0u) {
         const uint32_t          hc     = std::max(1u, r.driver.graph().spec().residual.hc_mult);
@@ -2936,27 +3039,63 @@ inline bool batch_inputs(Rank& r, const BatchRow* rows, const Launch& l, const a
             const int64_t tok = w.token;
             if (!dw::engram_hash(t, r.ngram[w.slot_id], &tok, nullptr, 1u, &ids[j * stride], &err)) return false;
         }
-        const size_t width = t.width();
+        const size_t width     = t.width();
+        const size_t row_bytes = width * sizeof(uint16_t);
+        const size_t bkt       = l.bucket;
         std::shared_ptr<const SharedEngramRows> gathered_sp;
+        const uint8_t*                          dma_slot_host = nullptr;
+        uint64_t                                dma_slot_dev  = 0ULL;
+        size_t                                  dma_lstride   = 0u;
         if (shared_engram_on() && r.cfg->world > 1u && r.reduce != nullptr && n >= 4u) {
             const auto st = SharedEngramState::for_crew(r.reduce);
             const uint64_t key = SharedEngramState::hash_ids(ids.data(), ids.size(), r.cfg->world);
             if (r.rank == 0u) {
-                std::shared_ptr<SharedEngramRows> buf;
-                {
-                    const std::lock_guard<std::mutex> lk(st->mu);
-                    if (st->rows && st->rows.use_count() == 1) {
-                        buf = std::const_pointer_cast<SharedEngramRows>(st->rows);
-                        st->rows.reset();
+#if defined(__linux__)
+                const size_t max_bkt_bytes = size_t(std::max<uint32_t>(kPrefillChunk, l.bucket)) * row_bytes;
+                const size_t lstride       = (max_bkt_bytes + 4095u) & ~size_t(4095u);
+                const size_t sstride       = lstride * size_t(layers);
+                if (!st->dma_failed && st->dma_host_ptr == nullptr && bkt * row_bytes <= lstride) {
+                    const size_t total_b = (2u * sstride + ((2ULL << 20u) - 1u)) & ~((2ULL << 20u) - 1u);
+                    void* p = ::mmap(nullptr, total_b, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+                    if (p != MAP_FAILED) {
+                        (void)::madvise(p, total_b, MADV_HUGEPAGE);
+                        std::memset(p, 0, total_b);
+                        st->dma_host_ptr     = p;
+                        st->dma_bytes        = total_b;
+                        st->dma_slot_stride  = sstride;
+                        st->dma_layer_stride = lstride;
+                        st->dma_layers       = layers;
+                    } else {
+                        st->dma_failed = true;
                     }
                 }
-                if (!buf || buf->size() != layers) {
-                    buf = std::make_shared<SharedEngramRows>(layers);
-                }
+#endif
+                const bool use_dma = (st->dma_host_ptr != nullptr && st->dma_layers == layers &&
+                                      bkt * row_bytes <= st->dma_layer_stride);
+                std::shared_ptr<SharedEngramRows> buf;
                 std::vector<uint16_t*> out_ptrs(layers);
-                for (uint32_t li = 0; li < layers; ++li) {
-                    if ((*buf)[li].size() < n * width) (*buf)[li].resize(n * width);
-                    out_ptrs[li] = (*buf)[li].data();
+                uint32_t slot = 0u;
+                if (use_dma) {
+                    slot = static_cast<uint32_t>(st->gen & 1ull);
+                    uint8_t* base = static_cast<uint8_t*>(st->dma_host_ptr) + size_t(slot) * st->dma_slot_stride;
+                    for (uint32_t li = 0; li < layers; ++li) {
+                        out_ptrs[li] = reinterpret_cast<uint16_t*>(base + size_t(li) * st->dma_layer_stride);
+                    }
+                } else {
+                    {
+                        const std::lock_guard<std::mutex> lk(st->mu);
+                        if (st->rows && st->rows.use_count() == 1) {
+                            buf = std::const_pointer_cast<SharedEngramRows>(st->rows);
+                            st->rows.reset();
+                        }
+                    }
+                    if (!buf || buf->size() != layers) {
+                        buf = std::make_shared<SharedEngramRows>(layers);
+                    }
+                    for (uint32_t li = 0; li < layers; ++li) {
+                        if ((*buf)[li].size() < n * width) (*buf)[li].resize(n * width);
+                        out_ptrs[li] = (*buf)[li].data();
+                    }
                 }
                 const uint32_t workers = std::max(engram_threads(), 24u);
                 if (!st->pool || st->pool->workers() != workers) {
@@ -2964,26 +3103,68 @@ inline bool batch_inputs(Rank& r, const BatchRow* rows, const Launch& l, const a
                 }
                 std::string gerr;
                 const bool gok = st->pool->gather(ids.data(), n, r.cfg->world, out_ptrs.data(), &gerr);
+                if (gok && use_dma && n < bkt) {
+                    const size_t copy_b = n * row_bytes;
+                    const size_t pad_b  = (bkt - n) * row_bytes;
+                    for (uint32_t li = 0; li < layers; ++li) {
+                        std::memset(reinterpret_cast<uint8_t*>(out_ptrs[li]) + copy_b, 0, pad_b);
+                    }
+                }
                 {
                     const std::lock_guard<std::mutex> lk(st->mu);
-                    st->last_key = key;
-                    st->ok       = gok;
-                    st->err      = gerr;
-                    st->rows     = gok ? buf : nullptr;
+                    st->last_key    = key;
+                    st->ok          = gok;
+                    st->err         = gerr;
+                    st->rows        = (gok && !use_dma) ? buf : nullptr;
+                    st->active_slot = slot;
+                    st->dma_ready   = (gok && use_dma);
                     ++st->gen;
                 }
                 st->cv.notify_all();
                 if (!gok) { err = std::move(gerr); return false; }
-                gathered_sp = std::move(buf);
+                if (use_dma) {
+                    dma_slot_host = static_cast<const uint8_t*>(st->dma_host_ptr) + size_t(slot) * st->dma_slot_stride;
+                    dma_lstride   = st->dma_layer_stride;
+                } else {
+                    gathered_sp = std::move(buf);
+                }
             } else {
                 std::unique_lock<std::mutex> lk(st->mu);
                 if (st->cv.wait_for(lk, std::chrono::seconds(10), [&] { return st->last_key == key; })) {
                     if (!st->ok) { err = st->err; return false; }
-                    gathered_sp = st->rows;
+                    if (st->dma_ready && st->dma_host_ptr != nullptr && st->dma_layers == layers &&
+                        bkt * row_bytes <= st->dma_layer_stride) {
+                        dma_slot_host =
+                            static_cast<const uint8_t*>(st->dma_host_ptr) + size_t(st->active_slot) * st->dma_slot_stride;
+                        dma_lstride = st->dma_layer_stride;
+                    } else {
+                        gathered_sp = st->rows;
+                    }
+                }
+            }
+            if (dma_slot_host != nullptr && !r.shared_eg_map_fail && r.card.dev().is_open()) {
+                if (r.shared_eg_host_ptr != st->dma_host_ptr || r.shared_eg_bytes != st->dma_bytes) {
+                    if (r.shared_eg_dev_va != 0ULL) {
+                        r.card.dev().unmap_host(r.shared_eg_dev_va);
+                        r.shared_eg_dev_va = 0ULL;
+                    }
+                    std::string merr;
+                    const uint64_t dva = r.card.dev().map_host(st->dma_host_ptr, st->dma_bytes, &merr);
+                    if (dva != 0ULL) {
+                        r.shared_eg_host_ptr = st->dma_host_ptr;
+                        r.shared_eg_dev_va   = dva;
+                        r.shared_eg_bytes    = st->dma_bytes;
+                    } else {
+                        r.shared_eg_map_fail = true;
+                    }
+                }
+                if (r.shared_eg_dev_va != 0ULL) {
+                    const size_t off = static_cast<size_t>(dma_slot_host - static_cast<const uint8_t*>(st->dma_host_ptr));
+                    dma_slot_dev = r.shared_eg_dev_va + static_cast<uint64_t>(off);
                 }
             }
         }
-        if (!gathered_sp) {
+        if (dma_slot_host == nullptr && !gathered_sp) {
             auto buf = std::make_shared<SharedEngramRows>(layers, std::vector<uint16_t>(n * width));
             std::vector<uint16_t*> out_ptrs(layers);
             for (uint32_t li = 0; li < layers; ++li) out_ptrs[li] = (*buf)[li].data();
@@ -3000,8 +3181,6 @@ inline bool batch_inputs(Rank& r, const BatchRow* rows, const Launch& l, const a
             }
             gathered_sp = std::move(buf);
         }
-        const size_t row_bytes = width * sizeof(uint16_t);
-        const size_t bkt = l.bucket;
         const int32_t pad_slot = static_cast<int32_t>(slots_of(r));
         auto make_i32 = [&](const std::string& name, size_t expected, int32_t pad_val, auto fn) -> bool {
             if (bkt * 4u != expected) return false;
@@ -3047,11 +3226,19 @@ inline bool batch_inputs(Rank& r, const BatchRow* rows, const Launch& l, const a
                 for (uint32_t li = 0; li < layers; ++li) {
                     if (pb.name == ("L" + std::to_string(t.layer_ids[li]) + ".eg_rows")) {
                         if (pb.bytes != bkt * row_bytes) { direct_ok = false; break; }
-                        Bytes& buf = in[pb.name];
-                        if (buf.size() != pb.bytes) buf.resize(pb.bytes);
-                        const size_t copy_b = n * row_bytes;
-                        std::memcpy(buf.data(), (*gathered_sp)[li].data(), copy_b);
-                        if (copy_b < pb.bytes) std::memset(buf.data() + copy_b, 0, pb.bytes - copy_b);
+                        if (dma_slot_dev != 0ULL) {
+                            r.step_in_dev_va[pb.name] = dma_slot_dev + static_cast<uint64_t>(li) * dma_lstride;
+                        } else {
+                            Bytes& buf = in[pb.name];
+                            if (buf.size() != pb.bytes) buf.resize(pb.bytes);
+                            const size_t copy_b = n * row_bytes;
+                            if (dma_slot_host != nullptr) {
+                                std::memcpy(buf.data(), dma_slot_host + size_t(li) * dma_lstride, copy_b);
+                            } else {
+                                std::memcpy(buf.data(), (*gathered_sp)[li].data(), copy_b);
+                            }
+                            if (copy_b < pb.bytes) std::memset(buf.data() + copy_b, 0, pb.bytes - copy_b);
+                        }
                         matched = true;
                         break;
                     }
@@ -3110,11 +3297,11 @@ inline bool logit_row(uint64_t bytes, uint32_t rows, uint32_t j, uint64_t& off, 
 // The runs of consecutive launch rows that want logits or greedy argmax: {first launch row, rows}; rows without
 // either (a prefill chunk's earlier rows) are never read back.
 inline std::vector<std::pair<size_t, size_t>> logit_runs(const BatchRow* rows, const Launch& l,
-                                                         bool include_greedy = false) {
+                                                         bool include_greedy = false, bool include_topk = false) {
     std::vector<std::pair<size_t, size_t>> runs;
     for (size_t j = 0; j < l.at.size(); ++j) {
         const BatchRow& w = rows[l.at[j]];
-        if (!w.want_logits && !(include_greedy && w.want_greedy)) continue;
+        if (!w.want_logits && !(include_greedy && w.want_greedy) && !(include_topk && w.want_topk)) continue;
         if (!runs.empty() && runs.back().first + runs.back().second == j) {
             ++runs.back().second;
         } else {
@@ -3124,11 +3311,12 @@ inline std::vector<std::pair<size_t, size_t>> logit_runs(const BatchRow* rows, c
     return runs;
 }
 
-// Each wanted row's logits shard (and/or local argmax when `argmax_out` is set), a run of wanted launch rows in one
+// Each wanted row's logits shard (and/or local argmax / top-64 when requested), a run of wanted launch rows in one
 // copy; every other row's cleared.
 inline bool read_batch_logits(Rank& r, const BucketPlan& b, const BatchRow* rows, const Launch& l,
                               std::vector<std::vector<float>>& out, std::string& err,
-                              std::vector<RankArgmax>* argmax_out = nullptr) {
+                              std::vector<RankArgmax>* argmax_out = nullptr,
+                              std::vector<RankTopkRow>* topk_out = nullptr) {
     const act::PlannedBuffer* buf = b.driver.activation_plan().find("step.logits");
     uint64_t                  off = 0u, len = 0u;
     if (buf == nullptr || !logit_row(buf->bytes, l.bucket, 0u, off, len)) {
@@ -3138,8 +3326,9 @@ inline bool read_batch_logits(Rank& r, const BucketPlan& b, const BatchRow* rows
     for (const size_t i : l.at) {
         out[i].clear();
         if (argmax_out != nullptr && i < argmax_out->size()) (*argmax_out)[i] = RankArgmax{};
+        if (topk_out != nullptr && i < topk_out->size()) (*topk_out)[i] = RankTopkRow{};
     }
-    for (const auto& [first, count] : logit_runs(rows, l, argmax_out != nullptr)) {
+    for (const auto& [first, count] : logit_runs(rows, l, argmax_out != nullptr, topk_out != nullptr)) {
         const uint64_t total_bytes = uint64_t(count) * len;
         const float*   run_data    = nullptr;
         std::vector<float> run_heap;
@@ -3163,6 +3352,9 @@ inline bool read_batch_logits(Rank& r, const BucketPlan& b, const BatchRow* rows
             if (w.want_greedy && argmax_out != nullptr && idx < argmax_out->size()) {
                 (*argmax_out)[idx] = scan_argmax_shard(row_ptr, shard_elems);
             }
+            if (w.want_topk && topk_out != nullptr && idx < topk_out->size()) {
+                (*topk_out)[idx] = scan_topk64_shard(row_ptr, shard_elems);
+            }
             if (w.want_logits) {
                 out[idx].assign(row_ptr, row_ptr + shard_elems);
             }
@@ -3174,16 +3366,36 @@ inline bool read_batch_logits(Rank& r, const BucketPlan& b, const BatchRow* rows
 // One row on the rank's one row plan (step_slot, the live step, the tap sink when set, its logits shard when wanted):
 // the m = 1 path.
 inline bool step_row(Rank& r, const BatchRow& w, std::vector<float>& logits, std::string& err,
-                     RankArgmax* argmax_out = nullptr) {
+                     RankArgmax* argmax_out = nullptr, RankTopkRow* topk_out = nullptr) {
+    r.step_in_dev_va.clear();
     Inputs in;
     if (!step_slot(r, w.slot_id, w.position, w.token, in, err) || !execute(r, in, collective(r), err)) return false;
     if (r.tap_sink && !r.tap_sink(r.driver, r.arena, {TapRow{0u, w.slot_id, w.position}}, err)) return false;
     if (argmax_out != nullptr) *argmax_out = RankArgmax{};
-    const bool need_read = w.want_logits || (w.want_greedy && argmax_out != nullptr);
+    if (topk_out != nullptr) *topk_out = RankTopkRow{};
+    const bool need_read = w.want_logits || (w.want_greedy && argmax_out != nullptr) ||
+                           (w.want_topk && topk_out != nullptr);
     if (need_read) {
+        auto& dev = r.card.dev();
+        const act::PlannedBuffer* buf = r.driver.activation_plan().find("step.logits");
+        if (!w.want_logits && buf != nullptr && dev.scratch_host_ptr() != nullptr && dev.scratch_dev_va() != 0ULL &&
+            buf->bytes <= dev.scratch_bytes() && (buf->bytes % 4u) == 0u) {
+            if (!dev.memcpy_d2h(dev.scratch_dev_va(), r.arena + buf->offset, buf->bytes, nullptr, &err)) {
+                return (err = "step.logits read back: " + err, false);
+            }
+            const float* row_ptr = reinterpret_cast<const float*>(dev.scratch_host_ptr());
+            const size_t elems   = static_cast<size_t>(buf->bytes / 4u);
+            if (w.want_greedy && argmax_out != nullptr) *argmax_out = scan_argmax_shard(row_ptr, elems);
+            if (w.want_topk && topk_out != nullptr) *topk_out = scan_topk64_shard(row_ptr, elems);
+            logits.clear();
+            return true;
+        }
         if (!read_logits(r, logits, err)) return false;
         if (w.want_greedy && argmax_out != nullptr) {
             *argmax_out = scan_argmax_shard(logits.data(), logits.size());
+        }
+        if (w.want_topk && topk_out != nullptr) {
+            *topk_out = scan_topk64_shard(logits.data(), logits.size());
         }
         if (!w.want_logits) logits.clear();
         return true;
@@ -3195,10 +3407,12 @@ inline bool step_row(Rank& r, const BatchRow& w, std::vector<float>& logits, std
 // Rows `at` one at a time on the one row plan, in order.
 inline bool step_rows(Rank& r, const BatchRow* rows, const std::vector<size_t>& at,
                       std::vector<std::vector<float>>& out, std::string& err,
-                      std::vector<RankArgmax>* argmax_out = nullptr) {
+                      std::vector<RankArgmax>* argmax_out = nullptr,
+                      std::vector<RankTopkRow>* topk_out = nullptr) {
     for (const size_t i : at) {
-        RankArgmax* am = (argmax_out != nullptr && i < argmax_out->size()) ? &(*argmax_out)[i] : nullptr;
-        if (!step_row(r, rows[i], out[i], err, am)) return false;
+        RankArgmax*  am = (argmax_out != nullptr && i < argmax_out->size()) ? &(*argmax_out)[i] : nullptr;
+        RankTopkRow* tk = (topk_out != nullptr && i < topk_out->size()) ? &(*topk_out)[i] : nullptr;
+        if (!step_row(r, rows[i], out[i], err, am, tk)) return false;
     }
     return true;
 }
@@ -3241,14 +3455,16 @@ inline std::vector<TapRow> launch_tap_rows(const BatchRow* rows, const Launch& l
 // One launch on its bucket's plan (a one row bucket on the one row plan): tables, seq_meta and lists, step inputs,
 // the live step with one collective a layer for every row, the tap sink when set, then the wanted rows' logits.
 inline bool step_launch(Rank& r, const BatchRow* rows, const Launch& l, std::vector<std::vector<float>>& out,
-                        std::string& err, std::vector<RankArgmax>* argmax_out = nullptr) {
+                        std::string& err, std::vector<RankArgmax>* argmax_out = nullptr,
+                        std::vector<RankTopkRow>* topk_out = nullptr) {
     if (l.bucket == 0u || l.at.empty() || l.at.size() > l.bucket) {
         return (err = std::to_string(l.at.size()) + " rows fit no padded row bucket", false);
     }
     if (l.bucket == 1u) {
         const size_t idx = l.at[0];
         RankArgmax*  am  = (argmax_out != nullptr && idx < argmax_out->size()) ? &(*argmax_out)[idx] : nullptr;
-        return step_row(r, rows[idx], out[idx], err, am);
+        RankTopkRow* tk  = (topk_out != nullptr && idx < topk_out->size()) ? &(*topk_out)[idx] : nullptr;
+        return step_row(r, rows[idx], out[idx], err, am, tk);
     }
     static const bool sl_prof = []() { const char* v = std::getenv("BANZ_DSV41_PROF_STEP"); return v && v[0] == '1'; }();
     const bool do_p = sl_prof && r.rank == 0u;
@@ -3269,7 +3485,7 @@ inline bool step_launch(Rank& r, const BatchRow* rows, const Launch& l, std::vec
     const auto t4 = do_p ? clk::now() : t0;
     if (r.tap_sink && !r.tap_sink(b->driver, b->arena, launch_tap_rows(rows, l), err)) return false;
     const auto t5 = do_p ? clk::now() : t0;
-    const bool ok = read_batch_logits(r, *b, rows, l, out, err, argmax_out);
+    const bool ok = read_batch_logits(r, *b, rows, l, out, err, argmax_out, topk_out);
     if (do_p) {
         const auto t6 = clk::now();
         std::fprintf(stderr, "[PROF_SL] b=%u rows=%zu tbl=%.1f meta=%.1f in=%.1f exec=%.1f tap=%.1f log=%.1f tot=%.1f ms\n",
@@ -3296,35 +3512,38 @@ inline std::string batch_label(const Rank& r, size_t n_rows, uint32_t padded_buc
 // indexer, at any position): rows whose slot may not run batched (chunk_refusal) step alone after the launches (slots
 // are independent, each slot's rows keep their order) and count one fallback a step.
 inline bool step_batched(Rank& r, const BatchRow* rows, size_t n, uint32_t padded, std::vector<std::vector<float>>& out,
-                         std::string& err, std::vector<RankArgmax>* argmax_out = nullptr) {
+                         std::string& err, std::vector<RankArgmax>* argmax_out = nullptr,
+                         std::vector<RankTopkRow>* topk_out = nullptr) {
     const uint32_t positions = std::max(r.cfg->positions, kWindow);
     if (!check_rows(rows, n, slots_of(r), positions, err)) return false;
     const BatchSplit          split = split_rows(rows, n, slots_of(r));
     const std::vector<Launch> all   = launches(rows, split.batched, padded, chunk_limits(r.views, r.chunk, r.max_bucket));
     if (!split.serial.empty()) banz::note_fallback("batch_step", split.why);
     for (size_t i = 0; i < all.size(); ++i) {
-        if (!step_launch(r, rows, all[i], out, err, argmax_out)) {
+        if (!step_launch(r, rows, all[i], out, err, argmax_out, topk_out)) {
             return (err = launch_label(all[i], i, all.size()) + ": " + err, false);
         }
     }
-    return step_rows(r, rows, split.serial, out, err, argmax_out);
+    return step_rows(r, rows, split.serial, out, err, argmax_out, topk_out);
 }
 
 // The rows of step_batch, run: one row with no bucket past 1 on step_slot as is; under BANZ_DSV41_BATCH_STEP=1 in
 // batched launches (step_batched), else one at a time.
 inline bool run_batch(Rank& r, const BatchRow* rows, size_t n_rows, uint32_t padded_bucket,
                       std::vector<std::vector<float>>& logits_shards, std::string& err,
-                      std::vector<RankArgmax>* argmax_out = nullptr) {
+                      std::vector<RankArgmax>* argmax_out = nullptr,
+                      std::vector<RankTopkRow>* topk_out = nullptr) {
     if (n_rows == 1u && padded_bucket <= 1u) {
-        RankArgmax* am = (argmax_out != nullptr && !argmax_out->empty()) ? &(*argmax_out)[0] : nullptr;
-        return step_row(r, rows[0], logits_shards[0], err, am);
+        RankArgmax*  am = (argmax_out != nullptr && !argmax_out->empty()) ? &(*argmax_out)[0] : nullptr;
+        RankTopkRow* tk = (topk_out != nullptr && !topk_out->empty()) ? &(*topk_out)[0] : nullptr;
+        return step_row(r, rows[0], logits_shards[0], err, am, tk);
     }
     if (!batch_step_on()) {
         std::vector<size_t> all(n_rows);
         for (size_t i = 0; i < n_rows; ++i) all[i] = i;
-        return step_rows(r, rows, all, logits_shards, err, argmax_out);
+        return step_rows(r, rows, all, logits_shards, err, argmax_out, topk_out);
     }
-    return step_batched(r, rows, n_rows, padded_bucket, logits_shards, err, argmax_out);
+    return step_batched(r, rows, n_rows, padded_bucket, logits_shards, err, argmax_out, topk_out);
 }
 
 // `n_rows` rows (the scheduler's batch) on the rank: logits_shards gets a shard a row, empty for a row without
@@ -3333,15 +3552,17 @@ inline bool run_batch(Rank& r, const BatchRow* rows, size_t n_rows, uint32_t pad
 // hint; the launches sync as the one row step does (BANZ_ASYNC_CHAIN).
 inline bool step_batch(Rank& r, const BatchRow* rows, size_t n_rows, uint32_t padded_bucket, bool zero_overhead_sync,
                        std::vector<std::vector<float>>& logits_shards, std::string& err,
-                       std::vector<RankArgmax>* argmax_out = nullptr) {
+                       std::vector<RankArgmax>* argmax_out = nullptr,
+                       std::vector<RankTopkRow>* topk_out = nullptr) {
     (void)zero_overhead_sync;
     if (rows == nullptr || n_rows == 0u) err = "a batched step needs at least one row";
     if (rows != nullptr && n_rows > 0u) {
         logits_shards.resize(n_rows);
         if (argmax_out != nullptr) argmax_out->assign(n_rows, RankArgmax{});
+        if (topk_out != nullptr) topk_out->assign(n_rows, RankTopkRow{});
     }
     const bool ok = rows != nullptr && n_rows > 0u &&
-                    run_batch(r, rows, n_rows, padded_bucket, logits_shards, err, argmax_out);
+                    run_batch(r, rows, n_rows, padded_bucket, logits_shards, err, argmax_out, topk_out);
     if (!ok) log_error(r, batch_label(r, n_rows, padded_bucket), err);
     return ok;
 }

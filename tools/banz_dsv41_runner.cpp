@@ -139,6 +139,7 @@ struct Work {
     int32_t                          token              = 0;
     bool                             logits             = false;
     bool                             greedy_only        = false;
+    bool                             topk_only          = false;
     const std::vector<sv::BatchRow>* rows               = nullptr;
     uint32_t                         padded_bucket      = 0u;
     bool                             zero_overhead_sync = false;
@@ -178,16 +179,18 @@ template <typename RankT, typename FallbackFn>
 bool dispatch_session_batch(RankT& r, const std::vector<sv::BatchRow>& rows, uint32_t padded_bucket,
                             bool zero_overhead_sync, std::vector<std::vector<float>>& rank_shards,
                             std::vector<ss::RankArgmax>* rank_argmax,
+                            std::vector<ss::RankTopkRow>* rank_topk,
                             FallbackFn&& run_serial_row, std::string& err) {
     (void)run_serial_row;
     rank_shards.resize(rows.size());
     std::vector<ss::BatchRow> srows;
     srows.reserve(rows.size());
     for (const sv::BatchRow& row : rows) {
-        srows.push_back(ss::BatchRow{row.slot_id, row.position, row.token, row.want_logits, row.want_greedy});
+        srows.push_back(ss::BatchRow{row.slot_id, row.position, row.token, row.want_logits, row.want_greedy,
+                                     row.want_topk});
     }
     return ss::step_batch(r, srows.data(), srows.size(), padded_bucket, zero_overhead_sync,
-                          rank_shards, err, rank_argmax);
+                          rank_shards, err, rank_argmax, rank_topk);
 }
 
 // The ranks on their cards: a thread a rank opens its card, sets up, then serves the request loop's orders (the
@@ -197,7 +200,8 @@ class Crew final : public sv::Stepper, public sv::BatchStepper {
 public:
     Crew(const ss::Config& cfg, size_t vocab, bool batch_step = false)
         : cfg_(cfg), vocab_(vocab), batch_step_(batch_step), reduce_(cfg.world), shards_(cfg.world),
-          batch_shards_(cfg.world), argmax_1_(cfg.world), batch_argmax_(cfg.world), mtp_shards_(cfg.world),
+          batch_shards_(cfg.world), argmax_1_(cfg.world), batch_argmax_(cfg.world), topk_1_(cfg.world),
+          batch_topk_(cfg.world), mtp_shards_(cfg.world),
           mtp_topk_(cfg.world),
           mtp_slots_(cfg.mtp ? std::max(1u, cfg.max_slots) : 0u) {}
     ~Crew() override { stop(); }
@@ -314,7 +318,7 @@ public:
             sv::SerialBatchStepper serial(*this);
             return serial.step_batch(rows, padded_bucket, zero_overhead_sync, logits_out, err);
         }
-        const Work w{Work::Order::StepBatch, 0u, 0, 0, false, false, &rows, padded_bucket, zero_overhead_sync};
+        const Work w{Work::Order::StepBatch, 0u, 0, 0, false, false, false, &rows, padded_bucket, zero_overhead_sync};
         if (!run(w, err)) return false;
         return gather_batch_logits(rows, logits_out, err);
     }
@@ -322,8 +326,8 @@ public:
     bool step_batch_greedy(const std::vector<sv::BatchRow>& rows, uint32_t padded_bucket, bool zero_overhead_sync,
                            std::vector<std::vector<float>>& logits_out, std::vector<int32_t>& greedy_out,
                            std::string& err) override {
-        if (rows.size() == 1u && rows[0].want_greedy && !rows[0].want_logits) {
-            Work w{Work::Order::Step, rows[0].slot_id, rows[0].position, rows[0].token, false, true};
+        if (rows.size() == 1u && rows[0].want_greedy && !rows[0].want_logits && !rows[0].want_topk) {
+            Work w{Work::Order::Step, rows[0].slot_id, rows[0].position, rows[0].token, false, true, false};
             if (!run(w, err)) return false;
             logits_out.assign(1u, {});
             greedy_out.assign(1u, -1);
@@ -333,10 +337,35 @@ public:
             return sv::BatchStepper::step_batch_greedy(rows, padded_bucket, zero_overhead_sync,
                                                        logits_out, greedy_out, err);
         }
-        const Work w{Work::Order::StepBatch, 0u, 0, 0, false, false, &rows, padded_bucket, zero_overhead_sync};
+        const Work w{Work::Order::StepBatch, 0u, 0, 0, false, false, false, &rows, padded_bucket, zero_overhead_sync};
         if (!run(w, err)) return false;
         if (!gather_batch_logits(rows, logits_out, err)) return false;
         return reduce_batch_argmax(rows, greedy_out, err);
+    }
+
+    bool step_batch_reduced(const std::vector<sv::BatchRow>& rows, uint32_t padded_bucket, bool zero_overhead_sync,
+                            std::vector<std::vector<float>>& logits_out, std::vector<int32_t>& greedy_out,
+                            std::vector<sv::TopkRow>& topk_out, std::string& err) override {
+        if (rows.size() == 1u && !rows[0].want_logits && (rows[0].want_greedy || rows[0].want_topk)) {
+            Work w{Work::Order::Step, rows[0].slot_id, rows[0].position, rows[0].token, false,
+                   rows[0].want_greedy, rows[0].want_topk};
+            if (!run(w, err)) return false;
+            logits_out.assign(1u, {});
+            greedy_out.assign(1u, -1);
+            topk_out.assign(1u, sv::TopkRow{});
+            if (rows[0].want_greedy && !reduce_row_argmax(argmax_1_, greedy_out[0], err)) return false;
+            if (rows[0].want_topk && !reduce_row_topk(topk_1_, topk_out[0], err)) return false;
+            return true;
+        }
+        if (!batch_step_ || rows.size() <= 1u) {
+            return sv::BatchStepper::step_batch_reduced(rows, padded_bucket, zero_overhead_sync,
+                                                        logits_out, greedy_out, topk_out, err);
+        }
+        const Work w{Work::Order::StepBatch, 0u, 0, 0, false, false, false, &rows, padded_bucket, zero_overhead_sync};
+        if (!run(w, err)) return false;
+        if (!gather_batch_logits(rows, logits_out, err)) return false;
+        if (!reduce_batch_argmax(rows, greedy_out, err)) return false;
+        return reduce_batch_topk(rows, topk_out, err);
     }
 
     bool batch_step_enabled() const noexcept { return batch_step_; }
@@ -436,8 +465,8 @@ private:
         uint64_t seen = 0u;
         Work     w;
         while (ok && wait_work(seen, w)) {
-            ok = apply(r, w, shards_[i], batch_shards_[i], argmax_1_[i], batch_argmax_[i], mtp_shards_[i], mtp_topk_[i],
-                       err);
+            ok = apply(r, w, shards_[i], batch_shards_[i], argmax_1_[i], batch_argmax_[i], topk_1_[i], batch_topk_[i],
+                       mtp_shards_[i], mtp_topk_[i], err);
             report(i, ok, err);
         }
         r.card.shut();
@@ -472,8 +501,10 @@ private:
     }
 
     static bool apply_one(ss::Rank& r, uint32_t slot, int32_t pos, int32_t token, bool want, bool want_greedy,
-                          std::vector<float>& shard, ss::RankArgmax* argmax_out, std::string& err) {
-        return ss::step_row(r, ss::BatchRow{slot, pos, token, want, want_greedy}, shard, err, argmax_out);
+                          bool want_topk, std::vector<float>& shard, ss::RankArgmax* argmax_out,
+                          ss::RankTopkRow* topk_out, std::string& err) {
+        return ss::step_row(r, ss::BatchRow{slot, pos, token, want, want_greedy, want_topk}, shard, err, argmax_out,
+                            topk_out);
     }
 
     static bool apply_mtp(ss::Rank& r, const Work& w, std::vector<float>& shard, ss::RankMtpTopK& topk_out,
@@ -496,7 +527,8 @@ private:
 
     static bool apply(ss::Rank& r, const Work& w, std::vector<float>& shard,
                       std::vector<std::vector<float>>& batch_shards, ss::RankArgmax& argmax_1,
-                      std::vector<ss::RankArgmax>& batch_argmax, std::vector<float>& mtp_shard,
+                      std::vector<ss::RankArgmax>& batch_argmax, ss::RankTopkRow& topk_1,
+                      std::vector<ss::RankTopkRow>& batch_topk, std::vector<float>& mtp_shard,
                       ss::RankMtpTopK& mtp_topk, std::string& err) {
         if (w.order == Work::Order::Reset) return ss::reset_slot(r, w.slot, err);
         if (w.order == Work::Order::Rollback) return ss::rollback_slot(r, w.slot, w.tail, w.committed, err);
@@ -508,14 +540,15 @@ private:
         if (w.order == Work::Order::StepBatch) {
             if (w.rows == nullptr) return (err = "step_batch work missing rows", false);
             return dispatch_session_batch(
-                r, *w.rows, w.padded_bucket, w.zero_overhead_sync, batch_shards, &batch_argmax,
+                r, *w.rows, w.padded_bucket, w.zero_overhead_sync, batch_shards, &batch_argmax, &batch_topk,
                 [&r](const sv::BatchRow& row, std::vector<float>& out, std::string& row_err) {
-                    return apply_one(r, row.slot_id, row.position, row.token, row.want_logits, false, out, nullptr, row_err);
+                    return apply_one(r, row.slot_id, row.position, row.token, row.want_logits, false, false, out,
+                                     nullptr, nullptr, row_err);
                 },
                 err);
         }
-        return apply_one(r, w.slot, w.position, w.token, w.logits, w.greedy_only, shard,
-                         w.greedy_only ? &argmax_1 : nullptr, err);
+        return apply_one(r, w.slot, w.position, w.token, w.logits, w.greedy_only, w.topk_only, shard,
+                         w.greedy_only ? &argmax_1 : nullptr, w.topk_only ? &topk_1 : nullptr, err);
     }
 
     bool reduce_row_argmax(const std::vector<ss::RankArgmax>& parts, int32_t& tok_out, std::string& err) const {
@@ -556,6 +589,58 @@ private:
                 parts[rank] = batch_argmax_[rank][row];
             }
             if (!reduce_row_argmax(parts, greedy_out[row], err)) return false;
+        }
+        return true;
+    }
+
+    bool reduce_row_topk(const std::vector<ss::RankTopkRow>& parts, sv::TopkRow& out, std::string& err) const {
+        out = sv::TopkRow{};
+        size_t vocab_off = 0u;
+        std::vector<ss::RankTopkCand> merged;
+        merged.reserve(size_t(cfg_.world) * sv::kSampleTopK);
+        const bool first_nan = (cfg_.world > 0u && parts[0].first_is_nan);
+        for (uint32_t rank = 0u; rank < cfg_.world; ++rank) {
+            const ss::RankTopkRow& p = parts[rank];
+            for (uint32_t j = 0u; j < p.count; ++j) {
+                merged.push_back(ss::RankTopkCand{p.cands[j].val, static_cast<int32_t>(vocab_off) + p.cands[j].id});
+            }
+            vocab_off += p.shard_elems;
+        }
+        if (vocab_off != vocab_) {
+            err = "topk reduced " + std::to_string(vocab_off) + " logits, not the vocab " + std::to_string(vocab_);
+            return false;
+        }
+        if (first_nan || merged.empty()) return true;
+        const size_t keep = std::min<size_t>(merged.size(), sv::kSampleTopK);
+        std::partial_sort(merged.begin(), merged.begin() + std::ptrdiff_t(keep), merged.end(),
+                          [](const ss::RankTopkCand& a, const ss::RankTopkCand& b) noexcept {
+                              return a.val > b.val || (a.val == b.val && a.id < b.id);
+                          });
+        if (!std::isfinite(merged[0].val)) return true;
+        out.count = static_cast<uint32_t>(keep);
+        for (size_t j = 0u; j < keep; ++j) {
+            out.cands[j] = {banz_topk::f32_to_bf16_rne(merged[j].val), merged[j].id};
+        }
+        out.valid = true;
+        return true;
+    }
+
+    bool reduce_batch_topk(const std::vector<sv::BatchRow>& rows, std::vector<sv::TopkRow>& topk_out,
+                           std::string& err) const {
+        topk_out.assign(rows.size(), sv::TopkRow{});
+        std::vector<ss::RankTopkRow> parts(cfg_.world);
+        for (size_t row = 0u; row < rows.size(); ++row) {
+            if (!rows[row].want_topk) continue;
+            for (uint32_t rank = 0u; rank < cfg_.world; ++rank) {
+                if (row >= batch_topk_[rank].size()) {
+                    err = "rank " + std::to_string(rank) + " returned " +
+                          std::to_string(batch_topk_[rank].size()) + " batch topk rows, expected " +
+                          std::to_string(rows.size());
+                    return false;
+                }
+                parts[rank] = batch_topk_[rank][row];
+            }
+            if (!reduce_row_topk(parts, topk_out[row], err)) return false;
         }
         return true;
     }
@@ -644,6 +729,8 @@ private:
     std::vector<std::vector<std::vector<float>>>        batch_shards_;
     std::vector<ss::RankArgmax>                         argmax_1_;
     std::vector<std::vector<ss::RankArgmax>>            batch_argmax_;
+    std::vector<ss::RankTopkRow>                        topk_1_;
+    std::vector<std::vector<ss::RankTopkRow>>           batch_topk_;
     std::vector<std::vector<float>>                     mtp_shards_;  // DSpark: each rank's draft logits shard
     std::vector<ss::RankMtpTopK>                        mtp_topk_;    // DSpark: each rank's parallel top-k draft cands
     std::vector<MtpSlot>                                mtp_slots_;   // DSpark: a chat slot's tap rows and rings
