@@ -1121,6 +1121,7 @@ private:
     };
 
     uint16_t compute_all_barrier_target() const noexcept;
+    uint16_t compute_mt_barrier_target() const noexcept;
     bool     check_not_poisoned(std::string* err_msg) const;
     void*    alloc_launch_buffer(void* scal_pool, uint64_t bytes) noexcept;
 
@@ -1159,9 +1160,10 @@ private:
     uint64_t          abort_epoch_ = 0ULL;
     std::atomic<bool> poisoned_{false};
 
+    static constexpr uint32_t kTempEcbSlots = 8u;
     uint64_t kernel_epoch_          = 1ULL;
     uint64_t async_chain_target_    = 0ULL;  // compute0 target of the last launch_chain_async not yet waited on
-    uint64_t temp_ecb_targets_[2]   = {0ULL, 0ULL}; // compute0 targets of ping-pong async temp ECB halves
+    uint64_t temp_ecb_targets_[kTempEcbSlots] = {}; // compute0 targets of ring-buffered async temp ECB slots
     uint8_t  temp_ecb_slot_         = 0u;
     uint64_t last_tpc_isa_va_       = 0ULL;
     uint64_t last_recipe_base0_tpc_ = 0ULL;

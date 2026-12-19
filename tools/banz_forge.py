@@ -4742,7 +4742,8 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
         ])
     if bool(traits.get("engram_enabled")) or safe_attn == "mla" or runner_name == "banz_dsv41_runner":
         lines.extend([
-            "# Proven MoE + MLA + Engram Day-1 speed stack (zero-alloc batched ovf, 6-bank MME attn, async FP32 RS+AG, prefix reuse).",
+            "# Proven MoE + MLA + Engram Day-1 speed stack (zero-alloc small-tail batched ovf, 12-bank/24-tile MME attn, 2-group MT barriers, async FP32 RS+AG, prefix reuse).",
+            'export BANZ_CHAIN_MT_BARRIER="${BANZ_CHAIN_MT_BARRIER:-1}"',
             'export BANZ_DSV41_BATCH_STEP="${BANZ_DSV41_BATCH_STEP:-1}"',
             'export BANZ_DSV41_BUCKETS="${BANZ_DSV41_BUCKETS:-1,8,24,32,64,128,2048}"',
             'export BANZ_DSV41_SHARED_BUCKET_ARENA="${BANZ_DSV41_SHARED_BUCKET_ARENA:-1}"',
@@ -4752,7 +4753,7 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
             'export BANZ_DSV41_COMPACT_MOE_ASYNC="${BANZ_DSV41_COMPACT_MOE_ASYNC:-1}"',
             'export BANZ_DSV41_BATCH_OVF="${BANZ_DSV41_BATCH_OVF:-1}"',
             'export BANZ_DSV41_MME_ATTN="${BANZ_DSV41_MME_ATTN:-1}"',
-            'export BANZ_DSV41_MME_ATTN_MAX_CH="${BANZ_DSV41_MME_ATTN_MAX_CH:-12288}"',
+            'export BANZ_DSV41_MME_ATTN_MAX_CH="${BANZ_DSV41_MME_ATTN_MAX_CH:-24576}"',
             'export BANZ_DSV41_SHARED_MME_ATTN="${BANZ_DSV41_SHARED_MME_ATTN:-1}"',
             'export BANZ_DSV41_SWZ_WEIGHTS="${BANZ_DSV41_SWZ_WEIGHTS:-1}"',
             'export BANZ_DSV41_FP32_RS_AG="${BANZ_DSV41_FP32_RS_AG:-1}"',

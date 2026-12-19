@@ -96,14 +96,31 @@ struct CompactMoeLayerPlan {
 struct CompactMoePlanIndex {
     bool                                              attempted = false;
     bool                                              usable    = false;
+    bool                                              has_ovf32 = false;
+    bool                                              has_ovf64 = false;
     uint32_t                                          rows      = 0u;
     uint32_t                                          m_exp     = 0u;
     uint32_t                                          n_local   = 0u;
     uint64_t                                          epoch     = 0ULL;
     ::ge::MmeDescriptorTemplate                       tmpl_up{};
     ::ge::MmeDescriptorTemplate                       tmpl_down{};
+    ::ge::MmeDescriptorTemplate                       tmpl_up32{};
+    ::ge::MmeDescriptorTemplate                       tmpl_down32{};
+    ::ge::MmeDescriptorTemplate                       tmpl_up64{};
+    ::ge::MmeDescriptorTemplate                       tmpl_down64{};
     std::unordered_map<int32_t, CompactMoeLayerPlan>  layers;
     std::array<uint8_t, 128>                          layer_mask{};
+
+    const ::ge::MmeDescriptorTemplate* ovf_up_tmpl(uint32_t m) const noexcept {
+        if (m == 32u && has_ovf32) return &tmpl_up32;
+        if (m == 64u && has_ovf64) return &tmpl_up64;
+        return &tmpl_up;
+    }
+    const ::ge::MmeDescriptorTemplate* ovf_dn_tmpl(uint32_t m) const noexcept {
+        if (m == 32u && has_ovf32) return &tmpl_down32;
+        if (m == 64u && has_ovf64) return &tmpl_down64;
+        return &tmpl_down;
+    }
 };
 
 struct CompactMoeCache {
@@ -133,6 +150,8 @@ struct CompactMoeCache {
     struct OvfChunk {
         uint32_t             local_e  = 0u;
         uint32_t             row_base = 0u;
+        uint32_t             m_rows   = 0u;
+        uint32_t             ovf_off  = 0u;
         std::vector<int32_t> tok;
         std::vector<float>   w;
     };
@@ -448,6 +467,28 @@ struct CompactMoeCache {
         }
         pi.tmpl_up   = std::move(*up_tmpl);
         pi.tmpl_down = std::move(*dn_tmpl);
+        if (m_exp > 32u) {
+            ::ge::MmeShapeKey uk32 = up_key; uk32.m = 32u;
+            ::ge::MmeShapeKey dk32 = dn_key; dk32.m = 32u;
+            auto u32 = ::ge::synthesize_gaudi2_mme_template(uk32);
+            auto d32 = ::ge::synthesize_gaudi2_mme_template(dk32);
+            if (u32.has_value() && d32.has_value()) {
+                pi.tmpl_up32   = std::move(*u32);
+                pi.tmpl_down32 = std::move(*d32);
+                pi.has_ovf32   = true;
+            }
+        }
+        if (m_exp > 64u) {
+            ::ge::MmeShapeKey uk64 = up_key; uk64.m = 64u;
+            ::ge::MmeShapeKey dk64 = dn_key; dk64.m = 64u;
+            auto u64 = ::ge::synthesize_gaudi2_mme_template(uk64);
+            auto d64 = ::ge::synthesize_gaudi2_mme_template(dk64);
+            if (u64.has_value() && d64.has_value()) {
+                pi.tmpl_up64   = std::move(*u64);
+                pi.tmpl_down64 = std::move(*d64);
+                pi.has_ovf64   = true;
+            }
+        }
 
         const auto& aplan = d.activation_plan();
         const ::ge::ChainBuildOptions chain_opts = default_chain_opts();
@@ -811,6 +852,7 @@ struct CompactMoeCache {
         }
 
         size_t n_ovf_used = 0u;
+        uint32_t ovf_rows_tot = 0u;
         if (any_ovf) {
             uint32_t cursor = lp.cap;
             for (uint32_t l = 0u; l < lp.n_local; ++l) {
@@ -818,7 +860,10 @@ struct CompactMoeCache {
                 if (vec.empty()) continue;
                 for (size_t off = 0u; off < vec.size(); off += lp.m_exp) {
                     const size_t cnt = std::min<size_t>(lp.m_exp, vec.size() - off);
-                    if (cursor + lp.m_exp - lp.cap > lp.max_ovf) {
+                    const uint32_t m_rows = (cnt <= 32u && pi.has_ovf32)
+                                                ? 32u
+                                                : ((cnt <= 64u && pi.has_ovf64) ? 64u : lp.m_exp);
+                    if (cursor + m_rows - lp.cap > lp.max_ovf) {
                         if (err != nullptr) *err = "compact_moe: overflow rows exceeded moe_rout tail";
                         for (auto& v : h_ovf_by_e) v.clear();
                         return false;
@@ -827,16 +872,19 @@ struct CompactMoeCache {
                     OvfChunk& ch = h_ovf_chunks[n_ovf_used++];
                     ch.local_e  = l;
                     ch.row_base = cursor;
-                    if (ch.tok.size() != lp.m_exp) ch.tok.resize(lp.m_exp);
-                    if (ch.w.size() != lp.m_exp) ch.w.resize(lp.m_exp);
-                    std::memset(ch.tok.data(), 0xFF, lp.m_exp * sizeof(int32_t));
-                    std::memset(ch.w.data(), 0, lp.m_exp * sizeof(float));
+                    ch.m_rows   = m_rows;
+                    ch.ovf_off  = ovf_rows_tot;
+                    if (ch.tok.size() != m_rows) ch.tok.resize(m_rows);
+                    if (ch.w.size() != m_rows) ch.w.resize(m_rows);
+                    std::memset(ch.tok.data(), 0xFF, m_rows * sizeof(int32_t));
+                    std::memset(ch.w.data(), 0, m_rows * sizeof(float));
                     for (size_t j = 0u; j < cnt; ++j) {
                         ch.tok[j] = vec[off + j].tok;
                         ch.w[j]   = vec[off + j].w;
                         slot_row_p[vec[off + j].tk] = static_cast<int32_t>(cursor + j);
                     }
-                    cursor += lp.m_exp;
+                    cursor       += m_rows;
+                    ovf_rows_tot += m_rows;
                 }
                 vec.clear();
             }
@@ -894,7 +942,7 @@ struct CompactMoeCache {
             const uint64_t up_row_bytes  = uint64_t(2u * lp.inter) * 2ULL;
             const uint64_t act_row_bytes = uint64_t(lp.inter) * 2ULL;
             const uint32_t n_ovf         = static_cast<uint32_t>(h_ovf_chunks.size());
-            const uint32_t total_ovf     = n_ovf * lp.m_exp;
+            const uint32_t total_ovf     = ovf_rows_tot;
 
             // Fast zero-alloc single-chain batched overflow: dedicated ovf_tok_va/ovf_w_va are disjoint
             // from lp.chain's bkt_tok_va/route_w_va, so H2D + ECB compile + async submit all overlap
@@ -902,9 +950,9 @@ struct CompactMoeCache {
             bool ran_batched_ovf = false;
             if (batch_ovf_on && total_ovf > 0u && total_ovf <= lp.cap) {
                 for (uint32_t c = 0u; c < n_ovf; ++c) {
-                    const uint32_t base = c * lp.m_exp;
-                    std::memcpy(h_bkt_tok.data() + base, h_ovf_chunks[c].tok.data(), lp.m_exp * sizeof(int32_t));
-                    std::memcpy(h_bkt_w.data() + base, h_ovf_chunks[c].w.data(), lp.m_exp * sizeof(float));
+                    const OvfChunk& oc = h_ovf_chunks[c];
+                    std::memcpy(h_bkt_tok.data() + oc.ovf_off, oc.tok.data(), oc.m_rows * sizeof(int32_t));
+                    std::memcpy(h_bkt_w.data() + oc.ovf_off, oc.w.data(), oc.m_rows * sizeof(float));
                 }
 
                 // Kick disjoint ovf_tok/ovf_w H2D right now while lp.chain runs on silicon.
@@ -993,14 +1041,17 @@ struct CompactMoeCache {
                 };
                 auto emit_t = [&](const OvfTile& t, TilePipe lead, uint8_t bank) {
                     for (uint32_t c = t.c_idx; c < t.c_end; ++c) {
+                        const OvfChunk& oc = h_ovf_chunks[c];
+                        const ::ge::MmeDescriptorTemplate* tmpl =
+                            t.is_up ? pi.ovf_up_tmpl(oc.m_rows) : pi.ovf_dn_tmpl(oc.m_rows);
                         const uint64_t a_va = t.is_up
-                            ? (lp.x_bkt_va + uint64_t(c) * lp.m_exp * h_row_bytes)
-                            : (lp.moe_act_va + uint64_t(c) * lp.m_exp * act_row_bytes);
+                            ? (lp.x_bkt_va + uint64_t(oc.ovf_off) * h_row_bytes)
+                            : (lp.moe_act_va + uint64_t(oc.ovf_off) * act_row_bytes);
                         const uint64_t c_va = t.is_up
-                            ? (lp.moe_gu_va + uint64_t(c) * lp.m_exp * up_row_bytes +
+                            ? (lp.moe_gu_va + uint64_t(oc.ovf_off) * up_row_bytes +
                                (t.is_w3 ? uint64_t(lp.inter) * 2ULL : 0ULL))
-                            : (lp.moe_rout_va + uint64_t(h_ovf_chunks[c].row_base) * h_row_bytes);
-                        push_mme(t.tmpl, a_va, t.bank_va, c_va,
+                            : (lp.moe_rout_va + uint64_t(oc.row_base) * h_row_bytes);
+                        push_mme(tmpl, a_va, t.bank_va, c_va,
                                  c == t.c_idx ? lead : TilePipe::kMmeSibling, bank);
                     }
                 };
@@ -1104,34 +1155,37 @@ struct CompactMoeCache {
                     main_chain_inflight = false;
                 }
                 for (const OvfChunk& ch : h_ovf_chunks) {
-                    if (!copy_h2d(dev, lp.ovf_tok_va, ch.tok.data(), lp.m_exp * sizeof(int32_t), err)) return false;
-                    if (!copy_h2d(dev, lp.ovf_w_va, ch.w.data(), lp.m_exp * sizeof(float), err)) return false;
+                    const uint32_t mr = ch.m_rows > 0u ? ch.m_rows : lp.m_exp;
+                    const ::ge::MmeDescriptorTemplate& up_t = *pi.ovf_up_tmpl(mr);
+                    const ::ge::MmeDescriptorTemplate& dn_t = *pi.ovf_dn_tmpl(mr);
+                    if (!copy_h2d(dev, lp.ovf_tok_va, ch.tok.data(), mr * sizeof(int32_t), err)) return false;
+                    if (!copy_h2d(dev, lp.ovf_w_va, ch.w.data(), mr * sizeof(float), err)) return false;
                     const uint32_t t_w1 = ch.local_e * 2u;
                     const uint32_t t_w3 = ch.local_e * 2u + 1u;
                     const uint32_t t_w2 = ch.local_e;
                     const auto gather_p = make_gather_params(lp.ffn_in_q8_va, lp.rows, lp.ovf_tok_va, lp.ovf_x_va,
-                                                             lp.dummy_sc_va, lp.hidden, lp.m_exp);
+                                                             lp.dummy_sc_va, lp.hidden, mr);
                     if (!dev.launch_tpc_sync(gather_p, nullptr, err)) return false;
                     for (const auto& ep : lp.up_expands[t_w1]) {
                         if (!dev.launch_tpc_sync(ep, nullptr, err)) return false;
                     }
-                    if (!dev.launch_mme_sync(pi.tmpl_up, lp.ovf_x_va, lp.up_bank_vas[t_w1], lp.ovf_gu_va, nullptr, err)) {
+                    if (!dev.launch_mme_sync(up_t, lp.ovf_x_va, lp.up_bank_vas[t_w1], lp.ovf_gu_va, nullptr, err)) {
                         return false;
                     }
                     for (const auto& ep : lp.up_expands[t_w3]) {
                         if (!dev.launch_tpc_sync(ep, nullptr, err)) return false;
                     }
-                    if (!dev.launch_mme_sync(pi.tmpl_up, lp.ovf_x_va, lp.up_bank_vas[t_w3],
+                    if (!dev.launch_mme_sync(up_t, lp.ovf_x_va, lp.up_bank_vas[t_w3],
                                              lp.ovf_gu_va + uint64_t(lp.inter) * 2ULL, nullptr, err)) {
                         return false;
                     }
                     const auto swiglu_p = make_swiglu_params(*swiglu_slot, lp.ovf_gu_va, lp.ovf_w_va, lp.ovf_act_va,
-                                                             lp.inter, lp.m_exp);
+                                                             lp.inter, mr);
                     if (!dev.launch_tpc_sync(swiglu_p, nullptr, err)) return false;
                     for (const auto& ep : lp.down_expands[t_w2]) {
                         if (!dev.launch_tpc_sync(ep, nullptr, err)) return false;
                     }
-                    if (!dev.launch_mme_sync(pi.tmpl_down, lp.ovf_act_va, lp.down_bank_vas[t_w2],
+                    if (!dev.launch_mme_sync(dn_t, lp.ovf_act_va, lp.down_bank_vas[t_w2],
                                              lp.moe_rout_va + uint64_t(ch.row_base) * h_row_bytes, nullptr, err)) {
                         return false;
                     }

@@ -1787,7 +1787,11 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
                 const uint32_t nb = (C + 7u) / 8u;
                 const uint32_t need_n = lo.use_cand ? 8u * std::min(nb, lo.cand) : C;
                 uint32_t s_act = 128u;
-                while (s_act < need_n && s_act < lo.full_slots) s_act <<= 1u;
+                if (need_n <= 2048u) {
+                    while (s_act < need_n && s_act < lo.full_slots) s_act <<= 1u;
+                } else {
+                    s_act = ((need_n + 511u) / 512u) * 512u;
+                }
                 s_act = std::min(s_act, lo.full_slots);
                 const uint64_t bytes = uint64_t(s_act) * uint64_t(lo.rows) * sizeof(uint16_t);
                 if (s_act < lo.full_slots && (has_roce_bf16 || bytes <= scratch_cap)) {
@@ -1822,8 +1826,9 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
                 saved_hooks   = bufs.op_hooks;
                 wrapped_hooks = true;
                 const auto* tpc_cb = &bufs.tpc_params_cb;
-                auto orig_skip = saved_hooks.skip;
-                auto orig_sync = saved_hooks.sync_after;
+                auto orig_skip  = saved_hooks.skip;
+                auto orig_sync  = saved_hooks.sync_after;
+                auto orig_async = saved_hooks.async_after;
                 auto orig_after = saved_hooks.after;
                 AsyncIdxArState* aidx_ptr = &async_idx;
                 bufs.op_hooks.skip = [orig_skip, active_slots](const banz::OpDispatchRecord& rec) -> bool {
@@ -1835,18 +1840,26 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
                     }
                     return false;
                 };
-                bufs.op_hooks.sync_after = [orig_sync, active_slots, cand_layers, split_idx_layers, async_idx_kick](
+                bufs.op_hooks.sync_after = [orig_sync, active_slots, split_idx_layers, async_idx_kick](
                                                const banz::OpDispatchRecord& rec) -> bool {
                     if (orig_sync && orig_sync(rec)) return true;
+                    if (rec.layer_idx >= 0 && static_cast<size_t>(rec.layer_idx) < active_slots.size()) {
+                        const size_t lid = static_cast<size_t>(rec.layer_idx);
+                        if (active_slots[lid] != 0u && split_idx_layers[lid] != 0u && rec.op_name == "idx_wproj") {
+                            return true;
+                        }
+                        if (async_idx_kick[lid] == 1u && rec.op_name == "idx_score") return true;
+                    }
+                    return false;
+                };
+                bufs.op_hooks.async_after = [orig_async, active_slots, cand_layers](
+                                                const banz::OpDispatchRecord& rec) -> bool {
+                    if (orig_async && orig_async(rec)) return true;
                     if (rec.layer_idx >= 0 && static_cast<size_t>(rec.layer_idx) < active_slots.size()) {
                         const size_t lid = static_cast<size_t>(rec.layer_idx);
                         if (active_slots[lid] != 0u && cand_layers[lid] != 0u && rec.op_name == "idx_cand_emit") {
                             return true;
                         }
-                        if (active_slots[lid] != 0u && split_idx_layers[lid] != 0u && rec.op_name == "idx_wproj") {
-                            return true;
-                        }
-                        if (async_idx_kick[lid] == 1u && rec.op_name == "idx_score") return true;
                     }
                     return false;
                 };
@@ -2003,6 +2016,7 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
                     reinterpret_cast<const int32_t*>(rit->second.data()),
                     rit->second.size() / sizeof(int32_t));
             }
+            std::array<uint8_t, 128> ma_source_mask{};
             if (active_bp != nullptr && active_bp->slab != nullptr) {
                 for (size_t i = 0u; i < active_bp->views.kv.size(); ++i) {
                     const auto& sl = active_bp->slab->slice(i);
@@ -2010,17 +2024,25 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
                         active_bp->views.kv[i].meta_va,
                         reinterpret_cast<const int32_t*>(active_bp->slab->data() + sl.seq_meta_offset),
                         sl.seq_meta_bytes / sizeof(int32_t));
-                    if (i < r.list_slice.size() && r.list_slice[i] == i && sl.mask_bytes > 0u) {
+                    const bool is_src = (i < r.list_slice.size() && r.list_slice[i] == i);
+                    const int32_t kl = active_bp->views.kv[i].layer;
+                    if ((is_src || kl == 0) && kl >= 0 && static_cast<size_t>(kl) < ma_source_mask.size()) {
+                        ma_source_mask[static_cast<size_t>(kl)] = 1u;
+                    }
+                    if (is_src && sl.mask_bytes > 0u) {
                         r.mme_attn.set_host_mask_list(
                             active_bp->views.kv[i].mask_va,
                             reinterpret_cast<const int32_t*>(active_bp->slab->data() + sl.mask_offset),
                             sl.mask_bytes / sizeof(int32_t));
                     }
                 }
+            } else {
+                ma_source_mask.fill(1u);
             }
             const auto lmask   = ma->layer_mask;
             auto orig_skip     = bufs.op_hooks.skip;
             auto orig_sync     = bufs.op_hooks.sync_after;
+            auto orig_async    = bufs.op_hooks.async_after;
             auto orig_after    = bufs.op_hooks.after;
             bufs.op_hooks.skip = [orig_skip, lmask](const banz::OpDispatchRecord& rec) -> bool {
                 if (orig_skip && orig_skip(rec)) return true;
@@ -2028,19 +2050,29 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
                        lmask[static_cast<size_t>(rec.layer_idx)] != 0u &&
                        dw::MmeAttnCache::is_sink_attn_op(rec.op_name);
             };
-            bufs.op_hooks.sync_after = [orig_sync, lmask](const banz::OpDispatchRecord& rec) -> bool {
+            bufs.op_hooks.sync_after = [orig_sync, lmask, ma_source_mask](const banz::OpDispatchRecord& rec) -> bool {
                 if (orig_sync && orig_sync(rec)) return true;
                 return rec.layer_idx >= 0 && static_cast<size_t>(rec.layer_idx) < lmask.size() &&
                        lmask[static_cast<size_t>(rec.layer_idx)] != 0u &&
+                       ma_source_mask[static_cast<size_t>(rec.layer_idx)] != 0u &&
                        dw::MmeAttnCache::is_q_rope_op(rec.op_name);
             };
-            bufs.op_hooks.after = [&r, ma, lmask, ma_active_rows, orig_after](const banz::OpDispatchRecord& rec,
-                                                                              std::string* e) -> bool {
+            bufs.op_hooks.async_after = [orig_async, lmask, ma_source_mask](const banz::OpDispatchRecord& rec) -> bool {
+                if (orig_async && orig_async(rec)) return true;
+                return rec.layer_idx >= 0 && static_cast<size_t>(rec.layer_idx) < lmask.size() &&
+                       lmask[static_cast<size_t>(rec.layer_idx)] != 0u &&
+                       ma_source_mask[static_cast<size_t>(rec.layer_idx)] == 0u &&
+                       dw::MmeAttnCache::is_q_rope_op(rec.op_name);
+            };
+            bufs.op_hooks.after = [&r, ma, lmask, ma_source_mask, ma_active_rows, orig_after](
+                                      const banz::OpDispatchRecord& rec, std::string* e) -> bool {
                 if (orig_after && !orig_after(rec, e)) return false;
                 if (rec.layer_idx >= 0 && static_cast<size_t>(rec.layer_idx) < lmask.size() &&
                     lmask[static_cast<size_t>(rec.layer_idx)] != 0u &&
                     dw::MmeAttnCache::is_q_rope_op(rec.op_name)) {
-                    return r.mme_attn.run_layer(r.card.dev(), *ma, rec.layer_idx, ma_active_rows, e, r.reduce, r.rank, r.cfg->world);
+                    const bool prior_async = (ma_source_mask[static_cast<size_t>(rec.layer_idx)] == 0u);
+                    return r.mme_attn.run_layer(r.card.dev(), *ma, rec.layer_idx, ma_active_rows, e, r.reduce, r.rank,
+                                                r.cfg->world, prior_async);
                 }
                 return true;
             };
@@ -2982,8 +3014,21 @@ struct SharedEngramState {
     uint32_t                                  active_slot      = 0u;
     bool                                      dma_ready        = false;
     bool                                      dma_failed       = false;
+    // Background next-chunk Engram prefetch (rank 0 only, writes into idle ping-pong slot).
+    std::thread                               pf_th;
+    uint64_t                                  pf_key           = 0ull;
+    uint32_t                                  pf_slot          = 0u;
+    size_t                                    pf_bkt           = 0u;
+    bool                                      pf_ok            = false;
+    bool                                      pf_valid         = false;
+    std::string                               pf_err;
+
+    void join_prefetch() {
+        if (pf_th.joinable()) pf_th.join();
+    }
 
     ~SharedEngramState() {
+        join_prefetch();
 #if defined(__linux__)
         if (dma_host_ptr != nullptr && dma_bytes > 0u) {
             ::munmap(dma_host_ptr, dma_bytes);
@@ -3022,7 +3067,7 @@ inline uint32_t engram_threads() {
 }
 
 inline bool batch_inputs(Rank& r, const BatchRow* rows, const Launch& l, const act::ActivationPlan& plan, Inputs& in,
-                         std::string& err) {
+                         std::string& err, const Launch* next_l = nullptr) {
     r.step_in_dev_va.clear();
     const size_t        n = l.at.size();
     if (n >= 2u && r.cfg != nullptr && r.cfg->engram != nullptr && r.cfg->engram->tables().layers() > 0u) {
@@ -3072,42 +3117,51 @@ inline bool batch_inputs(Rank& r, const BatchRow* rows, const Launch& l, const a
 #endif
                 const bool use_dma = (st->dma_host_ptr != nullptr && st->dma_layers == layers &&
                                       bkt * row_bytes <= st->dma_layer_stride);
+                st->join_prefetch();
                 std::shared_ptr<SharedEngramRows> buf;
                 std::vector<uint16_t*> out_ptrs(layers);
                 uint32_t slot = 0u;
-                if (use_dma) {
-                    slot = static_cast<uint32_t>(st->gen & 1ull);
-                    uint8_t* base = static_cast<uint8_t*>(st->dma_host_ptr) + size_t(slot) * st->dma_slot_stride;
-                    for (uint32_t li = 0; li < layers; ++li) {
-                        out_ptrs[li] = reinterpret_cast<uint16_t*>(base + size_t(li) * st->dma_layer_stride);
-                    }
+                bool gok = false;
+                std::string gerr;
+                const bool pf_hit = use_dma && st->pf_valid && st->pf_key == key && st->pf_bkt == bkt && st->pf_ok;
+                st->pf_valid = false;
+                if (pf_hit) {
+                    slot = st->pf_slot;
+                    gok  = true;
                 } else {
-                    {
-                        const std::lock_guard<std::mutex> lk(st->mu);
-                        if (st->rows && st->rows.use_count() == 1) {
-                            buf = std::const_pointer_cast<SharedEngramRows>(st->rows);
-                            st->rows.reset();
+                    if (use_dma) {
+                        slot = (st->active_slot ^ 1u) & 1u;
+                        uint8_t* base = static_cast<uint8_t*>(st->dma_host_ptr) + size_t(slot) * st->dma_slot_stride;
+                        for (uint32_t li = 0; li < layers; ++li) {
+                            out_ptrs[li] = reinterpret_cast<uint16_t*>(base + size_t(li) * st->dma_layer_stride);
+                        }
+                    } else {
+                        {
+                            const std::lock_guard<std::mutex> lk(st->mu);
+                            if (st->rows && st->rows.use_count() == 1) {
+                                buf = std::const_pointer_cast<SharedEngramRows>(st->rows);
+                                st->rows.reset();
+                            }
+                        }
+                        if (!buf || buf->size() != layers) {
+                            buf = std::make_shared<SharedEngramRows>(layers);
+                        }
+                        for (uint32_t li = 0; li < layers; ++li) {
+                            if ((*buf)[li].size() < n * width) (*buf)[li].resize(n * width);
+                            out_ptrs[li] = (*buf)[li].data();
                         }
                     }
-                    if (!buf || buf->size() != layers) {
-                        buf = std::make_shared<SharedEngramRows>(layers);
+                    const uint32_t workers = std::max(engram_threads(), 24u);
+                    if (!st->pool || st->pool->workers() != workers) {
+                        st->pool = std::make_unique<dw::EngramGatherPool>(*r.cfg->engram, workers);
                     }
-                    for (uint32_t li = 0; li < layers; ++li) {
-                        if ((*buf)[li].size() < n * width) (*buf)[li].resize(n * width);
-                        out_ptrs[li] = (*buf)[li].data();
-                    }
-                }
-                const uint32_t workers = std::max(engram_threads(), 24u);
-                if (!st->pool || st->pool->workers() != workers) {
-                    st->pool = std::make_unique<dw::EngramGatherPool>(*r.cfg->engram, workers);
-                }
-                std::string gerr;
-                const bool gok = st->pool->gather(ids.data(), n, r.cfg->world, out_ptrs.data(), &gerr);
-                if (gok && use_dma && n < bkt) {
-                    const size_t copy_b = n * row_bytes;
-                    const size_t pad_b  = (bkt - n) * row_bytes;
-                    for (uint32_t li = 0; li < layers; ++li) {
-                        std::memset(reinterpret_cast<uint8_t*>(out_ptrs[li]) + copy_b, 0, pad_b);
+                    gok = st->pool->gather(ids.data(), n, r.cfg->world, out_ptrs.data(), &gerr);
+                    if (gok && use_dma && n < bkt) {
+                        const size_t copy_b = n * row_bytes;
+                        const size_t pad_b  = (bkt - n) * row_bytes;
+                        for (uint32_t li = 0; li < layers; ++li) {
+                            std::memset(reinterpret_cast<uint8_t*>(out_ptrs[li]) + copy_b, 0, pad_b);
+                        }
                     }
                 }
                 {
@@ -3125,6 +3179,66 @@ inline bool batch_inputs(Rank& r, const BatchRow* rows, const Launch& l, const a
                 if (use_dma) {
                     dma_slot_host = static_cast<const uint8_t*>(st->dma_host_ptr) + size_t(slot) * st->dma_slot_stride;
                     dma_lstride   = st->dma_layer_stride;
+                    // Overlap next prefill chunk's Engram gather into the idle ping-pong slot while silicon executes!
+                    if (next_l != nullptr && next_l->at.size() >= 4u &&
+                        size_t(next_l->bucket) * row_bytes <= st->dma_layer_stride) {
+                        const size_t next_n   = next_l->at.size();
+                        const size_t next_bkt = next_l->bucket;
+                        std::unordered_map<uint32_t, dw::NgramState> snap;
+                        bool snap_ok = true;
+                        for (size_t j = 0; j < next_n; ++j) {
+                            const uint32_t sid = rows[next_l->at[j]].slot_id;
+                            if (sid >= r.ngram.size()) { snap_ok = false; break; }
+                            if (snap.find(sid) == snap.end()) snap.emplace(sid, r.ngram[sid]);
+                        }
+                        if (snap_ok) {
+                            std::vector<int64_t> next_ids(next_n * stride);
+                            std::string herr;
+                            for (size_t j = 0; j < next_n; ++j) {
+                                const BatchRow& w = rows[next_l->at[j]];
+                                const int64_t tok = w.token;
+                                if (!dw::engram_hash(t, snap[w.slot_id], &tok, nullptr, 1u, &next_ids[j * stride], &herr)) {
+                                    snap_ok = false;
+                                    break;
+                                }
+                            }
+                            if (snap_ok) {
+                                const uint32_t workers = std::max(engram_threads(), 24u);
+                                if (!st->pool || st->pool->workers() != workers) {
+                                    st->pool = std::make_unique<dw::EngramGatherPool>(*r.cfg->engram, workers);
+                                }
+                                const uint32_t pf_slot = (slot ^ 1u) & 1u;
+                                const uint64_t pf_key  = SharedEngramState::hash_ids(next_ids.data(), next_ids.size(), r.cfg->world);
+                                const uint32_t world   = r.cfg->world;
+                                st->pf_key   = pf_key;
+                                st->pf_slot  = pf_slot;
+                                st->pf_bkt   = next_bkt;
+                                st->pf_ok    = false;
+                                st->pf_valid = true;
+                                st->pf_err.clear();
+                                st->pf_th = std::thread([st_raw = st.get(), next_ids = std::move(next_ids),
+                                                         next_n, next_bkt, layers, row_bytes, pf_slot, world]() mutable {
+                                    std::vector<uint16_t*> ptrs(layers);
+                                    uint8_t* base = static_cast<uint8_t*>(st_raw->dma_host_ptr) +
+                                                    size_t(pf_slot) * st_raw->dma_slot_stride;
+                                    for (uint32_t li = 0; li < layers; ++li) {
+                                        ptrs[li] = reinterpret_cast<uint16_t*>(base + size_t(li) * st_raw->dma_layer_stride);
+                                    }
+                                    std::string perr;
+                                    const bool pok = st_raw->pool->gather(next_ids.data(), next_n, world, ptrs.data(), &perr);
+                                    if (pok && next_n < next_bkt) {
+                                        const size_t copy_b = next_n * row_bytes;
+                                        const size_t pad_b  = (next_bkt - next_n) * row_bytes;
+                                        for (uint32_t li = 0; li < layers; ++li) {
+                                            std::memset(reinterpret_cast<uint8_t*>(ptrs[li]) + copy_b, 0, pad_b);
+                                        }
+                                    }
+                                    st_raw->pf_ok  = pok;
+                                    st_raw->pf_err = std::move(perr);
+                                });
+                            }
+                        }
+                    }
                 } else {
                     gathered_sp = std::move(buf);
                 }
@@ -3456,7 +3570,7 @@ inline std::vector<TapRow> launch_tap_rows(const BatchRow* rows, const Launch& l
 // the live step with one collective a layer for every row, the tap sink when set, then the wanted rows' logits.
 inline bool step_launch(Rank& r, const BatchRow* rows, const Launch& l, std::vector<std::vector<float>>& out,
                         std::string& err, std::vector<RankArgmax>* argmax_out = nullptr,
-                        std::vector<RankTopkRow>* topk_out = nullptr) {
+                        std::vector<RankTopkRow>* topk_out = nullptr, const Launch* next_l = nullptr) {
     if (l.bucket == 0u || l.at.empty() || l.at.size() > l.bucket) {
         return (err = std::to_string(l.at.size()) + " rows fit no padded row bucket", false);
     }
@@ -3479,7 +3593,7 @@ inline bool step_launch(Rank& r, const BatchRow* rows, const Launch& l, std::vec
     const bool defer_meta_h2d = dw::mme_attn_on() && l.bucket >= 256u && r.cfg != nullptr && r.cfg->indexer;
     if (!write_batch_meta(r, *b, launch_positions(rows, l), err, defer_meta_h2d)) return false;
     const auto t2 = do_p ? clk::now() : t0;
-    if (!batch_inputs(r, rows, l, b->driver.activation_plan(), in, err)) return false;
+    if (!batch_inputs(r, rows, l, b->driver.activation_plan(), in, err, next_l)) return false;
     const auto t3 = do_p ? clk::now() : t0;
     if (!execute_on(r, b->driver, b->arena, in, collective_on(r, b->driver, b->arena), err)) return false;
     const auto t4 = do_p ? clk::now() : t0;
@@ -3520,10 +3634,13 @@ inline bool step_batched(Rank& r, const BatchRow* rows, size_t n, uint32_t padde
     const std::vector<Launch> all   = launches(rows, split.batched, padded, chunk_limits(r.views, r.chunk, r.max_bucket));
     if (!split.serial.empty()) banz::note_fallback("batch_step", split.why);
     for (size_t i = 0; i < all.size(); ++i) {
-        if (!step_launch(r, rows, all[i], out, err, argmax_out, topk_out)) {
+        const Launch* next_l = (i + 1u < all.size()) ? &all[i + 1u] : nullptr;
+        if (!step_launch(r, rows, all[i], out, err, argmax_out, topk_out, next_l)) {
+            if (r.rank == 0u && r.reduce != nullptr) SharedEngramState::for_crew(r.reduce)->join_prefetch();
             return (err = launch_label(all[i], i, all.size()) + ": " + err, false);
         }
     }
+    if (r.rank == 0u && r.reduce != nullptr) SharedEngramState::for_crew(r.reduce)->join_prefetch();
     return step_rows(r, rows, split.serial, out, err, argmax_out, topk_out);
 }
 

@@ -54,7 +54,7 @@ inline uint32_t mme_attn_max_ch() noexcept {
     static const uint32_t cap = []() noexcept -> uint32_t {
         if (const char* v = std::getenv("BANZ_DSV41_MME_ATTN_MAX_CH"); v != nullptr && v[0] != '\0') {
             const unsigned long parsed = std::strtoul(v, nullptr, 10);
-            if (parsed >= 16ul && parsed <= 16384ul) return static_cast<uint32_t>(parsed);
+            if (parsed >= 16ul && parsed <= 32768ul) return static_cast<uint32_t>(parsed);
         }
         return 256u;
     }();
@@ -123,12 +123,12 @@ struct MmeAttnCache {
     bool           kernels_tried = false;
     bool           logged_active = false;
 
-    // 6-bank per-q_chunk HBM staging: bank 0 (kind 0/1), bank 1 (kind 3), banks 2..5 (middle kinds 2,4,5,6);
-    // when n_qchunks <= 32 (rows <= 2048), unused upper half-banks (q_chunk + 32) provide 6 additional middle banks
-    // (kinds 7..12 -> up to 12 K-tiles/q_chunk with 0 collisions and 100% reader skip_h2d at 8K-16K).
-    // 384 x 16 KiB + 16 KiB dummy (6.02 MiB).
+    // 12-bank per-q_chunk HBM staging: bank 0 (kind 0/1), bank 1 (kind 3), banks 2..11 (middle kinds 2,4..12);
+    // when n_qchunks <= 32 (rows <= 2048), unused upper half-banks (q_chunk + 32) provide 12 additional middle banks
+    // (kinds 13..24 -> up to 24 K-tiles/q_chunk = 24,576 unique keys with 0 collisions and 100% reader skip_h2d at 8K-16K).
+    // 768 x 16 KiB + 16 KiB dummy (12.02 MiB, fits within 16 MiB dev.scratch_bytes()).
     static constexpr uint32_t kMaxQChunks   = 64u;
-    static constexpr uint32_t kScrBanks     = 6u;
+    static constexpr uint32_t kScrBanks     = 12u;
     static constexpr uint32_t kTotalSlots   = kMaxQChunks * kScrBanks;
     static constexpr uint64_t kSlotBytes    = 16384ULL;
     ::ge::HbmAlloc hbm_scr{};
@@ -748,15 +748,15 @@ struct MmeAttnCache {
 
     static uint32_t scr_slot(uint32_t q_chunk, uint32_t tile_kind) noexcept {
         if (q_chunk >= kMaxQChunks) return 0u;
-        if (tile_kind >= 7u && tile_kind <= 12u && q_chunk < (kMaxQChunks / 2u)) {
-            return (tile_kind - 7u) * kMaxQChunks + (kMaxQChunks / 2u) + q_chunk;
+        if (tile_kind >= 13u && tile_kind <= 24u && q_chunk < (kMaxQChunks / 2u)) {
+            return (tile_kind - 13u) * kMaxQChunks + (kMaxQChunks / 2u) + q_chunk;
         }
         uint32_t bank = 0u;
         if (tile_kind == 3u) {
             bank = 1u;
         } else if (tile_kind == 2u) {
             bank = 2u;
-        } else if (tile_kind >= 4u && tile_kind <= 6u) {
+        } else if (tile_kind >= 4u && tile_kind <= 12u) {
             bank = tile_kind - 1u;
         }
         return bank * kMaxQChunks + q_chunk;
@@ -904,7 +904,9 @@ struct MmeAttnCache {
     }
 
     bool run_layer(::ge::DirectScalCard& dev, const MmeAttnPlanIndex& pi, int32_t lid, uint32_t active_rows,
-                   std::string* err, const void* crew_key = nullptr, uint32_t rank = 0u, uint32_t world = 1u) {
+                   std::string* err, const void* crew_key = nullptr, uint32_t rank = 0u, uint32_t world = 1u,
+                   bool prior_async = false) {
+        if (prior_async) pending_async_attn = true;
         static const bool prof_on = []() { const char* v = std::getenv("BANZ_DSV41_PROF_STEP"); return v && v[0] == '1'; }();
         static thread_local double ma_d2h = 0, ma_build = 0, ma_h2d = 0, ma_launch = 0;
         static thread_local uint64_t ma_ntiles = 0, ma_max_u = 0, ma_qchunks = 0, ma_hits = 0, ma_miss = 0, ma_fast = 0;
@@ -1009,6 +1011,10 @@ struct MmeAttnCache {
         auto cit = step_packed_tiles.find(ckey);
         const int32_t* mask_ptr = nullptr;
         auto read_mask_direct = [&](uint64_t src_va, size_t ints, const int32_t*& out_ptr) -> bool {
+            if (pending_async_attn) {
+                if (!dev.wait_chain(err, 5000.0)) return false;
+                pending_async_attn = false;
+            }
             const size_t nbytes = ints * sizeof(int32_t);
 #if defined(__linux__)
             if (!mask_dma_failed && dev.is_open() && nbytes > 0u) {
@@ -1388,17 +1394,21 @@ struct MmeAttnCache {
                         w_alloc_tile(qc, off);
                         n_qc_tiles = 1u;
                     }
-                    static constexpr uint32_t kMidKinds10[10] = {2u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u};
+                    static constexpr uint32_t kMidKinds22[22] = {
+                        2u,  4u,  5u,  6u,  7u,  8u,  9u,  10u, 11u, 12u, 13u,
+                        14u, 15u, 16u, 17u, 18u, 19u, 20u, 21u, 22u, 23u, 24u};
                     const uint32_t max_ch     = mme_attn_max_ch();
                     const bool     rotate_mid = max_ch >= 8192u;
-                    const uint32_t mid_mod    = (max_ch >= 12288u && n_qchunks <= (kMaxQChunks / 2u)) ? 10u : 4u;
+                    const uint32_t mid_mod    = (max_ch >= 16384u && n_qchunks <= (kMaxQChunks / 2u))
+                                                    ? 22u
+                                                    : (max_ch >= 12288u ? 10u : 4u);
                     for (uint32_t ti = 0u; ti < n_qc_tiles; ++ti) {
                         ws.metas[base_meta + ti].kind =
                             (n_qc_tiles == 1u)
                                 ? 0u
                                 : (ti == 0u ? 1u
                                             : (ti + 1u == n_qc_tiles ? 3u
-                                                                     : (rotate_mid ? kMidKinds10[(ti - 1u) % mid_mod] : 2u)));
+                                                                     : (rotate_mid ? kMidKinds22[(ti - 1u) % mid_mod] : 2u)));
                     }
                     if (u_tot > ws.max_u) ws.max_u = u_tot;
                 }

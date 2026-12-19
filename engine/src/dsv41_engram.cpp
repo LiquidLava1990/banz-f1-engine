@@ -303,7 +303,7 @@ void gather_range(const GatherJob& g, size_t b, size_t e) noexcept {
     const uint32_t cols = t.cols();
     const size_t rb = t.row_bytes;
     const size_t total = (e - b) * size_t(cols);
-    constexpr size_t kPrefetchDist = 6u;
+    constexpr size_t kPrefetchDist = 24u;
     for (size_t idx = 0; idx < total; ++idx) {
 #if defined(__GNUC__) || defined(__clang__)
         if (idx + kPrefetchDist < total) {

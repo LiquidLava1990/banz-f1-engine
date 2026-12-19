@@ -552,6 +552,12 @@ uint16_t DirectScalCard::compute_all_barrier_target() const noexcept {
     return static_cast<uint16_t>(total);
 }
 
+uint16_t DirectScalCard::compute_mt_barrier_target() const noexcept {
+    const uint32_t total = mme_completions_ + tpc_completions_ +
+                           (compute_.force_order ? compute_.fo_inc : 0u);
+    return static_cast<uint16_t>(total);
+}
+
 bool DirectScalCard::init_stream(StreamCtx& ctx,
                                  const char* stream_name,
                                  const char* cg_name,
@@ -1062,8 +1068,7 @@ void DirectScalCard::close() noexcept {
     hbm_shared_pool_ = nullptr;
     compute_ = StreamCtx{};
     async_chain_target_  = 0ULL;
-    temp_ecb_targets_[0] = 0ULL;
-    temp_ecb_targets_[1] = 0ULL;
+    for (uint32_t s = 0u; s < kTempEcbSlots; ++s) temp_ecb_targets_[s] = 0ULL;
     temp_ecb_slot_       = 0u;
     pdma_tx_ = StreamCtx{};
     pdma_rx_ = StreamCtx{};
@@ -1317,11 +1322,13 @@ bool DirectScalCard::submit_compute_ccb(const std::vector<uint8_t>& pkt,
 }
 
 bool DirectScalCard::drain_temp_ecb(std::string* err_msg, double timeout_ms) {
-    const uint64_t t = std::max(temp_ecb_targets_[0], temp_ecb_targets_[1]);
+    uint64_t t = 0ULL;
+    for (uint32_t s = 0u; s < kTempEcbSlots; ++s) {
+        if (temp_ecb_targets_[s] > t) t = temp_ecb_targets_[s];
+    }
     if (t == 0ULL) return true;
     if (!wait_compute_cg(t, timeout_ms, err_msg)) return false;
-    temp_ecb_targets_[0] = 0ULL;
-    temp_ecb_targets_[1] = 0ULL;
+    for (uint32_t s = 0u; s < kTempEcbSlots; ++s) temp_ecb_targets_[s] = 0ULL;
     return true;
 }
 
@@ -6046,23 +6053,31 @@ bool DirectScalCard::launch_chains_batch_async(const PreparedChain* const* chain
                                ? static_cast<size_t>(compute_.ccb_size - compute_.sub_align * 2u)
                                : static_cast<size_t>(compute_.sub_align);
     const uint8_t all_grps[4] = {kScalGroupMme, kScalGroupTpc, kScalGroupEdma, kScalGroupRtr};
+    const uint8_t mt_grps[2]  = {kScalGroupMme, kScalGroupTpc};
+    static const bool use_mt_barrier = []() noexcept {
+        const char* v = std::getenv("BANZ_CHAIN_MT_BARRIER");
+        return v == nullptr || v[0] != '0';
+    }();
+    const uint8_t* const grps   = use_mt_barrier ? mt_grps : all_grps;
+    const uint8_t        n_grps = use_mt_barrier ? 2u : 4u;
+    const uint16_t       b_tgt  = use_mt_barrier ? compute_mt_barrier_target() : compute_all_barrier_target();
     size_t idx = 0u;
     while (idx < count) {
         CommandStreamBuilder ccb;
         ccb.set_command_alignment(compute_.cmd_align);
         uint64_t packed = 0ULL;
+        reset_recipe_base_trackers();
         while (idx < count) {
             // Reserve ~512 bytes headroom per chain before pad_to_256 so we never exceed max_pkt.
             if (packed > 0ULL && ccb.bytes().size() + 512u > max_pkt) break;
             const PreparedChain& ch = *chains[idx];
             ccb.emit_alloc_barrier_v2(static_cast<uint8_t>(compute_.cg_index),
-                                      compute_all_barrier_target(), all_grps, 4u, true, true, 1u);
-            reset_recipe_base_trackers();
+                                      b_tgt, grps, n_grps, true, true, 1u);
             if (!enqueue_chain_impl(ccb, ch, /*allow_host_sob_reset=*/false, err_msg)) {
                 reset_recipe_base_trackers();
                 return false;
             }
-            ccb.emit_dispatch_barrier(all_grps, 4u);
+            ccb.emit_dispatch_barrier(grps, n_grps);
             ++packed;
             ++idx;
         }
@@ -6084,12 +6099,14 @@ bool DirectScalCard::launch_chains_batch_async(const PreparedChain* const* chain
 
 // A failed wait leaves the target set: the card is poisoned then, and close() clears both.
 bool DirectScalCard::wait_chain(std::string* err_msg, double timeout_ms) {
-    const uint64_t target = std::max(async_chain_target_, std::max(temp_ecb_targets_[0], temp_ecb_targets_[1]));
+    uint64_t target = async_chain_target_;
+    for (uint32_t s = 0u; s < kTempEcbSlots; ++s) {
+        if (temp_ecb_targets_[s] > target) target = temp_ecb_targets_[s];
+    }
     if (target == 0ULL) return true;
     if (!wait_compute_cg(target, timeout_ms, err_msg)) return false;
     async_chain_target_  = 0ULL;
-    temp_ecb_targets_[0] = 0ULL;
-    temp_ecb_targets_[1] = 0ULL;
+    for (uint32_t s = 0u; s < kTempEcbSlots; ++s) temp_ecb_targets_[s] = 0ULL;
     return true;
 }
 
@@ -6176,8 +6193,7 @@ bool DirectScalCard::launch_temp_chain_sync(const std::vector<ChainOpSpec>& ops,
     if (!compute_.inflight.empty()) {
         if (!wait_compute_cg(compute_.inflight.back().first, timeout_ms, err_msg)) return false;
     }
-    temp_ecb_targets_[0] = 0ULL;
-    temp_ecb_targets_[1] = 0ULL;
+    for (uint32_t s = 0u; s < kTempEcbSlots; ++s) temp_ecb_targets_[s] = 0ULL;
 
     if (tpc_sz > 0u) std::memcpy(ecb_host_, compiled.tpc_img.data(), tpc_sz);
     if (mme_sz > 0u) std::memcpy(ecb_host_ + tpc_aligned, compiled.mme_img.data(), mme_sz);
@@ -6267,19 +6283,37 @@ bool DirectScalCard::launch_temp_chain_async(const std::vector<ChainOpSpec>& ops
     const size_t tpc_aligned = (tpc_sz + 255u) & ~static_cast<size_t>(255u);
     const size_t total_bytes = tpc_aligned + mme_sz;
     const size_t half_size   = (static_cast<size_t>(ecb_size_) / 2u) & ~static_cast<size_t>(255u);
+    const size_t slot_size   = (static_cast<size_t>(ecb_size_) / kTempEcbSlots) & ~static_cast<size_t>(255u);
     if (total_bytes == 0u) return true;
     if (total_bytes > half_size) {
         return launch_temp_chain_sync(ops, opts, err_msg, timeout_ms);
     }
 
-    const uint8_t slot = static_cast<uint8_t>(temp_ecb_slot_ & 1u);
-    temp_ecb_slot_     = static_cast<uint8_t>(slot ^ 1u);
-    if (temp_ecb_targets_[slot] != 0ULL) {
-        if (!wait_compute_cg(temp_ecb_targets_[slot], timeout_ms, err_msg)) return false;
-        temp_ecb_targets_[slot] = 0ULL;
+    uint32_t slot_beg = 0u;
+    uint32_t slot_end = 1u;
+    size_t   slot_off = 0u;
+    if (total_bytes <= slot_size && slot_size > 0u) {
+        const uint32_t slot = static_cast<uint32_t>(temp_ecb_slot_ % kTempEcbSlots);
+        temp_ecb_slot_      = static_cast<uint8_t>((slot + 1u) % kTempEcbSlots);
+        slot_beg            = slot;
+        slot_end            = slot + 1u;
+        slot_off            = size_t(slot) * slot_size;
+    } else {
+        const uint32_t half = static_cast<uint32_t>(temp_ecb_slot_ >= (kTempEcbSlots / 2u) ? 1u : 0u);
+        temp_ecb_slot_      = static_cast<uint8_t>(half == 0u ? (kTempEcbSlots / 2u) : 0u);
+        slot_beg            = half * (kTempEcbSlots / 2u);
+        slot_end            = slot_beg + (kTempEcbSlots / 2u);
+        slot_off            = half == 0u ? 0u : half_size;
+    }
+    uint64_t wait_tgt = 0ULL;
+    for (uint32_t s = slot_beg; s < slot_end; ++s) {
+        if (temp_ecb_targets_[s] > wait_tgt) wait_tgt = temp_ecb_targets_[s];
+    }
+    if (wait_tgt != 0ULL) {
+        if (!wait_compute_cg(wait_tgt, timeout_ms, err_msg)) return false;
+        for (uint32_t s = slot_beg; s < slot_end; ++s) temp_ecb_targets_[s] = 0ULL;
     }
 
-    const size_t slot_off = slot == 0u ? 0u : half_size;
     if (tpc_sz > 0u) std::memcpy(ecb_host_ + slot_off, compiled.tpc_img.data(), tpc_sz);
     if (mme_sz > 0u) std::memcpy(ecb_host_ + slot_off + tpc_aligned, compiled.mme_img.data(), mme_sz);
     __atomic_thread_fence(__ATOMIC_RELEASE);
@@ -6327,7 +6361,9 @@ bool DirectScalCard::launch_temp_chain_async(const std::vector<ChainOpSpec>& ops
     reset_recipe_base_trackers();
     const bool ok = launch_chain_async(tmp, err_msg);
     reset_recipe_base_trackers();
-    if (ok) temp_ecb_targets_[slot] = async_chain_target_;
+    if (ok) {
+        for (uint32_t s = slot_beg; s < slot_end; ++s) temp_ecb_targets_[s] = async_chain_target_;
+    }
     return ok;
 }
 

@@ -258,6 +258,7 @@ struct RooflineSummary {
 struct StepOpHooks {
     std::function<bool(const OpDispatchRecord&)>               skip;
     std::function<bool(const OpDispatchRecord&)>               sync_after;
+    std::function<bool(const OpDispatchRecord&)>               async_after;
     std::function<bool(const OpDispatchRecord&, std::string*)> after;
     std::function<uint32_t(const OpDispatchRecord&)>           block;
 };

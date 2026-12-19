@@ -2583,6 +2583,7 @@ private:
     size_t     skip_span(size_t op_pos) const;
     uint32_t   block_len(size_t op_pos) const;
     bool       syncs(size_t op_pos) const;
+    bool       async_afters(size_t op_pos) const;
     bool       after_op(size_t op_pos);
     void       note_slow_paths() const;
     bool       run_family_timed(std::chrono::steady_clock::time_point step_t0);
@@ -2641,6 +2642,7 @@ private:
     bool                   family_timing  = false;
     std::vector<std::shared_ptr<PreparedChainCacheEntry>> in_flight;       // async chains not yet waited on, kept alive
     std::vector<std::shared_ptr<PreparedChainCacheEntry>> pending_chains;  // queued for packed-CCB batch submit
+    bool                   hook_async_launched = false;  // async_after hook submitted async chains directly on compute0
     uint8_t                prev_group     = 0xFFu;  // engine group of the chain op before the one being built
     ::ge::ChainBarrierMode group_wait     = ::ge::ChainBarrierMode::kNone;  // wait of the barrier group's lead op
     uint64_t               chain_launches = 0ull;
@@ -2828,7 +2830,8 @@ bool StepExecutor::LiveDispatch::run() {
             }
             op_pos = seg_end - 1u;
         }
-        const bool do_sync = syncs(op_pos);
+        const bool do_sync  = syncs(op_pos);
+        const bool do_async = !do_sync && async_afters(op_pos);
         if (!ran) return abandon();
         if (do_sync) {
             if (cb_stats) {
@@ -2839,6 +2842,10 @@ bool StepExecutor::LiveDispatch::run() {
             } else if (!drain()) {
                 return abandon();
             }
+        } else if (do_async) {
+            if (!flush_pending_chains()) {
+                return abandon();
+            }
         }
         if (cb_stats) {
             auto t0 = std::chrono::steady_clock::now();
@@ -2847,6 +2854,9 @@ bool StepExecutor::LiveDispatch::run() {
             if (!oka) return abandon();
         } else if (!after_op(op_pos)) {
             return abandon();
+        }
+        if (do_async) {
+            hook_async_launched = true;
         }
     }
     if (cb_stats) {
@@ -2897,6 +2907,9 @@ bool StepExecutor::LiveDispatch::run_family_timed(std::chrono::steady_clock::tim
         const bool ran    = drain() && run_op(op_pos);
         const bool synced = ran && (!syncs(op_pos) || drain());
         const bool after  = synced && after_op(op_pos);
+        if (after && async_afters(op_pos)) {
+            hook_async_launched = true;
+        }
         const double elapsed_us =
             std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - op_t0).count();
         const StepOpKind kind = ops()[op_pos].op_kind;
@@ -2950,25 +2963,28 @@ bool StepExecutor::LiveDispatch::flush_pending_chains() {
 bool StepExecutor::LiveDispatch::drain() {
     if (!flush_pending_chains()) {
         in_flight.clear();
+        hook_async_launched = false;
         return false;
     }
-    if (in_flight.empty()) {
+    if (in_flight.empty() && !hook_async_launched) {
         return true;
     }
     const bool ok = port.wait_chain(&err);
     in_flight.clear();
+    hook_async_launched = false;
     return ok || fail("wait_chain failed with async chains in flight: " + err);
 }
 
 // The step ends early: its async chains are still waited on before their entries go, the first error kept first.
 bool StepExecutor::LiveDispatch::abandon() {
     pending_chains.clear();
-    if (!in_flight.empty()) {
+    if (!in_flight.empty() || hook_async_launched) {
         std::string wait_err;
         if (!port.wait_chain(&wait_err)) {
             trace.errors.push_back("wait_chain failed after the step ended early: " + wait_err);
         }
         in_flight.clear();
+        hook_async_launched = false;
     }
     return false;
 }
@@ -2998,9 +3014,14 @@ bool StepExecutor::LiveDispatch::syncs(size_t op_pos) const {
     return bufs.op_hooks.sync_after && bufs.op_hooks.sync_after(ops()[op_pos]);
 }
 
-// The hooks' read back once the op at `op_pos` (a lone op or a segment's last) has completed: launches are synchronous.
+bool StepExecutor::LiveDispatch::async_afters(size_t op_pos) const {
+    return bufs.op_hooks.async_after && bufs.op_hooks.async_after(ops()[op_pos]);
+}
+
+// The hooks' callback once the op at `op_pos` (a lone op or a segment's last) has completed (sync_after)
+// or been flushed onto the force-ordered compute0 stream (async_after).
 bool StepExecutor::LiveDispatch::after_op(size_t op_pos) {
-    if (!bufs.op_hooks.after || !syncs(op_pos)) {
+    if (!bufs.op_hooks.after || (!syncs(op_pos) && !async_afters(op_pos))) {
         return true;
     }
     return bufs.op_hooks.after(ops()[op_pos], &err)
@@ -3029,11 +3050,13 @@ size_t StepExecutor::LiveDispatch::chain_end(size_t op_pos) const {
     const uint32_t own     = block_len(op_pos);
     const size_t   limit   = own > 0u ? op_pos + own : ops().size();
     size_t         seg_end = op_pos + 1u;
-    while (seg_end < limit && is_chainable_op_kind(ops()[seg_end].op_kind) &&
-           (own > 0u || block_len(seg_end) == 0u) && !skipped(seg_end)) {
-        ++seg_end;
-        if (syncs(seg_end - 1u)) {
-            break;
+    if (!async_afters(op_pos)) {
+        while (seg_end < limit && is_chainable_op_kind(ops()[seg_end].op_kind) &&
+               (own > 0u || block_len(seg_end) == 0u) && !skipped(seg_end)) {
+            ++seg_end;
+            if (syncs(seg_end - 1u) || async_afters(seg_end - 1u)) {
+                break;
+            }
         }
     }
     static const bool single_op = [](){ const char* v = std::getenv("BANZ_CHAIN_SINGLE_OP"); return v == nullptr || v[0] != '0'; }();
