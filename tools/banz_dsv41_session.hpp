@@ -344,6 +344,12 @@ struct MtpPlan {
     std::vector<int32_t>                                      table_slots;
     std::vector<dw::TableWrite>                               table_bufs;
     std::unordered_map<uint32_t, std::vector<dw::TableWrite>> slot_tables_cache;
+    Inputs                                                    cached_in;
+    std::vector<int32_t>                                      scratch_slots;
+    std::vector<int32_t>                                      scratch_meta;
+    std::vector<int32_t>                                      scratch_list;
+    std::vector<uint8_t>                                      scratch_mask;
+    std::vector<ct::Card::PutSlice>                           scratch_slices;
 };
 
 // A rank's DSpark state: the three stages' rings of every chat slot (one pool, mtp_kv_layout paged), the commit plans
@@ -420,10 +426,15 @@ struct ActiveIdxPlanIndex {
 };
 
 struct ActiveIdxCache {
-    std::unordered_map<uint64_t, ActiveIdxPlanIndex>    plans;
-    std::unordered_map<uint64_t, ::ge::PreparedLaunch>  launches;
-    bool                                                logged_active = false;
-    bool                                                logged_skip_zero = false;
+    struct LaunchEntry {
+        ::ge::PreparedLaunch pl{};
+        uint64_t             last_use = 0ULL;
+    };
+    std::unordered_map<uint64_t, ActiveIdxPlanIndex> plans;
+    std::unordered_map<uint64_t, LaunchEntry>        launches;
+    uint64_t                                         use_tick = 0ULL;
+    bool                                             logged_active = false;
+    bool                                             logged_skip_zero = false;
 
     static uint64_t mix(uint64_t h, uint64_t v) noexcept {
         return (h ^ v) * 1099511628211ULL;
@@ -432,7 +443,7 @@ struct ActiveIdxCache {
     void clear(::ge::DirectScalCard& dev) noexcept {
         if (dev.is_open()) {
             for (auto& kv : launches) {
-                if (kv.second.valid()) dev.free_prepared_launch(kv.second);
+                if (kv.second.pl.valid()) dev.free_prepared_launch(kv.second.pl);
             }
         }
         launches.clear();
@@ -566,6 +577,7 @@ struct Rank {
     uint64_t                              wb_ar_dev_va = 0ULL;    // card device VA mapped via map_host()
     size_t                                wb_ar_bytes  = 0u;
     Inputs                                cached_batch_in;        // persistent StepIn buffers (zero mmap/munmap churn)
+    std::vector<int64_t>                  cached_eg_ids;          // persistent Engram hash ids (zero 256 KiB mmap churn)
     void*                                 shared_eg_host_ptr = nullptr; // borrowed from SharedEngramState
     uint64_t                              shared_eg_dev_va   = 0ULL;    // card device VA mapped via map_host()
     size_t                                shared_eg_bytes    = 0u;
@@ -1629,7 +1641,7 @@ inline bool launch_active_idx_op(
     key = ActiveIdxCache::mix(key, static_cast<uint64_t>(s_act));
     key = ActiveIdxCache::mix(key, epoch);
     auto it = r.active_idx.launches.find(key);
-    if (it == r.active_idx.launches.end() || !it->second.valid()) {
+    if (it == r.active_idx.launches.end() || !it->second.pl.valid()) {
         const ::ge::TpcKernelSlot* slot = d.executor().tpc_registry().find(op->tpc_kernel_name);
         if (slot == nullptr) {
             if (err != nullptr) *err = "active_idx: kernel not loaded: " + op->tpc_kernel_name;
@@ -1678,37 +1690,50 @@ inline bool launch_active_idx_op(
             params.box_size[1]  = std::max(1u, (lo.rows + kTpcs - 1u) / kTpcs);
             params.box_size[2]  = 1u;
         }
-        if (r.active_idx.launches.size() >= 512u) {
-            for (auto& kv : r.active_idx.launches) {
-                if (kv.second.valid()) dev.free_prepared_launch(kv.second);
+        bool drained_for_evict = false;
+        auto evict_one_lru = [&]() -> bool {
+            if (r.active_idx.launches.empty()) return false;
+            if (!drained_for_evict && dev.has_async_chain()) {
+                if (!dev.wait_chain(err, 5000.0)) return false;
+                drained_for_evict = true;
             }
-            r.active_idx.launches.clear();
-            it = r.active_idx.launches.end();
+            auto victim = r.active_idx.launches.begin();
+            for (auto vit = r.active_idx.launches.begin(); vit != r.active_idx.launches.end(); ++vit) {
+                if (vit->second.last_use < victim->second.last_use) victim = vit;
+            }
+            if (victim->second.pl.valid()) dev.free_prepared_launch(victim->second.pl);
+            if (victim == it) it = r.active_idx.launches.end();
+            r.active_idx.launches.erase(victim);
+            return true;
+        };
+        if (r.active_idx.launches.size() >= 512u) {
+            if (!evict_one_lru()) return false;
         }
         ::ge::PreparedLaunch pl{};
         std::string perr;
-        if (!dev.prepare_tpc_launch(params, pl, &perr, /*invalidate_icache=*/true)) {
-            if (!r.active_idx.launches.empty()) {
-                for (auto& kv : r.active_idx.launches) {
-                    if (kv.second.valid()) dev.free_prepared_launch(kv.second);
-                }
-                r.active_idx.launches.clear();
-                it = r.active_idx.launches.end();
-                if (dev.prepare_tpc_launch(params, pl, &perr, /*invalidate_icache=*/true)) {
-                    it = r.active_idx.launches.insert_or_assign(key, std::move(pl)).first;
-                    return (async_launch && dev.has_async_chain())
-                               ? dev.launch_prepared_async(it->second, err, it->second.code_hash)
-                               : dev.launch_prepared_sync(it->second, nullptr, err, it->second.code_hash);
-                }
+        while (!dev.prepare_tpc_launch(params, pl, &perr, /*invalidate_icache=*/true)) {
+            if (r.active_idx.launches.empty()) {
+                return dev.launch_tpc_sync(params, nullptr, err);
             }
-            return dev.launch_tpc_sync(params, nullptr, err);
+            if (!evict_one_lru()) return false;
         }
-        if (it != r.active_idx.launches.end() && it->second.valid()) dev.free_prepared_launch(it->second);
-        it = r.active_idx.launches.insert_or_assign(key, std::move(pl)).first;
+        if (it != r.active_idx.launches.end() && it->second.pl.valid()) {
+            if (!drained_for_evict && dev.has_async_chain()) {
+                if (!dev.wait_chain(err, 5000.0)) return false;
+                drained_for_evict = true;
+            }
+            dev.free_prepared_launch(it->second.pl);
+        }
+        ActiveIdxCache::LaunchEntry ent{};
+        ent.pl       = std::move(pl);
+        ent.last_use = ++r.active_idx.use_tick;
+        it = r.active_idx.launches.insert_or_assign(key, std::move(ent)).first;
+    } else {
+        it->second.last_use = ++r.active_idx.use_tick;
     }
     return (async_launch && dev.has_async_chain())
-               ? dev.launch_prepared_async(it->second, err, it->second.code_hash)
-               : dev.launch_prepared_sync(it->second, nullptr, err, it->second.code_hash);
+               ? dev.launch_prepared_async(it->second.pl, err, it->second.pl.code_hash)
+               : dev.launch_prepared_sync(it->second.pl, nullptr, err, it->second.pl.code_hash);
 }
 
 inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs& in, dw::CollectiveCb cb,
@@ -3115,7 +3140,8 @@ inline bool batch_inputs(Rank& r, const BatchRow* rows, const Launch& l, const a
         const dw::EngramTables& t      = r.cfg->engram->tables();
         const uint32_t          layers = t.layers();
         const size_t            stride = size_t(layers) * t.cols();
-        std::vector<int64_t>    ids(n * stride);
+        r.cached_eg_ids.resize(n * stride);
+        auto& ids = r.cached_eg_ids;
         for (size_t j = 0; j < n; ++j) {
             const BatchRow& w = rows[l.at[j]];
             if (w.slot_id >= r.ngram.size()) {
@@ -4238,13 +4264,24 @@ inline bool mtp_commit_batch(Rank& r, const std::vector<MtpCommitRow>& items, st
     const uint32_t hc_eff = std::max(1u, p->driver.graph().spec().residual.hc_mult);
     const act::PlannedBuffer* pre_pb = p->driver.activation_plan().find("step.ffn_pre");
     const size_t pre_rows = (pre_pb != nullptr && pre_pb->bytes == size_t(hc_eff) * 4u) ? 1u : size_t(rows);
-    Bytes tap_b(size_t(rows) * width * 2u, 0u);
-    Bytes pos_b(size_t(rows) * 4u);
-    Bytes slot_b(size_t(rows) * 4u);
-    Bytes pre_b(pre_rows * hc_eff * 4u, 0u);
+    Inputs& in = p->cached_in;
+    Bytes& tap_b  = in["step.tap"];
+    Bytes& pos_b  = in["step.positions"];
+    Bytes& slot_b = in["step.row_slots"];
+    Bytes& pre_b  = in["step.ffn_pre"];
+    const size_t tap_need  = size_t(rows) * width * 2u;
+    const size_t pos_need  = size_t(rows) * 4u;
+    const size_t pre_need  = pre_rows * hc_eff * 4u;
+    if (tap_b.size() != tap_need) tap_b.assign(tap_need, 0u);
+    if (pos_b.size() != pos_need) pos_b.resize(pos_need);
+    if (slot_b.size() != pos_need) slot_b.resize(pos_need);
+    if (pre_b.size() != pre_need) {
+        pre_b.assign(pre_need, 0u);
+        auto* pre_f = reinterpret_cast<float*>(pre_b.data());
+        for (size_t j = 0; j < pre_rows; ++j) pre_f[j] = 1.0f;
+    }
     auto* pos_i  = reinterpret_cast<int32_t*>(pos_b.data());
     auto* slot_i = reinterpret_cast<int32_t*>(slot_b.data());
-    auto* pre_f  = reinterpret_cast<float*>(pre_b.data());
     for (uint32_t j = 0; j < rows; ++j) {
         if (j < items.size()) {
             if (items[j].tap == nullptr) return (err = "DSpark batch commit missing tap pointer", false);
@@ -4256,12 +4293,6 @@ inline bool mtp_commit_batch(Rank& r, const std::vector<MtpCommitRow>& items, st
             slot_i[j] = -1;
         }
     }
-    for (size_t j = 0; j < pre_rows; ++j) pre_f[j] = 1.0f;
-    Inputs in;
-    in["step.tap"]       = std::move(tap_b);
-    in["step.positions"] = std::move(pos_b);
-    in["step.row_slots"] = std::move(slot_b);
-    in["step.ffn_pre"]   = std::move(pre_b);
     return execute_on(r, p->driver, p->arena, in, collective_on(r, p->driver, p->arena), err);
 }
 
@@ -4616,20 +4647,23 @@ inline bool mtp_draft_batch_topk(Rank& r, const std::vector<MtpDraftItem>& items
     if (meta.size() != 4u * size_t(active_rows) || list.size() != size_t(kv.list_width) * active_rows) {
         return (err = "DSpark batch draft: seq_meta or list off " + std::to_string(active_rows) + " rows", false);
     }
-    std::vector<int32_t> row_slots(d->rows, -1);
+    auto& row_slots = d->scratch_slots;
+    row_slots.assign(d->rows, -1);
     for (size_t idx = 0u; idx < items.size(); ++idx) {
         for (uint32_t j = 0u; j < kMtpDraftRows; ++j) row_slots[idx * kMtpDraftRows + j] = int32_t(items[idx].slot);
     }
-    std::vector<int32_t> pad_meta(4u * size_t(d->rows), 0);
+    auto& pad_meta = d->scratch_meta;
+    pad_meta.assign(4u * size_t(d->rows), 0);
     std::memcpy(pad_meta.data(), meta.data(), meta.size() * 4u);
     for (uint32_t row = active_rows; row < d->rows; ++row) {
         pad_meta[size_t(row) * 4u + 1u] = -1;
     }
-    std::vector<int32_t> pad_list(size_t(kv.list_width) * d->rows, -1);
+    auto& pad_list = d->scratch_list;
+    pad_list.assign(size_t(kv.list_width) * d->rows, -1);
     std::memcpy(pad_list.data(), list.data(), list.size() * 4u);
 
-    std::vector<ct::Card::PutSlice> ml_slices;
-    ml_slices.reserve(8u);
+    auto& ml_slices = d->scratch_slices;
+    ml_slices.clear();
     if (d->table_slots != row_slots) {
         if (!dw::batch_slot_tables(d->views, r.mtp->pool, row_slots, d->table_bufs, &err)) return false;
         for (const dw::TableWrite& w : d->table_bufs) {
@@ -4638,7 +4672,7 @@ inline bool mtp_draft_batch_topk(Rank& r, const std::vector<MtpDraftItem>& items
     }
     ml_slices.push_back(ct::Card::PutSlice{kv.meta_va, pad_meta.data(), pad_meta.size() * 4u});
     ml_slices.push_back(ct::Card::PutSlice{kv.mask_va, pad_list.data(), pad_list.size() * 4u});
-    Inputs in;
+    Inputs& in = d->cached_in;
     const bool put_ok = r.card.put_batch(ml_slices, err);
     if (put_ok && d->table_slots != row_slots) {
         d->table_slots = row_slots;
@@ -4655,7 +4689,8 @@ inline bool mtp_draft_batch_topk(Rank& r, const std::vector<MtpDraftItem>& items
     }
     const size_t   shard_elems = size_t(len / 4u);
     const uint64_t copy_bytes  = uint64_t(active_rows) * len;
-    std::vector<uint8_t> row_mask(active_rows, 0u);
+    auto& row_mask = d->scratch_mask;
+    row_mask.assign(active_rows, 0u);
     for (size_t idx = 0u; idx < items.size(); ++idx) {
         const uint32_t keep = std::min(items[idx].depth, kMtpDraftRows);
         for (uint32_t j = 0u; j < keep; ++j) row_mask[idx * kMtpDraftRows + j] = 1u;

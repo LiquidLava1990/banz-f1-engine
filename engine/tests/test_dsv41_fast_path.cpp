@@ -355,8 +355,8 @@ void check_dense_parity_flag(const std::string& repo) {
 // ---- Padded row buckets, the reused plan and prepared launches ----
 
 void check_buckets() {
-    const std::vector<std::pair<uint32_t, uint32_t>> cases = {{0u, 0u},   {1u, 1u},   {2u, 4u},   {4u, 4u},  {5u, 8u},
-                                                              {9u, 16u},  {17u, 24u}, {25u, 32u}, {32u, 32u}, {40u, 64u}, {64u, 64u}, {65u, 128u}, {128u, 128u}, {200u, 256u}, {256u, 256u}, {300u, 512u}, {512u, 512u}, {600u, 1024u}, {1024u, 1024u}, {1500u, 2048u}, {2048u, 2048u}, {3000u, 4096u}, {4096u, 4096u}, {5000u, 5000u}};
+    const std::vector<std::pair<uint32_t, uint32_t>> cases = {{0u, 0u},   {1u, 1u},   {2u, 4u},   {4u, 4u},  {5u, 8u},  {8u, 8u},
+                                                              {9u, 16u},  {17u, 24u}, {25u, 32u}, {32u, 32u}, {40u, 48u}, {48u, 48u}, {50u, 64u}, {64u, 64u}, {65u, 128u}, {128u, 128u}, {200u, 256u}, {256u, 256u}, {300u, 512u}, {512u, 512u}, {600u, 1024u}, {1024u, 1024u}, {1500u, 2048u}, {2048u, 2048u}, {3000u, 4096u}, {4096u, 4096u}, {5000u, 5000u}};
     bool ok = true;
     for (const auto& c : cases) ok = ok && banz::padded_row_bucket(c.first) == c.second;
     check(ok, "rows pad to {1, 4, 8, 16, 24, 32, 64, 128}; 0 stays 0 and past 128 stays exact");

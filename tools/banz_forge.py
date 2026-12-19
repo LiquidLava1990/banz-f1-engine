@@ -4757,7 +4757,7 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
             "# Proven MoE + MLA + Engram Day-1 speed stack (zero-alloc small-tail batched ovf, dual-bank 12-bank/24-tile MME attn, 2-group MT barriers, SRPF, async FP32 RS+AG, prefix reuse).",
             'export BANZ_CHAIN_MT_BARRIER="${BANZ_CHAIN_MT_BARRIER:-1}"',
             'export BANZ_DSV41_BATCH_STEP="${BANZ_DSV41_BATCH_STEP:-1}"',
-            'export BANZ_DSV41_BUCKETS="${BANZ_DSV41_BUCKETS:-1,8,24,32,64,128,512,2048}"',
+            'export BANZ_DSV41_BUCKETS="${BANZ_DSV41_BUCKETS:-1,8,24,32,48,64,128,512,2048}"',
             'export BANZ_DSV41_SRPF="${BANZ_DSV41_SRPF:-1}"',
             'export BANZ_DSV41_SHARED_BUCKET_ARENA="${BANZ_DSV41_SHARED_BUCKET_ARENA:-1}"',
             'export BANZ_DSV41_COMPACT_MOE_MME="${BANZ_DSV41_COMPACT_MOE_MME:-1}"',

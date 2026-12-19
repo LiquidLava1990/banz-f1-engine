@@ -104,6 +104,16 @@ struct MmeAttnPlanIndex {
     uint64_t                                      epoch     = 0ULL;
     ::ge::MmeDescriptorTemplate                   tmpl_qk{};
     ::ge::MmeDescriptorTemplate                   tmpl_pv{};
+    ::ge::MmeDescriptorTemplate                   tmpl_qk_256{};
+    ::ge::MmeDescriptorTemplate                   tmpl_pv_256{};
+    ::ge::MmeDescriptorTemplate                   tmpl_qk_512{};
+    ::ge::MmeDescriptorTemplate                   tmpl_pv_512{};
+    const ::ge::MmeDescriptorTemplate& qk_tmpl(uint32_t bk) const noexcept {
+        return (bk == 256u) ? tmpl_qk_256 : ((bk == 512u) ? tmpl_qk_512 : tmpl_qk);
+    }
+    const ::ge::MmeDescriptorTemplate& pv_tmpl(uint32_t bk) const noexcept {
+        return (bk == 256u) ? tmpl_pv_256 : ((bk == 512u) ? tmpl_pv_512 : tmpl_pv);
+    }
     std::unordered_map<int32_t, MmeAttnLayerPlan> layers;
     std::array<uint8_t, 128>                      layer_mask{};
     std::array<uint8_t, 128>                      owner_rank{};
@@ -135,6 +145,7 @@ struct MmeAttnCache {
     ::ge::HbmAlloc hbm_scr[2]{};
     uint64_t       u_pb_va = 0ULL, u_sl_va = 0ULL, mask_hbm_va = 0ULL, dummy_va = 0ULL;
     std::vector<uint32_t> h_batch_stage;
+    std::vector<const ::ge::PreparedChain*> h_batch_ch;
     const void*     last_hbm_scr_metas[2] = {nullptr, nullptr};
     uint64_t        last_hbm_scr_tag[2]   = {0ULL, 0ULL};
     size_t          last_hbm_scr_cnt[2]   = {0u, 0u};
@@ -186,6 +197,7 @@ struct MmeAttnCache {
         uint32_t kind     = 0u;
         uint32_t slab_idx = 0u;
         size_t   slab_off = 0u;
+        uint32_t bk       = kMmeAttnBk;
     };
     struct BuildWorkerScratch {
         std::vector<uint32_t> ring_ep, ring_uid, comp_ep, comp_uid;
@@ -568,14 +580,31 @@ struct MmeAttnCache {
                                        0u, 1u, ::ge::MmeDType::FP32, 1u};
         const ::ge::MmeShapeKey pv_key{kMmeAttnMTile, kMmeAttnBk, kMmeAttnDim, ::ge::MmeDType::BF16,
                                        0u, 0u, ::ge::MmeDType::FP32, 1u};
-        auto qk_opt = ::ge::synthesize_gaudi2_mme_template(qk_key);
-        auto pv_opt = ::ge::synthesize_gaudi2_mme_template(pv_key);
-        if (!qk_opt.has_value() || !pv_opt.has_value()) {
+        const ::ge::MmeShapeKey qk_key_256{kMmeAttnMTile, kMmeAttnDim, 256u, ::ge::MmeDType::BF16,
+                                           0u, 1u, ::ge::MmeDType::FP32, 1u};
+        const ::ge::MmeShapeKey pv_key_256{kMmeAttnMTile, 256u, kMmeAttnDim, ::ge::MmeDType::BF16,
+                                           0u, 0u, ::ge::MmeDType::FP32, 1u};
+        const ::ge::MmeShapeKey qk_key_512{kMmeAttnMTile, kMmeAttnDim, 512u, ::ge::MmeDType::BF16,
+                                           0u, 1u, ::ge::MmeDType::FP32, 1u};
+        const ::ge::MmeShapeKey pv_key_512{kMmeAttnMTile, 512u, kMmeAttnDim, ::ge::MmeDType::BF16,
+                                           0u, 0u, ::ge::MmeDType::FP32, 1u};
+        auto qk_opt     = ::ge::synthesize_gaudi2_mme_template(qk_key);
+        auto pv_opt     = ::ge::synthesize_gaudi2_mme_template(pv_key);
+        auto qk_256_opt = ::ge::synthesize_gaudi2_mme_template(qk_key_256);
+        auto pv_256_opt = ::ge::synthesize_gaudi2_mme_template(pv_key_256);
+        auto qk_512_opt = ::ge::synthesize_gaudi2_mme_template(qk_key_512);
+        auto pv_512_opt = ::ge::synthesize_gaudi2_mme_template(pv_key_512);
+        if (!qk_opt.has_value() || !pv_opt.has_value() || !qk_256_opt.has_value() || !pv_256_opt.has_value() ||
+            !qk_512_opt.has_value() || !pv_512_opt.has_value()) {
             if (rank == 0u) std::fprintf(stderr, "[WARN] mme_attn: failed to synthesize QK/PV templates\n");
             return nullptr;
         }
-        pi.tmpl_qk = std::move(*qk_opt);
-        pi.tmpl_pv = std::move(*pv_opt);
+        pi.tmpl_qk     = std::move(*qk_opt);
+        pi.tmpl_pv     = std::move(*pv_opt);
+        pi.tmpl_qk_256 = std::move(*qk_256_opt);
+        pi.tmpl_pv_256 = std::move(*pv_256_opt);
+        pi.tmpl_qk_512 = std::move(*qk_512_opt);
+        pi.tmpl_pv_512 = std::move(*pv_512_opt);
 
         uint32_t dbg_seen = 0u, dbg_cb_fail = 0u, dbg_sz_fail = 0u, dbg_srf_fail = 0u, dbg_dim_fail = 0u, dbg_zero_fail = 0u;
         std::string dbg_first;
@@ -680,16 +709,16 @@ struct MmeAttnCache {
     }
 
     void build_tile_ops(const MmeAttnPlanIndex& pi, const MmeAttnLayerPlan& lp, uint32_t q_chunk, uint32_t tile_kind,
-                        std::vector<::ge::ChainOpSpec>& ops) const {
+                        uint32_t bk, std::vector<::ge::ChainOpSpec>& ops) const {
         const uint32_t q_start = q_chunk * kMmeAttnBq;
         const bool rst = (tile_kind == 0u || tile_kind == 1u);
         const bool fin = (tile_kind == 0u || tile_kind == 3u);
         const uint32_t mf = (rst ? kPfFlagResetAcc : 0u) | (fin ? (kPfFlagFinalize | kPfFlagSink) : 0u);
         const uint32_t tpcs = banz::kG2DefaultTpcCores;
         const auto dum = ::ge::make_tpc_tensor_2d(dummy_va, ::ge::kTpcDtFp32, 1u, 1u);
-        const auto k_out_t = ::ge::make_tpc_tensor_2d(sram_k_va, ::ge::kTpcDtBf16, kMmeAttnDim, kMmeAttnBk);
-        const auto s_t     = ::ge::make_tpc_tensor_2d(sram_s_va, ::ge::kTpcDtFp32, kMmeAttnBk, kMmeAttnMTile);
-        const auto p_t     = ::ge::make_tpc_tensor_2d(sram_p_va, ::ge::kTpcDtBf16, kMmeAttnBk, kMmeAttnMTile);
+        const auto k_out_t = ::ge::make_tpc_tensor_2d(sram_k_va, ::ge::kTpcDtBf16, kMmeAttnDim, bk);
+        const auto s_t     = ::ge::make_tpc_tensor_2d(sram_s_va, ::ge::kTpcDtFp32, bk, kMmeAttnMTile);
+        const auto p_t     = ::ge::make_tpc_tensor_2d(sram_p_va, ::ge::kTpcDtBf16, bk, kMmeAttnMTile);
         const auto o_t     = ::ge::make_tpc_tensor_2d(sram_o_va, ::ge::kTpcDtFp32, kMmeAttnDim, kMmeAttnMTile);
         const auto oacc_t  = ::ge::make_tpc_tensor_2d(sram_oacc_va, ::ge::kTpcDtFp32, kMmeAttnDim, kMmeAttnMTile);
         const auto mlt_t   = ::ge::make_tpc_tensor_2d(sram_ml_va, ::ge::kTpcDtFp32, 4u, kMmeAttnMTile);
@@ -699,29 +728,29 @@ struct MmeAttnCache {
                                       : 0u;
         const uint32_t slot_idx = scr_slot(q_chunk, tile_kind, lp.rows);
         const uint64_t sbase    = hbm_scr[scr_bank].dev_va + uint64_t(slot_idx) * kSlotBytes;
-        const auto upb_t   = ::ge::make_tpc_tensor_2d(sbase, ::ge::kTpcDtInt32, kMmeAttnBk, 1u);
-        const auto usl_t   = ::ge::make_tpc_tensor_2d(sbase + 4096ULL, ::ge::kTpcDtInt32, kMmeAttnBk, 1u);
+        const auto upb_t   = ::ge::make_tpc_tensor_2d(sbase, ::ge::kTpcDtInt32, bk, 1u);
+        const auto usl_t   = ::ge::make_tpc_tensor_2d(sbase + 4096ULL, ::ge::kTpcDtInt32, bk, 1u);
         const auto mask_t  = ::ge::make_tpc_tensor_2d(sbase + 8192ULL, ::ge::kTpcDtUint32, kMmeAttnMaskW, kMmeAttnBq);
 
         ops.assign(5u, ::ge::ChainOpSpec{});
 
-        // 0. Gather K_tile [512, 1024] into SRAM.
+        // 0. Gather K_tile [512, bk] into SRAM.
         ops[0].engine_group = ::ge::kScalGroupTpc;
         ops[0].wait_before  = ::ge::ChainBarrierMode::kNone;
         ops[0].tpc.kernel_text_hbm_va = gather_va;
         ops[0].tpc.code_hash          = gather_hash;
         ops[0].tpc.small_vlm          = gather_sv;
-        ops[0].tpc.grid_size[0]       = kMmeAttnBk;
+        ops[0].tpc.grid_size[0]       = bk;
         ops[0].tpc.grid_size[1]       = 1u;
-        ops[0].tpc.box_size[0]        = (kMmeAttnBk + tpcs - 1u) / tpcs;
+        ops[0].tpc.box_size[0]        = (bk + tpcs - 1u) / tpcs;
         ops[0].tpc.box_size[1]        = 1u;
         ops[0].tpc.tensors            = {lp.k_cache_t, lp.win_cache_t, upb_t, usl_t, k_out_t};
-        ops[0].tpc.srfs               = {kMmeAttnBk};
+        ops[0].tpc.srfs               = {bk};
 
-        // 1. MME QK^T: [1024, 512] x [512, 1024] -> FP32 S_tile [1024, 1024].
+        // 1. MME QK^T: [1024, 512] x [512, bk] -> FP32 S_tile [bk, 1024].
         ops[1].engine_group = ::ge::kScalGroupMme;
         ops[1].wait_before  = ::ge::ChainBarrierMode::kWaitTpc;
-        ops[1].mme_tmpl     = &pi.tmpl_qk;
+        ops[1].mme_tmpl     = &pi.qk_tmpl(bk);
         ops[1].mme_addr_a   = lp.q_va + uint64_t(q_start) * kMmeAttnHq * kMmeAttnDim * 2ULL;
         ops[1].mme_addr_b   = sram_k_va;
         ops[1].mme_addr_c   = sram_s_va;
@@ -737,13 +766,12 @@ struct MmeAttnCache {
         ops[2].tpc.box_size[0]        = (kMmeAttnMTile + tpcs - 1u) / tpcs;
         ops[2].tpc.box_size[1]        = 1u;
         ops[2].tpc.tensors            = {s_t, mask_t, p_t, mlt_t};
-        ops[2].tpc.srfs               = {kMmeAttnBk, 0u, 0u, kMmeAttnBq, kMmeAttnBk, 0u, kMmeAttnHq, 0u,
-                                         lp.scale_log2e_bits};
+        ops[2].tpc.srfs               = {bk, 0u, 0u, kMmeAttnBq, bk, 0u, kMmeAttnHq, 0u, lp.scale_log2e_bits};
 
-        // 3. MME PV: [1024, 1024] x [1024, 512] -> FP32 O_tile [512, 1024].
+        // 3. MME PV: [1024, bk] x [bk, 512] -> FP32 O_tile [512, 1024].
         ops[3].engine_group = ::ge::kScalGroupMme;
         ops[3].wait_before  = ::ge::ChainBarrierMode::kWaitTpc;
-        ops[3].mme_tmpl     = &pi.tmpl_pv;
+        ops[3].mme_tmpl     = &pi.pv_tmpl(bk);
         ops[3].mme_addr_a   = sram_p_va;
         ops[3].mme_addr_b   = sram_k_va;
         ops[3].mme_addr_c   = sram_o_va;
@@ -791,20 +819,21 @@ struct MmeAttnCache {
     }
 
     uint64_t chain_key(const MmeAttnPlanIndex& pi, const MmeAttnLayerPlan& lp, uint32_t q_chunk,
-                       uint32_t tile_kind) const noexcept {
+                       uint32_t tile_kind, uint32_t bk) const noexcept {
         uint64_t key = 14695981039346656037ULL;
         key = mix(key, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&pi)));
         key = mix(key, static_cast<uint64_t>(lp.layer_idx));
         key = mix(key, static_cast<uint64_t>(q_chunk));
         key = mix(key, static_cast<uint64_t>(tile_kind));
+        key = mix(key, static_cast<uint64_t>(bk));
         key = mix(key, pi.epoch);
         return key;
     }
 
     // Lookup without evicting; returns nullptr on cache miss.
     const ::ge::PreparedChain* find_cached_tile(const MmeAttnPlanIndex& pi, const MmeAttnLayerPlan& lp,
-                                                uint32_t q_chunk, uint32_t tile_kind) {
-        const uint64_t key = chain_key(pi, lp, q_chunk, tile_kind);
+                                                uint32_t q_chunk, uint32_t tile_kind, uint32_t bk) {
+        const uint64_t key = chain_key(pi, lp, q_chunk, tile_kind, bk);
         if (auto it = chains.find(key); it != chains.end() && it->second.ch.valid()) {
             it->second.last_use = ++use_tick;
             return &it->second.ch;
@@ -814,8 +843,9 @@ struct MmeAttnCache {
 
     // Prepare and cache (caller must have no in-flight async chains before eviction). Returns nullptr if slab full.
     const ::ge::PreparedChain* prepare_cached_tile(::ge::DirectScalCard& dev, const MmeAttnPlanIndex& pi,
-                                                   const MmeAttnLayerPlan& lp, uint32_t q_chunk, uint32_t tile_kind) {
-        const uint64_t key = chain_key(pi, lp, q_chunk, tile_kind);
+                                                   const MmeAttnLayerPlan& lp, uint32_t q_chunk, uint32_t tile_kind,
+                                                   uint32_t bk) {
+        const uint64_t key = chain_key(pi, lp, q_chunk, tile_kind, bk);
         if (auto it = chains.find(key); it != chains.end() && it->second.ch.valid()) {
             it->second.last_use = ++use_tick;
             return &it->second.ch;
@@ -829,7 +859,7 @@ struct MmeAttnCache {
             chains.erase(victim);
         }
         std::vector<::ge::ChainOpSpec> ops;
-        build_tile_ops(pi, lp, q_chunk, tile_kind, ops);
+        build_tile_ops(pi, lp, q_chunk, tile_kind, bk, ops);
         auto opts = CompactMoeCache::default_chain_opts();
         opts.min_hbm_slab_free_bytes = 110ULL * 1024ULL * 1024ULL;
         ChainEntry ent{};
@@ -849,13 +879,8 @@ struct MmeAttnCache {
     }
 
     bool launch_tile(::ge::DirectScalCard& dev, const MmeAttnPlanIndex& pi, const MmeAttnLayerPlan& lp,
-                     uint32_t q_chunk, uint32_t tile_kind, std::string* err) {
-        uint64_t key = 14695981039346656037ULL;
-        key = mix(key, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&pi)));
-        key = mix(key, static_cast<uint64_t>(lp.layer_idx));
-        key = mix(key, static_cast<uint64_t>(q_chunk));
-        key = mix(key, static_cast<uint64_t>(tile_kind));
-        key = mix(key, pi.epoch);
+                     uint32_t q_chunk, uint32_t tile_kind, uint32_t bk, std::string* err) {
+        const uint64_t key = chain_key(pi, lp, q_chunk, tile_kind, bk);
         if (auto it = chains.find(key); it != chains.end() && it->second.ch.valid()) {
             it->second.last_use = ++use_tick;
             return dev.launch_chain_sync(it->second.ch, nullptr, err, 5000.0);
@@ -870,7 +895,7 @@ struct MmeAttnCache {
         }
 
         std::vector<::ge::ChainOpSpec> ops;
-        build_tile_ops(pi, lp, q_chunk, tile_kind, ops);
+        build_tile_ops(pi, lp, q_chunk, tile_kind, bk, ops);
 
         auto opts = CompactMoeCache::default_chain_opts();
         opts.min_hbm_slab_free_bytes = 110ULL * 1024ULL * 1024ULL;
@@ -1168,7 +1193,15 @@ struct MmeAttnCache {
                 target_sp->built_tag = ++next_built_tag;
             }
 
-            auto run_worker = [&](uint32_t tid, uint32_t qc_beg, uint32_t qc_end) {
+            struct QcSpan {
+                uint32_t tid   = 0u;
+                size_t   first = 0u;
+                size_t   count = 0u;
+            };
+            std::vector<QcSpan>   qc_spans(n_qchunks);
+            std::atomic<uint32_t> next_qc_idx{0u};
+
+            auto run_worker = [&](uint32_t tid, uint32_t /*qc_beg*/, uint32_t /*qc_end*/) {
                 BuildWorkerScratch& ws = build_workers[tid];
                 ws.metas.clear();
                 ws.max_u = 0u;
@@ -1234,7 +1267,10 @@ struct MmeAttnCache {
                 };
 
                 size_t qc_offs[128];
-                for (uint32_t qc = qc_beg; qc < qc_end; ++qc) {
+                while (true) {
+                    const uint32_t steal = next_qc_idx.fetch_add(1u, std::memory_order_relaxed);
+                    if (steal >= n_qchunks) break;
+                    const uint32_t qc = n_qchunks - 1u - steal;
                     const uint32_t q0 = qc * kMmeAttnBq;
                     const uint32_t q1 = std::min(q0 + kMmeAttnBq, eff_rows);
                     const size_t base_meta = ws.metas.size();
@@ -1467,14 +1503,22 @@ struct MmeAttnCache {
                                                     ? 22u
                                                     : (max_ch >= 12288u ? 10u : 4u);
                     for (uint32_t ti = 0u; ti < n_qc_tiles; ++ti) {
-                        ws.metas[base_meta + ti].kind =
+                        const uint32_t kind =
                             (n_qc_tiles == 1u)
                                 ? 0u
                                 : (ti == 0u ? 1u
                                             : (ti + 1u == n_qc_tiles ? 3u
                                                                      : (rotate_mid ? kMidKinds22[(ti - 1u) % mid_mod] : 2u)));
+                        uint32_t bk = kMmeAttnBk;
+                        if (kind == 0u || kind == 3u) {
+                            const uint32_t u_tile = (u_tot > ti * kMmeAttnBk) ? (u_tot - ti * kMmeAttnBk) : 0u;
+                            bk = (u_tile <= 256u) ? 256u : ((u_tile <= 512u) ? 512u : kMmeAttnBk);
+                        }
+                        ws.metas[base_meta + ti].kind = kind;
+                        ws.metas[base_meta + ti].bk   = bk;
                     }
                     if (u_tot > ws.max_u) ws.max_u = u_tot;
+                    qc_spans[qc] = QcSpan{tid, base_meta, n_qc_tiles};
                 }
                 if (!target_sp) ws.slab.resize(dst_used);
             };
@@ -1495,9 +1539,12 @@ struct MmeAttnCache {
                 }
                 target_sp->max_u = layer_max_u;
                 target_sp->metas.reserve(total_metas);
-                for (uint32_t t = 0u; t < n_thr; ++t) {
-                    const auto& wm = build_workers[t].metas;
-                    target_sp->metas.insert(target_sp->metas.end(), wm.begin(), wm.end());
+                for (uint32_t qc = 0u; qc < n_qchunks; ++qc) {
+                    const QcSpan& sp = qc_spans[qc];
+                    const auto& wm = build_workers[sp.tid].metas;
+                    target_sp->metas.insert(target_sp->metas.end(),
+                                            wm.begin() + static_cast<std::ptrdiff_t>(sp.first),
+                                            wm.begin() + static_cast<std::ptrdiff_t>(sp.first + sp.count));
                 }
                 const size_t   cnt_built = target_sp->metas.size();
                 const uint32_t mu_built  = target_sp->max_u;
@@ -1506,15 +1553,21 @@ struct MmeAttnCache {
                           .emplace(ckey, CachedTiles{0u, cnt_built, mu_built, tag_built, std::move(target_sp)})
                           .first;
             } else {
+                std::vector<size_t> slab_bases(n_thr, 0u);
                 for (uint32_t t = 0u; t < n_thr; ++t) {
                     const BuildWorkerScratch& ws = build_workers[t];
-                    const size_t slab_base = tile_slab.size();
+                    slab_bases[t] = tile_slab.size();
                     tile_slab.insert(tile_slab.end(), ws.slab.begin(), ws.slab.end());
-                    for (const TileMeta& m : ws.metas) {
-                        tile_metas.push_back(TileMeta{m.qc, m.kind, 0u, slab_base + m.slab_off});
-                    }
                     if (ws.max_u > layer_max_u) layer_max_u = ws.max_u;
                     if (prof_on) ma_fast += ws.fast_cnt;
+                }
+                for (uint32_t qc = 0u; qc < n_qchunks; ++qc) {
+                    const QcSpan& sp = qc_spans[qc];
+                    const auto& wm = build_workers[sp.tid].metas;
+                    for (size_t j = 0u; j < sp.count; ++j) {
+                        const TileMeta& m = wm[sp.first + j];
+                        tile_metas.push_back(TileMeta{m.qc, m.kind, 0u, slab_bases[sp.tid] + m.slab_off, m.bk});
+                    }
                 }
                 const uint64_t tag_built = ++next_built_tag;
                 cit = step_packed_tiles
@@ -1544,7 +1597,7 @@ struct MmeAttnCache {
                 sp->slab_used[0] = c0 * kTileWords;
                 for (size_t i = 0u; i < c0; ++i) {
                     const TileMeta& src = tile_metas[f0 + i];
-                    sp->metas[i] = {src.qc, src.kind, 0u, i * kTileWords};
+                    sp->metas[i] = {src.qc, src.kind, 0u, i * kTileWords, src.bk};
                     std::memcpy(sp->slabs[0].data() + i * kTileWords, tile_slab.data() + src.slab_off, kSlotBytes);
                 }
                 cit->second.shared = std::move(sp);
@@ -1579,8 +1632,9 @@ struct MmeAttnCache {
         if (dev.has_async_chain() && n_qchunks <= kMaxQChunks && cnt > 1u) {
             std::array<uint8_t, kTotalSlots>         used{};
             std::array<const uint32_t*, kTotalSlots> slot_ptr{};
-            std::vector<const ::ge::PreparedChain*> batch_ch;
-            batch_ch.reserve(cnt);
+            std::vector<const ::ge::PreparedChain*>& batch_ch = h_batch_ch;
+            batch_ch.clear();
+            if (batch_ch.capacity() < cnt) batch_ch.reserve(cnt);
             uint32_t flushes_this_layer = 0u;
             bool used_single_fallback = false;
             auto flush_batch = [&](bool is_final) -> bool {
@@ -1698,7 +1752,7 @@ struct MmeAttnCache {
                 if (used[slot] || batch_ch.size() >= kTotalSlots) {
                     if (!flush_batch(false)) return false;
                 }
-                const ::ge::PreparedChain* ch = find_cached_tile(pi, lp, tm.qc, tm.kind);
+                const ::ge::PreparedChain* ch = find_cached_tile(pi, lp, tm.qc, tm.kind, tm.bk);
                 if (ch == nullptr) {
                     // Flush & drain any async attention before prepare_cached_tile can LRU-evict an active chain.
                     if (!batch_ch.empty()) {
@@ -1709,7 +1763,7 @@ struct MmeAttnCache {
                         pending_async_attn = false;
                         hbm_scr_tgt[0] = hbm_scr_tgt[1] = 0ULL;
                     }
-                    ch = prepare_cached_tile(dev, pi, lp, tm.qc, tm.kind);
+                    ch = prepare_cached_tile(dev, pi, lp, tm.qc, tm.kind, tm.bk);
                     if (ch == nullptr) {
                         if (!flush_batch(false)) return false;
                         if (pending_async_attn) {
@@ -1726,7 +1780,7 @@ struct MmeAttnCache {
                                                        run_slabs[tm.slab_idx] + tm.slab_off, kSlotBytes, err)) return false;
                         auto t_h1 = prof_on ? now() : t_b1;
                         if (prof_on) ma_h2d += ms(t_h0, t_h1);
-                        if (!launch_tile(dev, pi, lp, tm.qc, tm.kind, err)) return false;
+                        if (!launch_tile(dev, pi, lp, tm.qc, tm.kind, tm.bk, err)) return false;
                         if (prof_on) ma_launch += ms(t_h1, now());
                         continue;
                     }
@@ -1752,7 +1806,7 @@ struct MmeAttnCache {
                                                run_slabs[tm.slab_idx] + tm.slab_off, kSlotBytes, err)) return false;
                 auto t_h1 = prof_on ? now() : t_b1;
                 if (prof_on) ma_h2d += ms(t_h0, t_h1);
-                if (!launch_tile(dev, pi, lp, tm.qc, tm.kind, err)) return false;
+                if (!launch_tile(dev, pi, lp, tm.qc, tm.kind, tm.bk, err)) return false;
                 if (prof_on) ma_launch += ms(t_h1, now());
             }
         }

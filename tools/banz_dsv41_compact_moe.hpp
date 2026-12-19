@@ -895,14 +895,19 @@ struct CompactMoeCache {
 
         auto pt2 = prof_on && rank == 0u ? std::chrono::steady_clock::now() : pt1;
         if (prof_on && rank == 0u) p_route += pms(pt1, pt2);
+        uint64_t sr_tgt = 0u;
+        bool sr_pending = false;
         if (can_async_h2d) {
+            if (!dev.wait_pdma_cg(::ge::kPdmaHost2Dev, h2d_tgt, 5000.0, err)) {
+                return false;
+            }
             auto* sb = static_cast<uint8_t*>(dev.scratch_host_ptr());
             std::memcpy(sb + off_sr, slot_row_p, b_sr);
             if (!dev.submit_pdma_async(::ge::kPdmaHost2Dev, lp.slot_row_va, dev.scratch_dev_va() + off_sr, b_sr,
-                                       &h2d_tgt, err) ||
-                !dev.wait_pdma_cg(::ge::kPdmaHost2Dev, h2d_tgt, 5000.0, err)) {
+                                       &sr_tgt, err)) {
                 return false;
             }
+            sr_pending = true;
         } else {
             if (!copy_h2d(dev, lp.bkt_tok_va, bkt_tok_p, b_tok, err)) return false;
             if (!copy_h2d(dev, lp.route_w_va, bkt_w_p, b_w, err)) return false;
@@ -927,7 +932,9 @@ struct CompactMoeCache {
             // - if overflow: host builds ovf_ops + packs h_bkt_tok/w while lp.chain runs on silicon!
             if (!dev.launch_chain_async(lp.chain, err)) return false;
             main_chain_inflight = !h_ovf_chunks.empty();
+            if (sr_pending && !dev.wait_pdma_cg(::ge::kPdmaHost2Dev, sr_tgt, 5000.0, err)) return false;
         } else {
+            if (sr_pending && !dev.wait_pdma_cg(::ge::kPdmaHost2Dev, sr_tgt, 5000.0, err)) return false;
             if (!dev.launch_chain_sync(lp.chain, nullptr, err, 5000.0)) return false;
         }
         auto pt4 = prof_on && rank == 0u ? std::chrono::steady_clock::now() : pt3;
@@ -1027,18 +1034,32 @@ struct CompactMoeCache {
                 };
 
                 struct OvfTile {
-                    const std::vector<::ge::TpcLaunchParams>* expands = nullptr;
-                    const ::ge::MmeDescriptorTemplate*        tmpl    = nullptr;
-                    uint64_t                                  bank_va = 0ULL;
-                    uint32_t                                  c_idx   = 0u;
-                    uint32_t                                  c_end   = 0u;
-                    bool                                      is_up   = false;
-                    bool                                      is_w3   = false;
+                    const std::vector<::ge::TpcLaunchParams>* expands      = nullptr;
+                    const ::ge::MmeDescriptorTemplate*        tmpl         = nullptr;
+                    uint64_t                                  bank_va      = 0ULL;
+                    uint64_t                                  orig_bank_va = 0ULL;
+                    uint32_t                                  c_idx        = 0u;
+                    uint32_t                                  c_end        = 0u;
+                    bool                                      is_up        = false;
+                    bool                                      is_w3        = false;
                 };
                 auto emit_x = [&](const OvfTile& t, TilePipe lead, uint8_t bank) {
                     const auto& exps = *t.expands;
+                    const bool remap = (t.bank_va != 0ULL && t.orig_bank_va != 0ULL && t.bank_va != t.orig_bank_va);
                     for (size_t j = 0u; j < exps.size(); ++j) {
-                        push_tpc(exps[j], j == 0u ? lead : TilePipe::kExpandSibling, bank);
+                        if (!remap) {
+                            push_tpc(exps[j], j == 0u ? lead : TilePipe::kExpandSibling, bank);
+                        } else {
+                            ::ge::TpcLaunchParams p = exps[j];
+                            for (::ge::BlockTpcTensor& bt : p.tensors) {
+                                const uint64_t tva = uint64_t(bt.base_addr_low) | (uint64_t(bt.base_addr_high) << 32u);
+                                if (tva == t.orig_bank_va) {
+                                    bt.base_addr_low  = static_cast<uint32_t>(t.bank_va & 0xFFFFFFFFULL);
+                                    bt.base_addr_high = static_cast<uint32_t>(t.bank_va >> 32u);
+                                }
+                            }
+                            push_tpc(p, j == 0u ? lead : TilePipe::kExpandSibling, bank);
+                        }
                     }
                 };
                 auto emit_t = [&](const OvfTile& t, TilePipe lead, uint8_t bank) {
@@ -1105,9 +1126,9 @@ struct CompactMoeCache {
                     const uint32_t t_w1 = e_id * 2u;
                     const uint32_t t_w3 = e_id * 2u + 1u;
                     up_tiles.push_back(OvfTile{&lp.up_expands[t_w1], &pi.tmpl_up, lp.up_bank_vas[t_w1],
-                                               c_idx, c_end, true, false});
+                                               lp.up_bank_vas[t_w1], c_idx, c_end, true, false});
                     up_tiles.push_back(OvfTile{&lp.up_expands[t_w3], &pi.tmpl_up, lp.up_bank_vas[t_w3],
-                                               c_idx, c_end, true, true});
+                                               lp.up_bank_vas[t_w3], c_idx, c_end, true, true});
                     c_idx = c_end;
                 }
                 emit_ovf_tiles(up_tiles);
@@ -1117,7 +1138,10 @@ struct CompactMoeCache {
                                             lp.inter, total_ovf),
                          TilePipe::kOff, 0u);
 
-                // 4. Down projections (w2) grouped by expert, ping-ponged across alternating SRAM banks.
+                // 4. Down projections (w2) grouped by expert, strictly ping-ponged across alternating SRAM banks.
+                const uint64_t dn_b0 = !lp.down_bank_vas.empty() ? lp.down_bank_vas[0] : 0ULL;
+                const uint64_t dn_b1 = lp.down_bank_vas.size() > 1u ? lp.down_bank_vas[1] : 0ULL;
+                const bool can_ping_dn = (dn_b0 != 0ULL && dn_b1 != 0ULL && dn_b0 != dn_b1);
                 std::vector<OvfTile> dn_tiles;
                 dn_tiles.reserve(n_ovf);
                 c_idx = 0u;
@@ -1126,7 +1150,11 @@ struct CompactMoeCache {
                     uint32_t c_end = c_idx + 1u;
                     while (c_end < n_ovf && h_ovf_chunks[c_end].local_e == e_id) ++c_end;
                     const uint32_t t_w2 = e_id;
-                    dn_tiles.push_back(OvfTile{&lp.down_expands[t_w2], &pi.tmpl_down, lp.down_bank_vas[t_w2],
+                    const uint64_t orig_va = lp.down_bank_vas[t_w2];
+                    const uint64_t want_va = (can_ping_dn && orig_va != 0ULL)
+                                                 ? ((dn_tiles.size() & 1u) ? dn_b1 : dn_b0)
+                                                 : orig_va;
+                    dn_tiles.push_back(OvfTile{&lp.down_expands[t_w2], &pi.tmpl_down, want_va, orig_va,
                                                c_idx, c_end, false, false});
                     c_idx = c_end;
                 }
@@ -1137,10 +1165,13 @@ struct CompactMoeCache {
                 if (use_scr_ovf && !dev.wait_pdma_cg(::ge::kPdmaHost2Dev, ovf_h2d_tgt, 5000.0, err)) {
                     return false;
                 }
+                auto ovf_opts = default_chain_opts();
+                ovf_opts.enable_qman_delta_compaction = false;
+                ovf_opts.enable_qman_compaction      = true;
                 std::string batch_err;
                 const bool ovf_ok = can_async_main
-                                        ? dev.launch_temp_chain_async(ovf_ops, default_chain_opts(), &batch_err, 5000.0)
-                                        : dev.launch_temp_chain_sync(ovf_ops, default_chain_opts(), &batch_err, 5000.0);
+                                        ? dev.launch_temp_chain_async(ovf_ops, ovf_opts, &batch_err, 5000.0)
+                                        : dev.launch_temp_chain_sync(ovf_ops, ovf_opts, &batch_err, 5000.0);
                 if (ovf_ok) {
                     ovf_chunks_run += n_ovf;
                     ran_batched_ovf = true;

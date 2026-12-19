@@ -47,7 +47,7 @@ static float128 sel_block_items(float128 x, int c, int pinned) {
   return x;
 }
 
-#define SEL_VLM_MAX_CH 128
+#define SEL_VLM_MAX_CH 256
 
 // Chunk c (slots 128 c ..) as items: v1 the even slots, v2 the odd ones, slots from n on -inf (mode 0).
 static float128 sel_items_from_raw(bfloat128 raw, int c, int n, int mode, int pinned) {
