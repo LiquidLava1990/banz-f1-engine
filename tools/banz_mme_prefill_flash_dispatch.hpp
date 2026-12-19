@@ -1257,22 +1257,47 @@ inline void emit_flash_kv_loop_ops(std::vector<ge::ChainOpSpec>& ops,
             emit_pv(0u, ge::ChainBarrierMode::kNone);
         }
 
+        static const int fa_wave_ovl = []() {
+            const char* s = std::getenv("BANZ_PF_FA_WAVE_OVL");
+            return (s && s[0]) ? std::atoi(s) : 0;
+        }();
         // Steady state i = 3 .. n - 1
         for (uint32_t i = 3u; i < n; ++i) {
-            emit_merge(i - 3u, reset_acc_first && (i == 3u), false,
-                       ge::ChainBarrierMode::kWaitAll);
-            emit_qk(i, ge::ChainBarrierMode::kWaitTpc);
-            emit_pv(i - 2u, ge::ChainBarrierMode::kNone);
-            emit_sm(i - 1u, ge::ChainBarrierMode::kWaitTpc);
-            if (i + 1u < n) emit_stage_k(i + 1u, ge::ChainBarrierMode::kNone);
-            if (!sh)        emit_stage_v(i, ge::ChainBarrierMode::kNone);
+            if (fa_wave_ovl >= 1) {
+                emit_qk(i, ge::ChainBarrierMode::kWaitAll);
+                emit_pv(i - 2u, ge::ChainBarrierMode::kNone);
+                emit_merge(i - 3u, reset_acc_first && (i == 3u), false,
+                           ge::ChainBarrierMode::kWaitAll);
+                ops.back().flags |= ge::kChainOpSameGroupAsPrev;
+                emit_sm(i - 1u, (fa_wave_ovl >= 2) ? ge::ChainBarrierMode::kNone
+                                                   : ge::ChainBarrierMode::kWaitTpc);
+                if (i + 1u < n) emit_stage_k(i + 1u, ge::ChainBarrierMode::kNone);
+                if (!sh)        emit_stage_v(i, ge::ChainBarrierMode::kNone);
+            } else {
+                emit_merge(i - 3u, reset_acc_first && (i == 3u), false,
+                           ge::ChainBarrierMode::kWaitAll);
+                emit_qk(i, ge::ChainBarrierMode::kWaitTpc);
+                emit_pv(i - 2u, ge::ChainBarrierMode::kNone);
+                emit_sm(i - 1u, ge::ChainBarrierMode::kWaitTpc);
+                if (i + 1u < n) emit_stage_k(i + 1u, ge::ChainBarrierMode::kNone);
+                if (!sh)        emit_stage_v(i, ge::ChainBarrierMode::kNone);
+            }
         }
 
         // Epilogue
-        emit_merge(n - 3u, reset_acc_first && (n == 3u), false,
-                   ge::ChainBarrierMode::kWaitAll);
-        emit_pv(n - 2u, ge::ChainBarrierMode::kWaitTpc);
-        emit_sm(n - 1u, ge::ChainBarrierMode::kWaitTpc);
+        if (fa_wave_ovl >= 1) {
+            emit_pv(n - 2u, ge::ChainBarrierMode::kWaitAll);
+            emit_merge(n - 3u, reset_acc_first && (n == 3u), false,
+                       ge::ChainBarrierMode::kWaitAll);
+            ops.back().flags |= ge::kChainOpSameGroupAsPrev;
+            emit_sm(n - 1u, (fa_wave_ovl >= 2) ? ge::ChainBarrierMode::kNone
+                                               : ge::ChainBarrierMode::kWaitTpc);
+        } else {
+            emit_merge(n - 3u, reset_acc_first && (n == 3u), false,
+                       ge::ChainBarrierMode::kWaitAll);
+            emit_pv(n - 2u, ge::ChainBarrierMode::kWaitTpc);
+            emit_sm(n - 1u, ge::ChainBarrierMode::kWaitTpc);
+        }
         emit_merge(n - 2u, false, false, ge::ChainBarrierMode::kWaitAll);
         emit_pv(n - 1u, ge::ChainBarrierMode::kWaitTpc);
         emit_merge(n - 1u, false, finalize_last, ge::ChainBarrierMode::kWaitMme);

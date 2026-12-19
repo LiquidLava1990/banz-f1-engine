@@ -231,15 +231,15 @@ def test_75_elf_inventory_and_empty_pending() -> None:
     # A new kernel source must be cataloged (op, NO-GO companion or runner variant): name it before any count.
     assert inv["unaccounted_c_files"] == [], f"Uncataloged kernels in kernels/src: {inv['unaccounted_c_files']}"
     has_lightning = (KERNELS_DIR / "banz_lightning_attn_bf16.c").is_file()
-    expected_total = 138 if has_lightning else 137
+    expected_total = 143 if has_lightning else 142
     expected_mapped = 126 if has_lightning else 125
     expected_missing = ["mamba_ssd_recurrent.c"] if has_lightning else ["banz_lightning_attn_bf16.c", "mamba_ssd_recurrent.c"]
-    assert inv["expected_elf_total"] == 138 == bf.ELF_CATALOG_TOTAL
+    assert inv["expected_elf_total"] == 143 == bf.ELF_CATALOG_TOTAL
     assert inv["c_source_count"] == expected_total
     assert inv["h_header_count"] == 3
     assert inv["mapped_on_disk_count"] == expected_mapped
     assert inv["nogo_companion_on_disk_count"] == 4
-    assert inv["runner_variant_on_disk_count"] == 8
+    assert inv["runner_variant_on_disk_count"] == 13
     assert (inv["mapped_on_disk_count"] + inv["nogo_companion_on_disk_count"]
             + inv["runner_variant_on_disk_count"]) == expected_total
     assert inv["mapped_not_on_disk"] == expected_missing
@@ -303,7 +303,7 @@ def test_decode_kernel_overrides() -> None:
     inventory = bf.get_85_elf_inventory(KERNELS_DIR)
     assert inventory["wave16_unaccounted"] == []
     assert inventory["wave16_missing"] == []
-    assert inventory["total_c_source_count"] == 145 == bf.ELF_CATALOG_TOTAL_W23
+    assert inventory["total_c_source_count"] == 150 == bf.ELF_CATALOG_TOTAL_W23
     for model, scope, ops in (
         ("glm53_flash", "tp4_runner_levers", {"kda_mega"}),
         ("qwen4_35b_a3b", "tp1_runner_levers",

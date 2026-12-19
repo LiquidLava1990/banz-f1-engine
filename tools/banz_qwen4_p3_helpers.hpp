@@ -4201,9 +4201,50 @@ public:
         const uint32_t ssm_rows = H_v * 128u;
         const double tw0 = wy_now_ms();
         bool ok = false;
-        if (run_tpc_batch_fn) {
+        const bool do_conv_cp = (conv_st_src_va != 0ULL && conv_st_dst_va != 0ULL && conv_st_dim > 0u);
+        if (wy_unpack_va != 0ULL && !use_padded_hv) {
+            ge::TpcLaunchParams up{};
+            up.kernel_text_hbm_va = wy_unpack_va;
+            up.code_hash          = wy_unpack_hash;
+            up.small_vlm          = false;
+            up.tensors = {
+                banz_moe_mme::make_tpc_tensor(s_qkvz_va, ge::kTpcDtBf16, qkvz_stride_bf16, T, 1u, qkvz_stride_bf16),
+                banz_moe_mme::make_tpc_tensor(vq, ge::kTpcDtBf16, q_pad_dim, T, 1u, q_pad_dim),
+                banz_moe_mme::make_tpc_tensor(vk, ge::kTpcDtBf16, k_pad_dim, T, 1u, k_pad_dim),
+                banz_moe_mme::make_tpc_tensor(vv, ge::kTpcDtBf16, v_pad_dim, T, 1u, v_pad_dim),
+                banz_moe_mme::make_tpc_tensor(s_ab_bf_va, ge::kTpcDtBf16, ab_stride_bf16, T, 1u, ab_stride_bf16),
+                banz_moe_mme::make_tpc_tensor(va, ge::kTpcDtFp32, eff_hv, T, 1u, eff_hv),
+                banz_moe_mme::make_tpc_tensor(vb, ge::kTpcDtFp32, eff_hv, T, 1u, eff_hv),
+                do_conv_cp ? banz_moe_mme::make_tpc_tensor(conv_st_src_va, ge::kTpcDtBf16, conv_st_src_stride, 3u, 1u, conv_st_src_stride) : dum,
+                do_conv_cp ? banz_moe_mme::make_tpc_tensor(conv_st_dst_va, ge::kTpcDtBf16, conv_st_dim, 3u, 1u, conv_st_dim) : dum,
+            };
+            up.srfs = {q_dim, k_dim, v_dim, H_v, do_conv_cp ? conv_st_dim : 0u};
+            const uint32_t b1 = std::max(1u, (T + 23u) / 24u);
+            set_tpc_grid_box(up, 1u, T, 1u, 1u, b1, 1u);
+            if (run_tpc_batch_fn) {
+                std::vector<ge::TpcLaunchParams> uops;
+                uops.reserve(staged ? 4u : 1u);
+                uops.push_back(up);
+                if (staged) {
+                    uops.push_back(make_copy_bf16(a_log_va, H_v * 2u, H_v * 2u, val_pad, eff_hv * 2u, 1u));
+                    uops.push_back(make_copy_bf16(dt_bias_va, H_v * 2u, H_v * 2u, vdb_pad, eff_hv * 2u, 1u));
+                    if (has_init) {
+                        uops.push_back(make_copy_bf16(ssm_slot_va, 256u, 256u, vssm_pad, 256u, ssm_rows));
+                    }
+                }
+                ok = run_tpc_batch_fn(uops, staged ? "wy_unpack_1launch_st" : "wy_unpack_1launch");
+            } else {
+                ok = run_tpc_fn(up, "wy_unpack_1launch");
+                if (ok && staged) {
+                    ok = copy_bf16(a_log_va, H_v * 2u, H_v * 2u, val_pad, eff_hv * 2u, 1u, "wy_pad_alog") &&
+                         copy_bf16(dt_bias_va, H_v * 2u, H_v * 2u, vdb_pad, eff_hv * 2u, 1u, "wy_pad_dtb");
+                    if (ok && has_init) {
+                        ok = copy_bf16(ssm_slot_va, 256u, 256u, vssm_pad, 256u, ssm_rows, "wy_pad_ssm_in");
+                    }
+                }
+            }
+        } else if (run_tpc_batch_fn) {
             std::vector<ge::TpcLaunchParams> unpack_ops;
-            const bool do_conv_cp = (conv_st_src_va != 0ULL && conv_st_dst_va != 0ULL && conv_st_dim > 0u);
             unpack_ops.reserve(5u + (do_conv_cp ? 1u : 0u));
             unpack_ops.push_back(make_copy_bf16(s_qkvz_va, q_dim, qkvz_stride_bf16, vq, q_pad_dim, T));
             unpack_ops.push_back(make_copy_bf16(s_qkvz_va + uint64_t(q_dim) * 2ULL, k_dim, qkvz_stride_bf16, vk, k_pad_dim, T));

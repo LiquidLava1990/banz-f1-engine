@@ -7362,6 +7362,10 @@ public:
     bool         has_sh_add_fast = false;
     LoadedKernel k_gdn_ns_fast{};     // optional fused 0-ULP GDN RMSNorm + sigmoid_mul ELF
     bool         has_gdn_ns_fast = false;
+    LoadedKernel k_moe_swsc_fast{};   // optional zero-spill SwiGLU + 4x scatter ELF
+    bool         has_moe_swsc_fast = false;
+    LoadedKernel k_wy_unpack_fast{};  // [Q4.3] optional 1-launch fused WY unpack ELF
+    bool         has_wy_unpack_fast = false;
     LoadedKernel k_diag_inv16{};      // gdn_diag_inv16_bf16.o
     LoadedKernel k_fused_norm_f8{};   // banz_fused_norm_hc_f8.o (zero-barrier FP8_143 fuse)
     LoadedKernel k_gdn_slim{};        // banz_decode_slim_kda_bf16.o (<24 KiB slim decode ELF)
@@ -10234,10 +10238,25 @@ public:
         log_serve_stats(why);
     }
 
-    size_t c5_attn_entry_cap() const noexcept { return scal_budget.max_c5_entries; }
+    size_t c5_attn_entry_cap() const noexcept {
+        static const size_t env_cap = []() -> size_t {
+            const char* s = std::getenv("BANZ_QWEN4_MAX_C5_ENTRIES");
+            if (!s || !s[0]) return 0u;
+            const int v = std::atoi(s);
+            return (v >= 8 && v <= 160) ? size_t(v) : 0u;
+        }();
+        return (env_cap > 0u) ? std::min(env_cap, scal_budget.max_c5_entries) : scal_budget.max_c5_entries;
+    }
 
     uint64_t c5_attn_byte_cap(bool shared_m64) const noexcept {
-        return shared_m64 ? scal_budget.max_c5_sm64 : scal_budget.max_c5_indep;
+        static const uint64_t env_bytes = []() -> uint64_t {
+            const char* s = std::getenv("BANZ_QWEN4_MAX_C5_MIB");
+            if (!s || !s[0]) return 0ULL;
+            const int v = std::atoi(s);
+            return (v >= 16 && v <= 200) ? (uint64_t(v) << 20) : 0ULL;
+        }();
+        const uint64_t base = shared_m64 ? scal_budget.max_c5_sm64 : scal_budget.max_c5_indep;
+        return (env_bytes > 0ULL) ? std::min(env_bytes, base) : base;
     }
 
     static uint64_t compute_c5_group_tag(const banz_qwen4_p3::Card5AttnHookArgs& args,
@@ -10549,9 +10568,9 @@ public:
             if (reclaim_one_prefill_cache_entry()) return true;
             if (!defragged_flag) {
                 defragged_flag = true;
-                return defragment_scal_pool(tag, /*evict_decode_caches=*/false);
+                if (defragment_scal_pool(tag, /*evict_decode_caches=*/false)) return true;
             }
-            return false;
+            return evict_oldest_c5_attn_plan(/*skip_group=*/0ULL);
         };
     }
 
@@ -10660,6 +10679,10 @@ public:
                         return true;
                     }
                 }
+                if (evict_oldest_c5_attn_plan(/*skip_group=*/0ULL)) {
+                    ++flash_attn_ctx.pool_reclaims;
+                    return true;
+                }
                 return false;
             };
             const bool built = banz_mme_flash::build_prefill_flash_plan(
@@ -10728,6 +10751,10 @@ public:
                                 ++flash_attn_ctx.pool_reclaims;
                                 return true;
                             }
+                        }
+                        if (evict_oldest_c5_attn_plan(/*skip_group=*/0ULL)) {
+                            ++flash_attn_ctx.pool_reclaims;
+                            return true;
                         }
                         return false;
                     };
@@ -12326,6 +12353,14 @@ public:
         {
             const char* env_ns = std::getenv("BANZ_GDN_NS_ELF");
             if (env_ns && env_ns[0]) add_opt(&k_gdn_ns_fast, env_ns, "qwen4_gdn_norm_sig_fast", &has_gdn_ns_fast);
+        }
+        {
+            const char* env_ms = std::getenv("BANZ_MOE_SWSC_ELF");
+            if (env_ms && env_ms[0]) add_opt(&k_moe_swsc_fast, env_ms, "qwen4_moe_fast_ops", &has_moe_swsc_fast);
+        }
+        {
+            const char* env_wu = std::getenv("BANZ_WY_UNPACK_ELF");
+            if (env_wu && env_wu[0]) add_opt(&k_wy_unpack_fast, env_wu, "qwen4_wy_unpack_fast", &has_wy_unpack_fast);
         }
         add_opt_multi(&k_diag_inv16,    "",                       "gdn_diag_inv16_bf16.o",       "gdn_diag_inv16_bf16",       &has_diag_inv16);
         add_opt_multi(&k_fused_norm_f8, p3_fused_norm_f8_elf_path,"banz_fused_norm_hc_f8.o",     "banz_fused_norm_hc_f8",     &has_fused_norm_f8);
@@ -15740,6 +15775,12 @@ public:
                 const char* wm = std::getenv("BANZ_WY_FAST_MODES");
                 if (wm && wm[0]) wy_ctx.wy_fast_modes = static_cast<uint32_t>(std::atoi(wm));
                 std::fprintf(stderr, "[INIT] WY fast GDN C=64 ACTIVE va=0x%llx modes=%u\n", (unsigned long long)wy_ctx.wy_fast_va, wy_ctx.wy_fast_modes);
+            }
+            if (has_wy_unpack_fast && k_wy_unpack_fast.va != 0ULL) {
+                wy_ctx.wy_unpack_va = k_wy_unpack_fast.va;
+                wy_ctx.wy_unpack_hash = k_wy_unpack_fast.code_hash;
+                std::fprintf(stderr, "[INIT] WY unpack 1-launch ACTIVE va=0x%llx\n",
+                             (unsigned long long)wy_ctx.wy_unpack_va);
             }
             wy_ctx.pool_headroom_bytes = uint64_t(levers.wy_pool_headroom_mib) << 20;
             wy_ctx.pool_free_bytes = [this] { return async_stream.hbm_shared_snapshot().free_bytes; };
@@ -19535,7 +19576,11 @@ public:
                             gdn_total_ssm_slots(), gdn_slot, (has_init != 0u), s_gdn_out,
                             sram_free_tail_va, sram_free_tail_bytes, tpc_cb,
                             /*evict_cold_init_on_continue=*/true, wy_batch_cb,
-                            cs_src, kGdnQkvzDim, use_fast_conv ? conv_st_va : 0ULL, kGdnQkvDim)) {
+                            cs_src, kGdnQkvzDim, use_fast_conv ? conv_st_va : 0ULL, kGdnQkvDim,
+                            [this]() noexcept -> bool {
+                                bool wy_clr = false;
+                                return reclaim_one_scal_pool_entry(wy_clr, /*preserve_c5_until_last=*/false, 0ULL, /*allow_evict_protected_c5=*/true, 0u);
+                            })) {
                         wy_done_t = wsplit.aligned_t;
                         const double _dwy = now_ms() - t_wy0;
                         timers.gdn_tpc_ms += _dwy;
@@ -20038,6 +20083,8 @@ public:
                     };
                 }
                 const double t_moe0 = now_ms();
+                moe_mme_ctx.fast_swsc_va = has_moe_swsc_fast ? k_moe_swsc_fast.va : 0ULL;
+                moe_mme_ctx.fast_swsc_hash = has_moe_swsc_fast ? k_moe_swsc_fast.code_hash : 0ULL;
                 ran_mme_moe_pf = moe_mme_ctx.try_run_layer(
                     card, has_fp8_mme ? fp8_mme_cache : mme_cache,
                     k_moe_mme_ops.va, k_moe_mme_ops.code_hash,
@@ -20641,7 +20688,12 @@ public:
                                     lw.gdn_a_log_f32, lw.gdn_dt_bias_f32, gdn_ssm_state[gs],
                                     gdn_total_ssm_slots(), gdn_sl_b, (hi_b != 0u), out_b,
                                     sram_free_tail_va, sram_free_tail_bytes, tpc_cb,
-                                    /*evict_cold_init_on_continue=*/true, bpf_wy_batch_cb)) {
+                                    /*evict_cold_init_on_continue=*/true, bpf_wy_batch_cb,
+                                    0ULL, 0u, 0ULL, 0u,
+                                    [this]() noexcept -> bool {
+                                        bool wy_clr = false;
+                                        return reclaim_one_scal_pool_entry(wy_clr, /*preserve_c5_until_last=*/false, 0ULL, /*allow_evict_protected_c5=*/true, 0u);
+                                    })) {
                                 wy_done_t = wsplit.aligned_t;
                                 timers.gdn_tpc_ms += (now_ms() - t_wy0);
                             }
@@ -21015,6 +21067,8 @@ public:
                 mopts.swiglu_bf16_va         = k_swiglu.va;
                 mopts.swiglu_bf16_hash       = k_swiglu.code_hash;
                 const double t_moe0 = now_ms();
+                moe_mme_ctx.fast_swsc_va = has_moe_swsc_fast ? k_moe_swsc_fast.va : 0ULL;
+                moe_mme_ctx.fast_swsc_hash = has_moe_swsc_fast ? k_moe_swsc_fast.code_hash : 0ULL;
                 ran_mme_moe_pf = moe_mme_ctx.try_run_layer(
                     card, has_fp8_mme ? fp8_mme_cache : mme_cache,
                     k_moe_mme_ops.va, k_moe_mme_ops.code_hash,

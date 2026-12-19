@@ -98,11 +98,11 @@ MME_BATCH_ROWS_P7: Tuple[int, ...] = (
 )
 SHORTLIST_VOCAB_SIZE: int = 32768
 CANONICAL_KV_BLOCK_TOKENS: int = 128
-# 126 mapped kernels, 4 diagnostic companions and 4 runner variants in kernels/src, plus 7 standalone kernels.
-ELF_CATALOG_TOTAL: int = 138
+# 126 mapped kernels, 4 diagnostic companions and 13 runner variants in kernels/src, plus 7 standalone kernels.
+ELF_CATALOG_TOTAL: int = 143
 ELF_CATALOG_TOTAL_W16: int = 85
 ELF_CATALOG_TOTAL_W20: int = 98
-ELF_CATALOG_TOTAL_W23: int = 145
+ELF_CATALOG_TOTAL_W23: int = 150
 DEFAULT_TPC_KERNELS_DIR = REPO_ROOT / "tpc_kernels"
 
 # Standalone Direct-SCAL TPC-C kernels in tpc_kernels/.
@@ -343,6 +343,26 @@ RUNNER_VARIANT_KERNELS: Dict[str, Tuple[str, str]] = {
     "qwen4_wy_gdn_fast_v2.c": (
         "banz_wy_prefill_ops_bf16.c",
         "Vectorized 0-ULP bit-exact GDN C=64 Mode0/Mode1 WY prefill kernel; banz_qwen4_runner only",
+    ),
+    "qwen4_wy_v4.c": (
+        "banz_wy_prefill_ops_bf16.c",
+        "Q4.4 0-ULP bit-exact 2-tok Mode0 + 4-row Mode1 GDN C=64 WY prefill kernel (-17.7 ms/4K); banz_qwen4_runner only",
+    ),
+    "qwen4_wy_unpack_fast.c": (
+        "qwen4_hc_ops_bf16.c",
+        "Q4.4 0-ULP bit-exact single-launch fused WY Q/K/V+a/b unpack kernel (-7.8 ms/4K); banz_qwen4_runner only",
+    ),
+    "qwen4_hc_mean_fast_v1c.c": (
+        "qwen4_hc_ops_bf16.c",
+        "Q4.5 0-ULP bit-exact HC gated mean4 kernel with zero-redundancy exact sigmoid (-3.7 ms/4K); banz_qwen4_runner only",
+    ),
+    "qwen4_gdn_norm_sig_fast_v2.c": (
+        "rms_norm_bf16.c",
+        "Q4.5 0-ULP bit-exact fused GDN RMSNorm + exact sigmoid_mul kernel (-0.4 ms/4K); banz_qwen4_runner only",
+    ),
+    "qwen4_moe_fast_ops_v3.c": (
+        "banz_moe_mme_ops_bf16.c",
+        "Q4.5 0-ULP bit-exact SwiGLU + 8x-pipelined scatter-add MoE kernel; banz_qwen4_runner only",
     ),
 }
 
@@ -4635,6 +4655,11 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
     if runner_name == "banz_qwen4_runner":
         lines.extend([
             'export BANZ_PF_SH_ASYNC="${BANZ_PF_SH_ASYNC:-1}"',
+            'export BANZ_PF_SH_ASYNC_PRE="${BANZ_PF_SH_ASYNC_PRE:-1}"',
+            'export BANZ_PF_FA_WAVE_OVL="${BANZ_PF_FA_WAVE_OVL:-2}"',
+            'export BANZ_WY_FAST_MODES="${BANZ_WY_FAST_MODES:-3}"',
+            'export BANZ_QWEN4_MAX_C5_ENTRIES="${BANZ_QWEN4_MAX_C5_ENTRIES:-40}"',
+            'export BANZ_QWEN4_MAX_C5_MIB="${BANZ_QWEN4_MAX_C5_MIB:-64}"',
             'export BANZ_PREFIX_CACHE_SLOTS="${BANZ_PREFIX_CACHE_SLOTS:-512}"',
         ])
     if bool(traits.get("engram_enabled")) or safe_attn == "mla" or runner_name == "banz_dsv41_runner":
