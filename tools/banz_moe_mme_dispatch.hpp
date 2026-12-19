@@ -1101,6 +1101,7 @@ inline uint32_t pick_bucket_m(uint32_t count, bool allow_m1_m2, uint32_t max_m =
     if (count <= 32u) return 32u;
     if (count <= 64u) return 64u;
     if (count <= 128u && max_m > 128u) return 128u;
+    if (count <= 256u && max_m > 256u) return 256u;
     return max_m;
 }
 

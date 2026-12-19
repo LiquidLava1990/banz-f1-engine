@@ -12428,6 +12428,10 @@ public:
 #endif
         add_opt_multi(&k_gu_split_n, "", "banz_gu_split_n.o", "banz_gu_split_n", &has_gu_split_n);
         add_opt_multi(&k_paired_down, "", "banz_paired_down.o", "banz_paired_down", &has_paired_down);
+        {
+            const char* env_p = std::getenv("BANZ_HC_ACT_ELF");
+            if (env_p && env_p[0]) add_opt(&k_hc_act, env_p, "qwen4_hc_act_quad", &has_hc_act);
+        }
         add_opt_multi(&k_hc_act, "", "banz_hc_act.o", "banz_hc_act", &has_hc_act);
         {
             const char* env_p = std::getenv("BANZ_HC_MEAN_ELF");
@@ -16534,8 +16538,14 @@ public:
     }
 
     ge::TpcLaunchParams p_hc_silu(uint32_t T) const {
+        static const bool pf_hc_silu_b2 = (std::getenv("BANZ_PF_HC_SILU_B2") && std::getenv("BANZ_PF_HC_SILU_B2")[0] == '1');
         uint32_t b0 = 1u, b1 = 1u;
-        choose_boxes_2d(2u, T, b0, b1, 24u);
+        if (pf_hc_silu_b2 && T >= 24u) {
+            b0 = 2u;
+            b1 = (T + 23u) / 24u;
+        } else {
+            choose_boxes_2d(2u, T, b0, b1, 24u);
+        }
         const auto d = make_tpc_1d(s_dummy, ge::kTpcDtBf16, 16u);
         return make_tpc_params(
             has_hc_act && k_hc_act.valid() && kHcLowRank % 128u == 0 ? k_hc_act : k_hc_ops,
@@ -19285,6 +19295,7 @@ public:
         // [P6-15] Reuse persistent PreparedLaunches in prefill under bounded pool cap + fuse hc_post_norm!
         const bool pf_allow_prep = levers.prepared_chain && !prep_pool_full &&
                                    (prep_mme.size() + prep_tpc.size() < 2048u);
+        static const bool pf_allow_prep_extra = (std::getenv("BANZ_PF_ALLOW_PREP_EXTRA") && std::getenv("BANZ_PF_ALLOW_PREP_EXTRA")[0] == '1');
         const bool pf_use_post_norm = levers.fused_hc_post_norm && has_hc_post_norm &&
                                       !(hook && hook->active);
         // [Wave 7 W7-QWEN4-2] Opt-in 0-ULP prefill op fusion (-80 sync TPC launches/chunk, -42.2 GiB RW @ 64K):
@@ -19434,6 +19445,25 @@ public:
             } else {
                 if (!sync_tpc(p_hc_silu(T), "hc_silu", pf_allow_prep, hcb_silu)) return false;
                 if (!pf_mme(M_pad, T, kHcLowRank, kHidden4, s_hc_dn, hc.w_up, s_hc_up, pf_allow_prep, hcb_wup)) return false;
+                static const bool pf_winj_ovl = (std::getenv("BANZ_PF_HC_WINJ_OVL") && std::getenv("BANZ_PF_HC_WINJ_OVL")[0] == '1');
+                if (pf_winj_ovl && cinj && async_stream.ready && levers.prepared_chain && !(hook && hook->active)) {
+                    const double tw0 = now_ms();
+                    const auto* pt = get_or_prep_tpc(p_hc_gmean(T));
+                    const auto* pm = get_or_prep_mme(M_pad, kHidden4, kHcCount, s_h_norm, hc.w_inj, s_hc_inj);
+                    if (!pt || !pm) return false;
+                    async_stream.begin_batch();
+                    if (!async_stream.enqueue_barrier_group(pm, pt)) return false;
+                    std::vector<uint8_t> pkt;
+                    uint32_t nb = 0u;
+                    banz_pchain::OwnedChainBundle pbund{};
+                    bool raw_fb = false;
+                    if (!compile_ccb_ex(pkt, nb, pbund, "pf_gm_winj", /*safe_handoff=*/true, 0u, false, &raw_fb)) return false;
+                    const bool ok = async_stream.submit_prebuilt_and_wait(pkt, nb, 5000.0);
+                    if (!ok) { safe_free_pchain_bundle(pbund); return false; }
+                    banz_pchain::ChainRegistry::free_bundle(card, pbund);
+                    hcb_gm += (now_ms() - tw0);
+                    return true;
+                }
                 if (!sync_tpc(p_hc_gmean(T), "hc_gmean", pf_allow_prep, hcb_gm)) return false;
             }
             if (cinj && !sync_mme(M_pad, kHidden4, kHcCount, s_h_norm, hc.w_inj, s_hc_inj, pf_allow_prep, hcb_inj)) return false;
@@ -19543,7 +19573,7 @@ public:
                 static const uint32_t pf_conv_chunk = []() -> uint32_t {
                     const char* s = std::getenv("BANZ_PF_CONV_CHUNK");
                     const int v = (s && s[0]) ? std::atoi(s) : 128;
-                    return (v >= 16 && v <= 512) ? uint32_t(v) : 128u;
+                    return (v >= 16 && v <= 4096) ? uint32_t(v) : 128u;
                 }();
                 const uint64_t conv_st_va = gdn_conv_state[gs] + uint64_t(seq_slot) * 8192ULL * 3ULL * 2ULL;
                 const auto qkv_str = make_tpc_3d_strided(s_qkvz, ge::kTpcDtBf16, kGdnQkvDim, T, 1u, kGdnQkvzDim, kGdnQkvzDim * T);
@@ -19575,8 +19605,10 @@ public:
                                            T >= (pf_conv_all_t ? 64u : 256u) && have_wy_cand && wsplit.use_wy &&
                                            (pf_conv_all_t || wsplit.aligned_t == T) && use_wy_batch_cb;
                 bool gdn_qkv_in_hnorm = false;
+                static const bool pf_conv_3w = (std::getenv("BANZ_PF_CONV_3W") && std::getenv("BANZ_PF_CONV_3W")[0] == '1');
                 if (use_fast_conv) {
-                    const uint32_t n_tc = (T + pf_conv_chunk - 1u) / pf_conv_chunk;
+                    const uint32_t eff_conv_ch = (pf_conv_3w && T >= 192u) ? ((T + 2u) / 3u) : pf_conv_chunk;
+                    const uint32_t n_tc = (T + eff_conv_ch - 1u) / eff_conv_ch;
                     uint32_t cb0 = 1u, cb1 = 1u;
                     choose_boxes_2d(64u, n_tc, cb0, cb1, 24u);
                     const double _t_gc0 = log_pf_bk2 ? now_ms() : 0.0;
@@ -19585,7 +19617,7 @@ public:
                          ge::make_tpc_tensor_2d(lw.gdn_conv_t, ge::kTpcDtBf16, kGdnQkvDim, 4u),
                          ge::make_tpc_tensor_2d(conv_st_va, ge::kTpcDtBf16, kGdnQkvDim, 3u),
                          ge::make_tpc_tensor_2d(s_h_norm, ge::kTpcDtBf16, kGdnQkvDim, T)},
-                        {1u, has_init, pf_conv_chunk, kGdnQkvDim},
+                        {1u, has_init, eff_conv_ch, kGdnQkvDim},
                         {64u, n_tc, 1, 1, 1}, {cb0, cb1, 1, 1, 1}),
                         "pf_gdn_conv", false, timers.gdn_tpc_ms)) return false;
                     gdn_qkv_in_hnorm = true;
@@ -19680,7 +19712,7 @@ public:
                          make_tpc_1d(lw.gdn_norm, ge::kTpcDtBf16, 128u),
                          make_tpc_2d_strided(s_qkvz + 8192ULL * 2ULL, ge::kTpcDtBf16, kGdnZDim, T, kGdnQkvzDim)},
                         {f2u(kRmsEps)}, {T, 1, 1, 1, 1},
-                        {std::max(1u, (T + 23u) / 24u), 1, 1, 1, 1}), "gdn_ns_fast", false, bk2_gnorm)) return false;
+                        {std::max(1u, (T + 23u) / 24u), 1, 1, 1, 1}), "gdn_ns_fast", (pf_allow_prep_extra ? pf_allow_prep : false), bk2_gnorm)) return false;
                 } else if (pf_use_gdn_fused) {
                     if (!sync_tpc(p_gdn_norm_sig_fused(lw, T), "gdn_norm_sig_pf", false, timers.gdn_tpc_ms)) return false;
                 } else {
@@ -19699,7 +19731,7 @@ public:
                          ge::make_tpc_tensor_2d(s_gdn_out, ge::kTpcDtBf16, kGdnZDim, T)},
                         {0u, 0u}, {32u, T, 1, 1, 1}, {b0, b1, 1, 1, 1}), "gdn_sig", false, bk2_gsig)) return false;
                 }
-                if (!pf_mme(M_pad, T, kGdnZDim, kHidden, s_gdn_out, lw.gdn_out, s_sub_out, false, timers.gdn_mme_ms)) return false;
+                if (!pf_mme(M_pad, T, kGdnZDim, kHidden, s_gdn_out, lw.gdn_out, s_sub_out, (pf_allow_prep_extra ? pf_allow_prep : false), timers.gdn_mme_ms)) return false;
                 if (l == 0u) check_oracle(hook, "after_l0_gdn_sub", s_sub_out, T, kHidden);
                 if (l == 2u) check_oracle(hook, "after_l2_gdn_sub", s_sub_out, T, kHidden);
             } else {
@@ -19804,18 +19836,23 @@ public:
                     const uint64_t pl_k_dst = qsa_k_deq_pl[qs] + (slot_kv_row_base + pos0) * 1024ULL;
                     const uint64_t pl_v_dst = qsa_v_deq_pl[qs] + (slot_kv_row_base + pos0) * 1024ULL;
                     const uint32_t pl_bx = std::max(1u, (T + 23u) / 24u);
-                    if (!sync_tpc(make_tpc_params(k_kv_deq,
+                    const auto pk = make_tpc_params(k_kv_deq,
                         {ge::make_tpc_tensor_2d(slot_k_i4 + uint64_t(pos0) * 256ULL, ge::kTpcDtUint8, 256u, T),
                          ge::make_tpc_tensor_2d(slot_k_sc + uint64_t(pos0) * 8ULL, ge::kTpcDtFp32, 2u, T),
                          ge::make_tpc_tensor_2d(pl_k_dst, ge::kTpcDtBf16, 512u, T)},
-                        {2u, sw}, {2u, T, 1, 1, 1}, {2u, pl_bx, 1, 1, 1}),
-                        "kv_dk_pl", false, timers.kv_int4_ms)) return false;
-                    if (!sync_tpc(make_tpc_params(k_kv_deq,
+                        {2u, sw}, {2u, T, 1, 1, 1}, {2u, pl_bx, 1, 1, 1});
+                    const auto pv = make_tpc_params(k_kv_deq,
                         {ge::make_tpc_tensor_2d(slot_v_i4 + uint64_t(pos0) * 256ULL, ge::kTpcDtUint8, 256u, T),
                          ge::make_tpc_tensor_2d(slot_v_sc + uint64_t(pos0) * 8ULL, ge::kTpcDtFp32, 2u, T),
                          ge::make_tpc_tensor_2d(pl_v_dst, ge::kTpcDtBf16, 512u, T)},
-                        {2u, sw}, {2u, T, 1, 1, 1}, {2u, pl_bx, 1, 1, 1}),
-                        "kv_dv_pl", false, timers.kv_int4_ms)) return false;
+                        {2u, sw}, {2u, T, 1, 1, 1}, {2u, pl_bx, 1, 1, 1});
+                    static const bool pf_dkv_batch = (std::getenv("BANZ_PF_KV_DKV_BATCH") && std::getenv("BANZ_PF_KV_DKV_BATCH")[0] == '1');
+                    if (pf_dkv_batch && async_stream.ready && levers.prepared_chain && !(hook && hook->active)) {
+                        if (!run_batched_tpc_group({pk, pv}, "kv_dkv_pl", timers.kv_int4_ms)) return false;
+                    } else {
+                        if (!sync_tpc(pk, "kv_dk_pl", false, timers.kv_int4_ms)) return false;
+                        if (!sync_tpc(pv, "kv_dv_pl", false, timers.kv_int4_ms)) return false;
+                    }
                 }
                 // [P6-05 / internal #41b N-1] Update per-slot K-pools on all chunks; select top-k only on T==1 & kv > 2048.
                 uint64_t sparse_idx_va = 0ULL;
@@ -20266,7 +20303,7 @@ public:
                         {f2u(1.0f), f2u(0.0f), f2u(0.0f), 0u}, {4u, T, 1, 1, 1}, {b0, b1, 1, 1, 1}),
                         "swiglu_s", false, shb_sw)) return false;
                 }
-                if (!pf_mme(M_pad, T, kMoeInter, kHidden, s_sh_act, lw.sh_down, s_sh_out, false, shb_dn)) return false;
+                if (!pf_mme(M_pad, T, kMoeInter, kHidden, s_sh_act, lw.sh_down, s_sh_out, (pf_allow_prep_extra ? pf_allow_prep : false), shb_dn)) return false;
             }
             } // !ran_shared_async
             const LoadedKernel& sh_add_k = (has_sh_add_fast && k_sh_add_fast.va != 0ULL) ? k_sh_add_fast : k_hc_ops;
@@ -20276,7 +20313,7 @@ public:
                  ge::make_tpc_tensor_2d(s_sh_out, ge::kTpcDtBf16, kHidden, T),
                  ge::make_tpc_tensor_2d(s_sub_out, ge::kTpcDtBf16, kHidden, T)},
                 {5u, 0u, f2u(1.0f)}, {T, 1, 1, 1, 1},
-                {std::max(1u, (T + 23u) / 24u), 1, 1, 1, 1}), "sh_add", false, shb_add)) return false;
+                {std::max(1u, (T + 23u) / 24u), 1, 1, 1, 1}), "sh_add", (pf_allow_prep_extra ? pf_allow_prep : false), shb_add)) return false;
 
             // [P6-15] Fuse hc_post + next attn_hc.hc_norm in prefill (-39 launches; skip L0->PLE & L39 when T>1).
             const bool pf_can_fn = pf_use_post_norm && (l + 1u != kPleLayerIdx) &&

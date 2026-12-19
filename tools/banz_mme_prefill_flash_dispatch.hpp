@@ -1227,12 +1227,32 @@ inline void emit_flash_kv_loop_ops(std::vector<ge::ChainOpSpec>& ops,
         emit_stage_k(1u, ge::ChainBarrierMode::kWaitTpc);
         if (!sh) emit_stage_v(0u, ge::ChainBarrierMode::kNone);
 
+        static const int fa_wave_ovl = []() {
+            const char* s = std::getenv("BANZ_PF_FA_WAVE_OVL");
+            return (s && s[0]) ? std::atoi(s) : 0;
+        }();
+        static const bool fa_w12_ovl = (std::getenv("BANZ_PF_FA_W12_OVL") && std::getenv("BANZ_PF_FA_W12_OVL")[0] == '1');
+
         // Sync + Wave 1
         if (!sh) {
-            emit_stage_v(1u, ge::ChainBarrierMode::kWaitAll);
-            emit_qk(1u, ge::ChainBarrierMode::kWaitTpc);
-            emit_sm(0u, ge::ChainBarrierMode::kWaitTpc);
-            emit_stage_k(2u, ge::ChainBarrierMode::kNone);
+            if (fa_wave_ovl >= 3) {
+                emit_qk(1u, ge::ChainBarrierMode::kWaitAll);
+                emit_sm(0u, ge::ChainBarrierMode::kWaitAll);
+                ops.back().flags |= ge::kChainOpSameGroupAsPrev;
+                emit_stage_k(2u, ge::ChainBarrierMode::kNone);
+                emit_stage_v(1u, ge::ChainBarrierMode::kNone);
+            } else if (fa_w12_ovl) {
+                emit_qk(1u, ge::ChainBarrierMode::kWaitAll);
+                emit_stage_v(1u, ge::ChainBarrierMode::kWaitAll);
+                ops.back().flags |= ge::kChainOpSameGroupAsPrev;
+                emit_sm(0u, ge::ChainBarrierMode::kWaitTpc);
+                emit_stage_k(2u, ge::ChainBarrierMode::kNone);
+            } else {
+                emit_stage_v(1u, ge::ChainBarrierMode::kWaitAll);
+                emit_qk(1u, ge::ChainBarrierMode::kWaitTpc);
+                emit_sm(0u, ge::ChainBarrierMode::kWaitTpc);
+                emit_stage_k(2u, ge::ChainBarrierMode::kNone);
+            }
         } else {
             emit_stage_k(2u, ge::ChainBarrierMode::kWaitAll);
             emit_qk(1u, ge::ChainBarrierMode::kWaitTpc);
@@ -1241,11 +1261,27 @@ inline void emit_flash_kv_loop_ops(std::vector<ge::ChainOpSpec>& ops,
 
         // Sync + Wave 2
         if (!sh) {
-            emit_stage_v(2u, ge::ChainBarrierMode::kWaitAll);
-            emit_qk(2u, ge::ChainBarrierMode::kWaitTpc);
-            emit_pv(0u, ge::ChainBarrierMode::kNone);
-            emit_sm(1u, ge::ChainBarrierMode::kWaitTpc);
-            if (n > 3u) emit_stage_k(3u, ge::ChainBarrierMode::kNone);
+            if (fa_wave_ovl >= 3) {
+                emit_qk(2u, ge::ChainBarrierMode::kWaitAll);
+                emit_pv(0u, ge::ChainBarrierMode::kNone);
+                emit_sm(1u, ge::ChainBarrierMode::kWaitAll);
+                ops.back().flags |= ge::kChainOpSameGroupAsPrev;
+                if (n > 3u) emit_stage_k(3u, ge::ChainBarrierMode::kNone);
+                emit_stage_v(2u, ge::ChainBarrierMode::kNone);
+            } else if (fa_w12_ovl) {
+                emit_qk(2u, ge::ChainBarrierMode::kWaitAll);
+                emit_pv(0u, ge::ChainBarrierMode::kNone);
+                emit_stage_v(2u, ge::ChainBarrierMode::kWaitAll);
+                ops.back().flags |= ge::kChainOpSameGroupAsPrev;
+                emit_sm(1u, ge::ChainBarrierMode::kWaitTpc);
+                if (n > 3u) emit_stage_k(3u, ge::ChainBarrierMode::kNone);
+            } else {
+                emit_stage_v(2u, ge::ChainBarrierMode::kWaitAll);
+                emit_qk(2u, ge::ChainBarrierMode::kWaitTpc);
+                emit_pv(0u, ge::ChainBarrierMode::kNone);
+                emit_sm(1u, ge::ChainBarrierMode::kWaitTpc);
+                if (n > 3u) emit_stage_k(3u, ge::ChainBarrierMode::kNone);
+            }
         } else if (n > 3u) {
             emit_stage_k(3u, ge::ChainBarrierMode::kWaitAll);
             emit_qk(2u, ge::ChainBarrierMode::kWaitTpc);
@@ -1256,11 +1292,6 @@ inline void emit_flash_kv_loop_ops(std::vector<ge::ChainOpSpec>& ops,
             emit_qk(2u, ge::ChainBarrierMode::kWaitTpc);
             emit_pv(0u, ge::ChainBarrierMode::kNone);
         }
-
-        static const int fa_wave_ovl = []() {
-            const char* s = std::getenv("BANZ_PF_FA_WAVE_OVL");
-            return (s && s[0]) ? std::atoi(s) : 0;
-        }();
         // Steady state i = 3 .. n - 1
         for (uint32_t i = 3u; i < n; ++i) {
             if (fa_wave_ovl >= 1) {
@@ -1298,9 +1329,17 @@ inline void emit_flash_kv_loop_ops(std::vector<ge::ChainOpSpec>& ops,
             emit_pv(n - 2u, ge::ChainBarrierMode::kWaitTpc);
             emit_sm(n - 1u, ge::ChainBarrierMode::kWaitTpc);
         }
-        emit_merge(n - 2u, false, false, ge::ChainBarrierMode::kWaitAll);
-        emit_pv(n - 1u, ge::ChainBarrierMode::kWaitTpc);
-        emit_merge(n - 1u, false, finalize_last, ge::ChainBarrierMode::kWaitMme);
+        static const bool fa_epi_ovl = (std::getenv("BANZ_PF_FA_EPI_OVL") && std::getenv("BANZ_PF_FA_EPI_OVL")[0] == '1');
+        if (fa_wave_ovl >= 3 || fa_epi_ovl) {
+            emit_pv(n - 1u, ge::ChainBarrierMode::kWaitAll);
+            emit_merge(n - 2u, false, false, ge::ChainBarrierMode::kWaitAll);
+            ops.back().flags |= ge::kChainOpSameGroupAsPrev;
+            emit_merge(n - 1u, false, finalize_last, ge::ChainBarrierMode::kWaitAll);
+        } else {
+            emit_merge(n - 2u, false, false, ge::ChainBarrierMode::kWaitAll);
+            emit_pv(n - 1u, ge::ChainBarrierMode::kWaitTpc);
+            emit_merge(n - 1u, false, finalize_last, ge::ChainBarrierMode::kWaitMme);
+        }
     }
 }
 
@@ -2731,9 +2770,10 @@ inline uint64_t hash_mme_descriptor_template(const ge::MmeDescriptorTemplate& t)
 }
 
 enum class ResidentTemplateKind : uint8_t {
-    kStageQ    = 0u,
-    kEmptyTile = 1u,
-    kKvLoop    = 2u,
+    kStageQ      = 0u,
+    kEmptyTile   = 1u,
+    kKvLoop      = 2u,
+    kKvLoopWithQ = 3u,
 };
 
 struct ResidentTemplateKey {
@@ -3188,7 +3228,13 @@ public:
         const uint32_t max_tmpl = std::max(
             1u, std::min({cfg.resident_max_template_tiles > 0u ? cfg.resident_max_template_tiles : 32u,
                           seg_cap, detail::kFlashMaxResidentTile}));
-        const uint32_t flush_n = (cfg.sync_every_n_segs > 0u) ? cfg.sync_every_n_segs : 16u;
+        static const uint32_t fa_sync_env = []() -> uint32_t {
+            const char* s = std::getenv("BANZ_PF_FA_SYNC_N");
+            const int v = (s && s[0]) ? std::atoi(s) : 0;
+            return (v >= 1 && v <= 128) ? uint32_t(v) : 0u;
+        }();
+        const uint32_t flush_n = (fa_sync_env > 0u) ? fa_sync_env
+                                                    : ((cfg.sync_every_n_segs > 0u) ? cfg.sync_every_n_segs : 16u);
 
         detail::ResidentTemplateKey base_key{};
         base_key.flash_kernel_va     = flash_kernel_va;
@@ -3476,8 +3522,9 @@ public:
                     continue;
                 }
 
-                // Launch compact 1-op StageQ once per (kh, qb) Q-tile into SRAM `sp.q_buf`.
-                {
+                static const bool fa_inline_q = (std::getenv("BANZ_PF_FA_INLINE_Q") && std::getenv("BANZ_PF_FA_INLINE_Q")[0] == '1');
+                if (!fa_inline_q) {
+                    // Launch compact 1-op StageQ once per (kh, qb) Q-tile into SRAM `sp.q_buf`.
                     detail::FlashPatchCallParams pp{&desc, &cfg, kh, q_start, q_last, full_q, 0u, false, false};
                     if (!dispatch_template(detail::ResidentTemplateKind::kStageQ, 0u,
                                            pp, nullptr, nullptr, ecode, emsg)) {
@@ -3493,10 +3540,13 @@ public:
                     const uint32_t n = parts[pi];
                     const bool is_first_sub = (pi == 0u);
                     const bool is_last_sub  = (pi + 1u == parts.size());
+                    const auto tkind = (fa_inline_q && is_first_sub)
+                                           ? detail::ResidentTemplateKind::kKvLoopWithQ
+                                           : detail::ResidentTemplateKind::kKvLoop;
                     detail::FlashPatchCallParams pp{
                         &desc, &cfg, kh, q_start, q_last, full_q,
                         sub_lo, is_first_sub, is_last_sub};
-                    if (!dispatch_template(detail::ResidentTemplateKind::kKvLoop, n,
+                    if (!dispatch_template(tkind, n,
                                            pp, &unm_u32, &sp_u32, ecode, emsg)) {
                         drain_on_error();
                         return finish_fail(ecode, emsg);
@@ -3638,8 +3688,10 @@ private:
                              std::string& err_msg) {
         std::vector<ge::ChainOpSpec> ops;
         std::vector<detail::FlashTpcOpMeta> metas;
-        const size_t est = (key.kind == detail::ResidentTemplateKind::kKvLoop)
-                               ? (size_t(key.n_tiles) * (cfg.shared_kv ? 5u : 6u) + 4u)
+        const bool is_kv_loop = (key.kind == detail::ResidentTemplateKind::kKvLoop ||
+                                 key.kind == detail::ResidentTemplateKind::kKvLoopWithQ);
+        const size_t est = is_kv_loop
+                               ? (size_t(key.n_tiles) * (cfg.shared_kv ? 5u : 6u) + 5u)
                                : 4u;
         ops.reserve(est);
         metas.reserve(est);
@@ -3655,7 +3707,7 @@ private:
                 ops, &metas, live_desc, cfg, &mme_pair.qk_tmpl, &mme_pair.pv_tmpl,
                 /*kh=*/0u, /*q_start=*/0u, /*q_last=*/0u, /*full_q=*/false,
                 /*sub_lo=*/0u, key.n_tiles,
-                /*include_stage_q=*/false,
+                /*include_stage_q=*/(key.kind == detail::ResidentTemplateKind::kKvLoopWithQ),
                 /*reset_acc_first=*/true,
                 /*finalize_last=*/true,
                 ge::ChainBarrierMode::kNone, nullptr, nullptr);

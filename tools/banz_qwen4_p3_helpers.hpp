@@ -3024,6 +3024,7 @@ public:
             (T >= 128u) && (T <= 4096u) && (num_experts > 0u) && (num_experts <= 256u) &&
             (top_k > 0u) && (top_k <= 16u);
         bool used_tpc_bkt = false;
+        std::function<void()> deferred_fill_slim;
         constexpr uint32_t kBktParts = 24u;
         constexpr uint32_t kBktStride = 257u;
         constexpr uint64_t kBktCntBytes = uint64_t(kBktStride) * kBktParts * 4ULL;
@@ -3169,15 +3170,17 @@ public:
             fast_sc.grps.clear();
             if (fast_sc.grps.capacity() < num_experts) fast_sc.grps.reserve(num_experts);
             bool std_pow2 = true;
-            uint32_t bin_cnt[9]{};
+            uint32_t bin_cnt[10]{};
             auto mp_bin = [](uint32_t mp) noexcept -> int {
                 switch (mp) {
-                    case 256u: return 0; case 128u: return 1; case 64u: return 2;
-                    case 32u: return 3;  case 16u: return 4;  case 8u: return 5;
-                    case 4u: return 6;   case 2u: return 7;   case 1u: return 8;
+                    case 512u: return 0; case 256u: return 1; case 128u: return 2;
+                    case 64u: return 3;  case 32u: return 4;  case 16u: return 5;
+                    case 8u: return 6;   case 4u: return 7;   case 2u: return 8;
+                    case 1u: return 9;
                     default: return -1;
                 }
             };
+            bool any_split_early = false;
             for (uint32_t e = 0u; e < num_experts; ++e) {
                 uint32_t rem = fast_sc.counts[e];
                 uint32_t part = 0u;
@@ -3187,6 +3190,7 @@ public:
                     fast_sc.grps.push_back(FastMoeBucketScratch::RawGrp{e, part, take, mp});
                     const int bi = mp_bin(mp);
                     if (bi >= 0) ++bin_cnt[bi]; else std_pow2 = false;
+                    if (part > 0u) any_split_early = true;
                     ++part;
                     rem -= take;
                 }
@@ -3194,8 +3198,8 @@ public:
             const std::vector<FastMoeBucketScratch::RawGrp>* ordered = &fast_sc.grps;
             if (fast_sc.grps.size() > 1u) {
                 if (std_pow2) {
-                    uint32_t bin_off[9]{};
-                    for (int b = 1; b < 9; ++b) bin_off[b] = bin_off[b - 1] + bin_cnt[b - 1];
+                    uint32_t bin_off[10]{};
+                    for (int b = 1; b < 10; ++b) bin_off[b] = bin_off[b - 1] + bin_cnt[b - 1];
                     fast_sc.sorted_grps.resize(fast_sc.grps.size());
                     for (const auto& g : fast_sc.grps) fast_sc.sorted_grps[bin_off[mp_bin(g.mp)]++] = g;
                     ordered = &fast_sc.sorted_grps;
@@ -3238,47 +3242,61 @@ public:
             struct SlimCur { uint32_t sl, rem, g; int32_t tail; };
             thread_local std::vector<SlimCur> e_cur;
             thread_local std::vector<int32_t> g_next;
-            e_cur.resize(num_experts);
-            for (uint32_t e = 0u; e < num_experts; ++e) e_cur[e].tail = -1;
-            g_next.assign(n_grp, -1);
+            static const bool plan_fast_flat_outer = !(std::getenv("BANZ_MOE_PLAN_FLAT") && std::getenv("BANZ_MOE_PLAN_FLAT")[0] == '0');
+            const bool skip_ll = slim_all_valid && plan_fast_flat_outer && !any_split_early && num_experts <= 512u;
             uint32_t m_tot_s = 0u;
-            for (size_t gi = 0u; gi < n_grp; ++gi) {
-                const auto& g = (*ordered)[gi];
-                plan.buckets[gi] = banz_moe_mme::ExpertBucket{g.e, m_tot_s, g.cnt, g.mp};
-                auto& ec = e_cur[g.e];
-                if (ec.tail < 0) {
-                    ec.sl = m_tot_s; ec.rem = g.cnt; ec.g = uint32_t(gi); ec.tail = int32_t(gi);
-                } else {
-                    g_next[size_t(ec.tail)] = int32_t(gi);
-                    ec.tail = int32_t(gi);
+            if (skip_ll) {
+                for (size_t gi = 0u; gi < n_grp; ++gi) {
+                    const auto& g = (*ordered)[gi];
+                    plan.buckets[gi] = banz_moe_mme::ExpertBucket{g.e, m_tot_s, g.cnt, g.mp};
+                    m_tot_s += g.mp;
                 }
-                m_tot_s += g.mp;
+            } else {
+                e_cur.resize(num_experts);
+                for (uint32_t e = 0u; e < num_experts; ++e) e_cur[e].tail = -1;
+                g_next.assign(n_grp, -1);
+                for (size_t gi = 0u; gi < n_grp; ++gi) {
+                    const auto& g = (*ordered)[gi];
+                    plan.buckets[gi] = banz_moe_mme::ExpertBucket{g.e, m_tot_s, g.cnt, g.mp};
+                    auto& ec = e_cur[g.e];
+                    if (ec.tail < 0) {
+                        ec.sl = m_tot_s; ec.rem = g.cnt; ec.g = uint32_t(gi); ec.tail = int32_t(gi);
+                    } else {
+                        g_next[size_t(ec.tail)] = int32_t(gi);
+                        ec.tail = int32_t(gi);
+                    }
+                    m_tot_s += g.mp;
+                }
             }
             plan.m_tot = m_tot_s;
-            const uint64_t s_o_tok_slot = align_up_256(std::max<uint64_t>(256ULL, uint64_t(m_tot_s) * 4ULL));
+            static const bool moe_ecb_early_s = (std::getenv("BANZ_MOE_ECB_EARLY") && std::getenv("BANZ_MOE_ECB_EARLY")[0] == '1');
+            auto fill_slim_slab = [&, f_any_split_early = any_split_early, &e_cur_ref = e_cur, &g_next_ref = g_next]() {
+            const uint32_t f_m_tot = plan.m_tot;
+            const size_t f_n_grp = plan.buckets.size();
+            const uint64_t s_o_tok_slot = align_up_256(std::max<uint64_t>(256ULL, uint64_t(f_m_tot) * 4ULL));
             const uint64_t s_o_exp_ids  = s_o_tok_slot + align_up_256(std::max<uint64_t>(256ULL, total_routes * 4ULL));
-            const uint64_t s_o_tok_w    = s_o_exp_ids + align_up_256(std::max<uint64_t>(256ULL, uint64_t(n_grp) * 4ULL));
+            const uint64_t s_o_tok_w    = s_o_exp_ids + align_up_256(std::max<uint64_t>(256ULL, uint64_t(f_n_grp) * 4ULL));
             const uint64_t s_need = slim_all_valid ? s_o_tok_w : (s_o_tok_w + align_up_256(std::max<uint64_t>(256ULL, total_routes * 4ULL)));
             if (fast_sc.h2d_slab.size() < size_t(s_need)) fast_sc.h2d_slab.resize(size_t(s_need));
             int32_t* __restrict__ sl_tok_p = reinterpret_cast<int32_t*>(fast_sc.h2d_slab.data());
             int32_t* __restrict__ tk_sl_p  = reinterpret_cast<int32_t*>(fast_sc.h2d_slab.data() + s_o_tok_slot);
             float*   __restrict__ tk_w_p   = slim_all_valid ? nullptr : reinterpret_cast<float*>(fast_sc.h2d_slab.data() + s_o_tok_w);
-            for (size_t gi = 0u; gi < n_grp; ++gi) {
+            for (size_t gi = 0u; gi < f_n_grp; ++gi) {
                 const auto& eb = plan.buckets[gi];
                 if (eb.count < eb.m_pad) std::fill_n(sl_tok_p + eb.slot_start + eb.count, eb.m_pad - eb.count, -1);
             }
             uint32_t tok_i = 0u, k_i = 0u;
             if (slim_all_valid) {
                 static const bool plan_fast_flat = !(std::getenv("BANZ_MOE_PLAN_FLAT") && std::getenv("BANZ_MOE_PLAN_FLAT")[0] == '0');
-                bool any_split = false;
-                if (plan_fast_flat && num_experts <= 512u) {
-                    for (size_t gi = 0u; gi < n_grp; ++gi) {
-                        if (g_next[gi] >= 0) { any_split = true; break; }
+                bool any_split = f_any_split_early;
+                if (f_any_split_early && plan_fast_flat && num_experts <= 512u) {
+                    for (size_t gi = 0u; gi < f_n_grp; ++gi) {
+                        if (g_next_ref[gi] >= 0) { any_split = true; break; }
                     }
                 }
                 if (plan_fast_flat && !any_split && num_experts <= 512u) {
                     uint32_t e_sl[512];
-                    for (size_t gi = 0u; gi < n_grp; ++gi) e_sl[plan.buckets[gi].expert_id] = plan.buckets[gi].slot_start;
+                    for (size_t gi = 0u; gi < f_n_grp; ++gi) e_sl[plan.buckets[gi].expert_id] = plan.buckets[gi].slot_start;
                     size_t r = 0u;
                     for (uint32_t t = 0u; t < T; ++t) {
                         const int32_t ti = int32_t(t);
@@ -3294,9 +3312,9 @@ public:
                         const int32_t ti = int32_t(t);
                         for (uint32_t k = 0u; k < top_k; ++k, ++r) {
                             const uint32_t eu = static_cast<uint32_t>(ids_ptr[r]);
-                            auto& ec = e_cur[eu];
+                            auto& ec = e_cur_ref[eu];
                             if (__builtin_expect(ec.rem == 0u, 0)) {
-                                const int32_t ng = g_next[ec.g];
+                                const int32_t ng = g_next_ref[ec.g];
                                 ec.g = uint32_t(ng);
                                 ec.sl = plan.buckets[size_t(ng)].slot_start;
                                 ec.rem = plan.buckets[size_t(ng)].count;
@@ -3313,9 +3331,9 @@ public:
                     const int32_t e = ids_ptr[r];
                     if (e >= 0 && static_cast<uint32_t>(e) < num_experts) {
                         const uint32_t eu = static_cast<uint32_t>(e);
-                        auto& ec = e_cur[eu];
+                        auto& ec = e_cur_ref[eu];
                         if (ec.rem == 0u) {
-                            const int32_t ng = g_next[ec.g];
+                            const int32_t ng = g_next_ref[ec.g];
                             ec.g = uint32_t(ng);
                             ec.sl = plan.buckets[size_t(ng)].slot_start;
                             ec.rem = plan.buckets[size_t(ng)].count;
@@ -3332,6 +3350,9 @@ public:
                     if (++k_i == top_k) { k_i = 0u; ++tok_i; }
                 }
             }
+            }; // fill_slim_slab
+            if (!moe_ecb_early_s) fill_slim_slab();
+            else deferred_fill_slim = fill_slim_slab;
             }
         } else if (use_fast_patch) {
             plan_qwen4_moe_buckets_fast(T, top_k, num_experts, h_ids.data(), h_w.data(),
@@ -3487,14 +3508,15 @@ public:
         auto& deq_plan = fast_sc.deq_plan;
         auto& h_exp_ids = fast_sc.h_exp_ids;
         if (is_sram_bf && !do_dedup) {
-            deq_plan = plan;
+            if (!do_fast_pipe) deq_plan = plan;
             h_exp_ids.resize(n_act);
             for (uint32_t i = 0u; i < n_act; ++i) {
                 h_exp_ids[i] = static_cast<int32_t>(plan.buckets[i].expert_id);
-                deq_plan.buckets[i].expert_id = i;
+                if (!do_fast_pipe) deq_plan.buckets[i].expert_id = i;
             }
         }
 
+        if (!do_fast_pipe && deferred_fill_slim) { deferred_fill_slim(); deferred_fill_slim = nullptr; }
         if (do_fast_pipe) {
             const uint64_t v_deq_gu = sb + o_hbm_deq;
             const uint64_t v_deq_dn = sb + o_hbm_deq_dn;
@@ -3502,62 +3524,14 @@ public:
             const uint64_t dn_stride = uint64_t(I_local) * H * 2ULL;
             const bool use_hbm_ecb = moe_ecb_host ? false : opts.prefer_hbm_ecb;
             // Pre-load MME templates on main thread (100% thread-safe) into reused vectors
+            static const bool moe_ecb_sort = (std::getenv("BANZ_MOE_ECB_SORT") && std::getenv("BANZ_MOE_ECB_SORT")[0] == '1');
+            static const bool moe_ecb_early = (std::getenv("BANZ_MOE_ECB_EARLY") && std::getenv("BANZ_MOE_ECB_EARLY")[0] == '1');
             auto& gu_ops = re_gu_ops;
             auto& dn_ops = re_dn_ops;
             gu_ops.clear(); dn_ops.clear();
             gu_ops.reserve(n_act); dn_ops.reserve(n_act);
             const ge::MmeDescriptorTemplate* gu_lut[33]{};
             const ge::MmeDescriptorTemplate* dn_lut[33]{};
-            for (uint32_t i = 0u; i < n_act; ++i) {
-                const auto& b = plan.buckets[i];
-                const uint32_t u_idx = do_dedup ? fast_sc.bucket_uniq_idx[i] : i;
-                const ge::MmeDescriptorTemplate* gt = nullptr;
-                const ge::MmeDescriptorTemplate* dt = nullptr;
-                const bool lut_ok = (b.m_pad >= 16u && b.m_pad <= 512u && (b.m_pad & 15u) == 0u);
-                const uint32_t li = lut_ok ? (b.m_pad >> 4u) : 0u;
-                if (lut_ok && gu_lut[li] && dn_lut[li]) {
-                    gt = gu_lut[li]; dt = dn_lut[li];
-                } else {
-                    const ge::MmeShapeKey gk{b.m_pad, H, gu_n, ge::MmeDType::BF16, 0u, geom.trans_b, ge::MmeDType::BF16, 1u};
-                    const ge::MmeShapeKey dk{b.m_pad, I_local, H, ge::MmeDType::BF16, 0u, geom.trans_b, ge::MmeDType::BF16, 1u};
-                    gt = bank.get_or_load(cache, gk);
-                    dt = bank.get_or_load(cache, dk);
-                    if (!gt || !dt) return false;
-                    if (lut_ok) { gu_lut[li] = gt; dn_lut[li] = dt; }
-                }
-                gu_ops.push_back(banz_moe_mme::MmeOpItem{gt,
-                    v_x_bkt + uint64_t(b.slot_start) * H * 2ULL,
-                    v_deq_gu + uint64_t(u_idx) * gu_stride,
-                    v_gu_bkt + uint64_t(b.slot_start) * gu_n * 2ULL, 0ULL, false, false});
-                dn_ops.push_back(banz_moe_mme::MmeOpItem{dt,
-                    v_mid_bkt + uint64_t(b.slot_start) * I_local * 2ULL,
-                    v_deq_dn + uint64_t(u_idx) * dn_stride,
-                    v_dn_bkt + uint64_t(b.slot_start) * H * 2ULL, 0ULL, false, false});
-            }
-            static const bool moe_ecb_sort = (std::getenv("BANZ_MOE_ECB_SORT") && std::getenv("BANZ_MOE_ECB_SORT")[0] == '1');
-            if (moe_ecb_sort && n_act > 1u) {
-                static thread_local std::vector<banz_moe_mme::MmeOpItem> s_gu, s_dn;
-                std::array<uint32_t, 34> cnt{};
-                for (uint32_t i = 0u; i < n_act; ++i) {
-                    const uint32_t mp = plan.buckets[i].m_pad;
-                    const uint32_t bi = (mp >= 16u && mp <= 512u && (mp & 15u) == 0u) ? (33u - (mp >> 4u)) : 0u;
-                    ++cnt[bi];
-                }
-                std::array<uint32_t, 34> off{};
-                uint32_t acc = 0u;
-                for (size_t bi = 0u; bi < cnt.size(); ++bi) { off[bi] = acc; acc += cnt[bi]; }
-                s_gu.resize(n_act); s_dn.resize(n_act);
-                for (uint32_t i = 0u; i < n_act; ++i) {
-                    const uint32_t mp = plan.buckets[i].m_pad;
-                    const uint32_t bi = (mp >= 16u && mp <= 512u && (mp & 15u) == 0u) ? (33u - (mp >> 4u)) : 0u;
-                    const uint32_t p = off[bi]++;
-                    s_gu[p] = gu_ops[i];
-                    s_dn[p] = dn_ops[i];
-                }
-                gu_ops.swap(s_gu);
-                dn_ops.swap(s_dn);
-            }
-            // Build GU static ECB on persistent 1-thread worker while GPU runs H2D+gather+deq_gu!
             if (moe_ecb_worker && !ecb_worker) ecb_worker = std::make_unique<EcbWorker>();
             std::vector<uint8_t> gu_raw_loc, dn_raw_loc;
             std::vector<uint8_t>& gu_raw = moe_ecb_worker ? ecb_worker->gu_raw : gu_raw_loc;
@@ -3578,17 +3552,107 @@ public:
                     if (wk && (wgi || wdi)) wk->wait();
                 }
             } fg{gu_fut, gu_done, dn_fut, dn_done, ecb_worker.get(), wk_gu_inflight, wk_dn_inflight};
-            if (moe_ecb_worker) {
+            if (moe_ecb_early && moe_ecb_worker && !moe_ecb_sort) {
+                for (uint32_t i = 0u; i < n_act; ++i) {
+                    const auto& b = plan.buckets[i];
+                    const uint32_t u_idx = do_dedup ? fast_sc.bucket_uniq_idx[i] : i;
+                    const bool lut_ok = (b.m_pad >= 16u && b.m_pad <= 512u && (b.m_pad & 15u) == 0u);
+                    const uint32_t li = lut_ok ? (b.m_pad >> 4u) : 0u;
+                    const ge::MmeDescriptorTemplate* gt = (lut_ok && gu_lut[li]) ? gu_lut[li] : nullptr;
+                    if (!gt) {
+                        const ge::MmeShapeKey gk{b.m_pad, H, gu_n, ge::MmeDType::BF16, 0u, geom.trans_b, ge::MmeDType::BF16, 1u};
+                        gt = bank.get_or_load(cache, gk);
+                        if (!gt) return false;
+                        if (lut_ok) gu_lut[li] = gt;
+                    }
+                    gu_ops.push_back(banz_moe_mme::MmeOpItem{gt,
+                        v_x_bkt + uint64_t(b.slot_start) * H * 2ULL,
+                        v_deq_gu + uint64_t(u_idx) * gu_stride,
+                        v_gu_bkt + uint64_t(b.slot_start) * gu_n * 2ULL, 0ULL, false, false});
+                }
                 wk_gu_inflight = true;
                 ecb_worker->submit(EcbJob{&gu_ops, &bopts, &gu_raw, &gu_d, &gu_s, &gu_e, &gu_ss, &gu_err});
-            } else if (moe_async_ecb) {
-                gu_done = false; dn_done = false;
-                gu_fut = std::async(std::launch::async, [&]() {
-                    return banz_moe_mme::build_batched_mme_static_image(gu_ops, bopts, gu_raw, gu_d, gu_s, gu_e, gu_ss, &gu_err);
-                });
-                dn_fut = std::async(std::launch::async, [&]() {
-                    return banz_moe_mme::build_batched_mme_static_image(dn_ops, bopts, dn_raw, dn_d, dn_s, dn_e, dn_ss, &dn_err);
-                });
+                // Now run deferred CPU scatter AND dn_ops lookup IN PARALLEL with gu_raw ECB build!
+                if (deferred_fill_slim) { deferred_fill_slim(); deferred_fill_slim = nullptr; }
+                for (uint32_t i = 0u; i < n_act; ++i) {
+                    const auto& b = plan.buckets[i];
+                    const uint32_t u_idx = do_dedup ? fast_sc.bucket_uniq_idx[i] : i;
+                    const bool lut_ok = (b.m_pad >= 16u && b.m_pad <= 512u && (b.m_pad & 15u) == 0u);
+                    const uint32_t li = lut_ok ? (b.m_pad >> 4u) : 0u;
+                    const ge::MmeDescriptorTemplate* dt = (lut_ok && dn_lut[li]) ? dn_lut[li] : nullptr;
+                    if (!dt) {
+                        const ge::MmeShapeKey dk{b.m_pad, I_local, H, ge::MmeDType::BF16, 0u, geom.trans_b, ge::MmeDType::BF16, 1u};
+                        dt = bank.get_or_load(cache, dk);
+                        if (!dt) return false;
+                        if (lut_ok) dn_lut[li] = dt;
+                    }
+                    dn_ops.push_back(banz_moe_mme::MmeOpItem{dt,
+                        v_mid_bkt + uint64_t(b.slot_start) * I_local * 2ULL,
+                        v_deq_dn + uint64_t(u_idx) * dn_stride,
+                        v_dn_bkt + uint64_t(b.slot_start) * H * 2ULL, 0ULL, false, false});
+                }
+            } else {
+                if (deferred_fill_slim) { deferred_fill_slim(); deferred_fill_slim = nullptr; }
+                for (uint32_t i = 0u; i < n_act; ++i) {
+                    const auto& b = plan.buckets[i];
+                    const uint32_t u_idx = do_dedup ? fast_sc.bucket_uniq_idx[i] : i;
+                    const ge::MmeDescriptorTemplate* gt = nullptr;
+                    const ge::MmeDescriptorTemplate* dt = nullptr;
+                    const bool lut_ok = (b.m_pad >= 16u && b.m_pad <= 512u && (b.m_pad & 15u) == 0u);
+                    const uint32_t li = lut_ok ? (b.m_pad >> 4u) : 0u;
+                    if (lut_ok && gu_lut[li] && dn_lut[li]) {
+                        gt = gu_lut[li]; dt = dn_lut[li];
+                    } else {
+                        const ge::MmeShapeKey gk{b.m_pad, H, gu_n, ge::MmeDType::BF16, 0u, geom.trans_b, ge::MmeDType::BF16, 1u};
+                        const ge::MmeShapeKey dk{b.m_pad, I_local, H, ge::MmeDType::BF16, 0u, geom.trans_b, ge::MmeDType::BF16, 1u};
+                        gt = bank.get_or_load(cache, gk);
+                        dt = bank.get_or_load(cache, dk);
+                        if (!gt || !dt) return false;
+                        if (lut_ok) { gu_lut[li] = gt; dn_lut[li] = dt; }
+                    }
+                    gu_ops.push_back(banz_moe_mme::MmeOpItem{gt,
+                        v_x_bkt + uint64_t(b.slot_start) * H * 2ULL,
+                        v_deq_gu + uint64_t(u_idx) * gu_stride,
+                        v_gu_bkt + uint64_t(b.slot_start) * gu_n * 2ULL, 0ULL, false, false});
+                    dn_ops.push_back(banz_moe_mme::MmeOpItem{dt,
+                        v_mid_bkt + uint64_t(b.slot_start) * I_local * 2ULL,
+                        v_deq_dn + uint64_t(u_idx) * dn_stride,
+                        v_dn_bkt + uint64_t(b.slot_start) * H * 2ULL, 0ULL, false, false});
+                }
+                if (moe_ecb_sort && n_act > 1u) {
+                    static thread_local std::vector<banz_moe_mme::MmeOpItem> s_gu, s_dn;
+                    std::array<uint32_t, 34> cnt{};
+                    for (uint32_t i = 0u; i < n_act; ++i) {
+                        const uint32_t mp = plan.buckets[i].m_pad;
+                        const uint32_t bi = (mp >= 16u && mp <= 512u && (mp & 15u) == 0u) ? (33u - (mp >> 4u)) : 0u;
+                        ++cnt[bi];
+                    }
+                    std::array<uint32_t, 34> off{};
+                    uint32_t acc = 0u;
+                    for (size_t bi = 0u; bi < cnt.size(); ++bi) { off[bi] = acc; acc += cnt[bi]; }
+                    s_gu.resize(n_act); s_dn.resize(n_act);
+                    for (uint32_t i = 0u; i < n_act; ++i) {
+                        const uint32_t mp = plan.buckets[i].m_pad;
+                        const uint32_t bi = (mp >= 16u && mp <= 512u && (mp & 15u) == 0u) ? (33u - (mp >> 4u)) : 0u;
+                        const uint32_t p = off[bi]++;
+                        s_gu[p] = gu_ops[i];
+                        s_dn[p] = dn_ops[i];
+                    }
+                    gu_ops.swap(s_gu);
+                    dn_ops.swap(s_dn);
+                }
+                if (moe_ecb_worker) {
+                    wk_gu_inflight = true;
+                    ecb_worker->submit(EcbJob{&gu_ops, &bopts, &gu_raw, &gu_d, &gu_s, &gu_e, &gu_ss, &gu_err});
+                } else if (moe_async_ecb) {
+                    gu_done = false; dn_done = false;
+                    gu_fut = std::async(std::launch::async, [&]() {
+                        return banz_moe_mme::build_batched_mme_static_image(gu_ops, bopts, gu_raw, gu_d, gu_s, gu_e, gu_ss, &gu_err);
+                    });
+                    dn_fut = std::async(std::launch::async, [&]() {
+                        return banz_moe_mme::build_batched_mme_static_image(dn_ops, bopts, dn_raw, dn_d, dn_s, dn_e, dn_ss, &dn_err);
+                    });
+                }
             }
             // Coalesced routing tables H2D
             double tp_h0 = mbk_now();
@@ -3661,51 +3725,161 @@ public:
             }
             const double tp_g1 = mbk_now();
             bk_gather_ms += (tp_g1 - tp_h1);
-            if (!run_tpc_fn(make_fast_fp8_dequant_mode1_params(
-                    moe_ops_va, moe_ops_hash, w_gu_va, sc_gu_va, v_deq_gu, v_exp_ids, dummy_va,
-                    gu_n, H, num_experts, n_deq_exp, /*fast_bf16_scale=*/true, false, 0u),
-                    "moe_mme_deq_gu_m1")) return false;
-            const double tp_dgu1 = mbk_now();
-            bk_deq_gu_ms += (tp_dgu1 - tp_g1);
-            // Join GU ECB build, upload into reusable host_shared slot, and immediately start DN ECB on worker!
-            if (moe_ecb_worker) {
-                const bool gok = ecb_worker->wait();
-                wk_gu_inflight = false;
-                if (!gok) return false;
-                wk_dn_inflight = true;
-                ecb_worker->submit(EcbJob{&dn_ops, &bopts, &dn_raw, &dn_d, &dn_s, &dn_e, &dn_ss, &dn_err});
-            } else if (moe_async_ecb) {
-                if (!gu_fut.get()) return false;
-                gu_done = true;
+            static const uint32_t dgu_waves_cfg = []() -> uint32_t {
+                const char* s = std::getenv("BANZ_MOE_DGU_WAVES");
+                const int v = (s && s[0]) ? std::atoi(s) : 0;
+                return (v >= 2 && v <= 4) ? uint32_t(v) : 0u;
+            }();
+            static const uint32_t dgu_w0_cfg = []() -> uint32_t {
+                const char* s = std::getenv("BANZ_MOE_DGU_W0");
+                const int v = (s && s[0]) ? std::atoi(s) : 0;
+                return (v >= 16 && v <= 256) ? uint32_t(v) : 0u;
+            }();
+            const bool use_dgu_wave = do_dual_ovl && moe_ecb_worker && (dgu_waves_cfg >= 2u) && (n_deq_exp >= 64u);
+            if (use_dgu_wave) {
+                uint32_t n_w = dgu_waves_cfg;
+                uint32_t g_cut[5]{};
+                g_cut[0] = 0u;
+                if (dgu_w0_cfg > 0u && dgu_w0_cfg + 16u < n_deq_exp) {
+                    g_cut[1] = std::min(n_deq_exp, (dgu_w0_cfg + 15u) & ~15u);
+                    const uint32_t rem = n_deq_exp - g_cut[1];
+                    for (uint32_t w = 1u; w < n_w; ++w) {
+                        uint32_t c = g_cut[1] + (rem * w) / (n_w - 1u);
+                        if (w + 1u < n_w) c = (c + 15u) & ~15u;
+                        g_cut[w + 1u] = std::min(n_deq_exp, std::max(g_cut[w] + 1u, c));
+                    }
+                } else {
+                    for (uint32_t w = 1u; w <= n_w; ++w) {
+                        uint32_t c = (n_deq_exp * w) / n_w;
+                        if (w < n_w) c = (c + 15u) & ~15u;
+                        g_cut[w] = std::min(n_deq_exp, std::max(g_cut[w - 1u] + 1u, c));
+                    }
+                }
+                g_cut[n_w] = n_deq_exp;
+                // Wait for any early full gu_ops build started before gather (reuse worker cleanly)
+                {
+                    const bool gok = ecb_worker->wait();
+                    wk_gu_inflight = false;
+                    if (!gok) return false;
+                }
+                // Partition gu_ops into waves by unique expert index u_idx (100% safe for split experts!)
+                static thread_local std::vector<banz_moe_mme::MmeOpItem> w_ops[4];
+                for (uint32_t w = 0u; w < n_w; ++w) { w_ops[w].clear(); w_ops[w].reserve(n_act); }
+                for (uint32_t i = 0u; i < n_act; ++i) {
+                    const uint32_t u_idx = do_dedup ? fast_sc.bucket_uniq_idx[i] : i;
+                    uint32_t ww = 0u;
+                    while (ww + 1u < n_w && u_idx >= g_cut[ww + 1u]) ++ww;
+                    w_ops[ww].push_back(gu_ops[i]);
+                }
+                // Submit wave-0 GU ECB build immediately to overlap with deq_gu[0]!
+                wk_gu_inflight = true;
+                ecb_worker->submit(EcbJob{&w_ops[0], &bopts, &gu_raw, &gu_d, &gu_s, &gu_e, &gu_ss, &gu_err});
+                // Wave 0 deq_gu on TPC
+                const uint32_t gn0 = g_cut[1] - g_cut[0];
+                if (!run_tpc_fn(make_fast_fp8_dequant_mode1_params(
+                        moe_ops_va, moe_ops_hash, w_gu_va, sc_gu_va, v_deq_gu, v_exp_ids, dummy_va,
+                        gu_n, H, num_experts, gn0, /*fast_bf16_scale=*/true, false, 0u),
+                        "moe_mme_deq_gu_w0")) return false;
+                const double tp_dgu1 = mbk_now();
+                bk_deq_gu_ms += (tp_dgu1 - tp_g1);
+                double ecb_w_acc = 0.0, ecb_c_acc = 0.0, ov_acc = 0.0;
+                for (uint32_t w = 0u; w < n_w; ++w) {
+                    const double tw0 = mbk_now();
+                    const bool gok = ecb_worker->wait();
+                    wk_gu_inflight = false;
+                    if (!gok) return false;
+                    const double tw1 = mbk_now();
+                    ecb_w_acc += (tw1 - tw0);
+                    if (!stage_reusable_image(card, re_gu_img, re_gu_cap, re_gu_base_ca, re_gu_is_hbm,
+                                              gu_raw, gu_d, gu_s, gu_e, gu_ss, use_hbm_ecb, &err)) return false;
+                    const double tw2 = mbk_now();
+                    ecb_c_acc += (tw2 - tw1);
+                    // Start NEXT ECB job on CPU worker (gu_w[w+1], or dn_ops on last wave!) while GPU runs MME || TPC!
+                    if (w + 1u < n_w) {
+                        wk_gu_inflight = true;
+                        ecb_worker->submit(EcbJob{&w_ops[w + 1u], &bopts, &gu_raw, &gu_d, &gu_s, &gu_e, &gu_ss, &gu_err});
+                    } else {
+                        wk_dn_inflight = true;
+                        ecb_worker->submit(EcbJob{&dn_ops, &bopts, &dn_raw, &dn_d, &dn_s, &dn_e, &dn_ss, &dn_err});
+                    }
+                    uint64_t mme_tgt = 0ULL, tpc_tgt = 0ULL;
+                    ge::PreparedLaunch tpc_pl{};
+                    ge::TpcLaunchParams next_tpc{};
+                    if (w + 1u < n_w) {
+                        const uint32_t gw0 = g_cut[w + 1u];
+                        const uint32_t gwn = g_cut[w + 2u] - gw0;
+                        next_tpc = make_fast_fp8_dequant_mode1_params(
+                            moe_ops_va, moe_ops_hash, w_gu_va, sc_gu_va,
+                            v_deq_gu + uint64_t(gw0) * gu_stride,
+                            v_exp_ids + uint64_t(gw0) * 4ULL, dummy_va,
+                            gu_n, H, num_experts, gwn, /*fast_bf16_scale=*/true, false, 0u);
+                    } else {
+                        next_tpc = make_fast_fp8_dequant_mode1_params(
+                            moe_ops_va, moe_ops_hash, w_dn_va, sc_dn_va, v_deq_dn, v_exp_ids, dummy_va,
+                            H, I_local, num_experts, n_deq_exp, /*fast_bf16_scale=*/true, false, 0u);
+                    }
+                    if (!w_ops[w].empty()) {
+                        if (!submit_mme_image_async_only(card, re_gu_img, mme_tgt, &err)) return false;
+                    }
+                    const bool tpc_ok = submit_tpc_async_fn(next_tpc, tpc_tgt, tpc_pl);
+                    const bool mme_ok = w_ops[w].empty() ? true : card.wait_compute_cg(mme_tgt, 15000.0, &err);
+                    const bool wt_ok  = tpc_ok ? wait_tpc_async_fn(tpc_tgt, tpc_pl) : false;
+                    card.reset_recipe_base_trackers();
+                    if (!mme_ok || !tpc_ok || !wt_ok) return false;
+                    ov_acc += (mbk_now() - tw2);
+                }
+                bk_ecb_wait_ms += ecb_w_acc;
+                bk_ecb_copy_ms += ecb_c_acc;
+                bk_ecb_build_ms += (ecb_w_acc + ecb_c_acc);
+                bk_mme_gu_ms += ov_acc;
+                bk_ovl_ms += ov_acc;
             } else {
-                if (!banz_moe_mme::build_batched_mme_static_image(gu_ops, bopts, gu_raw, gu_d, gu_s, gu_e, gu_ss, &err)) return false;
-            }
-            const double tp_ew1 = mbk_now();
-            bk_ecb_wait_ms += (tp_ew1 - tp_dgu1);
-            if (!stage_reusable_image(card, re_gu_img, re_gu_cap, re_gu_base_ca, re_gu_is_hbm,
-                                      gu_raw, gu_d, gu_s, gu_e, gu_ss, use_hbm_ecb, &err)) return false;
-            const double tp_e1 = mbk_now();
-            bk_ecb_copy_ms += (tp_e1 - tp_ew1);
-            bk_ecb_build_ms += (tp_e1 - tp_dgu1);
-            // Stage 2+4a: Overlap MME gate_up (compute0 {MME}) || TPC deq_dn_m1 (compute1 {TPC})!
-            if (do_dual_ovl) {
-                uint64_t mme_tgt = 0ULL, tpc_tgt = 0ULL;
-                ge::PreparedLaunch dn_pl{};
-                const auto ddn_params = make_fast_fp8_dequant_mode1_params(
-                    moe_ops_va, moe_ops_hash, w_dn_va, sc_dn_va, v_deq_dn, v_exp_ids, dummy_va,
-                    H, I_local, num_experts, n_act, /*fast_bf16_scale=*/true, false, 0u);
-                if (!submit_mme_image_async_only(card, re_gu_img, mme_tgt, &err)) return false;
-                const bool tpc_ok = submit_tpc_async_fn(ddn_params, tpc_tgt, dn_pl);
-                const bool mme_ok = card.wait_compute_cg(mme_tgt, 15000.0, &err);
-                const bool wt_ok  = tpc_ok ? wait_tpc_async_fn(tpc_tgt, dn_pl) : false;
-                card.reset_recipe_base_trackers();
-                if (!mme_ok || !tpc_ok || !wt_ok) return false;
-                const double tp_ov1 = mbk_now();
-                bk_mme_gu_ms += (tp_ov1 - tp_e1);
-                bk_ovl_ms += (tp_ov1 - tp_e1);
-            } else {
-                if (!submit_mme_image_sync(card, re_gu_img, &err)) return false;
-                bk_mme_gu_ms += (mbk_now() - tp_e1);
+                if (!run_tpc_fn(make_fast_fp8_dequant_mode1_params(
+                        moe_ops_va, moe_ops_hash, w_gu_va, sc_gu_va, v_deq_gu, v_exp_ids, dummy_va,
+                        gu_n, H, num_experts, n_deq_exp, /*fast_bf16_scale=*/true, false, 0u),
+                        "moe_mme_deq_gu_m1")) return false;
+                const double tp_dgu1 = mbk_now();
+                bk_deq_gu_ms += (tp_dgu1 - tp_g1);
+                // Join GU ECB build, upload into reusable host_shared slot, and immediately start DN ECB on worker!
+                if (moe_ecb_worker) {
+                    const bool gok = ecb_worker->wait();
+                    wk_gu_inflight = false;
+                    if (!gok) return false;
+                    wk_dn_inflight = true;
+                    ecb_worker->submit(EcbJob{&dn_ops, &bopts, &dn_raw, &dn_d, &dn_s, &dn_e, &dn_ss, &dn_err});
+                } else if (moe_async_ecb) {
+                    if (!gu_fut.get()) return false;
+                    gu_done = true;
+                } else {
+                    if (!banz_moe_mme::build_batched_mme_static_image(gu_ops, bopts, gu_raw, gu_d, gu_s, gu_e, gu_ss, &err)) return false;
+                }
+                const double tp_ew1 = mbk_now();
+                bk_ecb_wait_ms += (tp_ew1 - tp_dgu1);
+                if (!stage_reusable_image(card, re_gu_img, re_gu_cap, re_gu_base_ca, re_gu_is_hbm,
+                                          gu_raw, gu_d, gu_s, gu_e, gu_ss, use_hbm_ecb, &err)) return false;
+                const double tp_e1 = mbk_now();
+                bk_ecb_copy_ms += (tp_e1 - tp_ew1);
+                bk_ecb_build_ms += (tp_e1 - tp_dgu1);
+                // Stage 2+4a: Overlap MME gate_up (compute0 {MME}) || TPC deq_dn_m1 (compute1 {TPC})!
+                if (do_dual_ovl) {
+                    uint64_t mme_tgt = 0ULL, tpc_tgt = 0ULL;
+                    ge::PreparedLaunch dn_pl{};
+                    const auto ddn_params = make_fast_fp8_dequant_mode1_params(
+                        moe_ops_va, moe_ops_hash, w_dn_va, sc_dn_va, v_deq_dn, v_exp_ids, dummy_va,
+                        H, I_local, num_experts, n_deq_exp, /*fast_bf16_scale=*/true, false, 0u);
+                    if (!submit_mme_image_async_only(card, re_gu_img, mme_tgt, &err)) return false;
+                    const bool tpc_ok = submit_tpc_async_fn(ddn_params, tpc_tgt, dn_pl);
+                    const bool mme_ok = card.wait_compute_cg(mme_tgt, 15000.0, &err);
+                    const bool wt_ok  = tpc_ok ? wait_tpc_async_fn(tpc_tgt, dn_pl) : false;
+                    card.reset_recipe_base_trackers();
+                    if (!mme_ok || !tpc_ok || !wt_ok) return false;
+                    const double tp_ov1 = mbk_now();
+                    bk_mme_gu_ms += (tp_ov1 - tp_e1);
+                    bk_ovl_ms += (tp_ov1 - tp_e1);
+                } else {
+                    if (!submit_mme_image_sync(card, re_gu_img, &err)) return false;
+                    bk_mme_gu_ms += (mbk_now() - tp_e1);
+                }
             }
             // Stage 3: SwiGLU
             const double tp_sw0 = mbk_now();
