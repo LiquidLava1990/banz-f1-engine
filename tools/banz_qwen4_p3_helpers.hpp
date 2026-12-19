@@ -2577,6 +2577,8 @@ public:
     bool                          pool_ready      = false;
     bool                          warned_fallback = false;
     ge::HbmAlloc                  scratch{};
+    uint64_t                      fast_swsc_va    = 0ULL;
+    uint64_t                      fast_swsc_hash  = 0ULL;
     uint64_t                      last_gu_ops     = 0ULL;
     uint64_t                      last_dn_ops     = 0ULL;
     uint64_t                      layers_dispatched = 0ULL;
@@ -3260,9 +3262,11 @@ public:
                     banz_moe_mme::make_tpc_tensor(v_mid_sc, ge::kTpcDtFp32, static_cast<uint32_t>(m_tot)),
                     dum,
                 };
+                const uint64_t sw_va = (fast_swsc_va != 0ULL) ? fast_swsc_va : moe_ops_va;
+                const uint64_t sw_hh = (fast_swsc_va != 0ULL) ? fast_swsc_hash : moe_ops_hash;
                 if (!run_tpc_fn(banz_moe_mme::make_moe_ops_params(
-                        moe_ops_va, ts, 3, static_cast<int32_t>(I_local), static_cast<int32_t>(m_tot), 0,
-                        12, 0.0f, static_cast<uint32_t>(m_tot), 1u, 1u, mb0, 1u, 1u, moe_ops_hash),
+                        sw_va, ts, 3, static_cast<int32_t>(I_local), static_cast<int32_t>(m_tot), 0,
+                        12, 0.0f, static_cast<uint32_t>(m_tot), 1u, 1u, mb0, 1u, 1u, sw_hh),
                         "moe_mme_swiglu_m3")) return false;
             }
             const double tp_sw1 = mbk_now();
@@ -3303,10 +3307,12 @@ public:
                     ge::make_tpc_tensor_2d(out_bf16_va, ge::kTpcDtBf16, H, T),
                     dum,
                 };
+                const uint64_t sc_va = (fast_swsc_va != 0ULL) ? fast_swsc_va : moe_ops_va;
+                const uint64_t sc_hh = (fast_swsc_va != 0ULL) ? fast_swsc_hash : moe_ops_hash;
                 if (!run_tpc_fn(banz_moe_mme::make_moe_ops_params(
-                        moe_ops_va, ts, 4, static_cast<int32_t>(H), static_cast<int32_t>(T),
+                        sc_va, ts, 4, static_cast<int32_t>(H), static_cast<int32_t>(T),
                         static_cast<int32_t>(top_k), 2, 0.0f,
-                        H / 128u, T, 1u, sb0, sb1, 1u, moe_ops_hash),
+                        H / 128u, T, 1u, sb0, sb1, 1u, sc_hh),
                         "moe_mme_scatter_m4")) return false;
             }
             bk_scatter_ms += (mbk_now() - tp_mdn1);
@@ -3847,11 +3853,14 @@ public:
     uint64_t                  pool_headroom_bytes = 0ULL;
     uint64_t                  largest_plan_bytes  = 0ULL;
     uint64_t                  headroom_evictions  = 0ULL;
+    uint64_t                  oom_reclaims        = 0ULL;
     double                    tot_unpack_ms       = 0.0;
     double                    tot_run_ms          = 0.0;
     double                    tot_unpad_ms        = 0.0;
     uint64_t                  wy_fast_va          = 0ULL;
     uint32_t                  wy_fast_modes       = 3u;
+    uint64_t                  wy_unpack_va        = 0ULL;
+    uint64_t                  wy_unpack_hash      = 0ULL;
 
     uint64_t cached_plan_bytes() const noexcept {
         uint64_t total = 0ULL;
@@ -3991,7 +4000,8 @@ public:
                        bool evict_cold_init_on_continue = false,
                        std::function<bool(const std::vector<ge::TpcLaunchParams>&, const char*)> run_tpc_batch_fn = {},
                        uint64_t conv_st_src_va = 0ULL, uint32_t conv_st_src_stride = 0u,
-                       uint64_t conv_st_dst_va = 0ULL, uint32_t conv_st_dim = 0u) {
+                       uint64_t conv_st_dst_va = 0ULL, uint32_t conv_st_dim = 0u,
+                       std::function<bool()> reclaim_fn = {}) {
         if (wy_ops_va == 0ULL || hc_ops_va == 0ULL) return false;
         if (T <= 1u || T < std::max(16u, min_t) || T > kQwen4MaxPrefillChunk) return false;
         if (H_v < 8u || H_qk == 0u || (H_v % H_qk) != 0u || slot >= num_slots) return false;
@@ -4134,6 +4144,26 @@ public:
                                            cfg.use_sram_state ? free_sram_bytes : 0ULL,
                                            built, &err);
             }
+            // [Q4.1] Reclaim idle flash/moe/pchain/oldest-c5 LRU entries on scal_allocate_buffer OOM
+            // so WY NEVER silently collapses T=50K-80K prefill 3.74x onto gdn_recurrent!
+            if (!ok_b && reclaim_fn && err.find("scal_allocate_buffer") != std::string::npos) {
+                uint32_t steps = 0u;
+                while (!ok_b && steps < 48u && reclaim_fn()) {
+                    ++steps;
+                    ++oom_reclaims;
+                    err.clear();
+                    ok_b = banz_wy::build_plan(card, cache, kvas, cfg, io, vw, wy_bytes,
+                                               cfg.use_sram_state ? free_sram_va : 0ULL,
+                                               cfg.use_sram_state ? free_sram_bytes : 0ULL,
+                                               built, &err);
+                    if (!ok_b && err.find("scal_allocate_buffer") == std::string::npos) break;
+                }
+                if (ok_b) {
+                    warned_fallback = false;
+                    std::fprintf(stderr, "[WY-OOM-RECLAIM] recovered WY T=%u after %u LRU evictions (total=%llu)\n",
+                                 T, steps, (unsigned long long)oom_reclaims);
+                }
+            }
             if (!ok_b) {
                 if (!warned_fallback) {
                     std::fprintf(stderr, "[P3-WY-GDN] fail-closed fallback to gdn_recurrent (T=%u C=%u HV=%u eff_HV=%u): %s\n",
@@ -4222,26 +4252,10 @@ public:
             const uint32_t b1 = std::max(1u, (T + 23u) / 24u);
             set_tpc_grid_box(up, 1u, T, 1u, 1u, b1, 1u);
             if (run_tpc_batch_fn) {
-                std::vector<ge::TpcLaunchParams> uops;
-                uops.reserve(staged ? 4u : 1u);
-                uops.push_back(up);
-                if (staged) {
-                    uops.push_back(make_copy_bf16(a_log_va, H_v * 2u, H_v * 2u, val_pad, eff_hv * 2u, 1u));
-                    uops.push_back(make_copy_bf16(dt_bias_va, H_v * 2u, H_v * 2u, vdb_pad, eff_hv * 2u, 1u));
-                    if (has_init) {
-                        uops.push_back(make_copy_bf16(ssm_slot_va, 256u, 256u, vssm_pad, 256u, ssm_rows));
-                    }
-                }
-                ok = run_tpc_batch_fn(uops, staged ? "wy_unpack_1launch_st" : "wy_unpack_1launch");
+                std::vector<ge::TpcLaunchParams> uops = {up};
+                ok = run_tpc_batch_fn(uops, "wy_unpack_1launch");
             } else {
                 ok = run_tpc_fn(up, "wy_unpack_1launch");
-                if (ok && staged) {
-                    ok = copy_bf16(a_log_va, H_v * 2u, H_v * 2u, val_pad, eff_hv * 2u, 1u, "wy_pad_alog") &&
-                         copy_bf16(dt_bias_va, H_v * 2u, H_v * 2u, vdb_pad, eff_hv * 2u, 1u, "wy_pad_dtb");
-                    if (ok && has_init) {
-                        ok = copy_bf16(ssm_slot_va, 256u, 256u, vssm_pad, 256u, ssm_rows, "wy_pad_ssm_in");
-                    }
-                }
             }
         } else if (run_tpc_batch_fn) {
             std::vector<ge::TpcLaunchParams> unpack_ops;
