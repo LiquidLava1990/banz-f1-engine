@@ -48,17 +48,22 @@ static inline float64 rt_score(float64 x) {
   return v_f32_sel_eq_f32_b(x, x, s, x);
 }
 
-static inline rt_row rt_scores(tensor logits, tensor bias, tensor bias_vl, int image, int row, int experts,
-                               float inv_temp) {
+#ifdef __TPC__
+#define RT_LD_F32(at, t) v_f32_ld_tnsr_b(at, t, 0, SW_L0CS)
+static __local__ float64 g_rt_bias[RT_MAXV];
+static __local__ float64 g_rt_bias_vl[RT_MAXV];
+#else
+#define RT_LD_F32(at, t) v_f32_ld_tnsr_b(at, t)
+static float64 g_rt_bias[RT_MAXV];
+static float64 g_rt_bias_vl[RT_MAXV];
+#endif
+
+static inline rt_row rt_scores(tensor logits, int image, int row, int experts, int nvec, float inv_temp) {
   rt_row r;
-  DSV4_UNROLL
-  for (int v = 0; v < RT_MAXV; ++v) {
+  for (int v = 0; v < nvec; ++v) {
     const int5 at = {v * 64, row, 0, 0, 0};
-    const int5 at_b = {v * 64, 0, 0, 0, 0};
-    r.score[v] = rt_score(v_f32_ld_tnsr_b(at, logits) * inv_temp);
-    float64 b;
-    if (image) b = v_f32_ld_tnsr_b(at_b, bias_vl);
-    else b = v_f32_ld_tnsr_b(at_b, bias);
+    r.score[v] = rt_score(RT_LD_F32(at, logits) * inv_temp);
+    const float64 b = image ? g_rt_bias_vl[v] : g_rt_bias[v];
     r.key[v] = v_i32_sel_less_i32_b(rt_ids(v), experts, rt_radix_key(r.score[v] + b), RT_OUT);
   }
   r.id = 0;
@@ -67,18 +72,15 @@ static inline rt_row rt_scores(tensor logits, tensor bias, tensor bias_vl, int i
 }
 
 // Takes the best eligible expert (lowest id on a tie) into r.id and r.w and retires its key.
-static inline rt_row rt_take(rt_row r) {
+static inline rt_row rt_take(rt_row r, int nvec) {
   int64 m = r.key[0];
-  DSV4_UNROLL
-  for (int v = 1; v < RT_MAXV; ++v) m = v_i32_max_b(m, r.key[v]);
+  for (int v = 1; v < nvec; ++v) m = v_i32_max_b(m, r.key[v]);
   m = dsv4_all_max_i32(m);
   int64 cand = RT_NONE;
-  DSV4_UNROLL
-  for (int v = 0; v < RT_MAXV; ++v) cand = v_i32_min_b(cand, v_i32_sel_eq_i32_b(r.key[v], m, rt_ids(v), RT_NONE));
+  for (int v = 0; v < nvec; ++v) cand = v_i32_min_b(cand, v_i32_sel_eq_i32_b(r.key[v], m, rt_ids(v), RT_NONE));
   r.id = dsv4_all_min_i32(cand);
   float64 s = 0.0f;
-  DSV4_UNROLL
-  for (int v = 0; v < RT_MAXV; ++v) {
+  for (int v = 0; v < nvec; ++v) {
     const int64 ids = rt_ids(v);
     s = s + v_f32_sel_eq_i32_b(ids, r.id, r.score[v], 0.0f);
     r.key[v] = v_i32_sel_eq_i32_b(ids, r.id, RT_OUT, r.key[v]);
@@ -87,12 +89,13 @@ static inline rt_row rt_take(rt_row r) {
   return r;
 }
 
-static inline void rt_select(rt_row r, tensor ids_out, tensor w_out, int row, int top_k, float scale, int renorm) {
+static inline void rt_select(rt_row r, tensor ids_out, tensor w_out, int row, int top_k, int nvec, float scale,
+                             int renorm) {
   const int64 lane = (int64)read_lane_id_4b_b();
   int64 ids = 0;
   float64 ws = 0.0f, sum = 0.0f;
   for (int k = 0; k < top_k; ++k) {
-    r = rt_take(r);
+    r = rt_take(r, nvec);
     sum = sum + r.w;
     ids = v_i32_sel_eq_i32_b(lane, k, r.id, ids);
     ws = v_f32_sel_eq_i32_b(lane, k, r.w, ws);
@@ -110,12 +113,21 @@ void main(tensor logits, tensor bias, tensor bias_vl, tensor is_image, tensor to
   const int5 end = begin + get_index_space_size();
   const int experts = get_dim_size(logits, 0);
   const int rows = get_dim_size(logits, 1);
+  const int r_end = end[0] < rows ? end[0] : rows;
+  if (begin[0] >= r_end || experts <= 0) return;
+  int nvec = (experts + 63) >> 6;
+  if (nvec > RT_MAXV) nvec = RT_MAXV;
+  for (int v = 0; v < nvec; ++v) {
+    const int5 at_b = {v * 64, 0, 0, 0, 0};
+    g_rt_bias[v] = v_f32_ld_tnsr_b(at_b, bias);
+    if (use_vl) g_rt_bias_vl[v] = v_f32_ld_tnsr_b(at_b, bias_vl);
+  }
   const int cap = experts < 16 ? experts : 16;
   const int k = top_k < 1 ? 1 : (top_k > cap ? cap : top_k);
-  for (int row = begin[0]; row < end[0] && row < rows; ++row) {
+  for (int row = begin[0]; row < r_end; ++row) {
     const int5 at_m = {row, 0, 0, 0, 0};
     const int image = use_vl ? s_i32_ld_g(gen_addr(at_m, is_image)) : 0;
-    rt_select(rt_scores(logits, bias, bias_vl, image, row, experts, inv_temp), topk_ids, topk_w, row, k,
+    rt_select(rt_scores(logits, image, row, experts, nvec, inv_temp), topk_ids, topk_w, row, k, nvec,
               route_scale, renorm);
   }
 }

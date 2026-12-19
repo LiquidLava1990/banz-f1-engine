@@ -231,8 +231,13 @@ void rule_dsv4_hc_mixes(Rule& r) {
     checked(r, "fn", tensor_2d(0, kF32, width, mixes));
     checked(r, "mixes", tensor_2d(0, kF32, t, mixes));
     checked(r, "ms", tensor_1d(0, kF32, t));
-    r.i32("flags", 1);
-    r.space2_1wave(mixes / 8u, t);
+    if (t < 8u) {
+        r.i32("flags", 3);
+        r.space2_1wave(mixes, t);
+    } else {
+        r.i32("flags", 1);
+        r.space2_1wave(mixes / 8u, t);
+    }
 }
 
 // log2 of the expert parallel world when it is 1, 2, 4 or 8 ranks that own every expert e as e % world; else -1.

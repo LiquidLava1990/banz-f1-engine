@@ -17,6 +17,12 @@
 #include "tpc_math_safe.h"
 #include "banz_dsv4_lanes.h"
 
+#ifdef __TPC__
+#define SWQ_LD_BF16(at, t) v_bf16_ld_tnsr_b(at, t, 0, SW_L0CS)
+#else
+#define SWQ_LD_BF16(at, t) v_bf16_ld_tnsr_b(at, t)
+#endif
+
 static inline float64 swq_act(float64 g, float64 u, float limit, float w) {
   if (limit > 0.0f) {
     g = v_f32_min_b(g, limit);
@@ -30,8 +36,8 @@ static inline float64 swq_act(float64 g, float64 u, float limit, float w) {
 static inline void swq_chunk(tensor gate_up, tensor out, int col, int row, int inter, float limit, float w) {
   const int5 at_g = {col, row, 0, 0, 0};
   const int5 at_u = {inter + col, row, 0, 0, 0};
-  const float128 g = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b(at_g, gate_up), 0);
-  const float128 u = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b(at_u, gate_up), 0);
+  const float128 g = convert_bfloat128_to_float128(SWQ_LD_BF16(at_g, gate_up), 0);
+  const float128 u = convert_bfloat128_to_float128(SWQ_LD_BF16(at_u, gate_up), 0);
   float128 h;
   h.v1 = swq_act(g.v1, u.v1, limit, w);
   h.v2 = swq_act(g.v2, u.v2, limit, w);
@@ -47,6 +53,17 @@ void main(tensor gate_up, tensor route_w, tensor out, float limit, int use_weigh
   for (int row = begin[1]; row < end[1] && row < rows; ++row) {
     const int5 at_w = {row, 0, 0, 0, 0};
     const float w = use_weight ? s_f32_ld_g(gen_addr(at_w, route_w)) : 1.0f;
+    if (use_weight && w == 0.0f) {
+      const bfloat128 z = (bfloat128)0;
+      for (int c = begin[0]; c < end[0]; ++c) {
+        const int col = c * 128;
+        if (col < inter) {
+          const int5 at_g = {col, row, 0, 0, 0};
+          v_bf16_st_tnsr(at_g, out, z);
+        }
+      }
+      continue;
+    }
     for (int c = begin[0]; c < end[0]; ++c) {
       const int col = c * 128;
       if (col < inter) swq_chunk(gate_up, out, col, row, inter, limit, w);

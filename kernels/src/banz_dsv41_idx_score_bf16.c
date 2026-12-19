@@ -77,7 +77,11 @@ static inline float128 idx_leaf(int a, int hb, int off, tensor keys) {
   const int g = 2 * a + hb;
   const int safe_off = 8 * g + off < g_nv ? off : 0;
   const int5 c = {0, g_row[g] + safe_off, 0, g_blk[g], 0};
+#ifdef __TPC__
+  return v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, keys, 0, SW_L0CS), 0);
+#else
   return v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, keys), 0);
+#endif
 }
 
 // First compressed row of group g of tile t (-1: no candidate block).
@@ -289,6 +293,40 @@ static int idx_tile_groups_4rows(int t, int r0, int min_C, tensor bt, int bsz) {
   return 1;
 }
 
+// Check if rows r0..r0+3 share identical cand[] and block_tables[] entries on full tile t (use_cand == 1)
+// and populate g_blk/g_row. Enables 4x HBM key reuse on candidate-pruned layers (L24/28/32/36) with 0-ULP parity.
+static int idx_tile_groups_4rows_cand(int t, int r0, int min_C, tensor bt, tensor cand, int bsz) {
+  const int mb = (int)get_dim_size(bt, 0);
+  int last_lb = -1, last_blk = 0;
+#pragma clang loop unroll(disable)
+  for (int g = 0; g < 16; ++g) {
+    const int cg = 16 * t + g;
+    const int5 cc0 = {cg, r0, 0, 0, 0};
+    const int cb0 = s_i32_ld_g(gen_addr(cc0, cand));
+    if (cb0 < 0 || 8 * cb0 + 7 >= min_C) return 0;
+    for (int k = 1; k < 4; ++k) {
+      const int5 cck = {cg, r0 + k, 0, 0, 0};
+      if (s_i32_ld_g(gen_addr(cck, cand)) != cb0) return 0;
+    }
+    const int ci = 8 * cb0;
+    const int lb = ci / bsz;
+    if (lb >= mb) return 0;
+    if (lb != last_lb) {
+      const int5 cb_at0 = {lb, r0, 0, 0, 0};
+      const int b0 = s_i32_ld_g(gen_addr(cb_at0, bt));
+      for (int k = 1; k < 4; ++k) {
+        const int5 cb_atk = {lb, r0 + k, 0, 0, 0};
+        if (s_i32_ld_g(gen_addr(cb_atk, bt)) != b0) return 0;
+      }
+      last_lb = lb;
+      last_blk = b0;
+    }
+    g_blk[g] = last_blk;
+    g_row[g] = ci % bsz;
+  }
+  return 1;
+}
+
 static int idx_launch_ok(tensor q, tensor w, tensor keys, tensor cand, tensor scores, int ratio, int use_cand) {
   const int H = (int)get_dim_size(q, 1), B = (int)get_dim_size(keys, 1);
   if ((int)get_dim_size(q, 0) != 128 || H < 1 || H > 32 || (int)get_dim_size(w, 0) < H) return 0;
@@ -306,7 +344,7 @@ void main(tensor q, tensor w, tensor positions, tensor block_tables, tensor keys
   const int row_end = off[1] + size[1];
   const int t_end_cap = off[0] + size[0];
   int row = off[1];
-  if (!use_cand && H <= 8) {
+  if (H <= 8) {
     while (row + 3 < row_end) {
       int pos4[4], C4[4], tn4[4];
       int all_ok = 1;
@@ -316,7 +354,8 @@ void main(tensor q, tensor w, tensor positions, tensor block_tables, tensor keys
         const int5 cp = {row + k, 0, 0, 0, 0};
         const int p = s_i32_ld_g(gen_addr(cp, positions));
         const int C = p < 0 ? 0 : (p + 1) / ratio;
-        const int need = (C + 127) / 128;
+        const int nb = (C + 7) / 8;
+        const int need = use_cand ? (8 * (nb < mc ? nb : mc) + 127) / 128 : (C + 127) / 128;
         const int tn = need < t_end_cap ? need : t_end_cap;
         pos4[k] = p;
         C4[k] = C;
@@ -330,11 +369,12 @@ void main(tensor q, tensor w, tensor positions, tensor block_tables, tensor keys
       }
       if (!all_ok || min_C < 128) {
         for (int k = 0; k < 4; ++k) {
-          const int need = (C4[k] + 127) / 128;
+          const int nb = (C4[k] + 7) / 8;
+          const int need = use_cand ? (8 * (nb < mc ? nb : mc) + 127) / 128 : (C4[k] + 127) / 128;
           if (pos4[k] < 0 || need > st || off[0] >= tn4[k]) continue;
           idx_stage_row(row + k, H, w_scale, q, w);
           for (int t = off[0]; t < tn4[k]; ++t) {
-            idx_score_tile(t, row + k, C4[k], H, 0, block_tables, cand, keys, scores);
+            idx_score_tile(t, row + k, C4[k], H, use_cand, block_tables, cand, keys, scores);
           }
         }
         row += 4;
@@ -342,11 +382,13 @@ void main(tensor q, tensor w, tensor positions, tensor block_tables, tensor keys
       }
       for (int k = 0; k < 4; ++k) idx_stage_row_at(row + k, k * H, H, w_scale, q, w);
       for (int t = off[0]; t < max_tn; ++t) {
-        if (idx_tile_groups_4rows(t, row, min_C, block_tables, bsz)) {
+        const int grouped = use_cand ? idx_tile_groups_4rows_cand(t, row, min_C, block_tables, cand, bsz)
+                                     : idx_tile_groups_4rows(t, row, min_C, block_tables, bsz);
+        if (grouped) {
           idx_score_tile_4rows(t, row, H, keys, scores);
         } else {
           for (int k = 0; k < 4; ++k) {
-            if (t < tn4[k]) idx_score_tile_at(t, row + k, k * H, C4[k], H, 0, block_tables, cand, keys, scores);
+            if (t < tn4[k]) idx_score_tile_at(t, row + k, k * H, C4[k], H, use_cand, block_tables, cand, keys, scores);
           }
         }
       }

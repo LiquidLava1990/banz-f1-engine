@@ -47,27 +47,36 @@ static inline float64 hcn_mix_half(float64 a0, float64 a1, float64 a2, float64 a
   return s012 + t3;
 }
 
+#ifdef __TPC__
+#define HCN_LD_BF16(at, t) v_bf16_ld_tnsr_b(at, t, 0, SW_L0CS)
+#else
+#define HCN_LD_BF16(at, t) v_bf16_ld_tnsr_b(at, t)
+#endif
+
 // The convert switch must be an immediate, so both modes are spelled out; `linear` is a constant at every call.
 static inline float128 hcn_ld(tensor x, int col, int copy, int row, int linear) {
   const int5 at = {col, copy, row, 0, 0};
-  const bfloat128 b = v_bf16_ld_tnsr_b(at, x);
+  const bfloat128 b = HCN_LD_BF16(at, x);
   return linear ? convert_bfloat128_to_float128(b, SW_LINEAR) : convert_bfloat128_to_float128(b, 0);
 }
 
 // One 128-value chunk of the collapsed row y, rounded to BF16 and held as FP32: even values in v1 and odd in v2, or
 // with `linear` values 0..63 in v1 and 64..127 in v2.
 #define HCN_VLM_MAX_CHUNKS 64
+#define HCN_W_VLM_MAX_CHUNKS 48
 #ifdef __TPC__
 static __local__ bfloat128 g_hcn_y[HCN_VLM_MAX_CHUNKS];
+static __local__ float128 g_hcn_w[HCN_W_VLM_MAX_CHUNKS];
 #else
 static bfloat128 g_hcn_y[HCN_VLM_MAX_CHUNKS];
+static float128 g_hcn_w[HCN_W_VLM_MAX_CHUNKS];
 #endif
 
 // One 128-value chunk of the collapsed row y in linear BF16 lane order (0..127), rounded once with SW_RHNE.
 static inline bfloat128 hcn_y_bf16(tensor x, int col, int row, hcn_mix m) {
   if (!m.hc) {
     const int5 at = {col, row, 0, 0, 0};
-    return v_bf16_ld_tnsr_b(at, x);
+    return HCN_LD_BF16(at, x);
   }
   const float128 x0 = hcn_ld(x, col, 0, row, 1);
   const float128 x1 = hcn_ld(x, col, 1, row, 1);
@@ -225,12 +234,18 @@ static inline float64 hcn_rstd(tensor x, int row, int dim, float eps, hcn_mix m,
 }
 
 static inline void hcn_write(tensor x, tensor weight, tensor out, tensor out_q, int row, int dim, int flags,
-                             float64 rstd, hcn_mix m, int use_cache) {
+                             float64 rstd, hcn_mix m, int use_cache, int use_w_cache) {
   for (int col = 0; col < dim; col += 128) {
-    const float128 y = use_cache ? convert_bfloat128_to_float128(g_hcn_y[col >> 7], 0)
+    const int ci = col >> 7;
+    const float128 y = use_cache ? convert_bfloat128_to_float128(g_hcn_y[ci], 0)
                                  : hcn_y(x, col, row, m, 0);
-    const int5 at_w = {col, 0, 0, 0, 0};
-    const float128 w = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b(at_w, weight), 0);
+    float128 w;
+    if (use_w_cache) {
+      w = g_hcn_w[ci];
+    } else {
+      const int5 at_w = {col, 0, 0, 0, 0};
+      w = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b(at_w, weight), 0);
+    }
     float128 n;
     n.v1 = w.v1 * (y.v1 * rstd);
     n.v2 = w.v2 * (y.v2 * rstd);
@@ -249,7 +264,16 @@ void main(tensor x, tensor pre, tensor weight, tensor out, tensor out_q, float e
   const int5 end = begin + get_index_space_size();
   const int dim = get_dim_size(weight, 0);
   const int rows = get_dim_size(out_q, 1);
-  for (int row = begin[0]; row < end[0] && row < rows; ++row) {
+  const int r_end = end[0] < rows ? end[0] : rows;
+  const int use_cache = (dim <= HCN_VLM_MAX_CHUNKS * 128);
+  const int use_w_cache = (begin[0] + 1 < r_end && dim <= HCN_W_VLM_MAX_CHUNKS * 128);
+  if (use_w_cache) {
+    for (int col = 0; col < dim; col += 128) {
+      const int5 at_w = {col, 0, 0, 0, 0};
+      g_hcn_w[col >> 7] = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b(at_w, weight), 0);
+    }
+  }
+  for (int row = begin[0]; row < r_end; ++row) {
     hcn_mix m = {1.0f, 0.0f, 0.0f, 0.0f, flags & 1};
     if (m.hc) {
       const int5 a0 = {row, 0, 0, 0, 0}, a1 = {row, 1, 0, 0, 0}, a2 = {row, 2, 0, 0, 0}, a3 = {row, 3, 0, 0, 0};
@@ -258,8 +282,7 @@ void main(tensor x, tensor pre, tensor weight, tensor out, tensor out_q, float e
       m.p2 = s_f32_ld_g(gen_addr(a2, pre));
       m.p3 = s_f32_ld_g(gen_addr(a3, pre));
     }
-    const int use_cache = (dim <= HCN_VLM_MAX_CHUNKS * 128);
     const float64 rstd = hcn_rstd(x, row, dim, eps, m, use_cache);
-    hcn_write(x, weight, out, out_q, row, dim, flags, rstd, m, use_cache);
+    hcn_write(x, weight, out, out_q, row, dim, flags, rstd, m, use_cache, use_w_cache);
   }
 }

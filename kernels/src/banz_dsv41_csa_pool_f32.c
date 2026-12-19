@@ -30,12 +30,18 @@
 
 #define CP_DIM(t, i) ((int)get_dim_size(t, i))
 
+#ifdef __TPC__
+#define CP_LD_F32(at, t) v_f32_ld_tnsr_b(at, t, 0, SW_L0CS)
+#else
+#define CP_LD_F32(at, t) v_f32_ld_tnsr_b(at, t)
+#endif
+
 // One 128-value chunk (v1: columns at[0] to at[0] + 63, v2: the next 64) of an F32 tensor.
 static inline float128 cp_load(tensor t, int5 at) {
   float128 v;
-  v.v1 = v_f32_ld_tnsr_b(at, t);
+  v.v1 = CP_LD_F32(at, t);
   at[0] += 64;
-  v.v2 = v_f32_ld_tnsr_b(at, t);
+  v.v2 = CP_LD_F32(at, t);
   return v;
 }
 
@@ -121,20 +127,13 @@ static inline int cp_launch_mask(tensor positions, tensor row_slots, int row, in
   return mask;
 }
 
-static inline void cp_chunk(tensor kv, tensor score, tensor positions, tensor row_slots, tensor kv_state,
-                            tensor score_state, tensor out, int col, int row, int ratio) {
-  const int p = cp_i32(positions, row), slot = cp_i32(row_slots, row);
-  const int rows = CP_DIM(kv, 1), ring = CP_DIM(kv_state, 1);
-  if (p < 0 || slot < 0 || slot >= CP_DIM(kv_state, 3)) return;
-  const int need_pool  = ((p + 1) % ratio == 0);
-  const int need_store = !cp_holds(positions, row_slots, row + ring, rows, p + ring, slot);
-  if (!need_pool && !need_store) return;
+static inline void cp_chunk(tensor kv, tensor score, tensor kv_state, tensor score_state, tensor out, int col, int row,
+                            int p, int slot, int ring, int ratio, int need_pool, int need_store, int mask) {
   const int5     row_at  = {col, row, 0, 0, 0};
   const int5     slot_at = {col, 0, 0, slot, 0};
   const float128 k       = cp_load(kv, row_at);
   const float128 s       = cp_load(score, row_at);
   if (need_pool) {
-    const int      mask   = cp_launch_mask(positions, row_slots, row, rows, p, slot, ratio);
     const float128 pooled = cp_pool(kv, score, kv_state, score_state, k, s, row_at, slot_at, p, ratio, mask);
     v_bf16_st_tnsr(row_at, out, convert_float128_to_bfloat128(pooled, SW_LINEAR | SW_RHNE));
   }
@@ -162,10 +161,19 @@ void main(tensor kv, tensor score, tensor positions, tensor row_slots, tensor kv
   const int5 begin = get_index_space_offset();
   const int5 end   = begin + get_index_space_size();
   const int  c_end = s_i32_min(end[0], CP_DIM(kv, 0) >> 7);
-  const int  r_end = s_i32_min(end[1], CP_DIM(kv, 1));
+  const int  rows  = CP_DIM(kv, 1);
+  const int  ring  = CP_DIM(kv_state, 1);
+  const int  slots = CP_DIM(kv_state, 3);
+  const int  r_end = s_i32_min(end[1], rows);
   for (int row = begin[1]; row < r_end; ++row) {
+    const int p = cp_i32(positions, row), slot = cp_i32(row_slots, row);
+    if (p < 0 || slot < 0 || slot >= slots) continue;
+    const int need_pool  = ((p + 1) % ratio == 0);
+    const int need_store = !cp_holds(positions, row_slots, row + ring, rows, p + ring, slot);
+    if (!need_pool && !need_store) continue;
+    const int mask = need_pool ? cp_launch_mask(positions, row_slots, row, rows, p, slot, ratio) : 0;
     for (int c = begin[0]; c < c_end; ++c) {
-      cp_chunk(kv, score, positions, row_slots, kv_state, score_state, out, c << 7, row, ratio);
+      cp_chunk(kv, score, kv_state, score_state, out, c << 7, row, p, slot, ring, ratio, need_pool, need_store, mask);
     }
   }
 }

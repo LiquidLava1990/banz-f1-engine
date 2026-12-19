@@ -27,12 +27,18 @@ typedef struct {
   float64 a0, a1, a2, a3, a4, a5, a6, a7, sq;
 } hm_acc;
 
+#ifdef __TPC__
+#define HM_LD_FN(at, t) v_f32_ld_tnsr_b(at, t, 0, SW_L0CS)
+#else
+#define HM_LD_FN(at, t) v_f32_ld_tnsr_b(at, t)
+#endif
+
 // acc + x . fn[col .. col + 127, j] per lane, with x converted SW_LINEAR (v1 = values 0..63, v2 = 64..127).
 static inline float64 hm_mac(float128 x, tensor fn, int col, int j, float64 acc) {
   const int5 lo = {col, j, 0, 0, 0};
   const int5 hi = {col + 64, j, 0, 0, 0};
-  acc = v_f32_mac_b(x.v1, v_f32_ld_tnsr_b(lo, fn), acc, 0);
-  return v_f32_mac_b(x.v2, v_f32_ld_tnsr_b(hi, fn), acc, 0);
+  acc = v_f32_mac_b(x.v1, HM_LD_FN(lo, fn), acc, 0);
+  return v_f32_mac_b(x.v2, HM_LD_FN(hi, fn), acc, 0);
 }
 
 // Lane partial sums of the 8 mixes of block j0 (and of the squares) for token t.
@@ -97,8 +103,8 @@ static inline void hm_sweep_tile(tensor x, tensor fn, tensor mixes, tensor ms, i
     for (int j = 0; j < HM_BLOCK; ++j) {
       const int5 lo = {col, j0 + j, 0, 0, 0};
       const int5 hi = {col + 64, j0 + j, 0, 0, 0};
-      const float64 flo = v_f32_ld_tnsr_b(lo, fn);
-      const float64 fhi = v_f32_ld_tnsr_b(hi, fn);
+      const float64 flo = HM_LD_FN(lo, fn);
+      const float64 fhi = HM_LD_FN(hi, fn);
       const int base = j * HM_TBLK;
       for (int i = 0; i < nt; ++i) {
         float64 acc = g_acc[base + i];
@@ -119,14 +125,45 @@ static inline void hm_sweep_tile(tensor x, tensor fn, tensor mixes, tensor ms, i
   }
 }
 
+// Single-mix sweep (flags bit 1): spreads M=24 mixes across all 24 TPC cores at low T (T < 8) with 0-ULP order.
+static inline void hm_sweep_single(tensor x, tensor fn, tensor mixes, tensor ms, int t, int j, int width, int do_sq) {
+  float64 acc = 0.0f;
+  float64 sq = 0.0f;
+  for (int col = 0; col < width; col += 128) {
+    const int5 at = {col, t, 0, 0, 0};
+    const float128 v = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b(at, x), SW_LINEAR);
+    acc = hm_mac(v, fn, col, j, acc);
+    if (do_sq) {
+      sq = v_f32_mac_b(v.v1, v.v1, sq, 0);
+      sq = v_f32_mac_b(v.v2, v.v2, sq, 0);
+    }
+  }
+  hm_put(mixes, t, j, dsv4_all_add(acc));
+  if (do_sq) {
+    const int5 at = {t, 0, 0, 0, 0};
+    v_f32_st_tnsr_partial(at, ms, dsv4_div(dsv4_all_add(sq), (float64)(float)width), 0, 0, 0);
+  }
+}
+
 void main(tensor x, tensor fn, tensor mixes, tensor ms, int flags) {
   const int5 begin = get_index_space_offset();
   const int5 end = begin + get_index_space_size();
   const int width = get_dim_size(x, 0);
   const int tokens = get_dim_size(x, 1);
-  const int blocks = get_dim_size(fn, 1) / HM_BLOCK;
+  const int nmix = get_dim_size(fn, 1);
   if (width <= 0 || (width & 127) != 0 || (int)get_dim_size(fn, 0) != width) return;
   const int t_end = end[1] < tokens ? end[1] : tokens;
+  if (flags & 2) {
+    const int j_end = end[0] < nmix ? end[0] : nmix;
+    for (int j = begin[0]; j < j_end; ++j) {
+      const int do_sq = (flags & 1) && (j == 0);
+      for (int t = begin[1]; t < t_end; ++t) {
+        hm_sweep_single(x, fn, mixes, ms, t, j, width, do_sq);
+      }
+    }
+    return;
+  }
+  const int blocks = nmix / HM_BLOCK;
   const int b_end = end[0] < blocks ? end[0] : blocks;
   for (int jb = begin[0]; jb < b_end; ++jb) {
     const int do_sq = (flags & 1) && (jb == 0);
