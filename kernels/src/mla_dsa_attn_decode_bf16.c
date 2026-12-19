@@ -29,7 +29,7 @@
 #define BANZ_ATTN_MAX_DQ_CHUNKS 10  // 10 * 64 = 640 FP32 lanes (covers 576 MLA)
 #define MLA_FLAG_SOFTCAP        (1 << 17)
 #define MLA_FLAG_SHARED_KV      (1 << 18)
-#define MLA_DSV4_KV_VLM_KEYS    32
+#define MLA_DSV4_KV_VLM_KEYS    42
 
 static inline float mla_srcp_pos(float x) {
   union { float f; int i; unsigned int u; } u;
@@ -1628,4 +1628,5 @@ void main(tensor q, tensor k_cache, tensor v_cache, tensor block_tables, tensor 
     mla_row(MLA_REF(cfg), MLA_REF(ln), MLA_REF(ten), MLA_REF(rw), MLA_REF(vm));
   }
 }
+
 

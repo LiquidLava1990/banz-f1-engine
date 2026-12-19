@@ -611,7 +611,11 @@ bool RankDriver::make_executor(std::string* err) {
         const unsigned long v = std::strtoul(mr, &end, 10);
         if (end != mr && *end == '\0' && v >= 1ul && v <= 4096ul) dense_min_rows = static_cast<uint32_t>(v);
     }
-    const bool merge_routed = env_is("BANZ_DSV41_MERGE_ROUTED_RUNS", "1") && env_is("BANZ_DSV41_PREFILL_DENSE_MOE", "1") && !compact_ && opts_.rows >= dense_min_rows;
+    const bool mtp_dense = opts_.graph != GraphKind::Backbone && !compact_ && opts_.rows >= 20u &&
+                           env_is("BANZ_DSV41_MTP_DENSE", "1");
+    const bool merge_routed = env_is("BANZ_DSV41_MERGE_ROUTED_RUNS", "1") &&
+                              ((env_is("BANZ_DSV41_PREFILL_DENSE_MOE", "1") && !compact_ && opts_.rows >= dense_min_rows) ||
+                               mtp_dense);
     const TilePipeOptions    pipe{opts_.tile_overlap == 1, local_experts(), merge_routed};
     std::vector<std::string> dropped = {kInt4KvRecords};
     // The DSpark commit graph embeds nothing: the embedding records the executor adds to every step go.
@@ -695,7 +699,9 @@ uint32_t RankDriver::local_experts() const noexcept {
 bool RankDriver::enable_fast_path(FastPath fp, std::string* err) {
     if (exec_ == nullptr) return fail(err, "dsv41 driver: fast path before compile");
     // Compact experts skip idle experts on the card; under prefill_dense_moe a prefill chunk plan runs them dense.
-    const bool dense_chunk = prefill_dense(fp, opts_.rows, compact_);
+    const bool mtp_dense   = opts_.graph != GraphKind::Backbone && !compact_ && opts_.rows >= 20u &&
+                             env_is("BANZ_DSV41_MTP_DENSE", "1");
+    const bool dense_chunk = prefill_dense(fp, opts_.rows, compact_) || mtp_dense;
     const bool host_sparse = fp.sparse_moe && !compact_ && !dense_chunk;
     if (dense_chunk && fp.sparse_moe && opts_.rank == 0u) {
         std::fprintf(stderr,

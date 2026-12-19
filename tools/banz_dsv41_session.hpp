@@ -203,6 +203,7 @@ struct BucketPlan {
     uint64_t                        slab_dev_va = 0u; // PMMU host mapping of slab->data() for zero-copy H2D DMA
     uint64_t                        meta_va     = 0u;
     uint64_t                        arena       = 0u;
+    bool                            meta_h2d_deferred = false; // skipped H2D when mme_attn covers all sink layers
     std::vector<int32_t>            table_slots;  // a slot a launch row, -1 a padding row; empty before the first write
     std::vector<dw::TableWrite>     table_bufs;   // persistent host staging buffers (zero mmap/munmap on slot switch)
 };
@@ -1596,6 +1597,13 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
     banz::LiveStepBuffers& bufs = d.step_buffers(arena);
     banz::StepOpHooks      saved_hooks{};
     bool                   wrapped_hooks = false;
+    struct AsyncIdxArState {
+        banz::AsyncFp32ArHandle handle{};
+        int32_t                 layer_idx = -1;
+        uint32_t                s_act     = 0u;
+        bool                    trimmed   = false;
+    };
+    AsyncIdxArState async_idx{};
     if (active_idx_on() && r.cfg != nullptr && r.cfg->indexer && r.card.dev().is_open()) {
         const ActiveIdxPlanIndex& idx = r.active_idx.index_for(d, arena);
         if (!idx.layers.empty()) {
@@ -1609,11 +1617,50 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
                 }
             }
             const bool has_roce_bf16 = r.roce != nullptr && r.roce->has_deterministic_reduce_hook();
+            static const bool async_idx_ar_enabled = []() noexcept {
+                const char* v = std::getenv("BANZ_DSV41_ASYNC_IDX_AR");
+                return v == nullptr || v[0] != '0';
+            }();
+            static const size_t async_idx_min_bytes = []() noexcept -> size_t {
+                size_t base = 65536u;
+                if (const char* v = std::getenv("BANZ_DSV41_ROCE_MIN_BYTES"); v != nullptr && v[0] != '\0') {
+                    char* end = nullptr;
+                    const unsigned long long n = std::strtoull(v, &end, 10);
+                    if (end != v && *end == '\0' && n > base) base = static_cast<size_t>(n);
+                }
+                return base;
+            }();
+            static const bool roce_bf16_enabled = []() noexcept {
+                const char* v = std::getenv("BANZ_DSV41_ROCE_BF16");
+                return v == nullptr || v[0] != '0';
+            }();
+            const bool can_async_idx = async_idx_ar_enabled && roce_bf16_enabled && r.roce != nullptr &&
+                                       r.cfg->world > 1u &&
+                                       r.roce->active_backend() == banz::RoceBackendKind::DirectHblRoce &&
+                                       has_roce_bf16;
+            std::array<uint8_t, 128> split_idx_layers{};
+            {
+                std::array<uint8_t, 128> seen_score{};
+                std::array<uint8_t, 128> seen_qb_after{};
+                for (const banz::OpDispatchRecord& op : d.trace().ops) {
+                    if (op.layer_idx < 0 || op.layer_idx >= 128) continue;
+                    const size_t lid = static_cast<size_t>(op.layer_idx);
+                    if (op.op_name == "idx_score") {
+                        seen_score[lid] = 1u;
+                    } else if (seen_score[lid] != 0u && op.op_name.rfind("mla_q_b_proj", 0) == 0u) {
+                        seen_qb_after[lid] = 1u;
+                    } else if (seen_qb_after[lid] != 0u && op.op_name == "idx_allreduce") {
+                        split_idx_layers[lid] = 1u;
+                    }
+                }
+            }
             const uint64_t scratch_cap =
                 r.card.dev().scratch_host_ptr() != nullptr ? r.card.dev().scratch_bytes() : 0u;
             std::array<uint32_t, 128> active_slots{};
             std::array<uint8_t, 128>  cand_layers{};
+            std::array<uint8_t, 128>  async_idx_kick{};
             bool any_trimmed = false;
+            bool any_async_idx = false;
             uint32_t sample_full = 0u, sample_act = 0u;
             for (const auto& [lid, lo] : idx.layers) {
                 if (lid < 0 || static_cast<size_t>(lid) >= active_slots.size()) continue;
@@ -1633,9 +1680,20 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
                     }
                     any_trimmed = true;
                 }
+                if (can_async_idx && split_idx_layers[static_cast<size_t>(lid)] != 0u) {
+                    const uint32_t eff_s = active_slots[static_cast<size_t>(lid)] > 0u
+                                               ? active_slots[static_cast<size_t>(lid)]
+                                               : lo.full_slots;
+                    const uint64_t eff_bytes = uint64_t(eff_s) * uint64_t(lo.rows) * sizeof(uint16_t);
+                    if (eff_bytes >= async_idx_min_bytes && lo.scores_va != 0ULL) {
+                        async_idx_kick[static_cast<size_t>(lid)] =
+                            active_slots[static_cast<size_t>(lid)] > 0u ? 2u : 1u;
+                        any_async_idx = true;
+                    }
+                }
             }
-            if (any_trimmed) {
-                if (r.rank == 0u && !r.active_idx.logged_active) {
+            if (any_trimmed || any_async_idx) {
+                if (any_trimmed && r.rank == 0u && !r.active_idx.logged_active) {
                     r.active_idx.logged_active = true;
                     std::fprintf(stderr,
                                  "[INFO] dsv41 active_idx: trimming indexer scores (max_pos=%d, e.g. %u -> %u slots, "
@@ -1648,6 +1706,7 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
                 auto orig_skip = saved_hooks.skip;
                 auto orig_sync = saved_hooks.sync_after;
                 auto orig_after = saved_hooks.after;
+                AsyncIdxArState* aidx_ptr = &async_idx;
                 bufs.op_hooks.skip = [orig_skip, active_slots](const banz::OpDispatchRecord& rec) -> bool {
                     if (orig_skip && orig_skip(rec)) return true;
                     if (rec.layer_idx >= 0 && static_cast<size_t>(rec.layer_idx) < active_slots.size() &&
@@ -1657,39 +1716,99 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
                     }
                     return false;
                 };
-                bufs.op_hooks.sync_after = [orig_sync, active_slots, cand_layers](
+                bufs.op_hooks.sync_after = [orig_sync, active_slots, cand_layers, split_idx_layers, async_idx_kick](
                                                const banz::OpDispatchRecord& rec) -> bool {
                     if (orig_sync && orig_sync(rec)) return true;
-                    if (rec.layer_idx >= 0 && static_cast<size_t>(rec.layer_idx) < active_slots.size() &&
-                        active_slots[static_cast<size_t>(rec.layer_idx)] != 0u &&
-                        cand_layers[static_cast<size_t>(rec.layer_idx)] != 0u && rec.op_name == "idx_cand_emit") {
-                        return true;
+                    if (rec.layer_idx >= 0 && static_cast<size_t>(rec.layer_idx) < active_slots.size()) {
+                        const size_t lid = static_cast<size_t>(rec.layer_idx);
+                        if (active_slots[lid] != 0u && cand_layers[lid] != 0u && rec.op_name == "idx_cand_emit") {
+                            return true;
+                        }
+                        if (active_slots[lid] != 0u && split_idx_layers[lid] != 0u && rec.op_name == "idx_wproj") {
+                            return true;
+                        }
+                        if (async_idx_kick[lid] == 1u && rec.op_name == "idx_score") return true;
                     }
                     return false;
                 };
-                bufs.op_hooks.after = [&r, &d, arena, tpc_cb, &idx, orig_after, active_slots, cand_layers](
+                bufs.op_hooks.after = [&r, &d, arena, tpc_cb, &idx, orig_after, active_slots, cand_layers,
+                                       split_idx_layers, async_idx_kick, aidx_ptr](
                                           const banz::OpDispatchRecord& rec, std::string* e) -> bool {
                     if (orig_after && !orig_after(rec, e)) return false;
-                    if (rec.layer_idx >= 0 && static_cast<size_t>(rec.layer_idx) < active_slots.size() &&
-                        active_slots[static_cast<size_t>(rec.layer_idx)] != 0u &&
-                        cand_layers[static_cast<size_t>(rec.layer_idx)] != 0u && rec.op_name == "idx_cand_emit") {
-                        return launch_active_idx_op(r, d, arena, *tpc_cb, idx.layers.at(rec.layer_idx), 2u,
-                                                    active_slots[static_cast<size_t>(rec.layer_idx)], e);
+                    if (rec.layer_idx >= 0 && static_cast<size_t>(rec.layer_idx) < active_slots.size()) {
+                        const size_t lid = static_cast<size_t>(rec.layer_idx);
+                        if (active_slots[lid] != 0u && cand_layers[lid] != 0u && rec.op_name == "idx_cand_emit") {
+                            return launch_active_idx_op(r, d, arena, *tpc_cb, idx.layers.at(rec.layer_idx), 2u,
+                                                        active_slots[lid], e);
+                        }
+                        if (active_slots[lid] != 0u && split_idx_layers[lid] != 0u && rec.op_name == "idx_wproj") {
+                            const auto& lo = idx.layers.at(rec.layer_idx);
+                            const uint32_t s_act = active_slots[lid];
+                            if (!launch_active_idx_op(r, d, arena, *tpc_cb, lo, 0u, s_act, e)) {
+                                r.reduce->abort();
+                                return false;
+                            }
+                            if (async_idx_kick[lid] == 2u) {
+                                if (aidx_ptr->handle.active) {
+                                    r.roce->abort_inflight_bf16_deterministic_rank(aidx_ptr->handle);
+                                    if (e) *e = "async idx_allreduce: overlapping inflight handle";
+                                    return false;
+                                }
+                                aidx_ptr->layer_idx = rec.layer_idx;
+                                aidx_ptr->s_act     = s_act;
+                                aidx_ptr->trimmed   = true;
+                                const size_t numel  = size_t(s_act) * size_t(lo.rows);
+                                return r.roce->kick_allreduce_device_bf16_deterministic_rank(
+                                    r.rank, lo.scores_va, lo.scores_va, numel, kRoceFp32TimeoutMs, &aidx_ptr->handle, e);
+                            }
+                            return true;
+                        }
+                        if (async_idx_kick[lid] == 1u && rec.op_name == "idx_score") {
+                            const auto& lo = idx.layers.at(rec.layer_idx);
+                            if (aidx_ptr->handle.active) {
+                                r.roce->abort_inflight_bf16_deterministic_rank(aidx_ptr->handle);
+                                if (e) *e = "async idx_allreduce: overlapping inflight handle";
+                                return false;
+                            }
+                            aidx_ptr->layer_idx = rec.layer_idx;
+                            aidx_ptr->s_act     = lo.full_slots;
+                            aidx_ptr->trimmed   = false;
+                            const size_t numel  = size_t(lo.full_slots) * size_t(lo.rows);
+                            return r.roce->kick_allreduce_device_bf16_deterministic_rank(
+                                r.rank, lo.scores_va, lo.scores_va, numel, kRoceFp32TimeoutMs, &aidx_ptr->handle, e);
+                        }
                     }
                     return true;
                 };
                 dw::CollectiveCb inner_cb = std::move(cb);
-                cb = [&r, &d, arena, tpc_cb, &idx, active_slots, has_roce_bf16,
+                cb = [&r, &d, arena, tpc_cb, &idx, active_slots, split_idx_layers, has_roce_bf16, aidx_ptr,
                       inner_cb = std::move(inner_cb)](const banz::OpDispatchRecord& rec, uint64_t token,
                                                       std::string* e) mutable -> bool {
+                    if (rec.op_name == "idx_allreduce" && aidx_ptr->handle.active &&
+                        rec.layer_idx == aidx_ptr->layer_idx) {
+                        if (!r.roce->finish_allreduce_device_bf16_deterministic_rank(aidx_ptr->handle, e)) {
+                            return false;
+                        }
+                        if (aidx_ptr->trimmed) {
+                            const auto& lo = idx.layers.at(rec.layer_idx);
+                            const uint32_t next_kind = lo.cand_select != nullptr ? 1u : 2u;
+                            if (!launch_active_idx_op(r, d, arena, *tpc_cb, lo, next_kind, aidx_ptr->s_act, e)) {
+                                r.reduce->abort();
+                                return false;
+                            }
+                        }
+                        return true;
+                    }
                     if (rec.op_name == "idx_allreduce" && rec.layer_idx >= 0 &&
                         static_cast<size_t>(rec.layer_idx) < active_slots.size() &&
                         active_slots[static_cast<size_t>(rec.layer_idx)] != 0u) {
                         const uint32_t s_act = active_slots[static_cast<size_t>(rec.layer_idx)];
                         const auto&    lo    = idx.layers.at(rec.layer_idx);
-                        if (!launch_active_idx_op(r, d, arena, *tpc_cb, lo, 0u, s_act, e)) {
-                            r.reduce->abort();
-                            return false;
+                        if (split_idx_layers[static_cast<size_t>(rec.layer_idx)] == 0u) {
+                            if (!launch_active_idx_op(r, d, arena, *tpc_cb, lo, 0u, s_act, e)) {
+                                r.reduce->abort();
+                                return false;
+                            }
                         }
                         const size_t numel = size_t(s_act) * size_t(lo.rows);
                         const size_t bytes = numel * sizeof(uint16_t);
@@ -1727,9 +1846,20 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
     }
     // Plan mme_attn BEFORE compact_moe so any freshly loaded TPC ELFs bump kernel_epoch
     // before compact_moe calls prepare_chain (otherwise compact_moe sees stale kernel_epoch).
+    BucketPlan* active_bp = nullptr;
+    for (auto& bkv : r.buckets) {
+        if (bkv.second != nullptr && bkv.second->arena == arena) {
+            active_bp = bkv.second.get();
+            break;
+        }
+    }
+    bool mme_attn_all_kv = false;
     if (dw::mme_attn_on() && r.cfg != nullptr && r.card.dev().is_open()) {
         if (dw::MmeAttnPlanIndex* ma = r.mme_attn.plan_for(
                 r.card.dev(), d, arena, bufs, r.cfg->elfs, r.rank)) {
+            if (active_bp != nullptr && ma->layers.size() == active_bp->views.kv.size()) {
+                mme_attn_all_kv = true;
+            }
             if (!wrapped_hooks) {
                 saved_hooks   = bufs.op_hooks;
                 wrapped_hooks = true;
@@ -1751,23 +1881,19 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
                     reinterpret_cast<const int32_t*>(rit->second.data()),
                     rit->second.size() / sizeof(int32_t));
             }
-            for (const auto& bkv : r.buckets) {
-                const BucketPlan* bp = bkv.second.get();
-                if (bp != nullptr && bp->arena == arena && bp->slab != nullptr) {
-                    for (size_t i = 0u; i < bp->views.kv.size(); ++i) {
-                        const auto& sl = bp->slab->slice(i);
-                        r.mme_attn.set_host_seq_meta(
-                            bp->views.kv[i].meta_va,
-                            reinterpret_cast<const int32_t*>(bp->slab->data() + sl.seq_meta_offset),
-                            sl.seq_meta_bytes / sizeof(int32_t));
-                        if (i < r.list_slice.size() && r.list_slice[i] == i && sl.mask_bytes > 0u) {
-                            r.mme_attn.set_host_mask_list(
-                                bp->views.kv[i].mask_va,
-                                reinterpret_cast<const int32_t*>(bp->slab->data() + sl.mask_offset),
-                                sl.mask_bytes / sizeof(int32_t));
-                        }
+            if (active_bp != nullptr && active_bp->slab != nullptr) {
+                for (size_t i = 0u; i < active_bp->views.kv.size(); ++i) {
+                    const auto& sl = active_bp->slab->slice(i);
+                    r.mme_attn.set_host_seq_meta(
+                        active_bp->views.kv[i].meta_va,
+                        reinterpret_cast<const int32_t*>(active_bp->slab->data() + sl.seq_meta_offset),
+                        sl.seq_meta_bytes / sizeof(int32_t));
+                    if (i < r.list_slice.size() && r.list_slice[i] == i && sl.mask_bytes > 0u) {
+                        r.mme_attn.set_host_mask_list(
+                            active_bp->views.kv[i].mask_va,
+                            reinterpret_cast<const int32_t*>(active_bp->slab->data() + sl.mask_offset),
+                            sl.mask_bytes / sizeof(int32_t));
                     }
-                    break;
                 }
             }
             const auto lmask   = ma->layer_mask;
@@ -1796,6 +1922,17 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
                 }
                 return true;
             };
+        }
+    }
+    if (active_bp != nullptr && active_bp->meta_h2d_deferred) {
+        active_bp->meta_h2d_deferred = false;
+        if (!mme_attn_all_kv && active_bp->slab != nullptr) {
+            const bool flush_ok = (active_bp->slab_dev_va != 0ULL)
+                                      ? r.card.dev().memcpy_h2d(active_bp->meta_va, active_bp->slab_dev_va,
+                                                                active_bp->slab->size(), nullptr, &err)
+                                      : r.card.put(active_bp->meta_va, active_bp->slab->data(),
+                                                   active_bp->slab->size(), err);
+            if (!flush_ok) return false;
         }
     }
     if (dw::compact_moe_mme_on() && r.cfg != nullptr && r.card.dev().is_open()) {
@@ -1957,11 +2094,19 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
     bufs.collective_cb = nullptr;  // the kept buffers hold no step's collective between steps
     if (wrapped_hooks) bufs.op_hooks = std::move(saved_hooks);
     if (!st.ok) {
+        if (async_idx.handle.active && r.roce != nullptr) {
+            r.roce->abort_inflight_bf16_deterministic_rank(async_idx.handle);
+        }
         if (async_ar.handle.active && r.roce != nullptr) {
             r.roce->abort_inflight_fp32_deterministic_rank(async_ar.handle);
         }
         r.reduce->abort();
         return (err = "live step: " + (st.error.empty() ? std::string("refused") : st.error), false);
+    }
+    if (async_idx.handle.active && r.roce != nullptr) {
+        r.roce->abort_inflight_bf16_deterministic_rank(async_idx.handle);
+        r.reduce->abort();
+        return (err = "live step: async idx_allreduce handle was never finished", false);
     }
     if (async_ar.handle.active && r.roce != nullptr) {
         r.roce->abort_inflight_fp32_deterministic_rank(async_ar.handle);
@@ -2470,7 +2615,9 @@ inline bool put_lists(Rank& r, const dw::DenseKvVa& kv, const std::vector<int32_
 
 // Every sink layer's seq_meta and list at the launch rows' `positions` (write_meta a row each): one H2D copy of the
 // bucket's slab, or with the card's indexer (or BANZ_DSV41_META_SLAB=0) each buffer alone, the card's part untouched.
-inline bool write_batch_meta(Rank& r, BucketPlan& b, const std::vector<int32_t>& positions, std::string& err) {
+inline bool write_batch_meta(Rank& r, BucketPlan& b, const std::vector<int32_t>& positions, std::string& err,
+                             bool defer_h2d = false) {
+    b.meta_h2d_deferred = false;
     const bool card_topk = r.cfg->indexer, whole = meta_slab_on();
     if (whole && card_topk && b.slab != nullptr && b.views.kv.size() == r.list_slice.size()) {
         const size_t nrows = positions.size();
@@ -2540,6 +2687,10 @@ inline bool write_batch_meta(Rank& r, BucketPlan& b, const std::vector<int32_t>&
                     }
                 }
             }
+        }
+        if (defer_h2d) {
+            b.meta_h2d_deferred = true;
+            return true;
         }
         if (b.slab_dev_va != 0ULL) {
             return r.card.dev().memcpy_h2d(b.meta_va, b.slab_dev_va, b.slab->size(), nullptr, &err);
@@ -3007,7 +3158,8 @@ inline bool step_launch(Rank& r, const BatchRow* rows, const Launch& l, std::vec
     Inputs in;
     if (b == nullptr || !point_batch_tables(r, *b, launch_slots(rows, l), err)) return false;
     const auto t1 = do_p ? clk::now() : t0;
-    if (!write_batch_meta(r, *b, launch_positions(rows, l), err)) return false;
+    const bool defer_meta_h2d = dw::mme_attn_on() && l.bucket >= 256u && r.cfg != nullptr && r.cfg->indexer;
+    if (!write_batch_meta(r, *b, launch_positions(rows, l), err, defer_meta_h2d)) return false;
     const auto t2 = do_p ? clk::now() : t0;
     if (!batch_inputs(r, rows, l, b->driver.activation_plan(), in, err)) return false;
     const auto t3 = do_p ? clk::now() : t0;
@@ -3817,12 +3969,23 @@ inline bool mtp_draft_batch_topk(Rank& r, const std::vector<MtpDraftItem>& items
     std::vector<int32_t> pad_list(size_t(kv.list_width) * d->rows, -1);
     std::memcpy(pad_list.data(), list.data(), list.size() * 4u);
 
-    std::vector<ct::Card::PutSlice> ml_slices = {
-        ct::Card::PutSlice{kv.meta_va, pad_meta.data(), pad_meta.size() * 4u},
-        ct::Card::PutSlice{kv.mask_va, pad_list.data(), pad_list.size() * 4u},
-    };
+    std::vector<ct::Card::PutSlice> ml_slices;
+    ml_slices.reserve(8u);
+    if (d->table_slots != row_slots) {
+        if (!dw::batch_slot_tables(d->views, r.mtp->pool, row_slots, d->table_bufs, &err)) return false;
+        for (const dw::TableWrite& w : d->table_bufs) {
+            if (!w.values.empty()) ml_slices.push_back(ct::Card::PutSlice{w.va, w.values.data(), w.values.size() * 4u});
+        }
+    }
+    ml_slices.push_back(ct::Card::PutSlice{kv.meta_va, pad_meta.data(), pad_meta.size() * 4u});
+    ml_slices.push_back(ct::Card::PutSlice{kv.mask_va, pad_list.data(), pad_list.size() * 4u});
     Inputs in;
-    const bool ok = mtp_batch_tables(r, *d, row_slots, err) && r.card.put_batch(ml_slices, err) &&
+    const bool put_ok = r.card.put_batch(ml_slices, err);
+    if (put_ok && d->table_slots != row_slots) {
+        d->table_slots = row_slots;
+        d->table_slot  = -1;
+    }
+    const bool ok = put_ok &&
                     mtp_draft_batch_inputs(*d, d->driver.graph().spec().residual.hc_mult, slots_of(r), items, in, err) &&
                     execute_on(r, d->driver, d->arena, in, collective_on(r, d->driver, d->arena), err);
     if (!ok) return false;

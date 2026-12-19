@@ -4678,6 +4678,7 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
             'export BANZ_DSV41_FP32_RS_AG="${BANZ_DSV41_FP32_RS_AG:-1}"',
             'export BANZ_DSV41_ASYNC_FFN_AR="${BANZ_DSV41_ASYNC_FFN_AR:-1}"',
             'export BANZ_DSV41_ASYNC_FFN_AR_MIN_BYTES="${BANZ_DSV41_ASYNC_FFN_AR_MIN_BYTES:-131072}"',
+            'export BANZ_DSV41_ASYNC_IDX_AR="${BANZ_DSV41_ASYNC_IDX_AR:-1}"',
             'export BANZ_DSV41_WB_AR="${BANZ_DSV41_WB_AR:-1}"',
             'export BANZ_DSV41_ROCE_MIN_BYTES="${BANZ_DSV41_ROCE_MIN_BYTES:-65536}"',
             'export BANZ_DSV41_PREFIX_REUSE="${BANZ_DSV41_PREFIX_REUSE:-1}"',

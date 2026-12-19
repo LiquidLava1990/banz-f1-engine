@@ -2048,6 +2048,7 @@ private:
                             uint32_t width = 0u);
     void      add_index_key_ops(LayerPlan& plan, SramSpan scratch);
     void      add_indexer_ops(LayerPlan& plan, SramSpan scratch);
+    void      add_indexer_ops_split(LayerPlan& plan, const AttentionDims& d, SramSpan scratch);
     void      add_indexer_select(LayerPlan& plan, const OpIndexerPayload& base, bool candidates, SramSpan scratch);
     OpIndexerPayload indexer_payload(uint32_t L) const;
     LayerOpNode indexer_op(int32_t L, const char* name, const char* kernel, OpIndexerPayload ip, SramSpan scratch);
@@ -2782,13 +2783,25 @@ uint32_t LayerGraph::Compiler::add_attention_mixer(LayerPlan& plan) {
     if (dense_mme_dt == MmeDType::FP8_143) qkv.aux_dequant_kernel = "fp8_dequant_bf16";
     plan.ops.push_back(gemm_op(static_cast<int32_t>(L), scratch, std::move(qkv), edma_active));
 
-    if (d.is_mla) {
-        add_mla_latent_ops(plan, d, scratch);
-    } else if (spec.norm.qk_norm) {
-        plan.ops.push_back(qk_norm_op(L, d, scratch));
+    const bool overlap_idx_ar = d.is_mla && dsv41 && spec.attention.latent_kv &&
+                                opts.dsv41_indexer_on_card && spec.is_index_source_layer(L);
+    if (overlap_idx_ar) {
+        // Run latent norms before compressor/indexer so qkv_a dies immediately, then defer
+        // mla_q_b_proj + mla_kv_rope/act_quant/kv_win_write between idx_score and idx_allreduce
+        // so Direct-RoCE BF16 RDMA overlaps with compute0.
+        plan.ops.push_back(latent_norm_op(static_cast<int32_t>(L), "mla_q_norm", spec.attention.q_lora_rank, scratch));
+        plan.ops.push_back(latent_norm_op(static_cast<int32_t>(L), "mla_kv_norm", spec.attention.kv_lora_rank, scratch));
+        add_compressed_kv_ops(plan, scratch);
+        add_indexer_ops_split(plan, d, scratch);
+    } else {
+        if (d.is_mla) {
+            add_mla_latent_ops(plan, d, scratch);
+        } else if (spec.norm.qk_norm) {
+            plan.ops.push_back(qk_norm_op(L, d, scratch));
+        }
+        add_compressed_kv_ops(plan, scratch);
+        add_indexer_ops(plan, scratch);
     }
-    add_compressed_kv_ops(plan, scratch);
-    add_indexer_ops(plan, scratch);
     // Attention Kernel Chain (RoPE + Sparse Indexer/TopK + INT4 KV + MLA/DSA Decode + Finalize + output gate)
     plan.ops.push_back(attention_op(plan, d, scratch));
     // rope.output_inverse (model.py:782): o's rope dims rotated back with the query's rotation before the projection.
@@ -2969,6 +2982,34 @@ void LayerGraph::Compiler::add_indexer_ops(LayerPlan& plan, SramSpan scratch) {
     const MmeShapeKey wp{rows, H, ip.heads_local, MmeDType::BF16, 0u, 1u};
     plan.ops.push_back(gemm_op(L, SramSpan{}, gemm_payload("idx_wproj", wp), false));
     plan.ops.push_back(indexer_op(L, "idx_score", kDsv41IdxScoreKernel, ip, scratch));
+    add_collective(plan, "idx_allreduce", ip.heads_local * ip.head_dim);
+    if (L == spec.attention.sparse_indexer.candidate_source_layer) add_indexer_select(plan, ip, true, scratch);
+    add_indexer_select(plan, ip, false, scratch);
+}
+
+void LayerGraph::Compiler::add_indexer_ops_split(LayerPlan& plan, const AttentionDims& d, SramSpan scratch) {
+    const auto             L  = static_cast<int32_t>(plan.logical_layer_id);
+    const OpIndexerPayload ip = indexer_payload(plan.logical_layer_id);
+    const MmeShapeKey qb_idx{rows, spec.attention.q_lora_rank, ip.heads_local * ip.head_dim, dense_mme_dt, 0u, 1u};
+    plan.ops.push_back(gemm_op(L, SramSpan{}, gemm_payload("idx_wq_b", qb_idx), false));
+    plan.ops.push_back(rope_op(plan, "idx_q_rope", ip.heads_local, ip.head_dim, false, scratch));
+    plan.ops.push_back(
+        act_quant_op(L, "idx_q_fp4", ip.head_dim, ip.heads_local, kDsv41IdxFp4Block, scratch, kDsv4Fp4FakeQuantKernel));
+    const MmeShapeKey wp{rows, H, ip.heads_local, MmeDType::BF16, 0u, 1u};
+    plan.ops.push_back(gemm_op(L, SramSpan{}, gemm_payload("idx_wproj", wp), false));
+    plan.ops.push_back(indexer_op(L, "idx_score", kDsv41IdxScoreKernel, ip, scratch));
+    // Independent compute0 work placed between idx_score and idx_allreduce for async BF16 RDMA overlap:
+    OpMmeGemmPayload qb = gemm_payload(
+        "mla_q_b_proj", MmeShapeKey{rows, spec.attention.q_lora_rank, d.nq_local * d.hd, dense_mme_dt, 0u, 1u});
+    plan.ops.push_back(gemm_op(L, scratch, std::move(qb), edma_active));
+    const AttentionSpec& a = spec.attention;
+    if (a.rope.enabled && a.qk_rope_head_dim > 0u) {
+        plan.ops.push_back(rope_op(plan, "mla_kv_rope", 1u, a.kv_lora_rank, false, scratch));
+    }
+    if (!a.kv_act_quant.dtype.empty()) {
+        plan.ops.push_back(act_quant_op(L, "mla_kv_act_quant", a.kv_lora_rank, 1u, a.kv_act_quant.block_size, scratch));
+    }
+    plan.ops.push_back(kv_write_op(L, "kv_win_write", 0u, 1u, scratch));
     add_collective(plan, "idx_allreduce", ip.heads_local * ip.head_dim);
     if (L == spec.attention.sparse_indexer.candidate_source_layer) add_indexer_select(plan, ip, true, scratch);
     add_indexer_select(plan, ip, false, scratch);

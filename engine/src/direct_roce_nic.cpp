@@ -6255,36 +6255,67 @@ bool RoceOrShmCollective::kick_allreduce_device_fp32_deterministic_rank(
     AsyncFp32ArHandle* out_handle,
     std::string* err_msg,
     bool caller_ok) {
+    return kick_allreduce_device_det_rank_impl(
+        rank, src_hbm_va, dst_hbm_va, count, timeout_ms, false, out_handle, err_msg, caller_ok);
+}
+
+bool RoceOrShmCollective::kick_allreduce_device_bf16_deterministic_rank(
+    uint32_t rank,
+    uint64_t src_hbm_va,
+    uint64_t dst_hbm_va,
+    size_t count,
+    double timeout_ms,
+    AsyncFp32ArHandle* out_handle,
+    std::string* err_msg,
+    bool caller_ok) {
+    return kick_allreduce_device_det_rank_impl(
+        rank, src_hbm_va, dst_hbm_va, count, timeout_ms, true, out_handle, err_msg, caller_ok);
+}
+
+bool RoceOrShmCollective::kick_allreduce_device_det_rank_impl(
+    uint32_t rank,
+    uint64_t src_hbm_va,
+    uint64_t dst_hbm_va,
+    size_t count,
+    double timeout_ms,
+    bool is_bf16,
+    AsyncFp32ArHandle* out_handle,
+    std::string* err_msg,
+    bool caller_ok) {
     if (out_handle == nullptr) {
-        if (err_msg) *err_msg = "kick_allreduce_device_fp32_deterministic_rank: null handle";
+        if (err_msg) *err_msg = "kick_allreduce_device_det_rank_impl: null handle";
         return false;
     }
     *out_handle = AsyncFp32ArHandle{};
+    out_handle->is_bf16 = is_bf16;
 
     if (rank >= world_size_) {
-        if (err_msg) *err_msg = "Rank out of range for async deterministic FP32 AllReduce";
+        if (err_msg) *err_msg = "Rank out of range for async deterministic AllReduce";
         return false;
     }
     if (!std::isfinite(timeout_ms) || timeout_ms <= 0.0) {
-        if (err_msg) *err_msg = "Async deterministic FP32 AllReduce requires finite timeout_ms > 0";
+        if (err_msg) *err_msg = "Async deterministic AllReduce requires finite timeout_ms > 0";
         return false;
     }
-    constexpr size_t elem_bytes = sizeof(float);
+    const size_t elem_bytes = is_bf16 ? sizeof(uint16_t) : sizeof(float);
+    const size_t elem_align = is_bf16 ? alignof(uint16_t) : alignof(float);
     const bool overflow = count > (std::numeric_limits<size_t>::max() / elem_bytes);
     const size_t total_bytes = overflow ? 0u : (count * elem_bytes);
     const auto range_ok = [&](uint64_t va) noexcept -> bool {
-        return va != 0ULL && (va % alignof(float)) == 0ULL &&
+        return va != 0ULL && (va % elem_align) == 0ULL &&
                total_bytes <= (std::numeric_limits<uint64_t>::max() - va);
     };
     const DeterministicDeviceWaitFn* wait_ptr =
-        det_fp32_wait_fn_ ? &det_fp32_wait_fn_ : nullptr;
-    const bool hook_ok = static_cast<bool>(det_reduce_fp32_fn_);
-    const bool completion_ok = det_fp32_hooks_synchronous_ || wait_ptr != nullptr;
+        is_bf16 ? (det_wait_fn_ ? &det_wait_fn_ : nullptr)
+                : (det_fp32_wait_fn_ ? &det_fp32_wait_fn_ : nullptr);
+    const bool hook_ok = is_bf16 ? static_cast<bool>(det_reduce_fn_) : static_cast<bool>(det_reduce_fp32_fn_);
+    const bool hooks_sync = is_bf16 ? det_hooks_synchronous_ : det_fp32_hooks_synchronous_;
+    const bool completion_ok = hooks_sync || wait_ptr != nullptr;
 
     if (world_size_ == 1u) {
         if (!caller_ok || count == 0u || overflow || !range_ok(src_hbm_va) ||
             !range_ok(dst_hbm_va) || !hook_ok || !completion_ok) {
-            if (err_msg) *err_msg = "Invalid TP1 async deterministic FP32 request";
+            if (err_msg) *err_msg = "Invalid TP1 async deterministic AllReduce request";
             return false;
         }
         out_handle->active = true;
@@ -6297,40 +6328,51 @@ bool RoceOrShmCollective::kick_allreduce_device_fp32_deterministic_rank(
         return true;
     }
     if (det_poisoned_.load(std::memory_order_acquire)) {
-        if (err_msg) *err_msg = "Deterministic FP32 collective is poisoned";
+        if (err_msg) *err_msg = "Deterministic collective is poisoned";
         return false;
     }
     if (backend_ != RoceBackendKind::DirectHblRoce || active_links_per_peer_ == 0u) {
-        if (err_msg) *err_msg = "Deterministic FP32 requires DirectHblRoce";
+        if (err_msg) *err_msg = "Deterministic async AllReduce requires DirectHblRoce";
         return false;
     }
 
     const bool slot_ok = rx_slot_bytes_ >= elem_bytes &&
                          (rx_slot_bytes_ % elem_bytes) == 0u &&
                          rank < rx_scratch_.size() && rx_scratch_[rank].valid() &&
-                         (rx_scratch_[rank].dev_va % alignof(float)) == 0ULL;
+                         (rx_scratch_[rank].dev_va % elem_align) == 0ULL;
     const bool src_ok = !overflow && range_ok(src_hbm_va) &&
                         !is_va_in_card_sram(rank, src_hbm_va, total_bytes);
     const bool local_valid = count > 0u && slot_ok && src_ok && range_ok(dst_hbm_va) &&
                              hook_ok && completion_ok;
     if (!local_valid && err_msg && err_msg->empty()) {
-        *err_msg = "Invalid local state for async deterministic FP32 AllReduce";
+        *err_msg = "Invalid local state for async deterministic AllReduce";
     }
 
     static const bool fp32_rs_ag_on = []() noexcept {
         const char* v = std::getenv("BANZ_DSV41_FP32_RS_AG");
         return v == nullptr || v[0] != '0';
     }();
-    const bool use_rs_ag_algo = fp32_rs_ag_on && world_size_ > 1u &&
-                                total_bytes >= 262144u &&
-                                count >= static_cast<size_t>(world_size_) * kG2DetShardAlignElems &&
-                                !is_va_in_card_sram(rank, dst_hbm_va, total_bytes);
-    const DeterministicArAlgorithm fp32_algo = use_rs_ag_algo
-        ? DeterministicArAlgorithm::FullMeshScatterGather
-        : DeterministicArAlgorithm::DirectFullMesh;
+    DeterministicArAlgorithm det_algo = DeterministicArAlgorithm::DirectFullMesh;
+    if (is_bf16) {
+        det_algo = resolve_deterministic_ar_algo(
+            deterministic_algo_, world_size_, total_bytes, scatter_gather_min_bytes_, rx_slot_bytes_);
+        if (det_algo == DeterministicArAlgorithm::FullMeshScatterGather &&
+            (count < static_cast<size_t>(world_size_) * kG2DetShardAlignElems ||
+             is_va_in_card_sram(rank, dst_hbm_va, total_bytes))) {
+            det_algo = DeterministicArAlgorithm::DirectFullMesh;
+        }
+    } else {
+        const bool use_rs_ag_algo = fp32_rs_ag_on && world_size_ > 1u &&
+                                    total_bytes >= 262144u &&
+                                    count >= static_cast<size_t>(world_size_) * kG2DetShardAlignElems &&
+                                    !is_va_in_card_sram(rank, dst_hbm_va, total_bytes);
+        det_algo = use_rs_ag_algo
+            ? DeterministicArAlgorithm::FullMeshScatterGather
+            : DeterministicArAlgorithm::DirectFullMesh;
+    }
 
-    uint64_t flags = static_cast<uint64_t>(fp32_algo);
-    flags |= kDetFlagFp32;
+    uint64_t flags = static_cast<uint64_t>(det_algo);
+    if (!is_bf16) flags |= kDetFlagFp32;
     if (hook_ok) flags |= kDetFlagHasReduceFn;
     if (completion_ok) flags |= kDetFlagHasSyncOrWait;
     if (local_valid) flags |= kDetFlagLocalValid;
@@ -6375,12 +6417,12 @@ bool RoceOrShmCollective::kick_allreduce_device_fp32_deterministic_rank(
 
     const size_t base_chunk = deterministic_chunk_capacity(rx_slot_bytes_, elem_bytes);
     size_t max_chunk = base_chunk;
-    if (fp32_algo == DeterministicArAlgorithm::FullMeshScatterGather) {
+    if (det_algo == DeterministicArAlgorithm::FullMeshScatterGather) {
         const size_t aligned_slot = (base_chunk / kG2DetShardAlignElems) * kG2DetShardAlignElems;
         max_chunk = (aligned_slot > 0u) ? (aligned_slot * static_cast<size_t>(world_size_)) : base_chunk;
     }
     const size_t chunk0 = std::min(max_chunk, count);
-    const bool chunk0_rs_ag = (fp32_algo == DeterministicArAlgorithm::FullMeshScatterGather &&
+    const bool chunk0_rs_ag = (det_algo == DeterministicArAlgorithm::FullMeshScatterGather &&
                                chunk0 >= static_cast<size_t>(world_size_) * kG2DetShardAlignElems);
 
     static const uint32_t single_link_bytes = []() noexcept -> uint32_t {
@@ -6537,14 +6579,30 @@ bool RoceOrShmCollective::kick_allreduce_device_fp32_deterministic_rank(
 bool RoceOrShmCollective::finish_allreduce_device_fp32_deterministic_rank(
     AsyncFp32ArHandle& h,
     std::string* err_msg) {
+    return finish_allreduce_device_det_rank_impl(h, err_msg);
+}
+
+bool RoceOrShmCollective::finish_allreduce_device_bf16_deterministic_rank(
+    AsyncFp32ArHandle& h,
+    std::string* err_msg) {
+    return finish_allreduce_device_det_rank_impl(h, err_msg);
+}
+
+bool RoceOrShmCollective::finish_allreduce_device_det_rank_impl(
+    AsyncFp32ArHandle& h,
+    std::string* err_msg) {
     if (!h.active) {
-        if (err_msg) *err_msg = "finish_allreduce_device_fp32_deterministic_rank: inactive handle";
+        if (err_msg) *err_msg = "finish_allreduce_device_det_rank_impl: inactive handle";
         return false;
     }
     h.active = false;
-    constexpr size_t elem_bytes = sizeof(float);
+    const bool is_bf16 = h.is_bf16;
+    const size_t elem_bytes = is_bf16 ? sizeof(uint16_t) : sizeof(float);
+    const auto& reduce_fn = is_bf16 ? det_reduce_fn_ : det_reduce_fp32_fn_;
+    const bool hooks_sync = is_bf16 ? det_hooks_synchronous_ : det_fp32_hooks_synchronous_;
     const DeterministicDeviceWaitFn* wait_ptr =
-        det_fp32_wait_fn_ ? &det_fp32_wait_fn_ : nullptr;
+        is_bf16 ? (det_wait_fn_ ? &det_wait_fn_ : nullptr)
+                : (det_fp32_wait_fn_ ? &det_fp32_wait_fn_ : nullptr);
 
     if (h.world_single) {
         DeterministicReduceDesc desc{};
@@ -6554,10 +6612,10 @@ bool RoceOrShmCollective::finish_allreduce_device_fp32_deterministic_rank(
         desc.slot_hbm_vas[0] = h.src_va;
         desc.dst_hbm_va = h.dst_va;
         desc.elem_bytes = elem_bytes;
-        if (!invoke_reduce_safe(det_reduce_fp32_fn_, desc, err_msg)) return false;
+        if (!invoke_reduce_safe(reduce_fn, desc, err_msg)) return false;
         return invoke_wait_safe_with_contract(
             wait_ptr, h.rank, make_phase_deadline(h.timeout_ms),
-            det_fp32_hooks_synchronous_, err_msg);
+            hooks_sync, err_msg);
     }
 
     DirectRoceCard* my_rc = roce_cards_[h.rank];
@@ -6596,9 +6654,9 @@ bool RoceOrShmCollective::finish_allreduce_device_fp32_deterministic_rank(
                     ? (h.src_va + h.shards[h.rank].byte_offset(elem_bytes))
                     : roce_peer_rx_va(h.rank, s);
             }
-            ok = invoke_reduce_safe(det_reduce_fp32_fn_, desc, err_msg);
+            ok = invoke_reduce_safe(reduce_fn, desc, err_msg);
             if (ok) {
-                ok = det_fp32_hooks_synchronous_
+                ok = hooks_sync
                     ? invoke_wait_safe_with_contract(wait_ptr, h.rank, red_deadline, true, err_msg)
                     : invoke_wait_safe(wait_ptr, h.rank, red_deadline, err_msg);
             }
@@ -6719,9 +6777,9 @@ bool RoceOrShmCollective::finish_allreduce_device_fp32_deterministic_rank(
             for (uint32_t s = 0u; s < world_size_; ++s) {
                 desc.slot_hbm_vas[s] = (s == h.rank) ? h.src_va : roce_peer_rx_va(h.rank, s);
             }
-            ok = invoke_reduce_safe(det_reduce_fp32_fn_, desc, err_msg);
+            ok = invoke_reduce_safe(reduce_fn, desc, err_msg);
             if (ok) {
-                ok = det_fp32_hooks_synchronous_
+                ok = hooks_sync
                     ? invoke_wait_safe_with_contract(wait_ptr, h.rank, red_deadline, true, err_msg)
                     : invoke_wait_safe(wait_ptr, h.rank, red_deadline, err_msg);
             }
@@ -6753,13 +6811,13 @@ bool RoceOrShmCollective::finish_allreduce_device_fp32_deterministic_rank(
             }
             tail_ok = det_chunk_scatter_gather_elems(
                 h.rank, h.src_va + span.byte_offset, h.dst_va + span.byte_offset,
-                0ULL, shifted_dsts, off, chunk, elem_bytes, false, det_fp32_hooks_synchronous_,
-                det_reduce_fp32_fn_, wait_ptr, h.timeout_ms, err_msg);
+                0ULL, shifted_dsts, off, chunk, elem_bytes, false, hooks_sync,
+                reduce_fn, wait_ptr, h.timeout_ms, err_msg);
         } else {
             tail_ok = det_chunk_direct_mesh_elems(
                 h.rank, h.src_va + span.byte_offset, h.dst_va + span.byte_offset,
-                0ULL, off, chunk, elem_bytes, false, det_fp32_hooks_synchronous_,
-                det_reduce_fp32_fn_, wait_ptr, h.timeout_ms, err_msg);
+                0ULL, off, chunk, elem_bytes, false, hooks_sync,
+                reduce_fn, wait_ptr, h.timeout_ms, err_msg);
         }
         if (!tail_ok) {
             det_poisoned_.store(true, std::memory_order_release);
@@ -6776,6 +6834,10 @@ void RoceOrShmCollective::abort_inflight_fp32_deterministic_rank(AsyncFp32ArHand
         (void)drain_rank_cqs_nonblocking(h.rank);
         det_poisoned_.store(true, std::memory_order_release);
     }
+}
+
+void RoceOrShmCollective::abort_inflight_bf16_deterministic_rank(AsyncFp32ArHandle& h) noexcept {
+    abort_inflight_fp32_deterministic_rank(h);
 }
 
 DirectRoceCard* RoceOrShmCollective::roce_card(uint32_t rank) noexcept {

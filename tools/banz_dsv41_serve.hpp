@@ -1246,10 +1246,25 @@ private:
         return uint32_t(std::min<uint64_t>(left > 0u ? left - 1u : 0u, ahead));
     }
 
+    static uint32_t mtp_prefill_gate() noexcept {
+        static const uint32_t gate = []() noexcept -> uint32_t {
+            const char* v = std::getenv("BANZ_DSV41_MTP_PREFILL_GATE");
+            if (v == nullptr || v[0] == '\0') return 0u;
+            char* end = nullptr;
+            const unsigned long n = std::strtoul(v, &end, 10);
+            return (end != v && *end == '\0') ? static_cast<uint32_t>(n) : 0u;
+        }();
+        return gate;
+    }
+
     // Each decode slot's lane (lanes_): batches all speculative drafts into ONE DraftSource::draft_batch call.
+    // Skips drafting on heavy prefill steps (>= BANZ_DSV41_MTP_PREFILL_GATE tokens) so decode slots piggyback
+    // without adding MtpDraft/MtpCommit overhead or splitting a 2048-row prefill chunk into two launches.
     bool decode_rows(const sched::StepPlan& plan, std::vector<BatchRow>& rows, std::string& err) {
         lanes_.clear();
-        const uint32_t active = uint32_t(plan.decodes.size());
+        const uint32_t active  = uint32_t(plan.decodes.size());
+        const uint32_t pf_gate = mtp_prefill_gate();
+        const bool     skip_mtp_for_prefill = (pf_gate > 0u && plan.scheduled_prefill_tokens >= pf_gate);
         std::vector<size_t>   draft_indices;
         std::vector<DraftReq> draft_reqs;
         lanes_.reserve(active);
@@ -1258,8 +1273,9 @@ private:
         for (const sched::ScheduledDecode& d : plan.decodes) {
             const ActiveReq& ar = active_[d.slot_id];
             SpecLane         lane{d.slot_id, d.position, ar.pending_token, {}, rows.size(), 0u, {}, {}};
-            const uint32_t   room      = spec_ == nullptr ? 0u : draft_room(d.slot_id, d.position);
-            const uint32_t   depth     = spec_ == nullptr ? 0u : spec_->depth(active, room, ar.req.sampling);
+            const uint32_t   room = (spec_ == nullptr || skip_mtp_for_prefill) ? 0u : draft_room(d.slot_id, d.position);
+            const uint32_t   depth =
+                (spec_ == nullptr || skip_mtp_for_prefill) ? 0u : spec_->depth(active, room, ar.req.sampling);
             const bool       is_greedy = !(ar.req.sampling.temperature > 1e-6f);
             const size_t     li        = lanes_.size();
             lanes_.push_back(std::move(lane));

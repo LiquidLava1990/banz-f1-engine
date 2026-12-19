@@ -707,6 +707,17 @@ struct CompactMoeCache {
         const size_t ids_bytes = n_eff_tk * sizeof(int32_t);
         const size_t w_bytes   = n_eff_tk * sizeof(float);
         const size_t w_off     = (ids_bytes + 63u) & ~size_t(63u);
+        auto reset_host_buffers = [&]() {
+            if (h_bkt_tok.size() != lp.cap) h_bkt_tok.resize(lp.cap);
+            if (h_bkt_w.size() != lp.cap) h_bkt_w.resize(lp.cap);
+            if (h_slot_row.size() != n_tk) h_slot_row.resize(n_tk);
+            if (h_counts.size() != lp.n_local) h_counts.resize(lp.n_local);
+            std::memset(h_bkt_tok.data(), 0xFF, lp.cap * sizeof(int32_t));
+            std::memset(h_bkt_w.data(), 0, lp.cap * sizeof(float));
+            std::memset(h_slot_row.data(), 0xFF, n_tk * sizeof(int32_t));
+            std::memset(h_counts.data(), 0, lp.n_local * sizeof(uint32_t));
+            if (h_ovf_by_e.size() < lp.n_local) h_ovf_by_e.resize(lp.n_local);
+        };
         const int32_t* topk_ids_ptr = nullptr;
         const float*   topk_w_ptr   = nullptr;
         if (dev.scratch_host_ptr() != nullptr && dev.scratch_dev_va() != 0ULL && w_off + w_bytes <= dev.scratch_bytes()) {
@@ -714,14 +725,17 @@ struct CompactMoeCache {
             if (!dev.submit_pdma_async(::ge::kPdmaDev2Host, dev.scratch_dev_va(), lp.topk_ids_va, ids_bytes,
                                        &tgt, err) ||
                 !dev.submit_pdma_async(::ge::kPdmaDev2Host, dev.scratch_dev_va() + w_off, lp.topk_w_va, w_bytes,
-                                       &tgt, err) ||
-                !dev.wait_pdma_cg(::ge::kPdmaDev2Host, tgt, 5000.0, err)) {
+                                       &tgt, err)) {
                 return false;
             }
+            // Hide 144 KiB host buffer clearing under the in-flight D2H PDMA transfer.
+            reset_host_buffers();
+            if (!dev.wait_pdma_cg(::ge::kPdmaDev2Host, tgt, 5000.0, err)) return false;
             const auto* sb = static_cast<const uint8_t*>(dev.scratch_host_ptr());
             topk_ids_ptr   = reinterpret_cast<const int32_t*>(sb);
             topk_w_ptr     = reinterpret_cast<const float*>(sb + w_off);
         } else {
+            reset_host_buffers();
             h_topk_ids.resize(n_eff_tk);
             h_topk_w.resize(n_eff_tk);
             if (!copy_d2h(dev, lp.topk_ids_va, h_topk_ids.data(), ids_bytes, err)) return false;
@@ -732,35 +746,66 @@ struct CompactMoeCache {
         auto pt1 = prof_on && rank == 0u ? std::chrono::steady_clock::now() : pt0;
         if (prof_on && rank == 0u) p_d2h += pms(pt0, pt1);
 
-        h_bkt_tok.assign(lp.cap, -1);
-        h_bkt_w.assign(lp.cap, 0.0f);
-        h_slot_row.assign(n_tk, -1);
-        h_counts.assign(lp.n_local, 0u);
-        if (h_ovf_by_e.size() < lp.n_local) h_ovf_by_e.resize(lp.n_local);
         bool any_ovf = false;
+        const bool pow2_world = (world > 0u) && ((world & (world - 1u)) == 0u);
+        const uint32_t w_mask = world - 1u;
+        const uint32_t w_shift = pow2_world ? static_cast<uint32_t>(__builtin_ctz(world)) : 0u;
+        const uint32_t top_k = lp.top_k;
+        const uint32_t m_exp = lp.m_exp;
+        const uint32_t n_local = lp.n_local;
+        int32_t* const bkt_tok_p = h_bkt_tok.data();
+        float*   const bkt_w_p   = h_bkt_w.data();
+        int32_t* const slot_row_p = h_slot_row.data();
+        uint32_t* const counts_p  = h_counts.data();
 
-        for (size_t tk = 0u; tk < n_eff_tk; ++tk) {
-            const int32_t eid = topk_ids_ptr[tk];
-            if (eid < 0) continue;
-            const uint32_t ueid = static_cast<uint32_t>(eid);
-            if ((ueid % world) != rank) continue;
-            const uint32_t l = ueid / world;
-            if (l >= lp.n_local) continue;
-            const uint32_t c = h_counts[l]++;
-            const int32_t tok = static_cast<int32_t>(tk / lp.top_k);
-            const float w = topk_w_ptr[tk];
-            if (c < lp.m_exp) {
-                const uint32_t row = l * lp.m_exp + c;
-                h_bkt_tok[row] = tok;
-                h_bkt_w[row]   = w;
-                h_slot_row[tk] = static_cast<int32_t>(row);
-            } else {
-                h_ovf_by_e[l].push_back({static_cast<uint32_t>(tk), tok, w});
-                any_ovf = true;
+        for (uint32_t tok = 0u; tok < eff_rows; ++tok) {
+            const size_t base_tk = size_t(tok) * top_k;
+            for (uint32_t k = 0u; k < top_k; ++k) {
+                const size_t tk = base_tk + k;
+                const int32_t eid = topk_ids_ptr[tk];
+                if (eid < 0) continue;
+                const uint32_t ueid = static_cast<uint32_t>(eid);
+                const uint32_t rem = pow2_world ? (ueid & w_mask) : (ueid % world);
+                if (rem != rank) continue;
+                const uint32_t l = pow2_world ? (ueid >> w_shift) : (ueid / world);
+                if (l >= n_local) continue;
+                const uint32_t c = counts_p[l]++;
+                const float w = topk_w_ptr[tk];
+                if (c < m_exp) {
+                    const uint32_t row = l * m_exp + c;
+                    bkt_tok_p[row] = static_cast<int32_t>(tok);
+                    bkt_w_p[row]   = w;
+                    slot_row_p[tk] = static_cast<int32_t>(row);
+                } else {
+                    h_ovf_by_e[l].push_back({static_cast<uint32_t>(tk), static_cast<int32_t>(tok), w});
+                    any_ovf = true;
+                }
             }
         }
 
-        h_ovf_chunks.clear();
+        const size_t b_tok  = lp.cap * sizeof(int32_t);
+        const size_t b_w    = lp.cap * sizeof(float);
+        const size_t b_sr   = n_tk * sizeof(int32_t);
+        const size_t off_w  = (b_tok + 63u) & ~size_t(63u);
+        const size_t off_sr = (off_w + b_w + 63u) & ~size_t(63u);
+        const bool can_async_h2d = (dev.scratch_host_ptr() != nullptr && dev.scratch_dev_va() != 0ULL &&
+                                    off_sr + b_sr <= dev.scratch_bytes());
+        uint64_t h2d_tgt = 0u;
+        if (can_async_h2d) {
+            auto* sb = static_cast<uint8_t*>(dev.scratch_host_ptr());
+            std::memcpy(sb, bkt_tok_p, b_tok);
+            std::memcpy(sb + off_w, bkt_w_p, b_w);
+            // Submit bkt_tok + route_w H2D early so they transfer in parallel with overflow packing.
+            if (!dev.submit_pdma_async(::ge::kPdmaHost2Dev, lp.bkt_tok_va, dev.scratch_dev_va(), b_tok,
+                                       &h2d_tgt, err) ||
+                !dev.submit_pdma_async(::ge::kPdmaHost2Dev, lp.route_w_va, dev.scratch_dev_va() + off_w, b_w,
+                                       &h2d_tgt, err)) {
+                for (auto& v : h_ovf_by_e) v.clear();
+                return false;
+            }
+        }
+
+        size_t n_ovf_used = 0u;
         if (any_ovf) {
             uint32_t cursor = lp.cap;
             for (uint32_t l = 0u; l < lp.n_local; ++l) {
@@ -773,52 +818,40 @@ struct CompactMoeCache {
                         for (auto& v : h_ovf_by_e) v.clear();
                         return false;
                     }
-                    OvfChunk ch{};
+                    if (n_ovf_used >= h_ovf_chunks.size()) h_ovf_chunks.emplace_back();
+                    OvfChunk& ch = h_ovf_chunks[n_ovf_used++];
                     ch.local_e  = l;
                     ch.row_base = cursor;
-                    ch.tok.assign(lp.m_exp, -1);
-                    ch.w.assign(lp.m_exp, 0.0f);
+                    if (ch.tok.size() != lp.m_exp) ch.tok.resize(lp.m_exp);
+                    if (ch.w.size() != lp.m_exp) ch.w.resize(lp.m_exp);
+                    std::memset(ch.tok.data(), 0xFF, lp.m_exp * sizeof(int32_t));
+                    std::memset(ch.w.data(), 0, lp.m_exp * sizeof(float));
                     for (size_t j = 0u; j < cnt; ++j) {
                         ch.tok[j] = vec[off + j].tok;
                         ch.w[j]   = vec[off + j].w;
-                        h_slot_row[vec[off + j].tk] = static_cast<int32_t>(cursor + j);
+                        slot_row_p[vec[off + j].tk] = static_cast<int32_t>(cursor + j);
                     }
                     cursor += lp.m_exp;
-                    h_ovf_chunks.push_back(std::move(ch));
                 }
                 vec.clear();
             }
         }
+        h_ovf_chunks.resize(n_ovf_used);
 
         auto pt2 = prof_on && rank == 0u ? std::chrono::steady_clock::now() : pt1;
         if (prof_on && rank == 0u) p_route += pms(pt1, pt2);
-        {
-            const size_t b_tok = lp.cap * sizeof(int32_t);
-            const size_t b_w   = lp.cap * sizeof(float);
-            const size_t b_sr  = n_tk * sizeof(int32_t);
-            const size_t off_w  = (b_tok + 63u) & ~size_t(63u);
-            const size_t off_sr = (off_w + b_w + 63u) & ~size_t(63u);
-            if (dev.scratch_host_ptr() != nullptr && dev.scratch_dev_va() != 0ULL &&
-                off_sr + b_sr <= dev.scratch_bytes()) {
-                auto* sb = static_cast<uint8_t*>(dev.scratch_host_ptr());
-                std::memcpy(sb, h_bkt_tok.data(), b_tok);
-                std::memcpy(sb + off_w, h_bkt_w.data(), b_w);
-                std::memcpy(sb + off_sr, h_slot_row.data(), b_sr);
-                uint64_t tgt = 0u;
-                if (!dev.submit_pdma_async(::ge::kPdmaHost2Dev, lp.bkt_tok_va, dev.scratch_dev_va(), b_tok,
-                                           &tgt, err) ||
-                    !dev.submit_pdma_async(::ge::kPdmaHost2Dev, lp.route_w_va, dev.scratch_dev_va() + off_w,
-                                           b_w, &tgt, err) ||
-                    !dev.submit_pdma_async(::ge::kPdmaHost2Dev, lp.slot_row_va, dev.scratch_dev_va() + off_sr,
-                                           b_sr, &tgt, err) ||
-                    !dev.wait_pdma_cg(::ge::kPdmaHost2Dev, tgt, 5000.0, err)) {
-                    return false;
-                }
-            } else {
-                if (!copy_h2d(dev, lp.bkt_tok_va, h_bkt_tok.data(), b_tok, err)) return false;
-                if (!copy_h2d(dev, lp.route_w_va, h_bkt_w.data(), b_w, err)) return false;
-                if (!copy_h2d(dev, lp.slot_row_va, h_slot_row.data(), b_sr, err)) return false;
+        if (can_async_h2d) {
+            auto* sb = static_cast<uint8_t*>(dev.scratch_host_ptr());
+            std::memcpy(sb + off_sr, slot_row_p, b_sr);
+            if (!dev.submit_pdma_async(::ge::kPdmaHost2Dev, lp.slot_row_va, dev.scratch_dev_va() + off_sr, b_sr,
+                                       &h2d_tgt, err) ||
+                !dev.wait_pdma_cg(::ge::kPdmaHost2Dev, h2d_tgt, 5000.0, err)) {
+                return false;
             }
+        } else {
+            if (!copy_h2d(dev, lp.bkt_tok_va, bkt_tok_p, b_tok, err)) return false;
+            if (!copy_h2d(dev, lp.route_w_va, bkt_w_p, b_w, err)) return false;
+            if (!copy_h2d(dev, lp.slot_row_va, slot_row_p, b_sr, err)) return false;
         }
 
         auto pt3 = prof_on && rank == 0u ? std::chrono::steady_clock::now() : pt2;
@@ -879,36 +912,117 @@ struct CompactMoeCache {
                 std::vector<::ge::ChainOpSpec> ovf_ops;
                 ovf_ops.reserve(size_t(n_ovf) * 8u + 4u);
                 uint8_t prev_grp = 0xFFu;
-                auto next_wait = [&]() noexcept -> ::ge::ChainBarrierMode {
-                    if (prev_grp == ::ge::kScalGroupMme) return ::ge::ChainBarrierMode::kWaitMme;
-                    if (prev_grp == ::ge::kScalGroupTpc) return ::ge::ChainBarrierMode::kWaitTpc;
-                    return ::ge::ChainBarrierMode::kNone;
-                };
-                auto add_tpc = [&](const ::ge::TpcLaunchParams& p) {
+                bool seen_mme = false;
+                ::ge::ChainBarrierMode group_wait = ::ge::ChainBarrierMode::kNone;
+                const bool ovf_pipe_on = []() {
+                    const char* v = std::getenv("BANZ_DSV41_OVF_PIPE");
+                    return v == nullptr || v[0] != '0';
+                }();
+                auto push_tpc = [&](const ::ge::TpcLaunchParams& p, TilePipe pipe, uint8_t bank) {
                     ::ge::ChainOpSpec cop{};
                     cop.engine_group = ::ge::kScalGroupTpc;
-                    cop.wait_before  = next_wait();
-                    cop.tpc          = p;
+                    bool same = false;
+                    ::ge::ChainBarrierMode w = pipe_barrier(pipe, bank, prev_grp, group_wait, same);
+                    if (w == ::ge::ChainBarrierMode::kWaitMme && !seen_mme) w = ::ge::ChainBarrierMode::kNone;
+                    cop.wait_before = w;
+                    if (same) {
+                        cop.flags = static_cast<uint8_t>(cop.flags | ::ge::kChainOpSameGroupAsPrev);
+                    } else {
+                        group_wait = w;
+                    }
+                    cop.tpc = p;
                     ovf_ops.push_back(std::move(cop));
                     prev_grp = ::ge::kScalGroupTpc;
                 };
-                auto add_mme = [&](const ::ge::MmeDescriptorTemplate* tmpl, uint64_t a, uint64_t b, uint64_t c) {
+                auto push_mme = [&](const ::ge::MmeDescriptorTemplate* tmpl, uint64_t a, uint64_t b, uint64_t c,
+                                    TilePipe pipe, uint8_t bank) {
                     ::ge::ChainOpSpec cop{};
                     cop.engine_group = ::ge::kScalGroupMme;
-                    cop.wait_before  = next_wait();
-                    cop.mme_tmpl     = tmpl;
-                    cop.mme_addr_a   = a;
-                    cop.mme_addr_b   = b;
-                    cop.mme_addr_c   = c;
+                    bool same = false;
+                    ::ge::ChainBarrierMode w = pipe_barrier(pipe, bank, prev_grp, group_wait, same);
+                    cop.wait_before = w;
+                    if (same) {
+                        cop.flags = static_cast<uint8_t>(cop.flags | ::ge::kChainOpSameGroupAsPrev);
+                    } else {
+                        group_wait = w;
+                    }
+                    cop.mme_tmpl   = tmpl;
+                    cop.mme_addr_a = a;
+                    cop.mme_addr_b = b;
+                    cop.mme_addr_c = c;
                     ovf_ops.push_back(std::move(cop));
                     prev_grp = ::ge::kScalGroupMme;
+                    seen_mme = true;
+                };
+
+                struct OvfTile {
+                    const std::vector<::ge::TpcLaunchParams>* expands = nullptr;
+                    const ::ge::MmeDescriptorTemplate*        tmpl    = nullptr;
+                    uint64_t                                  bank_va = 0ULL;
+                    uint32_t                                  c_idx   = 0u;
+                    uint32_t                                  c_end   = 0u;
+                    bool                                      is_up   = false;
+                    bool                                      is_w3   = false;
+                };
+                auto emit_x = [&](const OvfTile& t, TilePipe lead, uint8_t bank) {
+                    const auto& exps = *t.expands;
+                    for (size_t j = 0u; j < exps.size(); ++j) {
+                        push_tpc(exps[j], j == 0u ? lead : TilePipe::kExpandSibling, bank);
+                    }
+                };
+                auto emit_t = [&](const OvfTile& t, TilePipe lead, uint8_t bank) {
+                    for (uint32_t c = t.c_idx; c < t.c_end; ++c) {
+                        const uint64_t a_va = t.is_up
+                            ? (lp.x_bkt_va + uint64_t(c) * lp.m_exp * h_row_bytes)
+                            : (lp.moe_act_va + uint64_t(c) * lp.m_exp * act_row_bytes);
+                        const uint64_t c_va = t.is_up
+                            ? (lp.moe_gu_va + uint64_t(c) * lp.m_exp * up_row_bytes +
+                               (t.is_w3 ? uint64_t(lp.inter) * 2ULL : 0ULL))
+                            : (lp.moe_rout_va + uint64_t(h_ovf_chunks[c].row_base) * h_row_bytes);
+                        push_mme(t.tmpl, a_va, t.bank_va, c_va,
+                                 c == t.c_idx ? lead : TilePipe::kMmeSibling, bank);
+                    }
+                };
+                auto emit_ovf_tiles = [&](const std::vector<OvfTile>& tiles) {
+                    for (size_t s = 0u; s < tiles.size();) {
+                        size_t e = s + 1u;
+                        if (ovf_pipe_on && tiles[s].bank_va != 0ULL && !tiles[s].expands->empty()) {
+                            while (e < tiles.size() && tiles[e].bank_va != 0ULL && !tiles[e].expands->empty() &&
+                                   tiles[e].bank_va != tiles[e - 1u].bank_va) {
+                                ++e;
+                            }
+                        }
+                        const size_t n = e - s;
+                        if (n < 2u) {
+                            emit_x(tiles[s], TilePipe::kOff, 0u);
+                            emit_t(tiles[s], TilePipe::kOff, 0u);
+                        } else {
+                            auto bank_of = [](size_t i) noexcept -> uint8_t {
+                                return static_cast<uint8_t>((i & 1u) + 1u);
+                            };
+                            emit_x(tiles[s], TilePipe::kOff, bank_of(0u));
+                            emit_x(tiles[s + 1u], TilePipe::kExpandLead, bank_of(1u));
+                            for (size_t i = 0u; i < n; ++i) {
+                                emit_t(tiles[s + i],
+                                       i + 1u == n ? TilePipe::kMmeLead : TilePipe::kMmeSibling,
+                                       bank_of(i));
+                                if (i + 2u < n) {
+                                    emit_x(tiles[s + i + 2u], TilePipe::kExpandLead, bank_of(i + 2u));
+                                }
+                            }
+                        }
+                        s = e;
+                    }
                 };
 
                 // 1. Gather all overflow rows into dead `x_bkt_va`.
-                add_tpc(make_gather_params(lp.ffn_in_q8_va, lp.rows, lp.bkt_tok_va, lp.x_bkt_va,
-                                           lp.dummy_sc_va, lp.hidden, total_ovf));
+                push_tpc(make_gather_params(lp.ffn_in_q8_va, lp.rows, lp.bkt_tok_va, lp.x_bkt_va,
+                                            lp.dummy_sc_va, lp.hidden, total_ovf),
+                         TilePipe::kOff, 0u);
 
-                // 2. Up projections (w1, w3) grouped by consecutive chunks of each overflowing expert.
+                // 2. Up projections (w1, w3) grouped by consecutive chunks, ping-ponged across alternating SRAM banks.
+                std::vector<OvfTile> up_tiles;
+                up_tiles.reserve(size_t(n_ovf) * 2u);
                 uint32_t c_idx = 0u;
                 while (c_idx < n_ovf) {
                     const uint32_t e_id = h_ovf_chunks[c_idx].local_e;
@@ -916,43 +1030,33 @@ struct CompactMoeCache {
                     while (c_end < n_ovf && h_ovf_chunks[c_end].local_e == e_id) ++c_end;
                     const uint32_t t_w1 = e_id * 2u;
                     const uint32_t t_w3 = e_id * 2u + 1u;
-                    for (const auto& ep : lp.up_expands[t_w1]) add_tpc(ep);
-                    for (uint32_t c = c_idx; c < c_end; ++c) {
-                        add_mme(&pi.tmpl_up,
-                                lp.x_bkt_va + uint64_t(c) * lp.m_exp * h_row_bytes,
-                                lp.up_bank_vas[t_w1],
-                                lp.moe_gu_va + uint64_t(c) * lp.m_exp * up_row_bytes);
-                    }
-                    for (const auto& ep : lp.up_expands[t_w3]) add_tpc(ep);
-                    for (uint32_t c = c_idx; c < c_end; ++c) {
-                        add_mme(&pi.tmpl_up,
-                                lp.x_bkt_va + uint64_t(c) * lp.m_exp * h_row_bytes,
-                                lp.up_bank_vas[t_w3],
-                                lp.moe_gu_va + uint64_t(c) * lp.m_exp * up_row_bytes + uint64_t(lp.inter) * 2ULL);
-                    }
+                    up_tiles.push_back(OvfTile{&lp.up_expands[t_w1], &pi.tmpl_up, lp.up_bank_vas[t_w1],
+                                               c_idx, c_end, true, false});
+                    up_tiles.push_back(OvfTile{&lp.up_expands[t_w3], &pi.tmpl_up, lp.up_bank_vas[t_w3],
+                                               c_idx, c_end, true, true});
                     c_idx = c_end;
                 }
+                emit_ovf_tiles(up_tiles);
 
                 // 3. Single SwiGLU over all `total_ovf` rows.
-                add_tpc(make_swiglu_params(*swiglu_slot, lp.moe_gu_va, lp.route_w_va, lp.moe_act_va,
-                                           lp.inter, total_ovf));
+                push_tpc(make_swiglu_params(*swiglu_slot, lp.moe_gu_va, lp.route_w_va, lp.moe_act_va,
+                                            lp.inter, total_ovf),
+                         TilePipe::kOff, 0u);
 
-                // 4. Down projections (w2) grouped by expert, writing directly to `moe_rout_va[row_base]`.
+                // 4. Down projections (w2) grouped by expert, ping-ponged across alternating SRAM banks.
+                std::vector<OvfTile> dn_tiles;
+                dn_tiles.reserve(n_ovf);
                 c_idx = 0u;
                 while (c_idx < n_ovf) {
                     const uint32_t e_id = h_ovf_chunks[c_idx].local_e;
                     uint32_t c_end = c_idx + 1u;
                     while (c_end < n_ovf && h_ovf_chunks[c_end].local_e == e_id) ++c_end;
                     const uint32_t t_w2 = e_id;
-                    for (const auto& ep : lp.down_expands[t_w2]) add_tpc(ep);
-                    for (uint32_t c = c_idx; c < c_end; ++c) {
-                        add_mme(&pi.tmpl_down,
-                                lp.moe_act_va + uint64_t(c) * lp.m_exp * act_row_bytes,
-                                lp.down_bank_vas[t_w2],
-                                lp.moe_rout_va + uint64_t(h_ovf_chunks[c].row_base) * h_row_bytes);
-                    }
+                    dn_tiles.push_back(OvfTile{&lp.down_expands[t_w2], &pi.tmpl_down, lp.down_bank_vas[t_w2],
+                                               c_idx, c_end, false, false});
                     c_idx = c_end;
                 }
+                emit_ovf_tiles(dn_tiles);
 
                 std::string batch_err;
                 if (dev.launch_temp_chain_sync(ovf_ops, default_chain_opts(), &batch_err, 5000.0)) {

@@ -1198,6 +1198,7 @@ struct RoceCollectiveConfig {
 // reduction (+ AllGather for FullMeshScatterGather), and drains any remaining chunks.
 struct AsyncFp32ArHandle {
     bool                                                active = false;
+    bool                                                is_bf16 = false;
     bool                                                world_single = false;
     bool                                                use_rs_ag = false;
     bool                                                kick_ok = true;
@@ -1423,6 +1424,22 @@ public:
 
     void abort_inflight_fp32_deterministic_rank(AsyncFp32ArHandle& handle) noexcept;
 
+    bool kick_allreduce_device_bf16_deterministic_rank(
+        uint32_t rank,
+        uint64_t src_hbm_va,
+        uint64_t dst_hbm_va,
+        size_t count,
+        double timeout_ms,
+        AsyncFp32ArHandle* out_handle,
+        std::string* err_msg = nullptr,
+        bool caller_ok = true);
+
+    bool finish_allreduce_device_bf16_deterministic_rank(
+        AsyncFp32ArHandle& handle,
+        std::string* err_msg = nullptr);
+
+    void abort_inflight_bf16_deterministic_rank(AsyncFp32ArHandle& handle) noexcept;
+
     // Direct device-to-device variable-size RoCEv2 All-to-All for EP2/EP4/EP8 (zero host payload bounce!).
     // Sends `send_bytes[dst]` directly from local HBM `send_hbm_vas[dst]` to remote peer HBM
     // (`peer_dst_vas_opt ? peer_dst_vas_opt[dst] : roce_peer_rx_va(dst, rank)`), striping across up to
@@ -1519,6 +1536,20 @@ private:
                                      const DeterministicDeviceWaitFn* wait_fn,
                                      double timeout_ms,
                                      std::string* err_msg);
+    bool kick_allreduce_device_det_rank_impl(
+        uint32_t rank,
+        uint64_t src_hbm_va,
+        uint64_t dst_hbm_va,
+        size_t count,
+        double timeout_ms,
+        bool is_bf16,
+        AsyncFp32ArHandle* out_handle,
+        std::string* err_msg,
+        bool caller_ok);
+    bool finish_allreduce_device_det_rank_impl(
+        AsyncFp32ArHandle& handle,
+        std::string* err_msg);
+
     bool det_chunk_scatter_gather_elems(uint32_t rank,
                                         uint64_t src_va,
                                         uint64_t dst_va,
