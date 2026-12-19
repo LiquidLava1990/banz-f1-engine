@@ -129,7 +129,7 @@ bool has_indexer_elfs(const std::string& elf_dir) {
 static_assert(sv::kTailTokens == dw::kEngramMaxNgram - 1u, "a fed tail holds the n-gram look back");
 
 struct Work {
-    enum class Order : uint8_t { Step, StepBatch, Reset, Rollback, MtpCommit, MtpDraft, Quit };
+    enum class Order : uint8_t { Step, StepBatch, Reset, Rollback, MtpCommit, MtpDraft, MtpDraftTopK, Quit };
 
     Order                            order              = Order::Step;
     uint32_t                         slot               = 0u;
@@ -194,6 +194,7 @@ public:
     Crew(const ss::Config& cfg, size_t vocab, bool batch_step = false)
         : cfg_(cfg), vocab_(vocab), batch_step_(batch_step), reduce_(cfg.world), shards_(cfg.world),
           batch_shards_(cfg.world), argmax_1_(cfg.world), batch_argmax_(cfg.world), mtp_shards_(cfg.world),
+          mtp_topk_(cfg.world),
           mtp_slots_(cfg.mtp ? std::max(1u, cfg.max_slots) : 0u) {}
     ~Crew() override { stop(); }
     Crew(const Crew&)            = delete;
@@ -244,6 +245,19 @@ public:
     }
 
     const std::vector<std::vector<float>>& mtp_shards_ref() const noexcept { return mtp_shards_; }
+
+    // DSpark parallel top-k draft: each rank extracts its local top-k per draft row directly from its pinned
+    // scratch_host_ptr() D2H buffer in parallel, leaving only `5 * k` pairs per rank in `mtp_topk_`.
+    bool mtp_draft_topk_inplace(uint32_t slot, int32_t p, int32_t anchor, const std::vector<int32_t>& meta,
+                                const std::vector<int32_t>& list, uint32_t k, std::string& err) {
+        Work w{Work::Order::MtpDraftTopK, slot, p, anchor, true};
+        w.count = k;
+        w.meta  = &meta;
+        w.list  = &list;
+        return run(w, err);
+    }
+
+    const std::vector<ss::RankMtpTopK>& mtp_topk_ref() const noexcept { return mtp_topk_; }
 
     // DSpark: the draft block of slot `slot` at `p` after `anchor` on every rank; each rank's logits shard of its draft
     // rows into `shards` (ss::gather_draft_rows joins them).
@@ -399,7 +413,8 @@ private:
         uint64_t seen = 0u;
         Work     w;
         while (ok && wait_work(seen, w)) {
-            ok = apply(r, w, shards_[i], batch_shards_[i], argmax_1_[i], batch_argmax_[i], mtp_shards_[i], err);
+            ok = apply(r, w, shards_[i], batch_shards_[i], argmax_1_[i], batch_argmax_[i], mtp_shards_[i], mtp_topk_[i],
+                       err);
             report(i, ok, err);
         }
         r.card.shut();
@@ -429,19 +444,25 @@ private:
         return ss::step_row(r, ss::BatchRow{slot, pos, token, want, want_greedy}, shard, err, argmax_out);
     }
 
-    static bool apply_mtp(ss::Rank& r, const Work& w, std::vector<float>& shard, std::string& err) {
+    static bool apply_mtp(ss::Rank& r, const Work& w, std::vector<float>& shard, ss::RankMtpTopK& topk_out,
+                          std::string& err) {
         if (w.order == Work::Order::MtpCommit) return ss::mtp_commit(r, w.slot, w.position, w.count, w.tap, err);
         if (w.meta == nullptr || w.list == nullptr) return (err = "DSpark draft work missing its lists", false);
+        if (w.order == Work::Order::MtpDraftTopK) {
+            return ss::mtp_draft_topk(r, w.slot, w.position, w.token, *w.meta, *w.list, w.count, topk_out, err);
+        }
         return ss::mtp_draft(r, w.slot, w.position, w.token, *w.meta, *w.list, shard, err);
     }
 
     static bool apply(ss::Rank& r, const Work& w, std::vector<float>& shard,
                       std::vector<std::vector<float>>& batch_shards, ss::RankArgmax& argmax_1,
-                      std::vector<ss::RankArgmax>& batch_argmax, std::vector<float>& mtp_shard, std::string& err) {
+                      std::vector<ss::RankArgmax>& batch_argmax, std::vector<float>& mtp_shard,
+                      ss::RankMtpTopK& mtp_topk, std::string& err) {
         if (w.order == Work::Order::Reset) return ss::reset_slot(r, w.slot, err);
         if (w.order == Work::Order::Rollback) return ss::rollback_slot(r, w.slot, w.tail, w.committed, err);
-        if (w.order == Work::Order::MtpCommit || w.order == Work::Order::MtpDraft) {
-            return apply_mtp(r, w, mtp_shard, err);
+        if (w.order == Work::Order::MtpCommit || w.order == Work::Order::MtpDraft ||
+            w.order == Work::Order::MtpDraftTopK) {
+            return apply_mtp(r, w, mtp_shard, mtp_topk, err);
         }
         if (w.order == Work::Order::StepBatch) {
             if (w.rows == nullptr) return (err = "step_batch work missing rows", false);
@@ -583,6 +604,7 @@ private:
     std::vector<ss::RankArgmax>                         argmax_1_;
     std::vector<std::vector<ss::RankArgmax>>            batch_argmax_;
     std::vector<std::vector<float>>                     mtp_shards_;  // DSpark: each rank's draft logits shard
+    std::vector<ss::RankMtpTopK>                        mtp_topk_;    // DSpark: each rank's parallel top-k draft cands
     std::vector<MtpSlot>                                mtp_slots_;   // DSpark: a chat slot's tap rows and rings
     std::vector<std::unique_ptr<ss::Rank>> ranks_;
     std::vector<std::thread>               threads_;
@@ -704,10 +726,10 @@ public:
         std::string          why;
         if (!flush(slot, *s, p, err)) return false;
         if (!s->ring.draft_lists(p, ss::kMtpDraftRows, ss::kMtpListWidth, meta, list, &why)) return skip(why);
-        if (!crew_.mtp_draft_inplace(slot, p, anchor, meta, list, err)) return false;
+        if (!crew_.mtp_draft_topk_inplace(slot, p, anchor, meta, list, kWalkCandidates, err)) return false;
         s->ring.drafted(p, ss::kMtpDraftRows);
-        if (!ss::mtp_walk_sharded(cfg_, tables_.pairs(), crew_.mtp_shards_ref(), crew_.vocab(), anchor, depth,
-                                  kWalkCandidates, out, why)) {
+        if (!ss::mtp_walk_topk(cfg_, tables_.pairs(), crew_.mtp_topk_ref(), crew_.vocab(), anchor, depth,
+                               kWalkCandidates, out, why)) {
             return skip(why);
         }
         return true;

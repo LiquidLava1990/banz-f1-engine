@@ -118,10 +118,11 @@ struct MmeAttnCache {
     bool           kernels_tried = false;
     bool           logged_active = false;
 
-    // 3-bank per-q_chunk HBM staging: bank 0 (kind 0/1), bank 1 (kind 3), bank 2 (kind 2); 192 x 24 KiB + 16 KiB dummy.
-    // Keeps total mme_attn chains <= 3,840 (< 4,096 MME_ATTN_MAX_CH) so 8K-16K soak stays 100% cache-hit.
+    // 6-bank per-q_chunk HBM staging: bank 0 (kind 0/1), bank 1 (kind 3), banks 2..5 (middle kinds 2,4,5,6);
+    // 384 x 24 KiB + 16 KiB dummy (9.02 MiB). Middle bank rotation activates when MME_ATTN_MAX_CH >= 8192 so
+    // 8K-16K prefill avoids mid-layer flush_batch() stalls without thrashing the chain cache (<= 7,680 < 8,192).
     static constexpr uint32_t kMaxQChunks   = 64u;
-    static constexpr uint32_t kScrBanks     = 3u;
+    static constexpr uint32_t kScrBanks     = 6u;
     static constexpr uint32_t kTotalSlots   = kMaxQChunks * kScrBanks;
     static constexpr uint64_t kSlotBytes    = 24576ULL;
     ::ge::HbmAlloc hbm_scr{};
@@ -589,7 +590,14 @@ struct MmeAttnCache {
 
     static uint32_t scr_slot(uint32_t q_chunk, uint32_t tile_kind) noexcept {
         if (q_chunk >= kMaxQChunks) return 0u;
-        const uint32_t bank = (tile_kind == 3u) ? 1u : (tile_kind == 2u ? 2u : 0u);
+        uint32_t bank = 0u;
+        if (tile_kind == 3u) {
+            bank = 1u;
+        } else if (tile_kind == 2u) {
+            bank = 2u;
+        } else if (tile_kind >= 4u && tile_kind <= 6u) {
+            bank = tile_kind - 1u;
+        }
         return bank * kMaxQChunks + q_chunk;
     }
 
@@ -1107,9 +1115,15 @@ struct MmeAttnCache {
                         w_alloc_tile(qc, off);
                         n_qc_tiles = 1u;
                     }
+                    static constexpr uint32_t kMidKinds[4] = {2u, 4u, 5u, 6u};
+                    const bool rotate_mid = mme_attn_max_ch() >= 8192u;
                     for (uint32_t ti = 0u; ti < n_qc_tiles; ++ti) {
                         ws.metas[base_meta + ti].kind =
-                            (n_qc_tiles == 1u) ? 0u : (ti == 0u ? 1u : (ti + 1u == n_qc_tiles ? 3u : 2u));
+                            (n_qc_tiles == 1u)
+                                ? 0u
+                                : (ti == 0u ? 1u
+                                            : (ti + 1u == n_qc_tiles ? 3u
+                                                                     : (rotate_mid ? kMidKinds[(ti - 1u) & 3u] : 2u)));
                     }
                     if (u_tot > ws.max_u) ws.max_u = u_tot;
                 }

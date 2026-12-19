@@ -268,14 +268,20 @@ using TapSink = std::function<bool(const dw::RankDriver&, uint64_t arena, const 
 // dynamically (multiple of 128), while bits/summ only require >= the size for S. Shrinking scores
 // from full compiled ip.slots (up to 65536) to the smallest power-of-2 multiple of 128 covering
 // the launch's max active compressed slot cuts idx_allreduce bytes and packs idx_score onto all 24 TPCs.
-inline bool active_idx_on() {
-    const char* v = std::getenv("BANZ_DSV41_ACTIVE_IDX_SLOTS");
-    return v == nullptr || v[0] != '0';
+inline bool active_idx_on() noexcept {
+    static const bool on = []() noexcept {
+        const char* v = std::getenv("BANZ_DSV41_ACTIVE_IDX_SLOTS");
+        return v == nullptr || v[0] != '0';
+    }();
+    return on;
 }
 
-inline bool skip_slot_zero_on() {
-    const char* v = std::getenv("BANZ_DSV41_SKIP_SLOT_ZERO");
-    return v == nullptr || v[0] != '0';
+inline bool skip_slot_zero_on() noexcept {
+    static const bool on = []() noexcept {
+        const char* v = std::getenv("BANZ_DSV41_SKIP_SLOT_ZERO");
+        return v == nullptr || v[0] != '0';
+    }();
+    return on;
 }
 
 struct ActiveIdxLayerOps {
@@ -1529,7 +1535,7 @@ inline bool launch_active_idx_op(
             params.box_size[1]  = std::max(1u, (lo.rows + kTpcs - 1u) / kTpcs);
             params.box_size[2]  = 1u;
         }
-        if (r.active_idx.launches.size() >= 128u) {
+        if (r.active_idx.launches.size() >= 256u) {
             for (auto& kv : r.active_idx.launches) {
                 if (kv.second.valid()) dev.free_prepared_launch(kv.second);
             }
@@ -2424,6 +2430,9 @@ inline bool write_batch_meta(Rank& r, BucketPlan& b, const std::vector<int32_t>&
     const bool card_topk = r.cfg->indexer, whole = meta_slab_on();
     if (whole && card_topk && b.slab != nullptr && b.views.kv.size() == r.list_slice.size()) {
         const size_t nrows = positions.size();
+        const int32_t* first_ring_mdst = nullptr;
+        uint32_t       first_ring_w    = 0u;
+        uint32_t       first_ring_lw   = 0u;
         for (size_t i = 0; i < b.views.kv.size(); ++i) {
             const dw::DenseKvVa& kv = b.views.kv[i];
             const auto& sl = b.slab->slice(i);
@@ -2457,21 +2466,33 @@ inline bool write_batch_meta(Rank& r, BucketPlan& b, const std::vector<int32_t>&
                     return (err = "layer " + std::to_string(kv.layer) + ": batched list past its slab part", false);
                 }
                 int32_t* mdst = reinterpret_cast<int32_t*>(b.slab->data() + sl.mask_offset);
-                const bool w_pow2 = (w & (w - 1u)) == 0u;
-                const uint32_t w_mask = w - 1u;
-                for (size_t j = 0; j < nrows; ++j) {
-                    const int32_t p = positions[j];
-                    int32_t* mrow = mdst + j * kv.list_width;
-                    if (p < 0) {
-                        std::memset(mrow, 0xFF, size_t(w) * 4u);
-                    } else {
-                        const uint32_t oldest = (w_pow2 ? (static_cast<uint32_t>(p) & w_mask)
-                                                        : (static_cast<uint32_t>(p) % w)) + 1u;
-                        for (uint32_t k = 0; k < w; ++k) {
-                            uint32_t s = oldest + k;
-                            if (s >= w) s -= w;
-                            mrow[k] = static_cast<int32_t>(s) > p ? -1 : static_cast<int32_t>(s);
+                if (first_ring_mdst != nullptr && first_ring_w == w) {
+                    const size_t w_bytes = size_t(w) * 4u;
+                    for (size_t j = 0; j < nrows; ++j) {
+                        std::memcpy(mdst + j * kv.list_width, first_ring_mdst + j * first_ring_lw, w_bytes);
+                    }
+                } else {
+                    const bool w_pow2 = (w & (w - 1u)) == 0u;
+                    const uint32_t w_mask = w - 1u;
+                    for (size_t j = 0; j < nrows; ++j) {
+                        const int32_t p = positions[j];
+                        int32_t* mrow = mdst + j * kv.list_width;
+                        if (p < 0) {
+                            std::memset(mrow, 0xFF, size_t(w) * 4u);
+                        } else {
+                            const uint32_t oldest = (w_pow2 ? (static_cast<uint32_t>(p) & w_mask)
+                                                            : (static_cast<uint32_t>(p) % w)) + 1u;
+                            for (uint32_t k = 0; k < w; ++k) {
+                                uint32_t s = oldest + k;
+                                if (s >= w) s -= w;
+                                mrow[k] = static_cast<int32_t>(s) > p ? -1 : static_cast<int32_t>(s);
+                            }
                         }
+                    }
+                    if (first_ring_mdst == nullptr) {
+                        first_ring_mdst = mdst;
+                        first_ring_w    = w;
+                        first_ring_lw   = kv.list_width;
                     }
                 }
             }
@@ -2633,7 +2654,7 @@ inline bool batch_inputs(Rank& r, const BatchRow* rows, const Launch& l, const a
         }
         const size_t width = t.width();
         std::shared_ptr<const SharedEngramRows> gathered_sp;
-        if (shared_engram_on() && r.cfg->world > 1u && r.reduce != nullptr && n >= 16u) {
+        if (shared_engram_on() && r.cfg->world > 1u && r.reduce != nullptr && n >= 4u) {
             const auto st = SharedEngramState::for_crew(r.reduce);
             const uint64_t key = SharedEngramState::hash_ids(ids.data(), ids.size(), r.cfg->world);
             if (r.rank == 0u) {
@@ -2819,13 +2840,25 @@ inline bool read_batch_logits(Rank& r, const BucketPlan& b, const BatchRow* rows
         if (argmax_out != nullptr && i < argmax_out->size()) (*argmax_out)[i] = RankArgmax{};
     }
     for (const auto& [first, count] : logit_runs(rows, l, argmax_out != nullptr)) {
-        std::vector<float> run(count * shard_elems);
-        if (!r.card.get(b.arena + buf->offset + first * len, run.data(), run.size() * 4u, err)) {
-            return (err = "step.logits read back: " + err, false);
+        const uint64_t total_bytes = uint64_t(count) * len;
+        const float*   run_data    = nullptr;
+        std::vector<float> run_heap;
+        auto& dev = r.card.dev();
+        if (dev.scratch_host_ptr() != nullptr && dev.scratch_dev_va() != 0ULL && total_bytes <= dev.scratch_bytes()) {
+            if (!dev.memcpy_d2h(dev.scratch_dev_va(), b.arena + buf->offset + first * len, total_bytes, nullptr, &err)) {
+                return (err = "step.logits read back: " + err, false);
+            }
+            run_data = reinterpret_cast<const float*>(dev.scratch_host_ptr());
+        } else {
+            run_heap.resize(count * shard_elems);
+            if (!r.card.get(b.arena + buf->offset + first * len, run_heap.data(), total_bytes, err)) {
+                return (err = "step.logits read back: " + err, false);
+            }
+            run_data = run_heap.data();
         }
         for (size_t k = 0; k < count; ++k) {
             const size_t    idx     = l.at[first + k];
-            const float*    row_ptr = run.data() + k * shard_elems;
+            const float*    row_ptr = run_data + k * shard_elems;
             const BatchRow& w       = rows[idx];
             if (w.want_greedy && argmax_out != nullptr && idx < argmax_out->size()) {
                 (*argmax_out)[idx] = scan_argmax_shard(row_ptr, shard_elems);
@@ -3396,6 +3429,141 @@ inline bool mtp_walk_sharded(const mtp::MtpConfig& cfg, const banz::spec::PairTa
         }
     }
     out = mtp::greedy_markov_walk_candidates(cfg, pairs, ids.data(), unary.data(), k, steps, anchor).tokens;
+    return true;
+}
+
+// Per-rank top-k draft candidates (computed in parallel across TP rank threads directly over the pinned
+// scratch_host_ptr() D2H buffer, avoiding full 5.2 MiB host gather & single-threaded 5.17M-float scan).
+struct MtpCand {
+    float   val = -std::numeric_limits<float>::infinity();
+    int32_t id  = -1;
+};
+
+struct RankMtpTopK {
+    uint32_t             shard_elems = 0u;
+    uint32_t             k           = 0u;
+    std::vector<MtpCand> rows;  // [kMtpDraftRows * k], padded with id = -1 when < k finite entries
+};
+
+inline void extract_rank_mtp_topk(const float* logits, size_t shard_elems, uint32_t k, RankMtpTopK& out) {
+    out.shard_elems = static_cast<uint32_t>(shard_elems);
+    out.k           = k;
+    out.rows.assign(size_t(kMtpDraftRows) * k, MtpCand{});
+    if (k == 0u || shard_elems == 0u) return;
+    const auto worse = [](const MtpCand& a, const MtpCand& b) noexcept {
+        return a.val > b.val || (a.val == b.val && a.id < b.id);
+    };
+    std::vector<MtpCand> heap;
+    heap.reserve(k);
+    for (uint32_t s = 0u; s < kMtpDraftRows; ++s) {
+        heap.clear();
+        const float* row = logits + size_t(s) * shard_elems;
+        for (size_t i = 0u; i < shard_elems; ++i) {
+            const float x = row[i];
+            if (!std::isfinite(x)) continue;
+            const int32_t id = static_cast<int32_t>(i);
+            if (heap.size() < k) {
+                heap.push_back(MtpCand{x, id});
+                if (heap.size() == k) std::make_heap(heap.begin(), heap.end(), worse);
+            } else {
+                const MtpCand& worst = heap.front();
+                if (x > worst.val || (x == worst.val && id < worst.id)) {
+                    std::pop_heap(heap.begin(), heap.end(), worse);
+                    heap.back() = MtpCand{x, id};
+                    std::push_heap(heap.begin(), heap.end(), worse);
+                }
+            }
+        }
+        MtpCand* dst = out.rows.data() + size_t(s) * k;
+        for (size_t i = 0u; i < heap.size(); ++i) dst[i] = heap[i];
+    }
+}
+
+inline bool mtp_walk_topk(const mtp::MtpConfig& cfg, const banz::spec::PairTables& pairs,
+                          const std::vector<RankMtpTopK>& parts, size_t vocab, int32_t anchor,
+                          uint32_t depth, uint32_t k, std::vector<int32_t>& out, std::string& err) {
+    out.clear();
+    if (parts.empty()) return (err = "no draft topk parts", false);
+    size_t total_vocab = 0u;
+    for (size_t rank = 0u; rank < parts.size(); ++rank) {
+        if (parts[rank].shard_elems == 0u || parts[rank].k != k ||
+            parts[rank].rows.size() != size_t(kMtpDraftRows) * k) {
+            return (err = "rank " + std::to_string(rank) + " returned malformed draft topk", false);
+        }
+        total_vocab += parts[rank].shard_elems;
+    }
+    if (total_vocab != vocab) {
+        return (err = "draft topk covered " + std::to_string(total_vocab) + " logits, not the vocab " +
+                      std::to_string(vocab),
+                false);
+    }
+    const uint32_t steps = std::min(depth, kMtpDraftRows);
+    if (steps == 0u || k == 0u) return true;
+    const auto better = [](const MtpCand& a, const MtpCand& b) noexcept {
+        return a.val > b.val || (a.val == b.val && a.id < b.id);
+    };
+    std::vector<int32_t> ids(size_t(steps) * k, -1);
+    std::vector<float>   unary(size_t(steps) * k, -std::numeric_limits<float>::infinity());
+    std::vector<MtpCand> merged;
+    merged.reserve(parts.size() * k);
+    for (uint32_t s = 0u; s < steps; ++s) {
+        merged.clear();
+        size_t base_id = 0u;
+        for (size_t rank = 0u; rank < parts.size(); ++rank) {
+            const MtpCand* src = parts[rank].rows.data() + size_t(s) * k;
+            for (uint32_t j = 0u; j < k; ++j) {
+                if (src[j].id < 0) continue;
+                merged.push_back(MtpCand{src[j].val, static_cast<int32_t>(base_id) + src[j].id});
+            }
+            base_id += parts[rank].shard_elems;
+        }
+        const size_t take = std::min<size_t>(k, merged.size());
+        std::partial_sort(merged.begin(), merged.begin() + std::ptrdiff_t(take), merged.end(), better);
+        const size_t row_off = size_t(s) * k;
+        for (size_t i = 0u; i < take; ++i) {
+            ids[row_off + i]   = merged[i].id;
+            unary[row_off + i] = merged[i].val;
+        }
+    }
+    out = mtp::greedy_markov_walk_candidates(cfg, pairs, ids.data(), unary.data(), k, steps, anchor).tokens;
+    return true;
+}
+
+// The draft block of chat slot `slot` at position `p` after `anchor`: runs on-card and extracts each rank's
+// top-k candidates directly from the pinned scratch_host_ptr() D2H buffer (zero full-shard heap copies).
+inline bool mtp_draft_topk(Rank& r, uint32_t slot, int32_t p, int32_t anchor, const std::vector<int32_t>& meta,
+                           const std::vector<int32_t>& list, uint32_t k, RankMtpTopK& topk_out, std::string& err) {
+    MtpPlan* d = r.mtp == nullptr ? nullptr : r.mtp->draft.get();
+    if (d == nullptr || d->views.kv.empty()) return (err = "DSpark: the rank has no draft plan", false);
+    const dw::DenseKvVa& kv = d->views.kv.front();
+    if (meta.size() != 4u * size_t(d->rows) || list.size() != size_t(kv.list_width) * d->rows) {
+        return (err = "DSpark draft: seq_meta or list off " + std::to_string(d->rows) + " rows", false);
+    }
+    Inputs in;
+    const bool ok = mtp_tables(r, *d, slot, err) && r.card.put(kv.meta_va, meta.data(), meta.size() * 4u, err) &&
+                    r.card.put(kv.mask_va, list.data(), list.size() * 4u, err) &&
+                    mtp_draft_inputs(*d, d->driver.graph().spec().residual.hc_mult, slot, p, anchor, in, err) &&
+                    execute_on(r, d->driver, d->arena, in, collective_on(r, d->driver, d->arena), err);
+    if (!ok) return false;
+    const act::PlannedBuffer* buf = d->driver.activation_plan().find("step.logits");
+    uint64_t off = 0u, len = 0u;
+    if (buf == nullptr || !logit_row(buf->bytes, kMtpDraftRows, 0u, off, len)) {
+        return (err = "DSpark draft: step.logits not planned for " + std::to_string(kMtpDraftRows) + " rows", false);
+    }
+    const size_t shard_elems = size_t(len / 4u);
+    auto& dev = r.card.dev();
+    if (dev.scratch_host_ptr() != nullptr && dev.scratch_dev_va() != 0ULL && buf->bytes <= dev.scratch_bytes()) {
+        if (!dev.memcpy_d2h(dev.scratch_dev_va(), d->arena + buf->offset, buf->bytes, nullptr, &err)) {
+            return (err = "DSpark draft logits read back: " + err, false);
+        }
+        extract_rank_mtp_topk(reinterpret_cast<const float*>(dev.scratch_host_ptr()), shard_elems, k, topk_out);
+        return true;
+    }
+    std::vector<float> tmp(size_t(buf->bytes / 4u));
+    if (!r.card.get(d->arena + buf->offset, tmp.data(), buf->bytes, err)) {
+        return (err = "DSpark draft logits read back: " + err, false);
+    }
+    extract_rank_mtp_topk(tmp.data(), shard_elems, k, topk_out);
     return true;
 }
 
