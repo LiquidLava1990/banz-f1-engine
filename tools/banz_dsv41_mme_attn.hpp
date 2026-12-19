@@ -119,6 +119,7 @@ struct MmeAttnCache {
     bool           logged_active = false;
 
     // 3-bank per-q_chunk HBM staging: bank 0 (kind 0/1), bank 1 (kind 3), bank 2 (kind 2); 192 x 24 KiB + 16 KiB dummy.
+    // Keeps total mme_attn chains <= 3,840 (< 4,096 MME_ATTN_MAX_CH) so 8K-16K soak stays 100% cache-hit.
     static constexpr uint32_t kMaxQChunks   = 64u;
     static constexpr uint32_t kScrBanks     = 3u;
     static constexpr uint32_t kTotalSlots   = kMaxQChunks * kScrBanks;
@@ -142,8 +143,13 @@ struct MmeAttnCache {
     uint64_t                                 use_tick = 0ULL;
 
     // Per-step D2H cache (cleared via begin_step()).
+    struct HostSeqMetaView {
+        const int32_t* ptr  = nullptr;
+        size_t         ints = 0u;
+    };
     std::vector<int32_t>                             h_row_slots;
     bool                                             have_row_slots = false;
+    std::unordered_map<uint64_t, HostSeqMetaView>    host_seq_meta;
     std::unordered_map<uint64_t, std::vector<int32_t>> step_seq_meta;
     std::unordered_map<uint64_t, std::vector<int32_t>> step_mask_lists;
     // Keyed by (bt_va, slot): 1 row of block_tables per unique active slot.
@@ -232,6 +238,7 @@ struct MmeAttnCache {
     void begin_step() {
         ++step_gen;
         have_row_slots = false;
+        host_seq_meta.clear();
         step_seq_meta.clear();
         step_mask_lists.clear();
         step_bt_rows.clear();
@@ -239,6 +246,12 @@ struct MmeAttnCache {
         step_mask_hash.clear();
         tile_metas.clear();
         slab_used = 0u;
+    }
+
+    void set_host_seq_meta(uint64_t meta_va, const int32_t* ptr, size_t ints) {
+        if (meta_va != 0ULL && ptr != nullptr && ints > 0u) {
+            host_seq_meta[meta_va] = HostSeqMetaView{ptr, ints};
+        }
     }
 
     void reset_ht() {
@@ -771,13 +784,20 @@ struct MmeAttnCache {
             }
             have_row_slots = true;
         }
-        auto sm_it = step_seq_meta.find(lp.seq_meta_va);
-        if (sm_it == step_seq_meta.end()) {
-            std::vector<int32_t> buf(size_t(eff_rows) * 4u);
-            if (!CompactMoeCache::copy_d2h(dev, lp.seq_meta_va, buf.data(), buf.size() * sizeof(int32_t), err)) {
-                return false;
+        const int32_t* seq_meta = nullptr;
+        auto hm_it = host_seq_meta.find(lp.seq_meta_va);
+        if (hm_it != host_seq_meta.end() && hm_it->second.ints >= size_t(eff_rows) * 4u) {
+            seq_meta = hm_it->second.ptr;
+        } else {
+            auto sm_it = step_seq_meta.find(lp.seq_meta_va);
+            if (sm_it == step_seq_meta.end()) {
+                std::vector<int32_t> buf(size_t(eff_rows) * 4u);
+                if (!CompactMoeCache::copy_d2h(dev, lp.seq_meta_va, buf.data(), buf.size() * sizeof(int32_t), err)) {
+                    return false;
+                }
+                sm_it = step_seq_meta.emplace(lp.seq_meta_va, std::move(buf)).first;
             }
-            sm_it = step_seq_meta.emplace(lp.seq_meta_va, std::move(buf)).first;
+            seq_meta = sm_it->second.data();
         }
         auto ml_it = step_mask_lists.find(lp.mask_va);
         if (ml_it == step_mask_lists.end()) {
@@ -790,7 +810,6 @@ struct MmeAttnCache {
         auto t_d1 = prof_on ? now() : t_d0;
         if (prof_on) ma_d2h += ms(t_d0, t_d1);
 
-        const auto& seq_meta = sm_it->second;
         const auto& mask_lst = ml_it->second;
         const int32_t w = static_cast<int32_t>(lp.sliding_window);
         bool needs_bt = false;

@@ -1687,6 +1687,19 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
                 ma_active_rows = static_cast<uint32_t>(std::min<size_t>(last_real, ma->rows));
             }
             r.mme_attn.begin_step();
+            for (const auto& bkv : r.buckets) {
+                const BucketPlan* bp = bkv.second.get();
+                if (bp != nullptr && bp->arena == arena && bp->slab != nullptr) {
+                    for (size_t i = 0u; i < bp->views.kv.size(); ++i) {
+                        const auto& sl = bp->slab->slice(i);
+                        r.mme_attn.set_host_seq_meta(
+                            bp->views.kv[i].meta_va,
+                            reinterpret_cast<const int32_t*>(bp->slab->data() + sl.seq_meta_offset),
+                            sl.seq_meta_bytes / sizeof(int32_t));
+                    }
+                    break;
+                }
+            }
             const auto lmask   = ma->layer_mask;
             auto orig_skip     = bufs.op_hooks.skip;
             auto orig_sync     = bufs.op_hooks.sync_after;

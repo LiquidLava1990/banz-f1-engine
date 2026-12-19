@@ -951,6 +951,12 @@ public:
                            LaunchTimingUs* timing = nullptr,
                            std::string* err_msg = nullptr,
                            double timeout_ms = 5000.0);
+    // Compiles and executes a transient multi-op chain synchronously using the pre-allocated
+    // 4 MiB ECB staging buffer (`ecb_hbm_dev_va_`) with zero SCAL pool allocations.
+    bool launch_temp_chain_sync(const std::vector<ChainOpSpec>& ops,
+                                const ChainBuildOptions& opts = {},
+                                std::string* err_msg = nullptr,
+                                double timeout_ms = 5000.0);
     // The CCB of `launch_chain_sync` (its own ALLOC_BARRIER_V2 / DISPATCH_BARRIER pair, one CCB a chain so
     // `compute_.cg_target` stays exact and the 64 KiB ring's credit check backpressures a long run) submitted with no
     // host wait. Takes chains prepared with `in_chain_sob_reset=true` only, and needs `has_async_chain()`.

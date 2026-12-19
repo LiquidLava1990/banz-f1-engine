@@ -787,42 +787,154 @@ struct CompactMoeCache {
                 if (err != nullptr) *err = "compact_moe: missing swiglu kernel for overflow";
                 return false;
             }
-            const uint64_t h_row_bytes = uint64_t(lp.hidden) * 2ULL;
-            for (const OvfChunk& ch : h_ovf_chunks) {
-                if (!copy_h2d(dev, lp.ovf_tok_va, ch.tok.data(), lp.m_exp * sizeof(int32_t), err)) return false;
-                if (!copy_h2d(dev, lp.ovf_w_va, ch.w.data(), lp.m_exp * sizeof(float), err)) return false;
-                const uint32_t t_w1 = ch.local_e * 2u;
-                const uint32_t t_w3 = ch.local_e * 2u + 1u;
-                const uint32_t t_w2 = ch.local_e;
-                // Use synchronous direct launches so rare overflow chunks never allocate PreparedChain
-                // buffers from the shared chain slab after StepExecutor fills it.
-                const auto gather_p = make_gather_params(lp.ffn_in_q8_va, lp.rows, lp.ovf_tok_va, lp.ovf_x_va,
-                                                         lp.dummy_sc_va, lp.hidden, lp.m_exp);
-                if (!dev.launch_tpc_sync(gather_p, nullptr, err)) return false;
-                for (const auto& ep : lp.up_expands[t_w1]) {
-                    if (!dev.launch_tpc_sync(ep, nullptr, err)) return false;
+            const uint64_t h_row_bytes   = uint64_t(lp.hidden) * 2ULL;
+            const uint64_t up_row_bytes  = uint64_t(2u * lp.inter) * 2ULL;
+            const uint64_t act_row_bytes = uint64_t(lp.inter) * 2ULL;
+            const uint32_t n_ovf         = static_cast<uint32_t>(h_ovf_chunks.size());
+            const uint32_t total_ovf     = n_ovf * lp.m_exp;
+
+            // Fast zero-alloc single-chain batched overflow: after `lp.chain` finishes,
+            // `bkt_tok_va`, `route_w_va`, `x_bkt_va`, `moe_gu_va`, and `moe_act_va` are dead
+            // scratch (up to `lp.cap` rows), while `moe_rout_va[0..cap-1]` stays untouched.
+            // Execute all overflow chunks in ONE transient chain inside the idle 4 MiB ECB buffer,
+            // expanding each overflowing expert's weights once across all its consecutive chunks.
+            bool ran_batched_ovf = false;
+            static const bool batch_ovf_on = []() noexcept {
+                const char* v = std::getenv("BANZ_DSV41_BATCH_OVF");
+                return v == nullptr || v[0] != '0';
+            }();
+            if (batch_ovf_on && total_ovf > 0u && total_ovf <= lp.cap) {
+                for (uint32_t c = 0u; c < n_ovf; ++c) {
+                    const uint32_t base = c * lp.m_exp;
+                    std::memcpy(h_bkt_tok.data() + base, h_ovf_chunks[c].tok.data(), lp.m_exp * sizeof(int32_t));
+                    std::memcpy(h_bkt_w.data() + base, h_ovf_chunks[c].w.data(), lp.m_exp * sizeof(float));
                 }
-                if (!dev.launch_mme_sync(pi.tmpl_up, lp.ovf_x_va, lp.up_bank_vas[t_w1], lp.ovf_gu_va, nullptr, err)) {
+                if (!copy_h2d(dev, lp.bkt_tok_va, h_bkt_tok.data(), total_ovf * sizeof(int32_t), err)) return false;
+                if (!copy_h2d(dev, lp.route_w_va, h_bkt_w.data(), total_ovf * sizeof(float), err)) return false;
+
+                std::vector<::ge::ChainOpSpec> ovf_ops;
+                ovf_ops.reserve(size_t(n_ovf) * 8u + 4u);
+                uint8_t prev_grp = 0xFFu;
+                auto next_wait = [&]() noexcept -> ::ge::ChainBarrierMode {
+                    if (prev_grp == ::ge::kScalGroupMme) return ::ge::ChainBarrierMode::kWaitMme;
+                    if (prev_grp == ::ge::kScalGroupTpc) return ::ge::ChainBarrierMode::kWaitTpc;
+                    return ::ge::ChainBarrierMode::kNone;
+                };
+                auto add_tpc = [&](const ::ge::TpcLaunchParams& p) {
+                    ::ge::ChainOpSpec cop{};
+                    cop.engine_group = ::ge::kScalGroupTpc;
+                    cop.wait_before  = next_wait();
+                    cop.tpc          = p;
+                    ovf_ops.push_back(std::move(cop));
+                    prev_grp = ::ge::kScalGroupTpc;
+                };
+                auto add_mme = [&](const ::ge::MmeDescriptorTemplate* tmpl, uint64_t a, uint64_t b, uint64_t c) {
+                    ::ge::ChainOpSpec cop{};
+                    cop.engine_group = ::ge::kScalGroupMme;
+                    cop.wait_before  = next_wait();
+                    cop.mme_tmpl     = tmpl;
+                    cop.mme_addr_a   = a;
+                    cop.mme_addr_b   = b;
+                    cop.mme_addr_c   = c;
+                    ovf_ops.push_back(std::move(cop));
+                    prev_grp = ::ge::kScalGroupMme;
+                };
+
+                // 1. Gather all overflow rows into dead `x_bkt_va`.
+                add_tpc(make_gather_params(lp.ffn_in_q8_va, lp.rows, lp.bkt_tok_va, lp.x_bkt_va,
+                                           lp.dummy_sc_va, lp.hidden, total_ovf));
+
+                // 2. Up projections (w1, w3) grouped by consecutive chunks of each overflowing expert.
+                uint32_t c_idx = 0u;
+                while (c_idx < n_ovf) {
+                    const uint32_t e_id = h_ovf_chunks[c_idx].local_e;
+                    uint32_t c_end = c_idx + 1u;
+                    while (c_end < n_ovf && h_ovf_chunks[c_end].local_e == e_id) ++c_end;
+                    const uint32_t t_w1 = e_id * 2u;
+                    const uint32_t t_w3 = e_id * 2u + 1u;
+                    for (const auto& ep : lp.up_expands[t_w1]) add_tpc(ep);
+                    for (uint32_t c = c_idx; c < c_end; ++c) {
+                        add_mme(&pi.tmpl_up,
+                                lp.x_bkt_va + uint64_t(c) * lp.m_exp * h_row_bytes,
+                                lp.up_bank_vas[t_w1],
+                                lp.moe_gu_va + uint64_t(c) * lp.m_exp * up_row_bytes);
+                    }
+                    for (const auto& ep : lp.up_expands[t_w3]) add_tpc(ep);
+                    for (uint32_t c = c_idx; c < c_end; ++c) {
+                        add_mme(&pi.tmpl_up,
+                                lp.x_bkt_va + uint64_t(c) * lp.m_exp * h_row_bytes,
+                                lp.up_bank_vas[t_w3],
+                                lp.moe_gu_va + uint64_t(c) * lp.m_exp * up_row_bytes + uint64_t(lp.inter) * 2ULL);
+                    }
+                    c_idx = c_end;
+                }
+
+                // 3. Single SwiGLU over all `total_ovf` rows.
+                add_tpc(make_swiglu_params(*swiglu_slot, lp.moe_gu_va, lp.route_w_va, lp.moe_act_va,
+                                           lp.inter, total_ovf));
+
+                // 4. Down projections (w2) grouped by expert, writing directly to `moe_rout_va[row_base]`.
+                c_idx = 0u;
+                while (c_idx < n_ovf) {
+                    const uint32_t e_id = h_ovf_chunks[c_idx].local_e;
+                    uint32_t c_end = c_idx + 1u;
+                    while (c_end < n_ovf && h_ovf_chunks[c_end].local_e == e_id) ++c_end;
+                    const uint32_t t_w2 = e_id;
+                    for (const auto& ep : lp.down_expands[t_w2]) add_tpc(ep);
+                    for (uint32_t c = c_idx; c < c_end; ++c) {
+                        add_mme(&pi.tmpl_down,
+                                lp.moe_act_va + uint64_t(c) * lp.m_exp * act_row_bytes,
+                                lp.down_bank_vas[t_w2],
+                                lp.moe_rout_va + uint64_t(h_ovf_chunks[c].row_base) * h_row_bytes);
+                    }
+                    c_idx = c_end;
+                }
+
+                std::string batch_err;
+                if (dev.launch_temp_chain_sync(ovf_ops, default_chain_opts(), &batch_err, 5000.0)) {
+                    ovf_chunks_run += n_ovf;
+                    ran_batched_ovf = true;
+                } else if (dev.poisoned()) {
+                    if (err != nullptr) *err = batch_err;
                     return false;
                 }
-                for (const auto& ep : lp.up_expands[t_w3]) {
-                    if (!dev.launch_tpc_sync(ep, nullptr, err)) return false;
+            }
+
+            if (!ran_batched_ovf) {
+                for (const OvfChunk& ch : h_ovf_chunks) {
+                    if (!copy_h2d(dev, lp.ovf_tok_va, ch.tok.data(), lp.m_exp * sizeof(int32_t), err)) return false;
+                    if (!copy_h2d(dev, lp.ovf_w_va, ch.w.data(), lp.m_exp * sizeof(float), err)) return false;
+                    const uint32_t t_w1 = ch.local_e * 2u;
+                    const uint32_t t_w3 = ch.local_e * 2u + 1u;
+                    const uint32_t t_w2 = ch.local_e;
+                    const auto gather_p = make_gather_params(lp.ffn_in_q8_va, lp.rows, lp.ovf_tok_va, lp.ovf_x_va,
+                                                             lp.dummy_sc_va, lp.hidden, lp.m_exp);
+                    if (!dev.launch_tpc_sync(gather_p, nullptr, err)) return false;
+                    for (const auto& ep : lp.up_expands[t_w1]) {
+                        if (!dev.launch_tpc_sync(ep, nullptr, err)) return false;
+                    }
+                    if (!dev.launch_mme_sync(pi.tmpl_up, lp.ovf_x_va, lp.up_bank_vas[t_w1], lp.ovf_gu_va, nullptr, err)) {
+                        return false;
+                    }
+                    for (const auto& ep : lp.up_expands[t_w3]) {
+                        if (!dev.launch_tpc_sync(ep, nullptr, err)) return false;
+                    }
+                    if (!dev.launch_mme_sync(pi.tmpl_up, lp.ovf_x_va, lp.up_bank_vas[t_w3],
+                                             lp.ovf_gu_va + uint64_t(lp.inter) * 2ULL, nullptr, err)) {
+                        return false;
+                    }
+                    const auto swiglu_p = make_swiglu_params(*swiglu_slot, lp.ovf_gu_va, lp.ovf_w_va, lp.ovf_act_va,
+                                                             lp.inter, lp.m_exp);
+                    if (!dev.launch_tpc_sync(swiglu_p, nullptr, err)) return false;
+                    for (const auto& ep : lp.down_expands[t_w2]) {
+                        if (!dev.launch_tpc_sync(ep, nullptr, err)) return false;
+                    }
+                    if (!dev.launch_mme_sync(pi.tmpl_down, lp.ovf_act_va, lp.down_bank_vas[t_w2],
+                                             lp.moe_rout_va + uint64_t(ch.row_base) * h_row_bytes, nullptr, err)) {
+                        return false;
+                    }
+                    ++ovf_chunks_run;
                 }
-                if (!dev.launch_mme_sync(pi.tmpl_up, lp.ovf_x_va, lp.up_bank_vas[t_w3],
-                                         lp.ovf_gu_va + uint64_t(lp.inter) * 2ULL, nullptr, err)) {
-                    return false;
-                }
-                const auto swiglu_p = make_swiglu_params(*swiglu_slot, lp.ovf_gu_va, lp.ovf_w_va, lp.ovf_act_va,
-                                                         lp.inter, lp.m_exp);
-                if (!dev.launch_tpc_sync(swiglu_p, nullptr, err)) return false;
-                for (const auto& ep : lp.down_expands[t_w2]) {
-                    if (!dev.launch_tpc_sync(ep, nullptr, err)) return false;
-                }
-                if (!dev.launch_mme_sync(pi.tmpl_down, lp.ovf_act_va, lp.down_bank_vas[t_w2],
-                                         lp.moe_rout_va + uint64_t(ch.row_base) * h_row_bytes, nullptr, err)) {
-                    return false;
-                }
-                ++ovf_chunks_run;
             }
         }
         if (prof_on && rank == 0u) {
@@ -840,4 +952,5 @@ struct CompactMoeCache {
 };
 
 } // namespace banz::dsv41
+
 

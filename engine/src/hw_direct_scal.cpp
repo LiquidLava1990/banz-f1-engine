@@ -6058,6 +6058,103 @@ bool DirectScalCard::launch_chain_sync(const PreparedChain& ch,
     return true;
 }
 
+bool DirectScalCard::launch_temp_chain_sync(const std::vector<ChainOpSpec>& ops,
+                                            const ChainBuildOptions& opts,
+                                            std::string* err_msg,
+                                            double timeout_ms) {
+    if (!check_not_poisoned(err_msg)) return false;
+    if (!is_open()) {
+        if (err_msg) *err_msg = "DirectScalCard is not open";
+        return false;
+    }
+    if (ops.empty()) return true;
+    if (!ensure_chain_sync_ready(err_msg)) return false;
+    if (!ecb_host_ || ecb_size_ == 0u) {
+        if (err_msg) *err_msg = "launch_temp_chain_sync: ECB staging buffer unavailable";
+        return false;
+    }
+
+    ChainSyncConfig sync_cfg{};
+    sync_cfg.sm_index         = chain_sync_.sm_index;
+    sync_cfg.sm_base_addr     = chain_sync_.sm_base_addr;
+    sync_cfg.num_tpc          = chain_sync_.num_tpc;
+    sync_cfg.num_mme          = chain_sync_.num_mme;
+    sync_cfg.tpc_sink_sob_lbw = tpc_sink_sob_lbw_;
+    for (uint32_t k = 0u; k < ChainSyncState::kNumTpcSobs; ++k) sync_cfg.tpc_sobs[k] = chain_sync_.tpc_sobs[k];
+    for (uint32_t k = 0u; k < ChainSyncState::kNumMmeSobs; ++k) sync_cfg.mme_sobs[k] = chain_sync_.mme_sobs[k];
+    for (uint32_t i = 0u; i < chain_sync_.num_tpc && i < 24u; ++i) sync_cfg.mon_tpc[i] = chain_sync_.mon_tpc[i];
+    for (uint32_t j = 0u; j < chain_sync_.num_mme && j < 2u; ++j) sync_cfg.mon_mme[j] = chain_sync_.mon_mme[j];
+
+    CompiledChainImages compiled{};
+    if (!compile_chain_images(ops, sync_cfg, opts, compiled, err_msg)) {
+        return false;
+    }
+    const size_t tpc_sz = compiled.tpc_op_count > 0u ? compiled.tpc_img.size() : 0u;
+    const size_t mme_sz = compiled.mme_op_count > 0u ? compiled.mme_img.size() : 0u;
+    const size_t tpc_aligned = (tpc_sz + 255u) & ~static_cast<size_t>(255u);
+    const size_t total_bytes = tpc_aligned + mme_sz;
+    if (total_bytes == 0u || total_bytes > ecb_size_) {
+        if (err_msg) {
+            *err_msg = "launch_temp_chain_sync: compiled chain (" + std::to_string(total_bytes) +
+                       " B) exceeds ECB staging buffer (" + std::to_string(ecb_size_) + " B)";
+        }
+        return false;
+    }
+
+    // Drain any in-flight compute0 CCBs before overwriting the shared ECB staging buffer.
+    if (!compute_.inflight.empty()) {
+        if (!wait_compute_cg(compute_.inflight.back().first, timeout_ms, err_msg)) return false;
+    }
+
+    if (tpc_sz > 0u) std::memcpy(ecb_host_, compiled.tpc_img.data(), tpc_sz);
+    if (mme_sz > 0u) std::memcpy(ecb_host_ + tpc_aligned, compiled.mme_img.data(), mme_sz);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+
+    uint64_t base_va = ecb_dev_va_;
+    uint32_t base_ca = ecb_core_addr_;
+    if (ecb_hbm_dev_va_ != 0ULL) {
+        if (!memcpy_h2d(ecb_hbm_dev_va_, ecb_dev_va_, total_bytes, nullptr, err_msg)) return false;
+        base_va = ecb_hbm_dev_va_;
+        base_ca = ecb_hbm_core_addr_;
+    }
+
+    PreparedChain tmp{};
+    tmp.owner_scal         = scal_;
+    tmp.owner_instance_id  = scal_instance_id_;
+    tmp.kernel_epoch       = kernel_epoch_;
+    tmp.op_count           = compiled.op_count;
+    tmp.tpc_op_count       = compiled.tpc_op_count;
+    tmp.mme_op_count       = compiled.mme_op_count;
+    tmp.wave_op9_count     = compiled.wave_op9_count;
+    tmp.barrier_count      = compiled.barrier_count;
+    tmp.mme_eb_emitted     = compiled.mme_eb_emitted;
+    tmp.mme_eb_elided      = compiled.mme_eb_elided;
+    tmp.mme_eb_deferred    = compiled.mme_eb_deferred;
+    tmp.in_chain_sob_reset = compiled.in_chain_sob_reset;
+    tmp.used_sobs          = std::move(compiled.used_sobs);
+    if (tpc_sz > 0u) {
+        tmp.tpc_exec_dev_va    = base_va;
+        tmp.tpc_dyn_core_addr  = base_ca;
+        tmp.tpc_stat_chunks    = compiled.tpc_stat_chunks;
+        tmp.tpc_eng_off_chunks = compiled.tpc_eng_off_chunks;
+        tmp.tpc_single_static  = compiled.tpc_single_static;
+        tmp.tpc_image_bytes    = static_cast<uint32_t>(tpc_sz);
+    }
+    if (mme_sz > 0u) {
+        tmp.mme_exec_dev_va    = base_va + tpc_aligned;
+        tmp.mme_dyn_core_addr  = base_ca + static_cast<uint32_t>(tpc_aligned);
+        tmp.mme_stat_chunks    = compiled.mme_stat_chunks;
+        tmp.mme_eng_off_chunks = compiled.mme_eng_off_chunks;
+        tmp.mme_single_static  = compiled.mme_single_static;
+        tmp.mme_image_bytes    = static_cast<uint32_t>(mme_sz);
+    }
+    // Always refresh recipe_base0 before/after transient ECB buffer reuse.
+    reset_recipe_base_trackers();
+    const bool ok = launch_chain_sync(tmp, nullptr, err_msg, timeout_ms);
+    reset_recipe_base_trackers();
+    return ok;
+}
+
 bool build_v5_tier_qman_blob(const MmeDescriptorTemplate& tmpl,
                              uint32_t engine_id,
                              std::vector<uint8_t>& out_qman_bytes,
