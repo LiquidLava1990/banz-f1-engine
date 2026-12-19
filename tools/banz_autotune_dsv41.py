@@ -4,7 +4,7 @@
 
 Runs a SCAL hbm_shared binary/linear search followed by coordinate descent over
 runtime toggles. Evaluates candidates via either a --serve-stdio JSONL subprocess
-or an OpenAI-compatible HTTP endpoint + /metrics, enforcing strict parity and
+or an internal-compatible HTTP endpoint + /metrics, enforcing strict parity and
 zero-fallback/eviction/OOM gates.
 """
 
@@ -125,6 +125,9 @@ DEFAULT_TOGGLES: tuple[ToggleSpec, ...] = (
     ToggleSpec("BANZ_DSV41_SHARED_ENGRAM", "BANZ_DSV41_SHARED_ENGRAM", ("1", "0")),
     ToggleSpec("BANZ_DSV41_ROCE_MIN_BYTES", "BANZ_DSV41_ROCE_MIN_BYTES", ("65536", "0")),
     ToggleSpec("BANZ_DSV41_FP32_RS_AG", "BANZ_DSV41_FP32_RS_AG", ("1", "0")),
+    ToggleSpec("BANZ_DSV41_ASYNC_FFN_AR", "BANZ_DSV41_ASYNC_FFN_AR", ("1", "0")),
+    ToggleSpec("BANZ_DSV41_ASYNC_FFN_AR_MIN_BYTES", "BANZ_DSV41_ASYNC_FFN_AR_MIN_BYTES", ("262144", "0")),
+    ToggleSpec("BANZ_DSV41_ROCE_SINGLE_LINK_BYTES", "BANZ_DSV41_ROCE_SINGLE_LINK_BYTES", ("262144", "0")),
     ToggleSpec("BANZ_DSV41_WB_AR", "BANZ_DSV41_WB_AR", ("1", "0")),
     ToggleSpec("BANZ_CHAIN_HOST_SPILL", "BANZ_CHAIN_HOST_SPILL", ("1", "0")),
     ToggleSpec("BANZ_DSV41_PREFIX_REUSE", "BANZ_DSV41_PREFIX_REUSE", ("1", "0")),
@@ -632,7 +635,7 @@ def wait_http_ready(base_url: str, timeout_s: float) -> bool:
 
 
 def extract_http_tokens(data: dict[str, Any]) -> tuple[list[int], int]:
-    """Extract emitted token IDs and output token count from an OpenAI response."""
+    """Extract emitted token IDs and output token count from an internal response."""
     top_ids = data.get("token_ids")
     if isinstance(top_ids, list):
         return [int(t) for t in top_ids], len(top_ids)
@@ -654,7 +657,7 @@ def extract_http_tokens(data: dict[str, Any]) -> tuple[list[int], int]:
 def send_http_request(
     cfg: TuneConfig, cand: Candidate
 ) -> tuple[int, list[int], int, float, str]:
-    """Send one greedy completion request to the OpenAI-compatible endpoint."""
+    """Send one greedy completion request to the internal-compatible endpoint."""
     root = cfg.url.rstrip("/")
     if cfg.http_endpoint == "completions":
         endpoint = f"{root}/v1/completions"

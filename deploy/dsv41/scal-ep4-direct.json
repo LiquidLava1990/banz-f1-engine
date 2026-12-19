@@ -1,6 +1,16 @@
 [
  {
   "op": "test",
+  "path": "/gaudi2/memory/control_cores_memory_pools/1/name",
+  "value": "host_shared"
+ },
+ {
+  "op": "replace",
+  "path": "/gaudi2/memory/control_cores_memory_pools/1/size",
+  "value": 512
+ },
+ {
+  "op": "test",
   "path": "/gaudi2/memory/control_cores_memory_pools/2/name",
   "value": "hbm_shared"
  },

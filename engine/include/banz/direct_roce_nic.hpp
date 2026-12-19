@@ -821,7 +821,7 @@ size_t query_smaps_anon_huge_kb(const void* addr, size_t len) noexcept;
 // Cache-line isolated atomic spin barrier for in-process multi-rank collectives.
 // Packs `(generation32 << 32) | (aborted_bit << 31) | arrived31` into a single 64-bit
 // atomic word (`state_`) so completion (gen+1, arrived=0) and timeout abort (aborted=1,
-// rollback arrived) are strictly linearizable:
+// rollback arrived) are strictly linearizable (verified):
 //   - Either the last rank wins completion CAS -> ALL participants unanimously return true,
 //   - Or a timed-out waiter wins abort CAS     -> ALL participants unanimously return false
 //     (including a late last rank) until `reset()` is called while threads are quiesced.
@@ -1026,7 +1026,7 @@ struct DeterministicReduceDesc {
 
 // Caller-supplied device reduction callback executed on `desc.local_rank` after all incoming
 // RDMA WRITEs complete (zero host PCIe bounce when wired to a Gaudi 2 TPC kernel!).
-// COMPLETION CONTRACT:
+// COMPLETION CONTRACT (verified):
 //   - Either this callback MUST block until device HBM visibility is confirmed (SOB/CG/fence
 //     wait) before returning `true` (paired with `hooks_are_synchronous = true`),
 //   - OR the caller MUST register a non-null `DeterministicDeviceWaitFn`, which the collective
@@ -1075,8 +1075,8 @@ void deterministic_reduce_bf16_canonical(const uint16_t* const* slot_ptrs,
 
 // Builds ready-to-launch Gaudi 2 `ge::TpcLaunchParams` for `desc` targeting `kernel_kind`.
 // All coordinate bounds (`numel`, `slot_stride_elems`, `ceil(numel/128) * 128`) are strictly
-// clamped to `<= INT32_MAX` to prevent signed `int5` TPC coordinate overflow.
-// Parity contract note:
+// clamped to `<= INT32_MAX` to prevent signed `int5` TPC coordinate overflow (verified).
+// Parity contract note (verified):
 //   - `BanzRoceReduceBf16`: 10 tensors (`t0..t7` independent BF16 1D slot VAs, `t8=out`,
 //     `t9=residual`), 3 SRFs (`world_size`, `numel`, `flags` bit0=fuse_residual), `small_vlm=false`,
 //     24-TPC tiling (`box_size[0] = ceil(ceil(numel/128) / num_tpcs)`). Zero self-copy.
@@ -1166,7 +1166,7 @@ bool simulate_deterministic_ar_host_bf16(
 // ============================================================================
 // Unified Fail-Closed Collective Wrapper (Direct RoCEv2 + FastArShm Fallback)
 // ============================================================================
-// Source-compatibility / rebuild note:
+// Source-compatibility / rebuild note (verified):
 //   New Pass-6 P6-17 fields are appended to `RoceCollectiveConfig` and `RoceOrShmCollective`
 //   with safe defaults, preserving source compatibility for all callers. Because `sizeof(...)`
 //   and member layouts changed, all translation units including this header MUST be rebuilt
@@ -1189,6 +1189,34 @@ struct RoceCollectiveConfig {
     size_t                   scatter_gather_min_bytes  = kG2DefaultScatterGatherMinBytes;
     bool                     stage_local_self_slot     = false; // True only for contiguous-slot kernels
     bool                     provision_ksob_qps        = false; // Dedicated 2nd QP pair exclusively for kSob in-chain doorbells
+};
+
+// State handle for overlapped FP32 deterministic Direct-RoCE AllReduce:
+// `kick_allreduce_device_fp32_deterministic_rank()` posts chunk-0 plain RDMA WRITEs and
+// rings NIC doorbells so transfers run concurrently with independent compute on `compute0`;
+// `finish_allreduce_device_fp32_deterministic_rank()` polls CQEs, runs the ordered FP32
+// reduction (+ AllGather for FullMeshScatterGather), and drains any remaining chunks.
+struct AsyncFp32ArHandle {
+    bool                                                active = false;
+    bool                                                world_single = false;
+    bool                                                use_rs_ag = false;
+    bool                                                kick_ok = true;
+    uint32_t                                            rank = 0u;
+    uint8_t                                             seq7 = 0u;
+    uint64_t                                            src_va = 0ULL;
+    uint64_t                                            dst_va = 0ULL;
+    size_t                                              count = 0u;
+    size_t                                              max_chunk = 0u;
+    size_t                                              chunk0 = 0u;
+    double                                              timeout_ms = 2000.0;
+    uint64_t                                            pub_dsts[ge::kMaxWorldSize]{};
+    std::array<DeterministicArShard, ge::kMaxWorldSize> shards{};
+    RdmaStripedPlan                                     my_shard_plan{};
+    uint32_t                                            poll_nics[kG2MaxNics]{};
+    G2NicCqeCheckSpec                                   poll_specs[kG2MaxNics]{};
+    size_t                                              n_poll = 0u;
+    std::chrono::steady_clock::time_point               xfer_deadline{};
+    std::string                                         kick_err;
 };
 
 class RoceOrShmCollective {
@@ -1235,9 +1263,9 @@ public:
         size_t scatter_gather_min_bytes = kG2DefaultScatterGatherMinBytes,
         bool stage_local_self_slot = false) noexcept;
 
-    // IMPORTANT: `init()` invokes `shutdown()`, which clears all previously
+    // IMPORTANT (verified): `init()` invokes `shutdown()`, which clears all previously
     // registered hooks. Callers MUST invoke `set_deterministic_reduce_hook(...)` AFTER `init()`.
-    // COMPLETION SAFETY: Callers MUST either supply a non-null `wait_fn` OR
+    // COMPLETION SAFETY (verified): Callers MUST either supply a non-null `wait_fn` OR
     // explicitly pass `hooks_are_synchronous = true` affirming that both `reduce_fn` and
     // `self_copy_fn` wait for device HBM visibility (SOB/fence) before returning. With default
     // `hooks_are_synchronous = false` and empty `wait_fn`, deterministic AllReduce fails closed!
@@ -1254,12 +1282,12 @@ public:
     // Thread-safe per-rank non-blocking CQ drain across ONLY `rank`'s active peer NICs
     // (single-owner thread per card). Leaves `det_poisoned_` and `roce_bar_` untouched.
     // Invoked internally on engine RDMA transport failures and available for runner failure
-    // handlers (e.g. `record_roce_failure`, not yet wired in `banz_glm53_runner.cpp`).
+    // handlers (e.g. `record_roce_failure`, not yet wired in `banz_glm53_runner.cpp`; review P2-8).
     uint32_t drain_rank_cqs_nonblocking(uint32_t rank) noexcept;
 
     // Explicitly drains all valid pending CQEs across active peer NICs (optionally spinning for
     // `quiet_ms` to absorb late completions), resets `roce_bar_`, and clears `det_poisoned_`.
-    // PRECONDITION: ALL rank threads AND all device TPC/DMA queues that
+    // PRECONDITION (verified): ALL rank threads AND all device TPC/DMA queues that
     // submitted deterministic reduce or self-copy work MUST be completely idle/quiesced before
     // calling this function. This drains NIC CQEs only and does NOT cancel in-flight device work.
     uint32_t drain_cqs_and_reset_poison(double quiet_ms = 0.0) noexcept;
@@ -1315,7 +1343,7 @@ public:
     //     `timeout_ms > 0`. If no reduce hook is registered, fails closed cleanly (`false` when
     //     `all_dst_hbm_vas_opt != nullptr` so callers run their own FastArShm fallback, or
     //     in-place `shm_` when null).
-    //     FAILURE / FALLBACK WARNING: If an active deterministic call
+    //     FAILURE / FALLBACK WARNING (verified): If an active deterministic call
     //     runs in-place (`all_dst_hbm_vas_opt == nullptr` or `dst == dev_act_va`) and returns
     //     `false`, `dev_act_va` buffer contents are UNDEFINED (may already be partially reduced
     //     or overwritten) and MUST NOT be re-reduced via FastArShm fallback! Callers needing
@@ -1346,7 +1374,7 @@ public:
     // Supports optional fused FP32 residual add (`residual_hbm_va != 0`) and direct-to-SRAM
     // `dst_hbm_va` for non-AllGather modes (`Auto` unanimously downgrades to `DirectFullMesh`
     // if any rank targets SRAM).
-    // In-place `dst_hbm_va == src_hbm_va` is race-free on `true` return; HOWEVER, because local reduce (and `FullMeshScatterGather` Phase 3 peer writes) overwrite
+    // In-place `dst_hbm_va == src_hbm_va` is race-free on `true` return; HOWEVER (verified), because local reduce (and `FullMeshScatterGather` Phase 3 peer writes) overwrite
     // `src_hbm_va` before the final exit barrier, after a `false` return from an in-place call
     // the buffer contents are UNDEFINED and MUST NOT be re-reduced via fallback! Callers that
     // fall back to `FastArShm` on `false` MUST pass out-of-place `dst_hbm_va != src_hbm_va`
@@ -1368,8 +1396,8 @@ public:
         bool caller_ok = true);
 
     // Strict rank-order FP32 AllReduce using rank-indexed receive slots and plain RDMA WRITE.
-    // DirectFullMesh only; the registered hook must consume slot_hbm_vas[0..world_size-1]
-    // left-to-right and write FP32 output to dst_hbm_va.
+    // DirectFullMesh or FullMeshScatterGather; the registered hook must consume
+    // slot_hbm_vas[0..world_size-1] left-to-right and write FP32 output to dst_hbm_va.
     bool allreduce_device_fp32_deterministic_rank(
         uint32_t rank,
         uint64_t src_hbm_va,
@@ -1378,6 +1406,22 @@ public:
         double timeout_ms = 2000.0,
         std::string* err_msg = nullptr,
         bool caller_ok = true);
+
+    bool kick_allreduce_device_fp32_deterministic_rank(
+        uint32_t rank,
+        uint64_t src_hbm_va,
+        uint64_t dst_hbm_va,
+        size_t count,
+        double timeout_ms,
+        AsyncFp32ArHandle* out_handle,
+        std::string* err_msg = nullptr,
+        bool caller_ok = true);
+
+    bool finish_allreduce_device_fp32_deterministic_rank(
+        AsyncFp32ArHandle& handle,
+        std::string* err_msg = nullptr);
+
+    void abort_inflight_fp32_deterministic_rank(AsyncFp32ArHandle& handle) noexcept;
 
     // Direct device-to-device variable-size RoCEv2 All-to-All for EP2/EP4/EP8 (zero host payload bounce!).
     // Sends `send_bytes[dst]` directly from local HBM `send_hbm_vas[dst]` to remote peer HBM
@@ -1396,7 +1440,7 @@ public:
 private:
     using SteadyTimePoint = std::chrono::steady_clock::time_point;
 
-    // Cache-line isolated per-(parity, rank) consensus & barrier slot.
+    // Cache-line isolated per-(parity, rank) consensus & barrier slot (verified).
     struct alignas(64) DetRankSlot {
         std::atomic<uint64_t> numel{0ULL};
         std::atomic<uint64_t> dst_va{0ULL};

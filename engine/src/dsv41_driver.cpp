@@ -1269,20 +1269,47 @@ std::vector<std::pair<int32_t, uint32_t>> mtp_commit_runs(const MtpRing& ring, c
 }
 
 void top_candidates(std::span<const float> row, uint32_t k, std::vector<int32_t>& ids, std::vector<float>& vals) {
-    std::vector<int32_t> all;
-    all.reserve(row.size());
-    for (size_t i = 0; i < row.size(); ++i) {
-        if (std::isfinite(row[i])) all.push_back(static_cast<int32_t>(i));
-    }
-    const size_t n      = std::min<size_t>(k, all.size());
-    const auto   better = [&row](int32_t a, int32_t b) {
-        const float x = row[size_t(a)], y = row[size_t(b)];
-        return x > y || (x == y && a < b);
+    ids.clear();
+    vals.clear();
+    if (k == 0u || row.empty()) return;
+    struct Cand {
+        float   val;
+        int32_t id;
     };
-    std::partial_sort(all.begin(), all.begin() + std::ptrdiff_t(n), all.end(), better);
-    ids.assign(all.begin(), all.begin() + std::ptrdiff_t(n));
-    vals.resize(n);
-    for (size_t i = 0; i < n; ++i) vals[i] = row[size_t(ids[i])];
+    // Min-heap comparator: heap.front() is the WORST kept candidate so a tight linear scan
+    // rejects >99.9% of vocab elements on one register compare with zero heap ops.
+    const auto worse = [](const Cand& a, const Cand& b) noexcept {
+        return a.val > b.val || (a.val == b.val && a.id < b.id);
+    };
+    const auto better = [](const Cand& a, const Cand& b) noexcept {
+        return a.val > b.val || (a.val == b.val && a.id < b.id);
+    };
+    std::vector<Cand> heap;
+    heap.reserve(std::min<size_t>(k, row.size()));
+    const size_t nrows = row.size();
+    for (size_t i = 0u; i < nrows; ++i) {
+        const float x = row[i];
+        if (!std::isfinite(x)) continue;
+        const int32_t id = static_cast<int32_t>(i);
+        if (heap.size() < k) {
+            heap.push_back(Cand{x, id});
+            if (heap.size() == k) std::make_heap(heap.begin(), heap.end(), worse);
+        } else {
+            const Cand& worst = heap.front();
+            if (x > worst.val || (x == worst.val && id < worst.id)) {
+                std::pop_heap(heap.begin(), heap.end(), worse);
+                heap.back() = Cand{x, id};
+                std::push_heap(heap.begin(), heap.end(), worse);
+            }
+        }
+    }
+    std::sort(heap.begin(), heap.end(), better);
+    ids.resize(heap.size());
+    vals.resize(heap.size());
+    for (size_t i = 0u; i < heap.size(); ++i) {
+        ids[i]  = heap[i].id;
+        vals[i] = heap[i].val;
+    }
 }
 
 namespace {

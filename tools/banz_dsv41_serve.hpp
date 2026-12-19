@@ -204,13 +204,10 @@ public:
             return (err = "verify of slot " + std::to_string(lane.slot) + ": rows past the step's logits", false);
         }
         const size_t vocab = logits[lane.first_row].size();
-        scratch_.resize(rows * vocab);
         for (size_t i = 0; i < rows; ++i) {
-            const std::vector<float>& row = logits[lane.first_row + i];
-            if (row.size() != vocab) return (err = "verify rows of unequal vocab", false);
-            std::copy(row.begin(), row.end(), scratch_.begin() + std::ptrdiff_t(i * vocab));
+            if (logits[lane.first_row + i].size() != vocab) return (err = "verify rows of unequal vocab", false);
         }
-        const mtp::VerifyResult v = mtp::verify_draft_greedy(lane.drafts, scratch_, uint32_t(vocab));
+        const mtp::VerifyResult v = mtp::verify_draft_greedy_rows(lane.drafts, logits, lane.first_row, uint32_t(vocab));
         if (v.bonus_token < 0) return (err = "verify of slot " + std::to_string(lane.slot) + ": non-finite logits", false);
         lane.accepted = v.num_accepted;
         stats_.drafted += lane.drafts.size();
@@ -246,7 +243,6 @@ private:
     DraftSource&       draft_;
     mtp::MtpConfig     cfg_;
     SpecStats          stats_{};
-    std::vector<float> scratch_;
 };
 
 // Sequential adapter over a single-row Stepper until the multi-row driver step is wired.

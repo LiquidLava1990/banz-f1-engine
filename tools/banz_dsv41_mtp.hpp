@@ -293,4 +293,35 @@ inline VerifyResult verify_draft_greedy(std::span<const int32_t> draft_tokens, s
     return out;
 }
 
+// Zero-copy overload operating directly on per-row logit vectors starting at `first_row`.
+inline VerifyResult verify_draft_greedy_rows(std::span<const int32_t> draft_tokens,
+                                             const std::vector<std::vector<float>>& logits,
+                                             size_t first_row,
+                                             uint32_t vocab_size) {
+    VerifyResult out{};
+    const size_t depth = draft_tokens.size();
+    const size_t rows  = depth + 1u;
+    if (vocab_size == 0u || first_row + rows > logits.size()) return out;
+
+    const spec::SampleShape       greedy_shape{};
+    std::vector<spec::SparseDist> p_rows(rows);
+    for (size_t r = 0u; r < rows; ++r) {
+        const std::vector<float>& row_vec = logits[first_row + r];
+        if (row_vec.size() != vocab_size) return out;
+        const std::span<const float> row(row_vec.data(), vocab_size);
+        const int32_t                best_id = detail::greedy_argmax_row(row);
+        if (best_id < 0) continue;
+        const std::array<int32_t, 1> id_arr{best_id};
+        const std::array<float, 1>   logit_arr{row[static_cast<size_t>(best_id)]};
+        spec::shape_dist(id_arr, logit_arr, greedy_shape, p_rows[r]);
+    }
+
+    const spec::ChainResult res = spec::verify_chain(p_rows, {}, draft_tokens, {}, 0u);
+    out.num_accepted            = res.kept;
+    out.bonus_token             = res.next;
+    out.rollback_count          = static_cast<uint32_t>(depth) - res.kept;
+    out.accepted_tokens.assign(draft_tokens.begin(), draft_tokens.begin() + static_cast<ptrdiff_t>(res.kept));
+    return out;
+}
+
 } // namespace banz::dsv41::mtp

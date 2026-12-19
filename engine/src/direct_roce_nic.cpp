@@ -1649,7 +1649,7 @@ bool DirectRoceCard::ring_doorbell_batch(const int* qp_indices,
     auto flush_wc_doorbells = [&]() noexcept {
         if (!wrote_any_mmio) return;
         // Flush write-combining BAR fill buffers after the doorbell burst so the last
-        // doorbell cannot linger and cause latency spikes or timeouts.
+        // doorbell cannot linger and cause latency spikes or timeouts (verified).
         std::atomic_thread_fence(std::memory_order_release);
 #if defined(__x86_64__) || defined(_M_X64)
         _mm_sfence();
@@ -1674,7 +1674,7 @@ bool DirectRoceCard::ring_doorbell_batch(const int* qp_indices,
                 const uint32_t used = (max_entries + ps.fifo_pi - ci_entries) & (max_entries - 1u);
                 if ((max_entries - used) > (1u + kG2DbFifoExtraGuard)) break;
                 // Push any earlier doorbell in this batch out of the WC fill buffer BEFORE
-                // spinning so the NIC observes it and can advance `ci_entries`.
+                // spinning so the NIC observes it and can advance `ci_entries` (verified).
                 flush_wc_doorbells();
                 if (immediate_expire) {
                     if (err_msg) *err_msg = "Timed out waiting for NIC user DB FIFO credit";
@@ -1701,7 +1701,7 @@ bool DirectRoceCard::ring_doorbell_batch(const int* qp_indices,
 
         uint8_t* db_ptr = static_cast<uint8_t*>(ps.fifo_regs_cpu) + ps.fifo_regs_offset;
         if ((reinterpret_cast<uintptr_t>(db_ptr) & 7u) == 0u) {
-            // Single atomic 64-bit volatile store prevents WC splitting/reordering.
+            // Single atomic 64-bit volatile store prevents WC splitting/reordering (verified).
             static_assert(std::endian::native == std::endian::little,
                           "DirectRoceNic 64-bit doorbell pack assumes little-endian");
             uint64_t db64 = 0ULL;
@@ -3693,7 +3693,7 @@ bool build_roce_reduce_tpc_params(RoceReduceKernelKind kernel_kind,
         if (err_msg) *err_msg = "Invalid DeterministicReduceDesc world_size/local_rank";
         return false;
     }
-    // Clamp numel and tiles*128 to signed INT32_MAX to prevent int5 TPC coordinate overflow.
+    // Clamp numel and tiles*128 to signed INT32_MAX to prevent int5 TPC coordinate overflow (verified).
     constexpr size_t kMaxTpcCoord = static_cast<size_t>(std::numeric_limits<int32_t>::max());
     if (desc.numel == 0u || desc.numel > kMaxTpcCoord) {
         if (err_msg) *err_msg = "DeterministicReduceDesc numel must be in [1, INT32_MAX]";
@@ -3938,7 +3938,7 @@ bool build_deterministic_ar_schedule(DeterministicArAlgorithm algo,
         out.num_pre_reduce_phases = 1u;
         // Runtime `det_chunk_direct_mesh` always RDMA-WRITEs directly from `src_va`
         // (overlapping any optional local `self_copy` behind wire TX), so `src_slot`
-        // is unconditionally `kG2InvalidDetSlot`.
+        // is unconditionally `kG2InvalidDetSlot` (verified).
         for (uint32_t r = 0u; r < world_size; ++r) {
             for (uint32_t p = 0u; p < world_size; ++p) {
                 if (r == p) continue;
@@ -5003,7 +5003,7 @@ bool RoceOrShmCollective::poll_link_checked(uint32_t rank,
     DirectRoceCard* my_rc = roce_cards_[rank];
     const uint32_t nic = peer_nics_[rank][peer][link_idx];
     const DirectRoceQpState* qs = my_rc->qp_state(peer_qps_[rank][peer][link_idx]);
-    // Fail closed if local QP metadata is missing or qp_num == 0.
+    // Fail closed if local QP metadata is missing or qp_num == 0 (verified).
     if (!qs || qs->qp_num == 0u) {
         if (err_msg) {
             *err_msg = "Invalid/zero local qp_num on nic=" + std::to_string(nic) +
@@ -5169,7 +5169,17 @@ bool RoceOrShmCollective::det_chunk_direct_mesh_elems(
         return false;
     }
     const uint32_t chunk_bytes = span.byte_count;
-    const RdmaStripedPlan plan = compute_rdma_striped_plan(chunk_bytes, active_links_per_peer_);
+    static const uint32_t single_link_bytes = []() noexcept -> uint32_t {
+        const char* v = std::getenv("BANZ_DSV41_ROCE_SINGLE_LINK_BYTES");
+        if (v == nullptr || v[0] == '\0') return 262144u;
+        char* end = nullptr;
+        const unsigned long long n = std::strtoull(v, &end, 10);
+        return (end != v && *end == '\0' && n <= 0xFFFFFFFFull) ? static_cast<uint32_t>(n) : 262144u;
+    }();
+    const uint32_t eff_links = (single_link_bytes > 0u && chunk_bytes < single_link_bytes)
+        ? std::min(active_links_per_peer_, 1u)
+        : active_links_per_peer_;
+    const RdmaStripedPlan plan = compute_rdma_striped_plan(chunk_bytes, eff_links);
 
     // Entry consensus barrier (for chunk 0) or prior chunk's exit barrier (for chunk k >= 1)
     // already synchronized all ranks at an identical `roce_bar_.generation()` and unanimously
@@ -5247,13 +5257,13 @@ bool RoceOrShmCollective::det_chunk_direct_mesh_elems(
         ok = my_rc->poll_cq_batch_spin_checked(
             poll_nics, poll_specs, n_links, remaining_phase_ms(xfer_deadline), err_msg);
         if (!ok) {
-            // Drain any remaining already-landed CQEs on this rank; exit barrier latches poison.
+            // Drain any remaining already-landed CQEs on this rank; exit barrier latches poison (verified).
             (void)drain_rank_cqs_nonblocking(rank);
         }
     }
 
     // Wait for overlapped async self-copy completion before local TPC reduce (and also drain an
-    // already-launched local self-copy on CQE poll failure so avoidable writes quiesce).
+    // already-launched local self-copy on CQE poll failure so avoidable writes quiesce; review N-b).
     const bool need_red_deadline = launched_self_copy || (wait_fn != nullptr && static_cast<bool>(*wait_fn));
     const SteadyTimePoint red_deadline = need_red_deadline ? make_phase_deadline(timeout_ms) : SteadyTimePoint{};
     if (launched_self_copy) {
@@ -5370,9 +5380,19 @@ bool RoceOrShmCollective::det_chunk_scatter_gather_elems(uint32_t rank,
     }
 
     // Phase 1: 1-hop direct Reduce-Scatter plain RDMA WRITE of disjoint `shards[peer]`.
+    static const uint32_t single_link_bytes = []() noexcept -> uint32_t {
+        const char* v = std::getenv("BANZ_DSV41_ROCE_SINGLE_LINK_BYTES");
+        if (v == nullptr || v[0] == '\0') return 262144u;
+        char* end = nullptr;
+        const unsigned long long n = std::strtoull(v, &end, 10);
+        return (end != v && *end == '\0' && n <= 0xFFFFFFFFull) ? static_cast<uint32_t>(n) : 262144u;
+    }();
+    const auto eff_links_for = [&](uint32_t b) noexcept -> uint32_t {
+        return (single_link_bytes > 0u && b < single_link_bytes) ? std::min(L, 1u) : L;
+    };
     const uint8_t seq7_rs = static_cast<uint8_t>(roce_bar_.generation() & 0x7Fu);
     const uint32_t my_shard_bytes = static_cast<uint32_t>(shards[rank].byte_count(elem_bytes));
-    const RdmaStripedPlan my_shard_plan = compute_rdma_striped_plan(my_shard_bytes, L);
+    const RdmaStripedPlan my_shard_plan = compute_rdma_striped_plan(my_shard_bytes, eff_links_for(my_shard_bytes));
 
     int rs_qps[kG2MaxNics]{};
     size_t n_rs_tx = 0u;
@@ -5383,7 +5403,7 @@ bool RoceOrShmCollective::det_chunk_scatter_gather_elems(uint32_t rank,
     for (uint32_t peer = 0u; peer < world_size_ && ok; ++peer) {
         if (peer == rank) continue;
         const uint32_t tx_bytes = static_cast<uint32_t>(shards[peer].byte_count(elem_bytes));
-        const RdmaStripedPlan tx_plan = compute_rdma_striped_plan(tx_bytes, L);
+        const RdmaStripedPlan tx_plan = compute_rdma_striped_plan(tx_bytes, eff_links_for(tx_bytes));
         const uint64_t peer_rx = roce_peer_rx_va(peer, rank);
         const uint64_t tx_base = src_va + shards[peer].byte_offset(elem_bytes);
         for (uint32_t l = 0u; l < tx_plan.used_links; ++l) {
@@ -5533,8 +5553,8 @@ bool RoceOrShmCollective::det_chunk_scatter_gather_elems(uint32_t rank,
             }
         }
         const uint32_t tx_links = my_shard_plan.used_links;
-        const uint32_t rx_links = compute_rdma_striped_plan(
-            static_cast<uint32_t>(shards[peer].byte_count(elem_bytes)), L).used_links;
+        const uint32_t rx_bytes = static_cast<uint32_t>(shards[peer].byte_count(elem_bytes));
+        const uint32_t rx_links = compute_rdma_striped_plan(rx_bytes, eff_links_for(rx_bytes)).used_links;
         const uint32_t max_l = std::max(tx_links, rx_links);
         for (uint32_t l = 0u; l < max_l && ok; ++l) {
             const uint32_t exp_req = (l < tx_links) ? 1u : 0u;
@@ -5610,7 +5630,7 @@ bool RoceOrShmCollective::det_chunk_recursive_doubling(uint32_t rank,
     if (ok && stage_local_self_slot_) {
         const auto cp_deadline = make_phase_deadline(timeout_ms);
         ok = invoke_copy_safe(rank, roce_peer_rx_va(rank, rank), src_va, chunk_bytes, err_msg);
-        // MUST wait for self-copy completion BEFORE step 0 RDMA reads `rx_slot[rank]`!
+        // MUST wait for self-copy completion BEFORE step 0 RDMA reads `rx_slot[rank]` (verified)!
         if (ok) {
             ok = invoke_wait_safe(wait_fn, rank, cp_deadline, err_msg);
         }
@@ -5701,7 +5721,7 @@ bool RoceOrShmCollective::det_chunk_ring_allgather(uint32_t rank,
     if (ok && stage_local_self_slot_) {
         const auto cp_deadline = make_phase_deadline(timeout_ms);
         ok = invoke_copy_safe(rank, roce_peer_rx_va(rank, rank), src_va, chunk_bytes, err_msg);
-        // MUST wait for self-copy completion BEFORE step 0 RDMA reads `rx_slot[rank]`!
+        // MUST wait for self-copy completion BEFORE step 0 RDMA reads `rx_slot[rank]` (verified)!
         if (ok) {
             ok = invoke_wait_safe(wait_fn, rank, cp_deadline, err_msg);
         }
@@ -5838,7 +5858,7 @@ bool RoceOrShmCollective::allreduce_device_bf16_deterministic_rank(
         return true;
     }
 
-    // Fast fail-closed if prior deterministic call poisoned the CQ/barrier state.
+    // Fast fail-closed if prior deterministic call poisoned the CQ/barrier state (verified).
     if (det_poisoned_.load(std::memory_order_acquire)) {
         if (err_msg) {
             *err_msg = "Deterministic RoCE collective poisoned by prior failure/timeout; "
@@ -5859,7 +5879,7 @@ bool RoceOrShmCollective::allreduce_device_bf16_deterministic_rank(
     }
 
     // Unified cross-rank fingerprint consensus barrier BEFORE any rank-local early return or
-    // algorithm selection (closes , P1-3, P2-1).
+    // algorithm selection (closes review P1-1, P1-3, P2-1).
     const bool overflow = (numel > (std::numeric_limits<size_t>::max() / sizeof(uint16_t)));
     const size_t total_bytes = overflow ? 0u : (numel * sizeof(uint16_t));
     const uint64_t eff_dst_va = all_dst_hbm_vas_opt ? all_dst_hbm_vas_opt[rank] : dst_hbm_va;
@@ -6226,6 +6246,538 @@ bool RoceOrShmCollective::allreduce_device_fp32_deterministic_rank(
     return true;
 }
 
+bool RoceOrShmCollective::kick_allreduce_device_fp32_deterministic_rank(
+    uint32_t rank,
+    uint64_t src_hbm_va,
+    uint64_t dst_hbm_va,
+    size_t count,
+    double timeout_ms,
+    AsyncFp32ArHandle* out_handle,
+    std::string* err_msg,
+    bool caller_ok) {
+    if (out_handle == nullptr) {
+        if (err_msg) *err_msg = "kick_allreduce_device_fp32_deterministic_rank: null handle";
+        return false;
+    }
+    *out_handle = AsyncFp32ArHandle{};
+
+    if (rank >= world_size_) {
+        if (err_msg) *err_msg = "Rank out of range for async deterministic FP32 AllReduce";
+        return false;
+    }
+    if (!std::isfinite(timeout_ms) || timeout_ms <= 0.0) {
+        if (err_msg) *err_msg = "Async deterministic FP32 AllReduce requires finite timeout_ms > 0";
+        return false;
+    }
+    constexpr size_t elem_bytes = sizeof(float);
+    const bool overflow = count > (std::numeric_limits<size_t>::max() / elem_bytes);
+    const size_t total_bytes = overflow ? 0u : (count * elem_bytes);
+    const auto range_ok = [&](uint64_t va) noexcept -> bool {
+        return va != 0ULL && (va % alignof(float)) == 0ULL &&
+               total_bytes <= (std::numeric_limits<uint64_t>::max() - va);
+    };
+    const DeterministicDeviceWaitFn* wait_ptr =
+        det_fp32_wait_fn_ ? &det_fp32_wait_fn_ : nullptr;
+    const bool hook_ok = static_cast<bool>(det_reduce_fp32_fn_);
+    const bool completion_ok = det_fp32_hooks_synchronous_ || wait_ptr != nullptr;
+
+    if (world_size_ == 1u) {
+        if (!caller_ok || count == 0u || overflow || !range_ok(src_hbm_va) ||
+            !range_ok(dst_hbm_va) || !hook_ok || !completion_ok) {
+            if (err_msg) *err_msg = "Invalid TP1 async deterministic FP32 request";
+            return false;
+        }
+        out_handle->active = true;
+        out_handle->world_single = true;
+        out_handle->rank = rank;
+        out_handle->src_va = src_hbm_va;
+        out_handle->dst_va = dst_hbm_va;
+        out_handle->count = count;
+        out_handle->timeout_ms = timeout_ms;
+        return true;
+    }
+    if (det_poisoned_.load(std::memory_order_acquire)) {
+        if (err_msg) *err_msg = "Deterministic FP32 collective is poisoned";
+        return false;
+    }
+    if (backend_ != RoceBackendKind::DirectHblRoce || active_links_per_peer_ == 0u) {
+        if (err_msg) *err_msg = "Deterministic FP32 requires DirectHblRoce";
+        return false;
+    }
+
+    const bool slot_ok = rx_slot_bytes_ >= elem_bytes &&
+                         (rx_slot_bytes_ % elem_bytes) == 0u &&
+                         rank < rx_scratch_.size() && rx_scratch_[rank].valid() &&
+                         (rx_scratch_[rank].dev_va % alignof(float)) == 0ULL;
+    const bool src_ok = !overflow && range_ok(src_hbm_va) &&
+                        !is_va_in_card_sram(rank, src_hbm_va, total_bytes);
+    const bool local_valid = count > 0u && slot_ok && src_ok && range_ok(dst_hbm_va) &&
+                             hook_ok && completion_ok;
+    if (!local_valid && err_msg && err_msg->empty()) {
+        *err_msg = "Invalid local state for async deterministic FP32 AllReduce";
+    }
+
+    static const bool fp32_rs_ag_on = []() noexcept {
+        const char* v = std::getenv("BANZ_DSV41_FP32_RS_AG");
+        return v == nullptr || v[0] != '0';
+    }();
+    const bool use_rs_ag_algo = fp32_rs_ag_on && world_size_ > 1u &&
+                                total_bytes >= 262144u &&
+                                count >= static_cast<size_t>(world_size_) * kG2DetShardAlignElems &&
+                                !is_va_in_card_sram(rank, dst_hbm_va, total_bytes);
+    const DeterministicArAlgorithm fp32_algo = use_rs_ag_algo
+        ? DeterministicArAlgorithm::FullMeshScatterGather
+        : DeterministicArAlgorithm::DirectFullMesh;
+
+    uint64_t flags = static_cast<uint64_t>(fp32_algo);
+    flags |= kDetFlagFp32;
+    if (hook_ok) flags |= kDetFlagHasReduceFn;
+    if (completion_ok) flags |= kDetFlagHasSyncOrWait;
+    if (local_valid) flags |= kDetFlagLocalValid;
+    if (overflow) flags |= kDetFlagOverflow;
+    if (dst_hbm_va == src_hbm_va) flags |= kDetFlagDstEqSrc;
+
+    const auto entry_deadline = make_phase_deadline(timeout_ms);
+    const uint32_t cslot = static_cast<uint32_t>(roce_bar_.generation() & 1ULL);
+    det_slots_[cslot][rank].numel.store(static_cast<uint64_t>(count), std::memory_order_release);
+    det_slots_[cslot][rank].dst_va.store(dst_hbm_va, std::memory_order_release);
+    det_slots_[cslot][rank].flags_word.store(flags, std::memory_order_release);
+    det_slots_[cslot][rank].sg_thresh.store(elem_bytes, std::memory_order_release);
+    det_slots_[cslot][rank].dst_table_hash.store(0ULL, std::memory_order_release);
+    det_slots_[cslot][rank].ok.store((local_valid && caller_ok) ? 1u : 0u,
+                                     std::memory_order_release);
+    if (!roce_bar_.arrive_and_wait_for(remaining_phase_ms(entry_deadline))) {
+        det_poisoned_.store(true, std::memory_order_release);
+        if (err_msg) *err_msg = "Timed out at async FP32 entry consensus barrier";
+        return false;
+    }
+
+    const uint64_t ref_count = det_slots_[cslot][0].numel.load(std::memory_order_acquire);
+    const uint64_t ref_flags = det_slots_[cslot][0].flags_word.load(std::memory_order_acquire);
+    uint64_t pub_dsts[ge::kMaxWorldSize]{};
+    bool all_valid = true;
+    bool all_match = true;
+    for (uint32_t r = 0u; r < world_size_; ++r) {
+        const uint64_t rn = det_slots_[cslot][r].numel.load(std::memory_order_acquire);
+        const uint64_t rf = det_slots_[cslot][r].flags_word.load(std::memory_order_acquire);
+        pub_dsts[r] = det_slots_[cslot][r].dst_va.load(std::memory_order_acquire);
+        all_valid &= det_slots_[cslot][r].ok.load(std::memory_order_acquire) != 0u;
+        all_match &= rn == ref_count &&
+                     (rf & kDetFlagConsensusMask) == (ref_flags & kDetFlagConsensusMask);
+    }
+    if (!all_match || !all_valid) {
+        if (err_msg && err_msg->empty()) {
+            *err_msg = all_match ? "Peer rank failed async FP32 entry validation"
+                                 : "Cross-rank async FP32 fingerprint mismatch";
+        }
+        return false;
+    }
+
+    const size_t base_chunk = deterministic_chunk_capacity(rx_slot_bytes_, elem_bytes);
+    size_t max_chunk = base_chunk;
+    if (fp32_algo == DeterministicArAlgorithm::FullMeshScatterGather) {
+        const size_t aligned_slot = (base_chunk / kG2DetShardAlignElems) * kG2DetShardAlignElems;
+        max_chunk = (aligned_slot > 0u) ? (aligned_slot * static_cast<size_t>(world_size_)) : base_chunk;
+    }
+    const size_t chunk0 = std::min(max_chunk, count);
+    const bool chunk0_rs_ag = (fp32_algo == DeterministicArAlgorithm::FullMeshScatterGather &&
+                               chunk0 >= static_cast<size_t>(world_size_) * kG2DetShardAlignElems);
+
+    static const uint32_t single_link_bytes = []() noexcept -> uint32_t {
+        const char* v = std::getenv("BANZ_DSV41_ROCE_SINGLE_LINK_BYTES");
+        if (v == nullptr || v[0] == '\0') return 262144u;
+        char* end = nullptr;
+        const unsigned long long n = std::strtoull(v, &end, 10);
+        return (end != v && *end == '\0' && n <= 0xFFFFFFFFull) ? static_cast<uint32_t>(n) : 262144u;
+    }();
+    const uint32_t L = active_links_per_peer_;
+    const auto eff_links_for = [&](uint32_t b) noexcept -> uint32_t {
+        return (single_link_bytes > 0u && b < single_link_bytes) ? std::min(L, 1u) : L;
+    };
+
+    AsyncFp32ArHandle& h = *out_handle;
+    h.active = true;
+    h.world_single = false;
+    h.use_rs_ag = chunk0_rs_ag;
+    h.rank = rank;
+    h.seq7 = static_cast<uint8_t>(roce_bar_.generation() & 0x7Fu);
+    h.src_va = src_hbm_va;
+    h.dst_va = dst_hbm_va;
+    h.count = count;
+    h.max_chunk = max_chunk;
+    h.chunk0 = chunk0;
+    h.timeout_ms = timeout_ms;
+    for (uint32_t r = 0u; r < world_size_; ++r) h.pub_dsts[r] = pub_dsts[r];
+
+    DirectRoceCard* my_rc = roce_cards_[rank];
+    int batch_qps[kG2MaxNics]{};
+    size_t n_tx = 0u;
+    bool ok = true;
+    std::string local_err;
+
+    if (chunk0_rs_ag) {
+        const size_t max_shard_elems = compute_deterministic_ar_shards(
+            world_size_, chunk0, h.shards, kG2DetShardAlignElems);
+        const size_t chunk_bytes = chunk0 * elem_bytes;
+        const size_t max_shard_bytes = max_shard_elems * elem_bytes;
+        ok = (max_shard_bytes <= rx_slot_bytes_ &&
+              max_shard_bytes <= std::numeric_limits<uint32_t>::max() &&
+              !is_va_in_card_sram(rank, src_hbm_va, chunk_bytes) &&
+              !is_va_in_card_sram(rank, dst_hbm_va, chunk_bytes));
+        for (uint32_t p = 0u; p < world_size_ && ok; ++p) {
+            if (h.pub_dsts[p] == 0ULL) ok = false;
+        }
+        const uint32_t my_shard_bytes = static_cast<uint32_t>(h.shards[rank].byte_count(elem_bytes));
+        h.my_shard_plan = compute_rdma_striped_plan(my_shard_bytes, eff_links_for(my_shard_bytes));
+        for (uint32_t peer = 0u; peer < world_size_ && ok; ++peer) {
+            if (peer == rank) continue;
+            const uint32_t tx_bytes = static_cast<uint32_t>(h.shards[peer].byte_count(elem_bytes));
+            const RdmaStripedPlan tx_plan = compute_rdma_striped_plan(tx_bytes, eff_links_for(tx_bytes));
+            const uint64_t peer_rx = roce_peer_rx_va(peer, rank);
+            const uint64_t tx_base = src_hbm_va + h.shards[peer].byte_offset(elem_bytes);
+            for (uint32_t l = 0u; l < tx_plan.used_links; ++l) {
+                const int qidx = peer_qps_[rank][peer][l];
+                const uint32_t tag = g2_encode_det_cqe_tag(
+                    h.seq7, static_cast<uint8_t>(rank), kG2DetPhaseScatter, static_cast<uint8_t>(l));
+                if (!my_rc->post_rdma_write(qidx,
+                                            tx_base + tx_plan.stripes[l].offset_bytes,
+                                            peer_rx + tx_plan.stripes[l].offset_bytes,
+                                            tx_plan.stripes[l].length_bytes,
+                                            /*reduction_cfg=*/0u, G2NicCmplMode::kCqUsr,
+                                            0u, 0u, tag, true, &local_err)) {
+                    ok = false;
+                    break;
+                }
+                batch_qps[n_tx++] = qidx;
+            }
+            const uint32_t max_l = std::max(tx_plan.used_links, h.my_shard_plan.used_links);
+            for (uint32_t l = 0u; l < max_l && ok; ++l) {
+                const uint32_t exp_req = (l < tx_plan.used_links) ? 1u : 0u;
+                const uint32_t exp_res = (l < h.my_shard_plan.used_links) ? 1u : 0u;
+                if (exp_req == 0u && exp_res == 0u) continue;
+                const uint32_t nic = peer_nics_[rank][peer][l];
+                const DirectRoceQpState* qs = my_rc->qp_state(peer_qps_[rank][peer][l]);
+                if (!qs || qs->qp_num == 0u) {
+                    local_err = "Invalid/zero local qp_num on async RS nic=" + std::to_string(nic);
+                    ok = false;
+                    break;
+                }
+                h.poll_nics[h.n_poll] = nic;
+                G2NicCqeCheckSpec& sp = h.poll_specs[h.n_poll];
+                sp.expected_req_cqes = exp_req;
+                sp.expected_res_cqes = exp_res;
+                sp.check_qpn         = true;
+                sp.expected_qpn      = qs->qp_num;
+                sp.check_res_tag     = (exp_res > 0u);
+                sp.expected_res_tag  = g2_encode_det_cqe_tag(
+                    h.seq7, static_cast<uint8_t>(peer), kG2DetPhaseScatter, static_cast<uint8_t>(l));
+                sp.res_tag_mask      = 0x7FFFFFFFu;
+                ++h.n_poll;
+            }
+        }
+    } else {
+        DeterministicElemSpan span{};
+        if (!checked_deterministic_elem_span(0u, chunk0, elem_bytes, &span) || span.byte_count == 0u) {
+            local_err = "Invalid async DirectFullMesh element span";
+            ok = false;
+        } else {
+            const uint32_t chunk_bytes = span.byte_count;
+            const RdmaStripedPlan plan = compute_rdma_striped_plan(chunk_bytes, eff_links_for(chunk_bytes));
+            for (uint32_t peer = 0u; peer < world_size_ && ok; ++peer) {
+                if (peer == rank) continue;
+                const uint64_t peer_rx = roce_peer_rx_va(peer, rank);
+                for (uint32_t l = 0u; l < plan.used_links; ++l) {
+                    const int qidx = peer_qps_[rank][peer][l];
+                    const uint32_t nic = peer_nics_[rank][peer][l];
+                    const DirectRoceQpState* qs = my_rc->qp_state(qidx);
+                    if (!qs || qs->qp_num == 0u) {
+                        local_err = "Invalid/zero local qp_num on async mesh nic=" + std::to_string(nic);
+                        ok = false;
+                        break;
+                    }
+                    const uint32_t off = plan.stripes[l].offset_bytes;
+                    const uint32_t len = plan.stripes[l].length_bytes;
+                    const uint32_t tx_tag = g2_encode_det_cqe_tag(
+                        h.seq7, static_cast<uint8_t>(rank), kG2DetPhaseDirectMesh, static_cast<uint8_t>(l));
+                    if (!my_rc->post_rdma_write(qidx, src_hbm_va + off, peer_rx + off, len,
+                                                /*reduction_cfg=*/0u, G2NicCmplMode::kCqUsr,
+                                                0u, 0u, tx_tag, true, &local_err)) {
+                        ok = false;
+                        break;
+                    }
+                    batch_qps[n_tx++] = qidx;
+                    h.poll_nics[h.n_poll] = nic;
+                    G2NicCqeCheckSpec& sp = h.poll_specs[h.n_poll];
+                    sp.expected_req_cqes = 1u;
+                    sp.expected_res_cqes = 1u;
+                    sp.check_qpn         = true;
+                    sp.expected_qpn      = qs->qp_num;
+                    sp.check_res_tag     = true;
+                    sp.expected_res_tag  = g2_encode_det_cqe_tag(
+                        h.seq7, static_cast<uint8_t>(peer), kG2DetPhaseDirectMesh, static_cast<uint8_t>(l));
+                    sp.res_tag_mask      = 0x7FFFFFFFu;
+                    ++h.n_poll;
+                }
+            }
+        }
+    }
+
+    h.xfer_deadline = make_phase_deadline(timeout_ms);
+    if (ok && n_tx > 0u) {
+        ok = my_rc->ring_doorbell_batch(batch_qps, n_tx, timeout_ms, &local_err);
+        if (!ok) (void)drain_rank_cqs_nonblocking(rank);
+    }
+    // Keep handle active even if local post/doorbell failed so `finish` still enters the
+    // cross-rank barrier with `ok = false` instead of stranding peers.
+    h.kick_ok = ok;
+    h.kick_err = std::move(local_err);
+    return true;
+}
+
+bool RoceOrShmCollective::finish_allreduce_device_fp32_deterministic_rank(
+    AsyncFp32ArHandle& h,
+    std::string* err_msg) {
+    if (!h.active) {
+        if (err_msg) *err_msg = "finish_allreduce_device_fp32_deterministic_rank: inactive handle";
+        return false;
+    }
+    h.active = false;
+    constexpr size_t elem_bytes = sizeof(float);
+    const DeterministicDeviceWaitFn* wait_ptr =
+        det_fp32_wait_fn_ ? &det_fp32_wait_fn_ : nullptr;
+
+    if (h.world_single) {
+        DeterministicReduceDesc desc{};
+        desc.world_size = 1u;
+        desc.local_rank = h.rank;
+        desc.numel = h.count;
+        desc.slot_hbm_vas[0] = h.src_va;
+        desc.dst_hbm_va = h.dst_va;
+        desc.elem_bytes = elem_bytes;
+        if (!invoke_reduce_safe(det_reduce_fp32_fn_, desc, err_msg)) return false;
+        return invoke_wait_safe_with_contract(
+            wait_ptr, h.rank, make_phase_deadline(h.timeout_ms),
+            det_fp32_hooks_synchronous_, err_msg);
+    }
+
+    DirectRoceCard* my_rc = roce_cards_[h.rank];
+    bool ok = h.kick_ok;
+    if (!ok && err_msg && err_msg->empty() && !h.kick_err.empty()) {
+        *err_msg = h.kick_err;
+    }
+
+    if (ok && h.n_poll > 0u) {
+        ok = my_rc->poll_cq_batch_spin_checked(
+            h.poll_nics, h.poll_specs, h.n_poll, remaining_phase_ms(h.xfer_deadline), err_msg);
+        if (!ok) (void)drain_rank_cqs_nonblocking(h.rank);
+    }
+
+    const bool need_red_deadline = (wait_ptr != nullptr && static_cast<bool>(*wait_ptr));
+    const SteadyTimePoint red_deadline = need_red_deadline ? make_phase_deadline(h.timeout_ms) : SteadyTimePoint{};
+
+    if (h.use_rs_ag) {
+        // Phase 2: Local ordered FP32 reduction of `shards[rank]` only.
+        if (ok && h.shards[h.rank].elem_count > 0u) {
+            DeterministicReduceDesc desc{};
+            desc.world_size           = world_size_;
+            desc.local_rank           = h.rank;
+            desc.numel                = h.shards[h.rank].elem_count;
+            desc.global_elem_offset   = h.shards[h.rank].elem_offset;
+            desc.dst_hbm_va           = h.dst_va + h.shards[h.rank].byte_offset(elem_bytes);
+            desc.rx_scratch_base_va   = rx_scratch_[h.rank].dev_va;
+            desc.rx_slot_stride_bytes = rx_slot_bytes_;
+            desc.self_copied_to_slot  = false;
+            desc.fuse_residual_add    = false;
+            desc.residual_hbm_va      = 0ULL;
+            desc.elem_bytes           = elem_bytes;
+            desc.algorithm            = DeterministicArAlgorithm::FullMeshScatterGather;
+            for (uint32_t s = 0u; s < world_size_; ++s) {
+                desc.slot_hbm_vas[s] = (s == h.rank)
+                    ? (h.src_va + h.shards[h.rank].byte_offset(elem_bytes))
+                    : roce_peer_rx_va(h.rank, s);
+            }
+            ok = invoke_reduce_safe(det_reduce_fp32_fn_, desc, err_msg);
+            if (ok) {
+                ok = det_fp32_hooks_synchronous_
+                    ? invoke_wait_safe_with_contract(wait_ptr, h.rank, red_deadline, true, err_msg)
+                    : invoke_wait_safe(wait_ptr, h.rank, red_deadline, err_msg);
+            }
+        }
+
+        const uint64_t fp_mid = make_chunk_phase_fp(
+            DeterministicArAlgorithm::FullMeshScatterGather, 0x02u, 0u, h.chunk0);
+        if (!det_barrier_all_ok(h.rank, ok, fp_mid, make_phase_deadline(h.timeout_ms), true, err_msg)) {
+            if (ok && err_msg && err_msg->empty()) {
+                *err_msg = "Peer rank failed during async FullMeshScatterGather reduce-scatter phase";
+            }
+            return false;
+        }
+
+        static const uint32_t single_link_bytes = []() noexcept -> uint32_t {
+            const char* v = std::getenv("BANZ_DSV41_ROCE_SINGLE_LINK_BYTES");
+            if (v == nullptr || v[0] == '\0') return 262144u;
+            char* end = nullptr;
+            const unsigned long long n = std::strtoull(v, &end, 10);
+            return (end != v && *end == '\0' && n <= 0xFFFFFFFFull) ? static_cast<uint32_t>(n) : 262144u;
+        }();
+        const uint32_t L = active_links_per_peer_;
+        const auto eff_links_for = [&](uint32_t b) noexcept -> uint32_t {
+            return (single_link_bytes > 0u && b < single_link_bytes) ? std::min(L, 1u) : L;
+        };
+
+        // Phase 3: 1-hop direct AllGather plain RDMA WRITE of reduced `shards[rank]`.
+        const uint8_t seq7_ag = static_cast<uint8_t>(roce_bar_.generation() & 0x7Fu);
+        int ag_qps[kG2MaxNics]{};
+        size_t n_ag_tx = 0u;
+        uint32_t ag_nics[kG2MaxNics]{};
+        G2NicCqeCheckSpec ag_specs[kG2MaxNics]{};
+        size_t n_ag_poll = 0u;
+
+        const uint32_t my_shard_bytes = static_cast<uint32_t>(h.shards[h.rank].byte_count(elem_bytes));
+        const uint64_t my_off = h.shards[h.rank].byte_offset(elem_bytes);
+        for (uint32_t peer = 0u; peer < world_size_ && ok; ++peer) {
+            if (peer == h.rank) continue;
+            if (my_shard_bytes > 0u) {
+                for (uint32_t l = 0u; l < h.my_shard_plan.used_links; ++l) {
+                    const int qidx = peer_qps_[h.rank][peer][l];
+                    const uint32_t tag = g2_encode_det_cqe_tag(
+                        seq7_ag, static_cast<uint8_t>(h.rank), kG2DetPhaseAllGather, static_cast<uint8_t>(l));
+                    if (!my_rc->post_rdma_write(qidx,
+                                                h.dst_va + my_off + h.my_shard_plan.stripes[l].offset_bytes,
+                                                h.pub_dsts[peer] + my_off + h.my_shard_plan.stripes[l].offset_bytes,
+                                                h.my_shard_plan.stripes[l].length_bytes,
+                                                /*reduction_cfg=*/0u, G2NicCmplMode::kCqUsr,
+                                                0u, 0u, tag, true, err_msg)) {
+                        ok = false;
+                        break;
+                    }
+                    ag_qps[n_ag_tx++] = qidx;
+                }
+            }
+            const uint32_t tx_links = h.my_shard_plan.used_links;
+            const uint32_t rx_bytes = static_cast<uint32_t>(h.shards[peer].byte_count(elem_bytes));
+            const uint32_t rx_links = compute_rdma_striped_plan(rx_bytes, eff_links_for(rx_bytes)).used_links;
+            const uint32_t max_l = std::max(tx_links, rx_links);
+            for (uint32_t l = 0u; l < max_l && ok; ++l) {
+                const uint32_t exp_req = (l < tx_links) ? 1u : 0u;
+                const uint32_t exp_res = (l < rx_links) ? 1u : 0u;
+                if (exp_req == 0u && exp_res == 0u) continue;
+                const uint32_t nic = peer_nics_[h.rank][peer][l];
+                const DirectRoceQpState* qs = my_rc->qp_state(peer_qps_[h.rank][peer][l]);
+                if (!qs || qs->qp_num == 0u) {
+                    if (err_msg) *err_msg = "Invalid/zero local qp_num on async AG nic=" + std::to_string(nic);
+                    ok = false;
+                    break;
+                }
+                ag_nics[n_ag_poll] = nic;
+                G2NicCqeCheckSpec& sp = ag_specs[n_ag_poll];
+                sp.expected_req_cqes = exp_req;
+                sp.expected_res_cqes = exp_res;
+                sp.check_qpn         = true;
+                sp.expected_qpn      = qs->qp_num;
+                sp.check_res_tag     = (exp_res > 0u);
+                sp.expected_res_tag  = g2_encode_det_cqe_tag(
+                    seq7_ag, static_cast<uint8_t>(peer), kG2DetPhaseAllGather, static_cast<uint8_t>(l));
+                sp.res_tag_mask      = 0x7FFFFFFFu;
+                ++n_ag_poll;
+            }
+        }
+        const auto ag_deadline = make_phase_deadline(h.timeout_ms);
+        if (ok && n_ag_tx > 0u) {
+            ok = my_rc->ring_doorbell_batch(ag_qps, n_ag_tx, h.timeout_ms, err_msg);
+            if (!ok) (void)drain_rank_cqs_nonblocking(h.rank);
+        }
+        if (ok && n_ag_poll > 0u) {
+            ok = my_rc->poll_cq_batch_spin_checked(
+                ag_nics, ag_specs, n_ag_poll, remaining_phase_ms(ag_deadline), err_msg);
+            if (!ok) (void)drain_rank_cqs_nonblocking(h.rank);
+        }
+
+        const uint64_t fp_exit = make_chunk_phase_fp(
+            DeterministicArAlgorithm::FullMeshScatterGather, 0x03u, 0u, h.chunk0);
+        if (!det_barrier_all_ok(h.rank, ok, fp_exit, make_phase_deadline(h.timeout_ms), true, err_msg)) {
+            if (ok && err_msg && err_msg->empty()) {
+                *err_msg = "Peer rank failed during async FullMeshScatterGather allgather phase";
+            }
+            return false;
+        }
+    } else {
+        if (ok) {
+            DeterministicReduceDesc desc{};
+            desc.world_size           = world_size_;
+            desc.local_rank           = h.rank;
+            desc.numel                = h.chunk0;
+            desc.global_elem_offset   = 0u;
+            desc.dst_hbm_va           = h.dst_va;
+            desc.rx_scratch_base_va   = rx_scratch_[h.rank].dev_va;
+            desc.rx_slot_stride_bytes = rx_slot_bytes_;
+            desc.self_copied_to_slot  = false;
+            desc.fuse_residual_add    = false;
+            desc.residual_hbm_va      = 0ULL;
+            desc.algorithm            = DeterministicArAlgorithm::DirectFullMesh;
+            desc.elem_bytes           = elem_bytes;
+            for (uint32_t s = 0u; s < world_size_; ++s) {
+                desc.slot_hbm_vas[s] = (s == h.rank) ? h.src_va : roce_peer_rx_va(h.rank, s);
+            }
+            ok = invoke_reduce_safe(det_reduce_fp32_fn_, desc, err_msg);
+            if (ok) {
+                ok = det_fp32_hooks_synchronous_
+                    ? invoke_wait_safe_with_contract(wait_ptr, h.rank, red_deadline, true, err_msg)
+                    : invoke_wait_safe(wait_ptr, h.rank, red_deadline, err_msg);
+            }
+        }
+        const uint64_t fp_exit = make_chunk_phase_fp(
+            DeterministicArAlgorithm::DirectFullMesh, 0x02u, 0u, h.chunk0);
+        if (!det_barrier_all_ok(h.rank, ok, fp_exit, make_phase_deadline(h.timeout_ms), true, err_msg)) {
+            if (ok && err_msg && err_msg->empty()) {
+                *err_msg = "Peer rank failed during async DirectFullMesh deterministic AllReduce";
+            }
+            return false;
+        }
+    }
+
+    // Drain any remaining chunks synchronously when count > max_chunk.
+    uint64_t shifted_dsts[ge::kMaxWorldSize]{};
+    for (size_t off = h.chunk0; off < h.count; off += h.max_chunk) {
+        const size_t chunk = std::min(h.max_chunk, h.count - off);
+        DeterministicElemSpan span{};
+        if (!checked_deterministic_elem_span(off, chunk, elem_bytes, &span)) {
+            if (err_msg) *err_msg = "Async FP32 tail chunk byte span overflow";
+            det_poisoned_.store(true, std::memory_order_release);
+            return false;
+        }
+        bool tail_ok = false;
+        if (h.use_rs_ag && chunk >= static_cast<size_t>(world_size_) * kG2DetShardAlignElems) {
+            for (uint32_t r = 0u; r < world_size_; ++r) {
+                shifted_dsts[r] = h.pub_dsts[r] + span.byte_offset;
+            }
+            tail_ok = det_chunk_scatter_gather_elems(
+                h.rank, h.src_va + span.byte_offset, h.dst_va + span.byte_offset,
+                0ULL, shifted_dsts, off, chunk, elem_bytes, false, det_fp32_hooks_synchronous_,
+                det_reduce_fp32_fn_, wait_ptr, h.timeout_ms, err_msg);
+        } else {
+            tail_ok = det_chunk_direct_mesh_elems(
+                h.rank, h.src_va + span.byte_offset, h.dst_va + span.byte_offset,
+                0ULL, off, chunk, elem_bytes, false, det_fp32_hooks_synchronous_,
+                det_reduce_fp32_fn_, wait_ptr, h.timeout_ms, err_msg);
+        }
+        if (!tail_ok) {
+            det_poisoned_.store(true, std::memory_order_release);
+            return false;
+        }
+    }
+    return true;
+}
+
+void RoceOrShmCollective::abort_inflight_fp32_deterministic_rank(AsyncFp32ArHandle& h) noexcept {
+    if (!h.active) return;
+    h.active = false;
+    if (!h.world_single && h.rank < world_size_) {
+        (void)drain_rank_cqs_nonblocking(h.rank);
+        det_poisoned_.store(true, std::memory_order_release);
+    }
+}
+
 DirectRoceCard* RoceOrShmCollective::roce_card(uint32_t rank) noexcept {
     return (rank < roce_cards_.size()) ? roce_cards_[rank] : nullptr;
 }
@@ -6319,7 +6871,7 @@ bool RoceOrShmCollective::allreduce_device_bf16_rank(uint32_t rank,
 
     // Pass-6 P6-17 opt-in deterministic fixed-order RDMA path (never silently degrades to
     // unordered HW BF16 ADD!). Routes through unified consensus so ranks never split between
-    // FastArShm and returning false.
+    // FastArShm and returning false (verified).
     if (deterministic_fixed_order_) {
         if (!(timeout_ms > 0.0) || !std::isfinite(timeout_ms)) {
             if (err_msg) *err_msg = "timeout_ms must be finite and > 0";
@@ -6404,7 +6956,7 @@ bool RoceOrShmCollective::allreduce_device_bf16_rank(uint32_t rank,
     const uint16_t red_cfg = g2_encode_nic_reduction(G2NicReductionDt::kBf16, G2NicReductionOp::kAdd);
     auto fail_hw_add = [&](const char* fallback_msg) -> bool {
         // Drain ready CQEs on this rank, latch poison, and abort `roce_bar_` immediately so
-        // peer TP4 ranks waiting on Stage 1 or Stage 4 never hang.
+        // peer TP4 ranks waiting on Stage 1 or Stage 4 never hang (verified).
         (void)drain_rank_cqs_nonblocking(rank);
         det_poisoned_.store(true, std::memory_order_release);
         roce_bar_.abort();

@@ -230,14 +230,23 @@ public:
         return run(w, err);
     }
 
+    // DSpark: the draft block of slot `slot` at `p` after `anchor` on every rank; leaves each rank's
+    // logits shard in `mtp_shards_` so the caller can read via `mtp_shards_ref()` with zero copy.
+    bool mtp_draft_inplace(uint32_t slot, int32_t p, int32_t anchor, const std::vector<int32_t>& meta,
+                           const std::vector<int32_t>& list, std::string& err) {
+        Work w{Work::Order::MtpDraft, slot, p, anchor, true};
+        w.meta = &meta;
+        w.list = &list;
+        return run(w, err);
+    }
+
+    const std::vector<std::vector<float>>& mtp_shards_ref() const noexcept { return mtp_shards_; }
+
     // DSpark: the draft block of slot `slot` at `p` after `anchor` on every rank; each rank's logits shard of its draft
     // rows into `shards` (ss::gather_draft_rows joins them).
     bool mtp_draft(uint32_t slot, int32_t p, int32_t anchor, const std::vector<int32_t>& meta,
                    const std::vector<int32_t>& list, std::vector<std::vector<float>>& shards, std::string& err) {
-        Work w{Work::Order::MtpDraft, slot, p, anchor, true};
-        w.meta = &meta;
-        w.list = &list;
-        if (!run(w, err)) return false;
+        if (!mtp_draft_inplace(slot, p, anchor, meta, list, err)) return false;
         shards = mtp_shards_;
         return true;
     }
@@ -429,6 +438,7 @@ private:
             std::vector<float>& dst = logits_out[row];
             dst.clear();
             if (!rows[row].want_logits) continue;
+            if (dst.capacity() < vocab_) dst.reserve(vocab_);
             for (uint32_t rank = 0u; rank < cfg_.world; ++rank) {
                 if (row >= batch_shards_[rank].size()) {
                     err = "rank " + std::to_string(rank) + " returned " +
@@ -621,15 +631,16 @@ public:
         MtpSlot* s = crew_.mtp_slot(slot);
         if (s == nullptr) return skip("slot " + std::to_string(slot) + " has no DSpark state");
         if (p < 0 || uint64_t(p) + ss::kMtpDraftRows > positions_) return true;
-        std::vector<int32_t>            meta, list;
-        std::vector<std::vector<float>> shards, rows;
-        std::string                     why;
+        std::vector<int32_t> meta, list;
+        std::string          why;
         if (!flush(slot, *s, p, err)) return false;
         if (!s->ring.draft_lists(p, ss::kMtpDraftRows, ss::kMtpListWidth, meta, list, &why)) return skip(why);
-        if (!crew_.mtp_draft(slot, p, anchor, meta, list, shards, err)) return false;
+        if (!crew_.mtp_draft_inplace(slot, p, anchor, meta, list, err)) return false;
         s->ring.drafted(p, ss::kMtpDraftRows);
-        if (!ss::gather_draft_rows(shards, crew_.vocab(), rows, why)) return skip(why);
-        out = ss::mtp_walk(cfg_, tables_.pairs(), rows, anchor, depth, kWalkCandidates);
+        if (!ss::mtp_walk_sharded(cfg_, tables_.pairs(), crew_.mtp_shards_ref(), crew_.vocab(), anchor, depth,
+                                  kWalkCandidates, out, why)) {
+            return skip(why);
+        }
         return true;
     }
 

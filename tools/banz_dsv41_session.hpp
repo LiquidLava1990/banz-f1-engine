@@ -333,6 +333,12 @@ struct ActiveIdxCache {
     }
 };
 
+struct AsyncFfnArPlan {
+    std::array<uint64_t, 128> va{};
+    std::array<size_t, 128>   count{};
+    bool                      has_any = false;
+};
+
 struct Rank {
     Rank() = default;
     Rank(const Rank&)            = delete;
@@ -390,6 +396,7 @@ struct Rank {
     ActiveIdxCache                        active_idx;   // cached active-slot indexer prepared launches
     dw::CompactMoeCache                   compact_moe;  // cached bucketed compact MoE MME chains (prefill)
     dw::MmeAttnCache                      mme_attn;     // cached MME FlashAttention chains (prefill)
+    std::unordered_map<uint64_t, AsyncFfnArPlan> async_ffn_ar_plans; // per-arena async ffn_allreduce map
     void*                                 wb_ar_host   = nullptr; // NUMA-local WB-cached THP host AR staging
     uint64_t                              wb_ar_dev_va = 0ULL;    // card device VA mapped via map_host()
     size_t                                wb_ar_bytes  = 0u;
@@ -1755,6 +1762,110 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
             };
         }
     }
+    // Overlapped FP32 Direct-RoCE ffn_allreduce: kick moe_y RDMA immediately after moe_combine
+    // so NIC transfers overlap with dsv4_shared_up -> moe_shared_act -> dsv4_shared_down on compute0.
+    struct AsyncFfnArState {
+        banz::AsyncFp32ArHandle handle{};
+        int32_t                 layer_idx = -1;
+    };
+    AsyncFfnArState async_ar{};
+    static const bool async_ffn_ar_enabled = []() noexcept {
+        const char* v = std::getenv("BANZ_DSV41_ASYNC_FFN_AR");
+        return v == nullptr || v[0] != '0';
+    }();
+    if (async_ffn_ar_enabled && roce_fp32_on() && r.roce != nullptr && r.cfg != nullptr &&
+        r.cfg->world > 1u && r.roce->active_backend() == banz::RoceBackendKind::DirectHblRoce &&
+        r.roce->has_deterministic_reduce_fp32_hook()) {
+        static const size_t async_min_bytes = []() noexcept -> size_t {
+            const char* v = std::getenv("BANZ_DSV41_ASYNC_FFN_AR_MIN_BYTES");
+            if (v == nullptr || v[0] == '\0') return 262144u;
+            char* end = nullptr;
+            const unsigned long long n = std::strtoull(v, &end, 10);
+            return (end != v && *end == '\0') ? static_cast<size_t>(n) : 262144u;
+        }();
+        static const size_t roce_min_bytes = []() noexcept -> size_t {
+            const char* v = std::getenv("BANZ_DSV41_ROCE_MIN_BYTES");
+            if (v == nullptr || v[0] == '\0') return 0u;
+            char* end = nullptr;
+            const unsigned long long n = std::strtoull(v, &end, 10);
+            return (end != v && *end == '\0') ? static_cast<size_t>(n) : 0u;
+        }();
+        const size_t min_bytes = std::max(async_min_bytes, roce_min_bytes);
+        auto it = r.async_ffn_ar_plans.find(arena);
+        if (it == r.async_ffn_ar_plans.end()) {
+            AsyncFfnArPlan ap{};
+            std::array<uint8_t, 128> seen_combine{};
+            const auto& plan = d.activation_plan();
+            for (const banz::OpDispatchRecord& op : d.trace().ops) {
+                if (op.layer_idx < 0 || op.layer_idx >= 128) continue;
+                const size_t lid = static_cast<size_t>(op.layer_idx);
+                if (op.op_name == "moe_combine") {
+                    seen_combine[lid] = 1u;
+                } else if (op.op_name == "ffn_allreduce" && seen_combine[lid] != 0u) {
+                    const act::PlannedBuffer* x = dw::collective_x(plan, op);
+                    if (x != nullptr && x->dtype == ge::kTpcDtFp32 && x->bytes >= min_bytes &&
+                        x->bytes > 0u && (x->bytes % sizeof(float)) == 0u) {
+                        ap.va[lid]    = arena + x->offset;
+                        ap.count[lid] = x->bytes / sizeof(float);
+                        ap.has_any    = true;
+                    }
+                }
+            }
+            it = r.async_ffn_ar_plans.emplace(arena, std::move(ap)).first;
+        }
+        const AsyncFfnArPlan& ap = it->second;
+        if (ap.has_any) {
+            if (!wrapped_hooks) {
+                saved_hooks   = bufs.op_hooks;
+                wrapped_hooks = true;
+            }
+            auto orig_sync  = bufs.op_hooks.sync_after;
+            auto orig_after = bufs.op_hooks.after;
+            const AsyncFfnArPlan* ap_ptr = &ap;
+            AsyncFfnArState* ar_ptr      = &async_ar;
+            bufs.op_hooks.sync_after = [orig_sync, ap_ptr](const banz::OpDispatchRecord& rec) -> bool {
+                if (orig_sync && orig_sync(rec)) return true;
+                return rec.layer_idx >= 0 && rec.layer_idx < 128 &&
+                       rec.op_name == "moe_combine" &&
+                       ap_ptr->va[static_cast<size_t>(rec.layer_idx)] != 0ULL;
+            };
+            bufs.op_hooks.after = [&r, orig_after, ap_ptr, ar_ptr](const banz::OpDispatchRecord& rec,
+                                                                   std::string* e) -> bool {
+                if (orig_after && !orig_after(rec, e)) return false;
+                if (rec.layer_idx >= 0 && rec.layer_idx < 128 && rec.op_name == "moe_combine") {
+                    const size_t lid = static_cast<size_t>(rec.layer_idx);
+                    const uint64_t va = ap_ptr->va[lid];
+                    if (va != 0ULL) {
+                        if (ar_ptr->handle.active) {
+                            r.roce->abort_inflight_fp32_deterministic_rank(ar_ptr->handle);
+                            if (e) *e = "async ffn_allreduce: overlapping inflight handle";
+                            return false;
+                        }
+                        ar_ptr->layer_idx = rec.layer_idx;
+                        return r.roce->kick_allreduce_device_fp32_deterministic_rank(
+                            r.rank, va, va, ap_ptr->count[lid], kRoceFp32TimeoutMs, &ar_ptr->handle, e);
+                    }
+                }
+                return true;
+            };
+            auto inner_cb = std::move(cb);
+            cb = [&r, inner_cb = std::move(inner_cb), ap_ptr, ar_ptr](
+                     const banz::OpDispatchRecord& rec, uint64_t token, std::string* e) mutable -> bool {
+                if (ar_ptr->handle.active && rec.op_name == "ffn_allreduce" &&
+                    rec.layer_idx == ar_ptr->layer_idx) {
+                    const size_t lid = static_cast<size_t>(rec.layer_idx);
+                    if (ap_ptr->va[lid] == ar_ptr->handle.src_va &&
+                        ap_ptr->count[lid] == ar_ptr->handle.count) {
+                        return r.roce->finish_allreduce_device_fp32_deterministic_rank(ar_ptr->handle, e);
+                    }
+                    r.roce->abort_inflight_fp32_deterministic_rank(ar_ptr->handle);
+                    if (e) *e = "async ffn_allreduce: VA/count mismatch at finish";
+                    return false;
+                }
+                return inner_cb(rec, token, e);
+            };
+        }
+    }
     bufs.collective_cb          = std::move(cb);
     d.executor().set_card(&r.card.dev());
     banz::LiveStepStatus st;
@@ -1763,8 +1874,16 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
     bufs.collective_cb = nullptr;  // the kept buffers hold no step's collective between steps
     if (wrapped_hooks) bufs.op_hooks = std::move(saved_hooks);
     if (!st.ok) {
+        if (async_ar.handle.active && r.roce != nullptr) {
+            r.roce->abort_inflight_fp32_deterministic_rank(async_ar.handle);
+        }
         r.reduce->abort();
         return (err = "live step: " + (st.error.empty() ? std::string("refused") : st.error), false);
+    }
+    if (async_ar.handle.active && r.roce != nullptr) {
+        r.roce->abort_inflight_fp32_deterministic_rank(async_ar.handle);
+        r.reduce->abort();
+        return (err = "live step: async ffn_allreduce handle was never finished", false);
     }
     return true;
 }
@@ -3118,6 +3237,84 @@ inline std::vector<int32_t> mtp_walk(const mtp::MtpConfig& cfg, const banz::spec
     }
     if (steps == 0u || k == 0u) return {};
     return mtp::greedy_markov_walk_candidates(cfg, pairs, ids.data(), unary.data(), k, steps, anchor).tokens;
+}
+
+// Zero-copy sharded Markov walk directly over per-rank draft logit shards (bit-identical to
+// gather_draft_rows + mtp_walk without allocating/copying 5.2 MiB per draft step).
+inline bool mtp_walk_sharded(const mtp::MtpConfig& cfg, const banz::spec::PairTables& pairs,
+                             const std::vector<std::vector<float>>& shards, size_t vocab, int32_t anchor,
+                             uint32_t depth, uint32_t k, std::vector<int32_t>& out, std::string& err) {
+    out.clear();
+    if (shards.empty()) return (err = "no draft shards", false);
+    std::vector<size_t> shard_elems(shards.size(), 0u);
+    size_t total_vocab = 0u;
+    for (size_t rank = 0u; rank < shards.size(); ++rank) {
+        const std::vector<float>& s = shards[rank];
+        uint64_t off = 0u, len = 0u;
+        if (s.empty() || !logit_row(s.size() * 4u, kMtpDraftRows, 0u, off, len)) {
+            return (err = "rank " + std::to_string(rank) + " returned " + std::to_string(s.size()) +
+                          " draft logits, not " + std::to_string(kMtpDraftRows) + " rows",
+                    false);
+        }
+        shard_elems[rank] = size_t(len / 4u);
+        total_vocab += shard_elems[rank];
+    }
+    if (total_vocab != vocab) {
+        return (err = "draft rows gathered " + std::to_string(total_vocab) + " logits, not the vocab " +
+                      std::to_string(vocab),
+                false);
+    }
+    const uint32_t steps = std::min(depth, kMtpDraftRows);
+    if (steps == 0u || k == 0u) return true;
+
+    struct Cand {
+        float   val;
+        int32_t id;
+    };
+    const auto worse = [](const Cand& a, const Cand& b) noexcept {
+        return a.val > b.val || (a.val == b.val && a.id < b.id);
+    };
+    const auto better = [](const Cand& a, const Cand& b) noexcept {
+        return a.val > b.val || (a.val == b.val && a.id < b.id);
+    };
+    std::vector<int32_t> ids(size_t(steps) * k, -1);
+    std::vector<float>   unary(size_t(steps) * k, -std::numeric_limits<float>::infinity());
+    std::vector<Cand>    heap;
+    heap.reserve(k);
+
+    for (uint32_t s = 0u; s < steps; ++s) {
+        heap.clear();
+        size_t base_id = 0u;
+        for (size_t rank = 0u; rank < shards.size(); ++rank) {
+            const size_t n = shard_elems[rank];
+            const float* row = shards[rank].data() + size_t(s) * n;
+            for (size_t i = 0u; i < n; ++i) {
+                const float x = row[i];
+                if (!std::isfinite(x)) continue;
+                const int32_t id = static_cast<int32_t>(base_id + i);
+                if (heap.size() < k) {
+                    heap.push_back(Cand{x, id});
+                    if (heap.size() == k) std::make_heap(heap.begin(), heap.end(), worse);
+                } else {
+                    const Cand& worst = heap.front();
+                    if (x > worst.val || (x == worst.val && id < worst.id)) {
+                        std::pop_heap(heap.begin(), heap.end(), worse);
+                        heap.back() = Cand{x, id};
+                        std::push_heap(heap.begin(), heap.end(), worse);
+                    }
+                }
+            }
+            base_id += n;
+        }
+        std::sort(heap.begin(), heap.end(), better);
+        const size_t row_off = size_t(s) * k;
+        for (size_t i = 0u; i < heap.size(); ++i) {
+            ids[row_off + i]   = heap[i].id;
+            unary[row_off + i] = heap[i].val;
+        }
+    }
+    out = mtp::greedy_markov_walk_candidates(cfg, pairs, ids.data(), unary.data(), k, steps, anchor).tokens;
+    return true;
 }
 
 // The draft block of chat slot `slot` at position `p` after `anchor`: every row's seq_meta and list (`meta`, `list`:
