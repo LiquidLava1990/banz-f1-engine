@@ -852,7 +852,7 @@ public:
                     skip(why);
                     continue;
                 }
-                items.push_back(ss::MtpDraftItem{r.slot, r.p, r.anchor});
+                items.push_back(ss::MtpDraftItem{r.slot, r.p, r.anchor, r.depth});
                 chunk_req_idx.push_back(idx);
                 meta_all.insert(meta_all.end(), meta_one.begin(), meta_one.end());
                 list_all.insert(list_all.end(), list_one.begin(), list_one.end());

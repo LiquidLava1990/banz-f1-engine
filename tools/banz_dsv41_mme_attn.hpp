@@ -121,8 +121,9 @@ struct MmeAttnCache {
     bool           logged_active = false;
 
     // 6-bank per-q_chunk HBM staging: bank 0 (kind 0/1), bank 1 (kind 3), banks 2..5 (middle kinds 2,4,5,6);
-    // 384 x 24 KiB + 16 KiB dummy (9.02 MiB). Middle bank rotation activates when MME_ATTN_MAX_CH >= 8192 so
-    // 8K-16K prefill avoids mid-layer flush_batch() stalls without thrashing the chain cache (<= 7,680 < 8,192).
+    // when n_qchunks <= 32 (rows <= 2048), unused upper half-banks (q_chunk + 32) provide 6 additional middle banks
+    // (kinds 7..12 -> up to 12 K-tiles/q_chunk with 0 collisions and 100% reader skip_h2d at 8K-16K).
+    // 384 x 16 KiB + 16 KiB dummy (6.02 MiB).
     static constexpr uint32_t kMaxQChunks   = 64u;
     static constexpr uint32_t kScrBanks     = 6u;
     static constexpr uint32_t kTotalSlots   = kMaxQChunks * kScrBanks;
@@ -131,7 +132,7 @@ struct MmeAttnCache {
     uint64_t       u_pb_va = 0ULL, u_sl_va = 0ULL, mask_hbm_va = 0ULL, dummy_va = 0ULL;
     std::vector<uint32_t> h_batch_stage;
     const void*     last_hbm_scr_metas = nullptr;
-    const uint32_t* last_hbm_scr_slab  = nullptr;
+    uint64_t        last_hbm_scr_tag   = 0ULL;
     size_t          last_hbm_scr_cnt   = 0u;
 
     // SRAM tile layout inside d.slots()[0] (11.2 MiB total out of ~46 MiB free during attention).
@@ -158,7 +159,7 @@ struct MmeAttnCache {
     std::unordered_map<uint64_t, HostSeqMetaView>    host_seq_meta;
     std::unordered_map<uint64_t, HostSeqMetaView>    host_mask_lists;
     std::unordered_map<uint64_t, std::vector<int32_t>> step_seq_meta;
-    std::unordered_map<uint64_t, std::vector<int32_t>> step_mask_lists;
+    std::vector<int32_t>                               scratch_mask_buf;
     // Keyed by (bt_va, slot): 1 row of block_tables per unique active slot.
     std::unordered_map<uint64_t, std::vector<int32_t>> step_bt_rows;
 
@@ -173,6 +174,7 @@ struct MmeAttnCache {
     struct TileMeta {
         uint32_t qc       = 0u;
         uint32_t kind     = 0u;
+        uint32_t slab_idx = 0u;
         size_t   slab_off = 0u;
     };
     struct BuildWorkerScratch {
@@ -252,17 +254,30 @@ struct MmeAttnCache {
     };
     std::unique_ptr<BuildThreadPool> build_pool;
     std::vector<BuildWorkerScratch> build_workers;
+    static constexpr uint32_t kMaxBuildWorkers = 16u;
     struct SharedLayerTiles {
-        std::vector<TileMeta> metas;
-        std::vector<uint32_t> slab;
-        uint32_t              max_u = 0u;
+        std::vector<TileMeta>                               metas;
+        std::array<std::vector<uint32_t>, kMaxBuildWorkers> slabs;
+        std::array<size_t, kMaxBuildWorkers>                slab_used{};
+        uint32_t                                            max_u     = 0u;
+        uint64_t                                            built_tag = 0ULL;
     };
     struct SharedMmeAttnState {
         std::mutex                                               mu;
         std::condition_variable                                  cv;
+        uint64_t                                                 last_cleared_gen = 0ULL;
         std::array<uint64_t, 128>                                layer_gen{};
         std::array<uint8_t, 128>                                 layer_failed{};
         std::array<std::shared_ptr<const SharedLayerTiles>, 128> layers{};
+
+        void clear_stale_if_new_step(uint64_t gen) {
+            const std::lock_guard<std::mutex> lk(mu);
+            if (last_cleared_gen == gen) return;
+            last_cleared_gen = gen;
+            for (size_t i = 0u; i < 128u; ++i) {
+                if (layer_gen[i] != gen) layers[i].reset();
+            }
+        }
 
         void fail_layer(int32_t lid, uint64_t gen) {
             if (lid < 0 || lid >= 128) return;
@@ -285,12 +300,15 @@ struct MmeAttnCache {
         }
     };
     struct CachedTiles {
-        size_t                                 first = 0u;
-        size_t                                 count = 0u;
-        uint32_t                               max_u = 0u;
+        size_t                                  first     = 0u;
+        size_t                                  count     = 0u;
+        uint32_t                                max_u     = 0u;
+        uint64_t                                built_tag = 0ULL;
         std::shared_ptr<const SharedLayerTiles> shared;
     };
     uint64_t step_gen = 0ULL;
+    uint64_t next_built_tag = 1ULL;
+    std::array<std::shared_ptr<SharedLayerTiles>, 128> reuse_shared{};
     std::vector<uint32_t>                     tile_slab;
     size_t                                    slab_used = 0u;
     std::vector<TileMeta>                     tile_metas;
@@ -324,14 +342,13 @@ struct MmeAttnCache {
         host_seq_meta.clear();
         host_mask_lists.clear();
         step_seq_meta.clear();
-        step_mask_lists.clear();
         step_bt_rows.clear();
         step_packed_tiles.clear();
         step_mask_hash.clear();
         tile_metas.clear();
         slab_used = 0u;
         last_hbm_scr_metas = nullptr;
-        last_hbm_scr_slab  = nullptr;
+        last_hbm_scr_tag   = 0ULL;
         last_hbm_scr_cnt   = 0u;
     }
 
@@ -705,6 +722,9 @@ struct MmeAttnCache {
 
     static uint32_t scr_slot(uint32_t q_chunk, uint32_t tile_kind) noexcept {
         if (q_chunk >= kMaxQChunks) return 0u;
+        if (tile_kind >= 7u && tile_kind <= 12u && q_chunk < (kMaxQChunks / 2u)) {
+            return (tile_kind - 7u) * kMaxQChunks + (kMaxQChunks / 2u) + q_chunk;
+        }
         uint32_t bank = 0u;
         if (tile_kind == 3u) {
             bank = 1u;
@@ -837,7 +857,7 @@ struct MmeAttnCache {
         uint32_t* b = tile_slab.data() + out_off;
         std::memset(b + 1024u, 0xFF, 4096u); // usl = -1 (4 KiB)
         std::memset(b + 2048u, 0x00, 8192u); // mask = 0 (8 KiB)
-        tile_metas.push_back({qc, 0u, out_off});
+        tile_metas.push_back({qc, 0u, 0u, out_off});
         return b;
     }
 
@@ -875,17 +895,21 @@ struct MmeAttnCache {
         const uint32_t owner_rank = use_shared ? (uint32_t(pi.owner_rank[size_t(lid)]) % world) : rank;
 
         auto t_d0 = prof_on ? now() : std::chrono::steady_clock::time_point{};
-        const TileMeta* run_metas = nullptr;
-        size_t          run_cnt   = 0u;
-        const uint32_t* run_slab  = nullptr;
+        const TileMeta*                                run_metas    = nullptr;
+        size_t                                         run_cnt      = 0u;
+        std::array<const uint32_t*, kMaxBuildWorkers>  run_slabs{};
+        uint64_t                                       run_slab_tag = 0ULL;
         std::shared_ptr<const SharedLayerTiles> shared_sp;
 
-        if (use_shared && rank != owner_rank) {
+        if (use_shared) {
             auto st = SharedMmeAttnState::for_crew(crew_key);
-            std::unique_lock<std::mutex> lk(st->mu);
-            if (st->cv.wait_for(lk, std::chrono::seconds(10), [&] { return st->layer_gen[size_t(lid)] == step_gen; })) {
-                if (st->layer_failed[size_t(lid)] == 0u) {
-                    shared_sp = st->layers[size_t(lid)];
+            st->clear_stale_if_new_step(step_gen);
+            if (rank != owner_rank) {
+                std::unique_lock<std::mutex> lk(st->mu);
+                if (st->cv.wait_for(lk, std::chrono::seconds(10), [&] { return st->layer_gen[size_t(lid)] == step_gen; })) {
+                    if (st->layer_failed[size_t(lid)] == 0u) {
+                        shared_sp = st->layers[size_t(lid)];
+                    }
                 }
             }
         }
@@ -898,9 +922,10 @@ struct MmeAttnCache {
                 if (shared_sp->max_u > ma_max_u) ma_max_u = shared_sp->max_u;
                 ++ma_hits;
             }
-            run_metas = shared_sp->metas.data();
-            run_cnt   = shared_sp->metas.size();
-            run_slab  = shared_sp->slab.data();
+            run_metas    = shared_sp->metas.data();
+            run_cnt      = shared_sp->metas.size();
+            for (size_t s = 0u; s < kMaxBuildWorkers; ++s) run_slabs[s] = shared_sp->slabs[s].data();
+            run_slab_tag = shared_sp->built_tag;
         } else {
         struct SharedFailGuard {
             std::shared_ptr<SharedMmeAttnState> st;
@@ -957,33 +982,27 @@ struct MmeAttnCache {
         const int32_t* mask_ptr = nullptr;
         if (cit == step_packed_tiles.end()) {
             const size_t need_ints = size_t(eff_rows) * lp.list_width;
-            if (!needs_bt) {
+            if (needs_bt) {
+                // Reuse one persistent host buffer across all index-source layers and steps (avoids ~151 MiB/step
+                // heap mmap/munmap page-fault churn); ring entries [0..w-1] are synthesized in parallel workers.
+                if (scratch_mask_buf.size() < need_ints) scratch_mask_buf.resize(need_ints);
+                if (!CompactMoeCache::copy_d2h(dev, lp.mask_va, scratch_mask_buf.data(),
+                                               need_ints * sizeof(int32_t), err)) {
+                    return false;
+                }
+                mask_ptr = scratch_mask_buf.data();
+            } else if (w == 0) {
                 auto hml_it = host_mask_lists.find(lp.mask_va);
                 if (hml_it != host_mask_lists.end() && hml_it->second.ints >= need_ints) {
                     mask_ptr = hml_it->second.ptr;
-                }
-            }
-            if (mask_ptr == nullptr) {
-                auto ml_it = step_mask_lists.find(lp.mask_va);
-                if (ml_it == step_mask_lists.end()) {
-                    std::vector<int32_t> buf(need_ints);
-                    if (!CompactMoeCache::copy_d2h(dev, lp.mask_va, buf.data(), buf.size() * sizeof(int32_t), err)) {
+                } else {
+                    if (scratch_mask_buf.size() < need_ints) scratch_mask_buf.resize(need_ints);
+                    if (!CompactMoeCache::copy_d2h(dev, lp.mask_va, scratch_mask_buf.data(),
+                                                   need_ints * sizeof(int32_t), err)) {
                         return false;
                     }
-                    // When write_batch_meta skipped H2D under mme_attn, overlay the fresh host [0..w-1] ring prefix
-                    // while preserving the card idx_emit sparse tail [w..list_width-1].
-                    auto hml_it = host_mask_lists.find(lp.mask_va);
-                    if (w > 0 && hml_it != host_mask_lists.end() && hml_it->second.ints >= need_ints) {
-                        const int32_t* hptr = hml_it->second.ptr;
-                        const size_t   lw   = lp.list_width;
-                        const size_t   wb   = size_t(w) * sizeof(int32_t);
-                        for (uint32_t q = 0u; q < eff_rows; ++q) {
-                            std::memcpy(buf.data() + size_t(q) * lw, hptr + size_t(q) * lw, wb);
-                        }
-                    }
-                    ml_it = step_mask_lists.emplace(lp.mask_va, std::move(buf)).first;
+                    mask_ptr = scratch_mask_buf.data();
                 }
-                mask_ptr = ml_it->second.data();
             }
         }
         auto t_d1 = prof_on ? now() : t_d0;
@@ -1033,17 +1052,35 @@ struct MmeAttnCache {
             }
 
             const int32_t max_ci = std::max(0, max_kv_len - w);
-            const uint32_t n_thr = (n_qchunks >= 8u && eff_rows >= 512u)
-                                       ? std::min<uint32_t>(8u, n_qchunks / 2u)
+            const uint32_t n_thr = (n_qchunks >= 4u && eff_rows >= 256u)
+                                       ? std::min<uint32_t>(kMaxBuildWorkers, n_qchunks)
                                        : 1u;
             if (build_workers.size() < n_thr) build_workers.resize(n_thr);
+
+            // When this rank owns the shared layer, workers write directly into persistent per-layer
+            // SharedLayerTiles::slabs[tid] (eliminating ~80 MiB/step heap alloc, zero-fill, and single-thread memcpy).
+            std::shared_ptr<SharedLayerTiles> target_sp;
+            if (use_shared && rank == owner_rank) {
+                auto& pool_slot = reuse_shared[size_t(lid)];
+                if (!pool_slot || pool_slot.use_count() != 1) {
+                    pool_slot = std::make_shared<SharedLayerTiles>();
+                }
+                target_sp = pool_slot;
+                target_sp->metas.clear();
+                target_sp->slab_used.fill(0u);
+                target_sp->max_u     = 0u;
+                target_sp->built_tag = ++next_built_tag;
+            }
 
             auto run_worker = [&](uint32_t tid, uint32_t qc_beg, uint32_t qc_end) {
                 BuildWorkerScratch& ws = build_workers[tid];
                 ws.metas.clear();
-                ws.slab.clear();
                 ws.max_u = 0u;
                 ws.fast_cnt = 0u;
+                std::vector<uint32_t>& dst_slab = target_sp ? target_sp->slabs[tid] : ws.slab;
+                size_t                 local_used = 0u;
+                size_t&                dst_used = target_sp ? target_sp->slab_used[tid] : local_used;
+                if (!target_sp) ws.slab.clear();
                 if (w > 0 && static_cast<int32_t>(ws.ring_ep.size()) < rr) {
                     ws.ring_ep.assign(size_t(rr), 0u);
                     ws.ring_uid.assign(size_t(rr), 0u);
@@ -1053,13 +1090,17 @@ struct MmeAttnCache {
                     ws.comp_uid.assign(size_t(max_ci), 0u);
                 }
                 auto w_alloc_tile = [&](uint32_t qc, size_t& out_off) {
-                    out_off = ws.slab.size();
-                    ws.slab.resize(out_off + kTileWords);
-                    uint32_t* base = ws.slab.data() + out_off;
+                    out_off = dst_used;
+                    const size_t need = out_off + kTileWords;
+                    if (dst_slab.size() < need) {
+                        dst_slab.resize(std::max(need, dst_slab.size() * 2u + size_t(kTileWords) * 32u));
+                    }
+                    dst_used = need;
+                    uint32_t* base = dst_slab.data() + out_off;
                     std::fill_n(base, kMmeAttnBk, 0xFFFFFFFFu);
                     std::memset(base + 1024u, 0, kMmeAttnBk * sizeof(uint32_t));
                     std::memset(base + 2048u, 0, kMmeAttnBq * kMmeAttnMaskW * sizeof(uint32_t));
-                    ws.metas.push_back(TileMeta{qc, 0u, out_off});
+                    ws.metas.push_back(TileMeta{qc, 0u, target_sp ? tid : 0u, out_off});
                 };
                 auto w_reset_ht = [&]() {
                     if (ws.ht_keys.size() != (kHtMask + 1u)) {
@@ -1138,11 +1179,19 @@ struct MmeAttnCache {
                             if (q_pos < 0 || sc <= 0 || kv_len <= 0) continue;
                             const int32_t qw = (w > 0) ? (w_pow2 ? (q_pos & w_mask) : (q_pos % w)) : 0;
                             const int32_t qr = (w > 0) ? (q_pos % rr) : 0;
-                            const int32_t* lst = mask_ptr + size_t(q) * lp.list_width;
+                            const int32_t oldest = (w > 0) ? (qw + 1) : 0;
+                            const int32_t* lst = mask_ptr ? (mask_ptr + size_t(q) * lp.list_width) : nullptr;
                             const uint32_t m_row_off = 2048u + ql * kMmeAttnMaskW;
 
                             for (int32_t s = 0; s < sc; ++s) {
-                                const int32_t e = lst[s];
+                                int32_t e = -1;
+                                if (s < w) {
+                                    int32_t cand = oldest + s;
+                                    if (cand >= w) cand -= w;
+                                    e = (cand > q_pos) ? -1 : cand;
+                                } else if (lst != nullptr) {
+                                    e = lst[s];
+                                }
                                 if (e < 0 || e >= kv_len) continue;
                                 uint32_t uid = 0u;
                                 if (e < w) {
@@ -1164,7 +1213,7 @@ struct MmeAttnCache {
                                                 qc_offs[n_qc_tiles++] = off;
                                             }
                                         }
-                                        uint32_t* b = ws.slab.data() + qc_offs[ti];
+                                        uint32_t* b = dst_slab.data() + qc_offs[ti];
                                         const uint32_t loc = uid & 1023u;
                                         b[loc] = static_cast<uint32_t>(ring_pb);
                                         b[1024u + loc] = static_cast<uint32_t>(row);
@@ -1190,7 +1239,7 @@ struct MmeAttnCache {
                                                 qc_offs[n_qc_tiles++] = off;
                                             }
                                         }
-                                        uint32_t* b = ws.slab.data() + qc_offs[ti];
+                                        uint32_t* b = dst_slab.data() + qc_offs[ti];
                                         const uint32_t loc = uid & 1023u;
                                         b[loc] = static_cast<uint32_t>(phys);
                                         b[1024u + loc] = static_cast<uint32_t>(sl);
@@ -1198,7 +1247,7 @@ struct MmeAttnCache {
                                 }
                                 const uint32_t ti = uid >> 10u;
                                 const uint32_t loc = uid & 1023u;
-                                ws.slab[qc_offs[ti] + m_row_off + (loc >> 5u)] |= (1u << (loc & 31u));
+                                dst_slab[qc_offs[ti] + m_row_off + (loc >> 5u)] |= (1u << (loc & 31u));
                             }
                         }
                     } else {
@@ -1213,13 +1262,21 @@ struct MmeAttnCache {
                             if (q_pos < 0 || sc <= 0 || kv_len <= 0) continue;
                             const int32_t qw = (w > 0) ? (q_pos % w) : 0;
                             const int32_t qr = (w > 0) ? (q_pos % rr) : 0;
+                            const int32_t oldest = (w > 0) ? (qw + 1) : 0;
                             const int32_t rslot = (w > 0 && slot >= 0 && slot < rs) ? slot : -1;
                             const int32_t* bt_row = (needs_bt && slot >= 0) ? w_lookup_bt(slot) : nullptr;
-                            const int32_t* lst = mask_ptr + size_t(q) * lp.list_width;
+                            const int32_t* lst = mask_ptr ? (mask_ptr + size_t(q) * lp.list_width) : nullptr;
                             const uint32_t m_row_off = 2048u + ql * kMmeAttnMaskW;
 
                             for (int32_t s = 0; s < sc; ++s) {
-                                const int32_t e = lst[s];
+                                int32_t e = -1;
+                                if (s < w) {
+                                    int32_t cand = oldest + s;
+                                    if (cand >= w) cand -= w;
+                                    e = (cand > q_pos) ? -1 : cand;
+                                } else if (lst != nullptr) {
+                                    e = lst[s];
+                                }
                                 if (e < 0 || e >= kv_len) continue;
                                 int32_t pb = 0, sl = -1;
                                 if (e < w) {
@@ -1253,11 +1310,11 @@ struct MmeAttnCache {
                                 }
                                 if (added) {
                                     ++u_tot;
-                                    uint32_t* b = ws.slab.data() + qc_offs[ti];
+                                    uint32_t* b = dst_slab.data() + qc_offs[ti];
                                     b[loc] = static_cast<uint32_t>(pb);
                                     b[1024u + loc] = static_cast<uint32_t>(sl);
                                 }
-                                ws.slab[qc_offs[ti] + m_row_off + (loc >> 5u)] |= (1u << (loc & 31u));
+                                dst_slab[qc_offs[ti] + m_row_off + (loc >> 5u)] |= (1u << (loc & 31u));
                             }
                         }
                     }
@@ -1266,74 +1323,64 @@ struct MmeAttnCache {
                         w_alloc_tile(qc, off);
                         n_qc_tiles = 1u;
                     }
-                    static constexpr uint32_t kMidKinds[4] = {2u, 4u, 5u, 6u};
-                    const bool rotate_mid = mme_attn_max_ch() >= 8192u;
+                    static constexpr uint32_t kMidKinds10[10] = {2u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 11u, 12u};
+                    const uint32_t max_ch     = mme_attn_max_ch();
+                    const bool     rotate_mid = max_ch >= 8192u;
+                    const uint32_t mid_mod    = (max_ch >= 12288u && n_qchunks <= (kMaxQChunks / 2u)) ? 10u : 4u;
                     for (uint32_t ti = 0u; ti < n_qc_tiles; ++ti) {
                         ws.metas[base_meta + ti].kind =
                             (n_qc_tiles == 1u)
                                 ? 0u
                                 : (ti == 0u ? 1u
                                             : (ti + 1u == n_qc_tiles ? 3u
-                                                                     : (rotate_mid ? kMidKinds[(ti - 1u) & 3u] : 2u)));
+                                                                     : (rotate_mid ? kMidKinds10[(ti - 1u) % mid_mod] : 2u)));
                     }
                     if (u_tot > ws.max_u) ws.max_u = u_tot;
                 }
+                if (!target_sp) ws.slab.resize(dst_used);
             };
 
             if (n_thr == 1u) {
                 run_worker(0u, 0u, n_qchunks);
             } else {
-                if (!build_pool) build_pool = std::make_unique<BuildThreadPool>(7u);
+                if (!build_pool) build_pool = std::make_unique<BuildThreadPool>(kMaxBuildWorkers - 1u);
                 build_pool->run(n_thr, n_qchunks, run_worker);
             }
 
-            if (use_shared && rank == owner_rank) {
-                auto sp = std::make_shared<SharedLayerTiles>();
-                if (n_thr == 1u) {
-                    BuildWorkerScratch& ws = build_workers[0];
-                    sp->metas = std::move(ws.metas);
-                    sp->slab  = std::move(ws.slab);
-                    sp->max_u = ws.max_u;
-                    if (prof_on) ma_fast += ws.fast_cnt;
-                } else {
-                    size_t total_words = 0u, total_metas = 0u;
-                    for (uint32_t t = 0u; t < n_thr; ++t) {
-                        total_words += build_workers[t].slab.size();
-                        total_metas += build_workers[t].metas.size();
-                        if (build_workers[t].max_u > layer_max_u) layer_max_u = build_workers[t].max_u;
-                        if (prof_on) ma_fast += build_workers[t].fast_cnt;
-                    }
-                    sp->max_u = layer_max_u;
-                    sp->metas.reserve(total_metas);
-                    sp->slab.resize(total_words);
-                    size_t slab_base = 0u;
-                    for (uint32_t t = 0u; t < n_thr; ++t) {
-                        const BuildWorkerScratch& ws = build_workers[t];
-                        if (!ws.slab.empty()) {
-                            std::memcpy(sp->slab.data() + slab_base, ws.slab.data(),
-                                        ws.slab.size() * sizeof(uint32_t));
-                        }
-                        for (const TileMeta& m : ws.metas) {
-                            sp->metas.push_back(TileMeta{m.qc, m.kind, slab_base + m.slab_off});
-                        }
-                        slab_base += ws.slab.size();
-                    }
+            if (target_sp) {
+                size_t total_metas = 0u;
+                for (uint32_t t = 0u; t < n_thr; ++t) {
+                    total_metas += build_workers[t].metas.size();
+                    if (build_workers[t].max_u > layer_max_u) layer_max_u = build_workers[t].max_u;
+                    if (prof_on) ma_fast += build_workers[t].fast_cnt;
                 }
-                const size_t cnt_built = sp->metas.size();
-                const uint32_t mu_built = sp->max_u;
-                cit = step_packed_tiles.emplace(ckey, CachedTiles{0u, cnt_built, mu_built, std::move(sp)}).first;
+                target_sp->max_u = layer_max_u;
+                target_sp->metas.reserve(total_metas);
+                for (uint32_t t = 0u; t < n_thr; ++t) {
+                    const auto& wm = build_workers[t].metas;
+                    target_sp->metas.insert(target_sp->metas.end(), wm.begin(), wm.end());
+                }
+                const size_t   cnt_built = target_sp->metas.size();
+                const uint32_t mu_built  = target_sp->max_u;
+                const uint64_t tag_built = target_sp->built_tag;
+                cit = step_packed_tiles
+                          .emplace(ckey, CachedTiles{0u, cnt_built, mu_built, tag_built, std::move(target_sp)})
+                          .first;
             } else {
                 for (uint32_t t = 0u; t < n_thr; ++t) {
                     const BuildWorkerScratch& ws = build_workers[t];
                     const size_t slab_base = tile_slab.size();
                     tile_slab.insert(tile_slab.end(), ws.slab.begin(), ws.slab.end());
                     for (const TileMeta& m : ws.metas) {
-                        tile_metas.push_back(TileMeta{m.qc, m.kind, slab_base + m.slab_off});
+                        tile_metas.push_back(TileMeta{m.qc, m.kind, 0u, slab_base + m.slab_off});
                     }
                     if (ws.max_u > layer_max_u) layer_max_u = ws.max_u;
                     if (prof_on) ma_fast += ws.fast_cnt;
                 }
-                cit = step_packed_tiles.emplace(ckey, CachedTiles{first_meta, tile_metas.size() - first_meta, layer_max_u, {}}).first;
+                const uint64_t tag_built = ++next_built_tag;
+                cit = step_packed_tiles
+                          .emplace(ckey, CachedTiles{first_meta, tile_metas.size() - first_meta, layer_max_u, tag_built, {}})
+                          .first;
             }
         } else if (prof_on) {
             ++ma_hits;
@@ -1351,13 +1398,15 @@ struct MmeAttnCache {
                 auto sp = std::make_shared<SharedLayerTiles>();
                 const size_t f0 = cit->second.first;
                 const size_t c0 = cit->second.count;
-                sp->max_u = cit->second.max_u;
+                sp->max_u     = cit->second.max_u;
+                sp->built_tag = ++next_built_tag;
                 sp->metas.resize(c0);
-                sp->slab.resize(c0 * kTileWords);
+                sp->slabs[0].resize(c0 * kTileWords);
+                sp->slab_used[0] = c0 * kTileWords;
                 for (size_t i = 0u; i < c0; ++i) {
                     const TileMeta& src = tile_metas[f0 + i];
-                    sp->metas[i] = {src.qc, src.kind, i * kTileWords};
-                    std::memcpy(sp->slab.data() + i * kTileWords, tile_slab.data() + src.slab_off, kSlotBytes);
+                    sp->metas[i] = {src.qc, src.kind, 0u, i * kTileWords};
+                    std::memcpy(sp->slabs[0].data() + i * kTileWords, tile_slab.data() + src.slab_off, kSlotBytes);
                 }
                 cit->second.shared = std::move(sp);
             }
@@ -1371,13 +1420,15 @@ struct MmeAttnCache {
             }
             fail_guard.armed = false;
             st->cv.notify_all();
-            run_metas = shared_sp->metas.data();
-            run_cnt   = shared_sp->metas.size();
-            run_slab  = shared_sp->slab.data();
+            run_metas    = shared_sp->metas.data();
+            run_cnt      = shared_sp->metas.size();
+            for (size_t s = 0u; s < kMaxBuildWorkers; ++s) run_slabs[s] = shared_sp->slabs[s].data();
+            run_slab_tag = shared_sp->built_tag;
         } else {
-            run_metas = tile_metas.data() + cit->second.first;
-            run_cnt   = cit->second.count;
-            run_slab  = tile_slab.data();
+            run_metas    = tile_metas.data() + cit->second.first;
+            run_cnt      = cit->second.count;
+            run_slabs[0] = tile_slab.data();
+            run_slab_tag = cit->second.built_tag;
         }
         } // end else (!shared_sp)
 
@@ -1385,8 +1436,8 @@ struct MmeAttnCache {
         const auto t_b1 = prof_on ? now() : t_d0;
         const size_t cnt = run_cnt;
         if (dev.has_async_chain() && n_qchunks <= kMaxQChunks && cnt > 1u) {
-            std::array<uint8_t, kTotalSlots> used{};
-            std::array<size_t, kTotalSlots>  slot_off{};
+            std::array<uint8_t, kTotalSlots>         used{};
+            std::array<const uint32_t*, kTotalSlots> slot_ptr{};
             std::vector<const ::ge::PreparedChain*> batch_ch;
             batch_ch.reserve(cnt);
             uint32_t flushes_this_layer = 0u;
@@ -1395,10 +1446,10 @@ struct MmeAttnCache {
                 if (batch_ch.empty()) return true;
                 auto t_h0 = prof_on ? now() : t_b1;
                 const bool can_reuse_hbm = is_final && flushes_this_layer == 0u && !used_single_fallback &&
-                                           run_metas != nullptr && run_slab != nullptr;
+                                           run_metas != nullptr && run_slab_tag != 0ULL;
                 const bool skip_h2d = can_reuse_hbm &&
                                       last_hbm_scr_metas == static_cast<const void*>(run_metas) &&
-                                      last_hbm_scr_slab == run_slab &&
+                                      last_hbm_scr_tag == run_slab_tag &&
                                       last_hbm_scr_cnt == cnt;
                 if (!skip_h2d) {
                     // Coalesce contiguous used slots directly into pinned scratch_host_ptr() with async PDMA + 1 CG wait.
@@ -1418,12 +1469,12 @@ struct MmeAttnCache {
                         const uint64_t run_bytes = uint64_t(run) * kSlotBytes;
                         if (can_async) {
                             for (uint32_t k = 0u; k < run; ++k) {
-                                std::memcpy(sb + s_off + uint64_t(k) * kSlotBytes, run_slab + slot_off[s + k], kSlotBytes);
+                                std::memcpy(sb + s_off + uint64_t(k) * kSlotBytes, slot_ptr[s + k], kSlotBytes);
                             }
                             if (!dev.submit_pdma_async(::ge::kPdmaHost2Dev, hbm_scr.dev_va + uint64_t(s) * kSlotBytes,
                                                        s_dev + s_off, run_bytes, &last_tgt, err)) {
                                 last_hbm_scr_metas = nullptr;
-                                last_hbm_scr_slab  = nullptr;
+                                last_hbm_scr_tag   = 0ULL;
                                 last_hbm_scr_cnt   = 0u;
                                 return false;
                             }
@@ -1431,9 +1482,9 @@ struct MmeAttnCache {
                             pending_h2d = true;
                         } else if (run == 1u) {
                             if (!CompactMoeCache::copy_h2d(dev, hbm_scr.dev_va + uint64_t(s) * kSlotBytes,
-                                                           run_slab + slot_off[s], kSlotBytes, err)) {
+                                                           slot_ptr[s], kSlotBytes, err)) {
                                 last_hbm_scr_metas = nullptr;
-                                last_hbm_scr_slab  = nullptr;
+                                last_hbm_scr_tag   = 0ULL;
                                 last_hbm_scr_cnt   = 0u;
                                 return false;
                             }
@@ -1441,12 +1492,12 @@ struct MmeAttnCache {
                             h_batch_stage.resize(size_t(run) * kTileWords);
                             for (uint32_t k = 0u; k < run; ++k) {
                                 std::memcpy(h_batch_stage.data() + size_t(k) * kTileWords,
-                                            run_slab + slot_off[s + k], kSlotBytes);
+                                            slot_ptr[s + k], kSlotBytes);
                             }
                             if (!CompactMoeCache::copy_h2d(dev, hbm_scr.dev_va + uint64_t(s) * kSlotBytes,
                                                            h_batch_stage.data(), size_t(run) * kSlotBytes, err)) {
                                 last_hbm_scr_metas = nullptr;
-                                last_hbm_scr_slab  = nullptr;
+                                last_hbm_scr_tag   = 0ULL;
                                 last_hbm_scr_cnt   = 0u;
                                 return false;
                             }
@@ -1455,18 +1506,18 @@ struct MmeAttnCache {
                     }
                     if (pending_h2d && !dev.wait_pdma_cg(::ge::kPdmaHost2Dev, last_tgt, 5000.0, err)) {
                         last_hbm_scr_metas = nullptr;
-                        last_hbm_scr_slab  = nullptr;
+                        last_hbm_scr_tag   = 0ULL;
                         last_hbm_scr_cnt   = 0u;
                         return false;
                     }
                 }
                 if (can_reuse_hbm) {
                     last_hbm_scr_metas = static_cast<const void*>(run_metas);
-                    last_hbm_scr_slab  = run_slab;
+                    last_hbm_scr_tag   = run_slab_tag;
                     last_hbm_scr_cnt   = cnt;
                 } else {
                     last_hbm_scr_metas = nullptr;
-                    last_hbm_scr_slab  = nullptr;
+                    last_hbm_scr_tag   = 0ULL;
                     last_hbm_scr_cnt   = 0u;
                 }
                 ++flushes_this_layer;
@@ -1496,11 +1547,11 @@ struct MmeAttnCache {
                         if (!flush_batch(false)) return false;
                         used_single_fallback = true;
                         last_hbm_scr_metas = nullptr;
-                        last_hbm_scr_slab  = nullptr;
+                        last_hbm_scr_tag   = 0ULL;
                         last_hbm_scr_cnt   = 0u;
                         auto t_h0 = prof_on ? now() : t_b1;
                         if (!CompactMoeCache::copy_h2d(dev, hbm_scr.dev_va + uint64_t(slot) * kSlotBytes,
-                                                       run_slab + tm.slab_off, kSlotBytes, err)) return false;
+                                                       run_slabs[tm.slab_idx] + tm.slab_off, kSlotBytes, err)) return false;
                         auto t_h1 = prof_on ? now() : t_b1;
                         if (prof_on) ma_h2d += ms(t_h0, t_h1);
                         if (!launch_tile(dev, pi, lp, tm.qc, tm.kind, err)) return false;
@@ -1509,20 +1560,20 @@ struct MmeAttnCache {
                     }
                 }
                 used[slot] = 1u;
-                slot_off[slot] = tm.slab_off;
+                slot_ptr[slot] = run_slabs[tm.slab_idx] + tm.slab_off;
                 batch_ch.push_back(ch);
             }
             if (!flush_batch(true)) return false;
         } else {
             last_hbm_scr_metas = nullptr;
-            last_hbm_scr_slab  = nullptr;
+            last_hbm_scr_tag   = 0ULL;
             last_hbm_scr_cnt   = 0u;
             for (size_t i = 0u; i < cnt; ++i) {
                 const TileMeta& tm = run_metas[i];
                 const uint32_t slot = scr_slot(tm.qc, tm.kind);
                 auto t_h0 = prof_on ? now() : t_b1;
                 if (!CompactMoeCache::copy_h2d(dev, hbm_scr.dev_va + uint64_t(slot) * kSlotBytes,
-                                               run_slab + tm.slab_off, kSlotBytes, err)) return false;
+                                               run_slabs[tm.slab_idx] + tm.slab_off, kSlotBytes, err)) return false;
                 auto t_h1 = prof_on ? now() : t_b1;
                 if (prof_on) ma_h2d += ms(t_h0, t_h1);
                 if (!launch_tile(dev, pi, lp, tm.qc, tm.kind, err)) return false;

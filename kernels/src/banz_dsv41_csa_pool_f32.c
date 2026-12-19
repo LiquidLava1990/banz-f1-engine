@@ -71,37 +71,45 @@ static inline int5 cp_ring_at(int5 at, int q, int ring) {
   return at;
 }
 
+static __local__ float64 g_cp_s1[8];
+static __local__ float64 g_cp_s2[8];
+
 // The pooled chunk of a completed group, every step in torch's order.
 static inline float128 cp_pool(tensor kv, tensor score, tensor kv_state, tensor score_state, float128 k_now,
                                float128 s_now, int5 row_at, int5 slot_at, int p, int ratio, int mask) {
   const int ring  = CP_DIM(kv_state, 1);
   const int first = p - ratio + 1;
   float128  m     = cp_member(score, score_state, s_now, row_at, cp_ring_at(slot_at, first, ring), ratio - 1, mask);
+  g_cp_s1[0]      = m.v1;
+  g_cp_s2[0]      = m.v2;
   for (int j = 1; j < ratio; ++j) {
     const float128 s = cp_member(score, score_state, s_now, row_at, cp_ring_at(slot_at, first + j, ring),
                                  ratio - 1 - j, mask);
-    m.v1 = v_f32_max_b(m.v1, s.v1);
-    m.v2 = v_f32_max_b(m.v2, s.v2);
+    g_cp_s1[j] = s.v1;
+    g_cp_s2[j] = s.v2;
+    m.v1       = v_f32_max_b(m.v1, s.v1);
+    m.v2       = v_f32_max_b(m.v2, s.v2);
   }
   const float64 zero = 0.0f;
   float128      sum;
   sum.v1 = zero;
   sum.v2 = zero;
   for (int j = 0; j < ratio; ++j) {
-    const float128 s = cp_member(score, score_state, s_now, row_at, cp_ring_at(slot_at, first + j, ring),
-                                 ratio - 1 - j, mask);
-    sum.v1 = sum.v1 + tpc_exp_f32_safe(s.v1 - m.v1);
-    sum.v2 = sum.v2 + tpc_exp_f32_safe(s.v2 - m.v2);
+    const float64 e1 = tpc_exp_f32_safe(g_cp_s1[j] - m.v1);
+    const float64 e2 = tpc_exp_f32_safe(g_cp_s2[j] - m.v2);
+    g_cp_s1[j]       = e1;
+    g_cp_s2[j]       = e2;
+    sum.v1           = sum.v1 + e1;
+    sum.v2           = sum.v2 + e2;
   }
   float128 acc = sum;
   acc.v1 = zero;
   acc.v2 = zero;
   for (int j = 0; j < ratio; ++j) {
     const int5     at = cp_ring_at(slot_at, first + j, ring);
-    const float128 s  = cp_member(score, score_state, s_now, row_at, at, ratio - 1 - j, mask);
     const float128 k  = cp_member(kv, kv_state, k_now, row_at, at, ratio - 1 - j, mask);
-    acc.v1 = acc.v1 + k.v1 * dsv4_div(tpc_exp_f32_safe(s.v1 - m.v1), sum.v1);
-    acc.v2 = acc.v2 + k.v2 * dsv4_div(tpc_exp_f32_safe(s.v2 - m.v2), sum.v2);
+    acc.v1 = acc.v1 + k.v1 * dsv4_div(g_cp_s1[j], sum.v1);
+    acc.v2 = acc.v2 + k.v2 * dsv4_div(g_cp_s2[j], sum.v2);
   }
   return acc;
 }
@@ -118,16 +126,19 @@ static inline void cp_chunk(tensor kv, tensor score, tensor positions, tensor ro
   const int p = cp_i32(positions, row), slot = cp_i32(row_slots, row);
   const int rows = CP_DIM(kv, 1), ring = CP_DIM(kv_state, 1);
   if (p < 0 || slot < 0 || slot >= CP_DIM(kv_state, 3)) return;
+  const int need_pool  = ((p + 1) % ratio == 0);
+  const int need_store = !cp_holds(positions, row_slots, row + ring, rows, p + ring, slot);
+  if (!need_pool && !need_store) return;
   const int5     row_at  = {col, row, 0, 0, 0};
   const int5     slot_at = {col, 0, 0, slot, 0};
   const float128 k       = cp_load(kv, row_at);
   const float128 s       = cp_load(score, row_at);
-  if ((p + 1) % ratio == 0) {
+  if (need_pool) {
     const int      mask   = cp_launch_mask(positions, row_slots, row, rows, p, slot, ratio);
     const float128 pooled = cp_pool(kv, score, kv_state, score_state, k, s, row_at, slot_at, p, ratio, mask);
     v_bf16_st_tnsr(row_at, out, convert_float128_to_bfloat128(pooled, SW_LINEAR | SW_RHNE));
   }
-  if (cp_holds(positions, row_slots, row + ring, rows, p + ring, slot)) return;
+  if (!need_store) return;
   cp_store(kv_state, cp_ring_at(slot_at, p, ring), k);
   cp_store(score_state, cp_ring_at(slot_at, p, ring), s);
 }

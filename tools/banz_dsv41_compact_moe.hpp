@@ -856,13 +856,32 @@ struct CompactMoeCache {
 
         auto pt3 = prof_on && rank == 0u ? std::chrono::steady_clock::now() : pt2;
         if (prof_on && rank == 0u) p_h2d += pms(pt2, pt3);
-        if (!dev.launch_chain_sync(lp.chain, nullptr, err, 5000.0)) return false;
+        static const bool async_main_chain = []() noexcept {
+            const char* v = std::getenv("BANZ_DSV41_COMPACT_MOE_ASYNC");
+            return v == nullptr || v[0] != '0';
+        }();
+        static const bool batch_ovf_on = []() noexcept {
+            const char* v = std::getenv("BANZ_DSV41_BATCH_OVF");
+            return v == nullptr || v[0] != '0';
+        }();
+        const bool can_async_main = async_main_chain && dev.has_async_chain();
+        bool main_chain_inflight = false;
+        if (can_async_main) {
+            // Submit main chain asynchronously on force-ordered compute0 stream:
+            // - if no overflow: StepExecutor's moe_combine follows in-order with 0 host wait!
+            // - if overflow: host builds ovf_ops + packs h_bkt_tok/w while lp.chain runs on silicon!
+            if (!dev.launch_chain_async(lp.chain, err)) return false;
+            main_chain_inflight = !h_ovf_chunks.empty();
+        } else {
+            if (!dev.launch_chain_sync(lp.chain, nullptr, err, 5000.0)) return false;
+        }
         auto pt4 = prof_on && rank == 0u ? std::chrono::steady_clock::now() : pt3;
         if (prof_on && rank == 0u) p_chain += pms(pt3, pt4);
 
         if (!h_ovf_chunks.empty()) {
             const ::ge::TpcKernelSlot* swiglu_slot = d.executor().tpc_registry().find("banz_dsv4_swiglu_q32_bf16");
             if (swiglu_slot == nullptr) {
+                if (main_chain_inflight) { std::string we; (void)dev.wait_chain(&we, 5000.0); }
                 if (err != nullptr) *err = "compact_moe: missing swiglu kernel for overflow";
                 return false;
             }
@@ -872,41 +891,14 @@ struct CompactMoeCache {
             const uint32_t n_ovf         = static_cast<uint32_t>(h_ovf_chunks.size());
             const uint32_t total_ovf     = n_ovf * lp.m_exp;
 
-            // Fast zero-alloc single-chain batched overflow: after `lp.chain` finishes,
-            // `bkt_tok_va`, `route_w_va`, `x_bkt_va`, `moe_gu_va`, and `moe_act_va` are dead
-            // scratch (up to `lp.cap` rows), while `moe_rout_va[0..cap-1]` stays untouched.
-            // Execute all overflow chunks in ONE transient chain inside the idle 4 MiB ECB buffer,
-            // expanding each overflowing expert's weights once across all its consecutive chunks.
+            // Fast zero-alloc single-chain batched overflow: build ovf_ops + pack host arrays WHILE lp.chain
+            // runs on the card, then drain lp.chain right before H2D into the dead scratch buffers.
             bool ran_batched_ovf = false;
-            static const bool batch_ovf_on = []() noexcept {
-                const char* v = std::getenv("BANZ_DSV41_BATCH_OVF");
-                return v == nullptr || v[0] != '0';
-            }();
             if (batch_ovf_on && total_ovf > 0u && total_ovf <= lp.cap) {
                 for (uint32_t c = 0u; c < n_ovf; ++c) {
                     const uint32_t base = c * lp.m_exp;
                     std::memcpy(h_bkt_tok.data() + base, h_ovf_chunks[c].tok.data(), lp.m_exp * sizeof(int32_t));
                     std::memcpy(h_bkt_w.data() + base, h_ovf_chunks[c].w.data(), lp.m_exp * sizeof(float));
-                }
-                const size_t ob_tok = total_ovf * sizeof(int32_t);
-                const size_t ob_w   = total_ovf * sizeof(float);
-                const size_t o_off  = (ob_tok + 63u) & ~size_t(63u);
-                if (dev.scratch_host_ptr() != nullptr && dev.scratch_dev_va() != 0ULL &&
-                    o_off + ob_w <= dev.scratch_bytes()) {
-                    auto* sb = static_cast<uint8_t*>(dev.scratch_host_ptr());
-                    std::memcpy(sb, h_bkt_tok.data(), ob_tok);
-                    std::memcpy(sb + o_off, h_bkt_w.data(), ob_w);
-                    uint64_t tgt = 0u;
-                    if (!dev.submit_pdma_async(::ge::kPdmaHost2Dev, lp.bkt_tok_va, dev.scratch_dev_va(),
-                                               ob_tok, &tgt, err) ||
-                        !dev.submit_pdma_async(::ge::kPdmaHost2Dev, lp.route_w_va,
-                                               dev.scratch_dev_va() + o_off, ob_w, &tgt, err) ||
-                        !dev.wait_pdma_cg(::ge::kPdmaHost2Dev, tgt, 5000.0, err)) {
-                        return false;
-                    }
-                } else {
-                    if (!copy_h2d(dev, lp.bkt_tok_va, h_bkt_tok.data(), ob_tok, err)) return false;
-                    if (!copy_h2d(dev, lp.route_w_va, h_bkt_w.data(), ob_w, err)) return false;
                 }
 
                 std::vector<::ge::ChainOpSpec> ovf_ops;
@@ -1058,6 +1050,35 @@ struct CompactMoeCache {
                 }
                 emit_ovf_tiles(dn_tiles);
 
+                // Stage into pinned scratch while lp.chain finishes, then wait right before overwriting bkt_tok/route_w HBM.
+                const size_t ob_tok = total_ovf * sizeof(int32_t);
+                const size_t ob_w   = total_ovf * sizeof(float);
+                const size_t o_off  = (ob_tok + 63u) & ~size_t(63u);
+                const bool use_scr_ovf = dev.scratch_host_ptr() != nullptr && dev.scratch_dev_va() != 0ULL &&
+                                         o_off + ob_w <= dev.scratch_bytes();
+                if (use_scr_ovf) {
+                    auto* sb = static_cast<uint8_t*>(dev.scratch_host_ptr());
+                    std::memcpy(sb, h_bkt_tok.data(), ob_tok);
+                    std::memcpy(sb + o_off, h_bkt_w.data(), ob_w);
+                }
+                if (main_chain_inflight) {
+                    if (!dev.wait_chain(err, 5000.0)) return false;
+                    main_chain_inflight = false;
+                }
+                if (use_scr_ovf) {
+                    uint64_t tgt = 0u;
+                    if (!dev.submit_pdma_async(::ge::kPdmaHost2Dev, lp.bkt_tok_va, dev.scratch_dev_va(),
+                                               ob_tok, &tgt, err) ||
+                        !dev.submit_pdma_async(::ge::kPdmaHost2Dev, lp.route_w_va,
+                                               dev.scratch_dev_va() + o_off, ob_w, &tgt, err) ||
+                        !dev.wait_pdma_cg(::ge::kPdmaHost2Dev, tgt, 5000.0, err)) {
+                        return false;
+                    }
+                } else {
+                    if (!copy_h2d(dev, lp.bkt_tok_va, h_bkt_tok.data(), ob_tok, err)) return false;
+                    if (!copy_h2d(dev, lp.route_w_va, h_bkt_w.data(), ob_w, err)) return false;
+                }
+
                 std::string batch_err;
                 if (dev.launch_temp_chain_sync(ovf_ops, default_chain_opts(), &batch_err, 5000.0)) {
                     ovf_chunks_run += n_ovf;
@@ -1069,6 +1090,10 @@ struct CompactMoeCache {
             }
 
             if (!ran_batched_ovf) {
+                if (main_chain_inflight) {
+                    if (!dev.wait_chain(err, 5000.0)) return false;
+                    main_chain_inflight = false;
+                }
                 for (const OvfChunk& ch : h_ovf_chunks) {
                     if (!copy_h2d(dev, lp.ovf_tok_va, ch.tok.data(), lp.m_exp * sizeof(int32_t), err)) return false;
                     if (!copy_h2d(dev, lp.ovf_w_va, ch.w.data(), lp.m_exp * sizeof(float), err)) return false;

@@ -46,6 +46,9 @@
 #if defined(__linux__)
 #include <sys/mman.h>
 #endif
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 #include <optional>
 #include <span>
 #include <tuple>
@@ -177,17 +180,41 @@ struct RankArgmax {
 inline RankArgmax scan_argmax_shard(const float* p, size_t n) noexcept {
     RankArgmax out{};
     out.shard_elems = static_cast<uint32_t>(n);
-    for (size_t i = 0u; i < n; ++i) {
+    float best = -std::numeric_limits<float>::infinity();
+    size_t i = 0u;
+#if defined(__AVX2__)
+    __m256 vbest = _mm256_set1_ps(best);
+    for (; i + 8u <= n; i += 8u) {
+        const __m256 vx  = _mm256_loadu_ps(p + i);
+        // _CMP_LE_OQ is true iff x <= best AND neither is NaN; all 8 bits set skips 99.9% of chunks.
+        const int mask = _mm256_movemask_ps(_mm256_cmp_ps(vx, vbest, _CMP_LE_OQ));
+        if (mask == 0xFF) continue;
+        for (size_t j = 0u; j < 8u; ++j) {
+            const float v = p[i + j];
+            if (v <= best) continue;
+            if (std::isnan(v) || (std::isinf(v) && v > 0.0f)) {
+                out.any_nan = true;
+                continue;
+            }
+            if (!std::isfinite(v)) continue;
+            best              = v;
+            out.best_val      = v;
+            out.best_local_id = static_cast<int32_t>(i + j);
+            vbest             = _mm256_set1_ps(best);
+        }
+    }
+#endif
+    for (; i < n; ++i) {
         const float v = p[i];
+        if (v <= best) continue;
         if (std::isnan(v) || (std::isinf(v) && v > 0.0f)) {
             out.any_nan = true;
             continue;
         }
         if (!std::isfinite(v)) continue;
-        if (out.best_local_id < 0 || v > out.best_val) {
-            out.best_val      = v;
-            out.best_local_id = static_cast<int32_t>(i);
-        }
+        best              = v;
+        out.best_val      = v;
+        out.best_local_id = static_cast<int32_t>(i);
     }
     return out;
 }
@@ -269,6 +296,7 @@ struct MtpDraftItem {
     uint32_t slot     = 0u;
     int32_t  position = 0;
     int32_t  anchor   = 0;
+    uint32_t depth    = kMtpDraftRows;
 };
 
 // One launch row of a backbone step the DSpark hidden tap logs: its launch row, chat slot and position.
@@ -438,7 +466,9 @@ struct Rank {
     uint32_t               chunk      = kPrefillChunk; // a slot's rows one launch holds at most (prefill_chunk)
     Kernels                kernels    = Kernels::UnpackSram;  // the routed expert kernels of the plans (setup)
     uint32_t               max_bucket = kPrefillChunk;  // the largest padded row bucket a launch takes (max_batch_bucket)
-    uint64_t               arena      = 0u;
+    uint64_t               arena                    = 0u;
+    uint64_t               shared_bucket_arena      = 0u;
+    uint64_t               shared_bucket_arena_size = 0u;
     uint64_t               pool_va    = 0u; // the KV pool, zeros at a sequence's start
     uint64_t               pool_bytes = 0u; // every slot's
     uint64_t               slot_bytes = 0u; // one slot's slice: slot s at pool_va + s * slot_bytes
@@ -1848,7 +1878,7 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
     // before compact_moe calls prepare_chain (otherwise compact_moe sees stale kernel_epoch).
     BucketPlan* active_bp = nullptr;
     for (auto& bkv : r.buckets) {
-        if (bkv.second != nullptr && bkv.second->arena == arena) {
+        if (bkv.second != nullptr && &bkv.second->driver == &d) {
             active_bp = bkv.second.get();
             break;
         }
@@ -1927,6 +1957,37 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
     if (active_bp != nullptr && active_bp->meta_h2d_deferred) {
         active_bp->meta_h2d_deferred = false;
         if (!mme_attn_all_kv && active_bp->slab != nullptr) {
+            // Fallback path when mme_attn did not cover all sink layers: populate ring prefix before H2D.
+            if (const auto pit = in.find("step.positions"); pit != in.end() && (pit->second.size() % 4u) == 0u) {
+                const size_t nrows = pit->second.size() / 4u;
+                const auto*  posp  = reinterpret_cast<const int32_t*>(pit->second.data());
+                for (size_t i = 0u; i < active_bp->views.kv.size(); ++i) {
+                    const dw::DenseKvVa& kv = active_bp->views.kv[i];
+                    const auto&          sl = active_bp->slab->slice(i);
+                    const uint32_t       w  = kv.window;
+                    if (i < r.list_slice.size() && r.list_slice[i] == i && w > 0u &&
+                        sl.mask_bytes >= nrows * size_t(kv.list_width) * 4u) {
+                        int32_t* mdst = reinterpret_cast<int32_t*>(active_bp->slab->data() + sl.mask_offset);
+                        const bool     w_pow2 = (w & (w - 1u)) == 0u;
+                        const uint32_t w_mask = w - 1u;
+                        for (size_t j = 0u; j < nrows; ++j) {
+                            const int32_t p    = posp[j];
+                            int32_t*      mrow = mdst + j * kv.list_width;
+                            if (p < 0) {
+                                std::memset(mrow, 0xFF, size_t(w) * 4u);
+                            } else {
+                                const uint32_t oldest =
+                                    (w_pow2 ? (static_cast<uint32_t>(p) & w_mask) : (static_cast<uint32_t>(p) % w)) + 1u;
+                                for (uint32_t k = 0u; k < w; ++k) {
+                                    uint32_t s = oldest + k;
+                                    if (s >= w) s -= w;
+                                    mrow[k] = static_cast<int32_t>(s) > p ? -1 : static_cast<int32_t>(s);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             const bool flush_ok = (active_bp->slab_dev_va != 0ULL)
                                       ? r.card.dev().memcpy_h2d(active_bp->meta_va, active_bp->slab_dev_va,
                                                                 active_bp->slab->size(), nullptr, &err)
@@ -2011,7 +2072,8 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
             return (end != v && *end == '\0') ? static_cast<size_t>(n) : 0u;
         }();
         const size_t min_bytes = std::max(async_min_bytes, roce_min_bytes);
-        auto it = r.async_ffn_ar_plans.find(arena);
+        const uint64_t ffn_ar_key = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(&d)) ^ arena;
+        auto it = r.async_ffn_ar_plans.find(ffn_ar_key);
         if (it == r.async_ffn_ar_plans.end()) {
             AsyncFfnArPlan ap{};
             std::array<uint8_t, 128> seen_combine{};
@@ -2031,7 +2093,7 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
                     }
                 }
             }
-            it = r.async_ffn_ar_plans.emplace(arena, std::move(ap)).first;
+            it = r.async_ffn_ar_plans.emplace(ffn_ar_key, std::move(ap)).first;
         }
         const AsyncFfnArPlan& ap = it->second;
         if (ap.has_any) {
@@ -2446,8 +2508,21 @@ inline std::unique_ptr<BucketPlan> make_bucket(Rank& r, uint32_t rows, std::stri
                     b->driver.plan(r.addrs, dw::external_views(b->views), &err) && b->driver.cache_mme(&err) &&
                     b->driver.enable_fast_path(dw::fast_path_from_env(ct::host_copy(r.card)), &err);
     if (!ok) return (err = std::to_string(rows) + " row bucket: " + err, nullptr);
-    b->arena = r.card.alloc(b->driver.activation_plan().arena_bytes, err);
-    if (b->arena == 0u) return (err = std::to_string(rows) + " row bucket arena: " + err, nullptr);
+    const uint64_t need_arena = b->driver.activation_plan().arena_bytes;
+    static const bool share_arena_on = []() noexcept {
+        const char* v = std::getenv("BANZ_DSV41_SHARED_BUCKET_ARENA");
+        return v == nullptr || v[0] != '0';
+    }();
+    if (share_arena_on && r.shared_bucket_arena != 0u && need_arena <= r.shared_bucket_arena_size) {
+        b->arena = r.shared_bucket_arena;
+    } else {
+        b->arena = r.card.alloc(need_arena, err);
+        if (b->arena == 0u) return (err = std::to_string(rows) + " row bucket arena: " + err, nullptr);
+        if (share_arena_on && need_arena > r.shared_bucket_arena_size) {
+            r.shared_bucket_arena      = b->arena;
+            r.shared_bucket_arena_size = need_arena;
+        }
+    }
     if (b->slab != nullptr && b->slab->mapped_size() > 0u) {
         std::string merr;
         b->slab_dev_va = r.card.dev().map_host(b->slab->data(), b->slab->mapped_size(), &merr);
@@ -2504,7 +2579,9 @@ inline bool plan_buckets(Rank& r, uint32_t max_rows, std::string& err) {
         }
     }
     bool ok = top > 0u || (err = std::to_string(max_rows) + " rows fit no padded row bucket", false);
-    for (const uint32_t rows : banz::kPaddedRowBuckets) {
+    // Plan largest bucket first so smaller buckets alias its transient activation arena (zero concurrent overlap).
+    for (auto rit = banz::kPaddedRowBuckets.rbegin(); rit != banz::kPaddedRowBuckets.rend(); ++rit) {
+        const uint32_t rows = *rit;
         if (!allowed.empty() && std::find(allowed.begin(), allowed.end(), rows) == allowed.end()) continue;
         if (ok && rows > 1u && rows <= top) ok = bucket_of(r, rows, err) != nullptr;
     }
@@ -2652,7 +2729,7 @@ inline bool write_batch_meta(Rank& r, BucketPlan& b, const std::vector<int32_t>&
                 }
             }
             const bool owns_list = r.list_slice[i] == i;
-            if (owns_list && w > 0u) {
+            if (!defer_h2d && owns_list && w > 0u) {
                 if (sl.mask_bytes < nrows * size_t(kv.list_width) * 4u) {
                     return (err = "layer " + std::to_string(kv.layer) + ": batched list past its slab part", false);
                 }
@@ -2856,10 +2933,23 @@ inline bool batch_inputs(Rank& r, const BatchRow* rows, const Launch& l, const a
             const auto st = SharedEngramState::for_crew(r.reduce);
             const uint64_t key = SharedEngramState::hash_ids(ids.data(), ids.size(), r.cfg->world);
             if (r.rank == 0u) {
-                auto buf = std::make_shared<SharedEngramRows>(layers, std::vector<uint16_t>(n * width));
+                std::shared_ptr<SharedEngramRows> buf;
+                {
+                    const std::lock_guard<std::mutex> lk(st->mu);
+                    if (st->rows && st->rows.use_count() == 1) {
+                        buf = std::const_pointer_cast<SharedEngramRows>(st->rows);
+                        st->rows.reset();
+                    }
+                }
+                if (!buf || buf->size() != layers) {
+                    buf = std::make_shared<SharedEngramRows>(layers);
+                }
                 std::vector<uint16_t*> out_ptrs(layers);
-                for (uint32_t li = 0; li < layers; ++li) out_ptrs[li] = (*buf)[li].data();
-                const uint32_t workers = std::max(engram_threads(), 16u);
+                for (uint32_t li = 0; li < layers; ++li) {
+                    if ((*buf)[li].size() < n * width) (*buf)[li].resize(n * width);
+                    out_ptrs[li] = (*buf)[li].data();
+                }
+                const uint32_t workers = std::max(engram_threads(), n >= 512u ? 24u : 16u);
                 if (!st->pool || st->pool->workers() != workers) {
                     st->pool = std::make_unique<dw::EngramGatherPool>(*r.cfg->engram, workers);
                 }
@@ -2947,8 +3037,10 @@ inline bool batch_inputs(Rank& r, const BatchRow* rows, const Launch& l, const a
                 for (uint32_t li = 0; li < layers; ++li) {
                     if (pb.name == ("L" + std::to_string(t.layer_ids[li]) + ".eg_rows")) {
                         if (pb.bytes != bkt * row_bytes) { direct_ok = false; break; }
-                        Bytes buf(pb.bytes, 0u);
-                        std::memcpy(buf.data(), (*gathered_sp)[li].data(), n * row_bytes);
+                        Bytes buf(pb.bytes);
+                        const size_t copy_b = n * row_bytes;
+                        std::memcpy(buf.data(), (*gathered_sp)[li].data(), copy_b);
+                        if (copy_b < pb.bytes) std::memset(buf.data() + copy_b, 0, pb.bytes - copy_b);
                         in.emplace(pb.name, std::move(buf));
                         matched = true;
                         break;
@@ -3322,8 +3414,9 @@ inline bool read_hidden_tap(const dw::RankDriver& d, uint64_t arena, uint32_t fi
     return true;
 }
 
-// Fast zero-alloc card path for read_hidden_tap: D2Hs directly into pinned 16 MiB scratch_host_ptr() when it fits,
-// avoiding 31.5 MiB heap alloc + memcpy per 2K chunk on rank 0.
+// Fast double-buffered card path for read_hidden_tap: pipelines <=8 MiB async D2H PDMAs into the two halves of
+// pinned 16 MiB scratch_host_ptr() with AVX-512 collapse_hc_rows for all chunk sizes (n=1..2048+), avoiding heap
+// allocs and pageable memcpy even when a full tap exceeds scratch_bytes().
 inline bool read_hidden_tap_card(ct::Card& card, const dw::RankDriver& d, uint64_t arena, uint32_t first, uint32_t n,
                                  std::vector<uint16_t>& out, std::string& err) {
     const uint32_t hc = d.graph().spec().residual.hc_mult, hidden = d.graph().spec().hidden_size;
@@ -3335,28 +3428,78 @@ inline bool read_hidden_tap_card(ct::Card& card, const dw::RankDriver& d, uint64
     }
     const size_t total_bytes = row * n;
     auto&        dev         = card.dev();
-    const bool   use_scratch = dev.scratch_host_ptr() != nullptr && dev.scratch_dev_va() != 0ULL &&
-                               total_bytes <= dev.scratch_bytes();
     out.resize(size_t(n) * taps * hidden);
-    std::vector<uint8_t>  raw;
     std::vector<uint16_t> one;
-    if (!use_scratch) raw.resize(total_bytes);
+
+    const size_t half_bytes = (dev.scratch_bytes() / 2u) & ~size_t(4095u);
+    const bool   can_pipe   = dev.scratch_host_ptr() != nullptr && dev.scratch_dev_va() != 0ULL && half_bytes >= row;
+    if (can_pipe) {
+        const uint32_t chunk_rows = std::min<uint32_t>(n, static_cast<uint32_t>(half_bytes / row));
+        struct TapJob {
+            size_t   tap_idx = 0u;
+            uint32_t row_off = 0u;
+            uint32_t cnt     = 0u;
+            uint64_t src_va  = 0ULL;
+            size_t   bytes   = 0u;
+        };
+        std::vector<TapJob> jobs;
+        jobs.reserve(taps * ((size_t(n) + chunk_rows - 1u) / chunk_rows));
+        for (size_t t = 0u; t < taps; ++t) {
+            const act::PlannedBuffer* b = d.activation_plan().find(d.tap_buffers()[t]);
+            if (b == nullptr || b->bytes != row * d.rows()) {
+                return (err = "tap " + d.tap_buffers()[t] + " off shape", false);
+            }
+            for (uint32_t off = 0u; off < n; off += chunk_rows) {
+                const uint32_t cnt = std::min<uint32_t>(chunk_rows, n - off);
+                jobs.push_back(TapJob{t, off, cnt, arena + b->offset + row * (first + off), row * cnt});
+            }
+        }
+        const auto*    sb         = static_cast<const uint8_t*>(dev.scratch_host_ptr());
+        const uint64_t s_dev      = dev.scratch_dev_va();
+        const size_t   buf_off[2] = {0u, half_bytes};
+        uint64_t       tgt[2]     = {0ULL, 0ULL};
+        if (!dev.submit_pdma_async(::ge::kPdmaDev2Host, s_dev + buf_off[0], jobs[0].src_va, jobs[0].bytes, &tgt[0],
+                                   &err)) {
+            return (err = "tap " + d.tap_buffers()[jobs[0].tap_idx] + ": " + err, false);
+        }
+        for (size_t i = 0u; i < jobs.size(); ++i) {
+            const size_t cur = i & 1u;
+            if (!dev.wait_pdma_cg(::ge::kPdmaDev2Host, tgt[cur], 5000.0, &err)) {
+                return (err = "tap " + d.tap_buffers()[jobs[i].tap_idx] + ": " + err, false);
+            }
+            bool next_inflight = false;
+            if (i + 1u < jobs.size()) {
+                const size_t nxt = (i + 1u) & 1u;
+                if (!dev.submit_pdma_async(::ge::kPdmaDev2Host, s_dev + buf_off[nxt], jobs[i + 1u].src_va,
+                                           jobs[i + 1u].bytes, &tgt[nxt], &err)) {
+                    return (err = "tap " + d.tap_buffers()[jobs[i + 1u].tap_idx] + ": " + err, false);
+                }
+                next_inflight = true;
+            }
+            if (!dw::collapse_hc_rows(sb + buf_off[cur], jobs[i].bytes, jobs[i].cnt, hc, hidden, one, &err)) {
+                if (next_inflight) {
+                    std::string drain_err;
+                    (void)dev.wait_pdma_cg(::ge::kPdmaDev2Host, tgt[(i + 1u) & 1u], 5000.0, &drain_err);
+                }
+                return (err = "tap " + d.tap_buffers()[jobs[i].tap_idx] + ": " + err, false);
+            }
+            const size_t t = jobs[i].tap_idx;
+            for (uint32_t j = 0u; j < jobs[i].cnt; ++j) {
+                std::memcpy(out.data() + ((size_t(jobs[i].row_off) + j) * taps + t) * hidden,
+                            one.data() + size_t(j) * hidden, size_t(hidden) * 2u);
+            }
+        }
+        return true;
+    }
+
+    std::vector<uint8_t> raw(total_bytes);
     for (size_t t = 0; t < taps; ++t) {
         const act::PlannedBuffer* b = d.activation_plan().find(d.tap_buffers()[t]);
         if (b == nullptr || b->bytes != row * d.rows()) return (err = "tap " + d.tap_buffers()[t] + " off shape", false);
-        const uint8_t* src_ptr = nullptr;
-        if (use_scratch) {
-            if (!dev.memcpy_d2h(dev.scratch_dev_va(), arena + b->offset + row * first, total_bytes, nullptr, &err)) {
-                return (err = "tap " + d.tap_buffers()[t] + ": " + err, false);
-            }
-            src_ptr = static_cast<const uint8_t*>(dev.scratch_host_ptr());
-        } else {
-            if (!card.get(arena + b->offset + row * first, raw.data(), total_bytes, err)) {
-                return (err = "tap " + d.tap_buffers()[t] + ": " + err, false);
-            }
-            src_ptr = raw.data();
+        if (!card.get(arena + b->offset + row * first, raw.data(), total_bytes, err)) {
+            return (err = "tap " + d.tap_buffers()[t] + ": " + err, false);
         }
-        if (!dw::collapse_hc_rows(src_ptr, total_bytes, n, hc, hidden, one, &err)) {
+        if (!dw::collapse_hc_rows(raw.data(), total_bytes, n, hc, hidden, one, &err)) {
             return (err = "tap " + d.tap_buffers()[t] + ": " + err, false);
         }
         for (size_t j = 0; j < n; ++j) {
@@ -3837,7 +3980,7 @@ struct RankMtpTopK {
 };
 
 inline void extract_rank_mtp_topk_rows(const float* logits, uint32_t num_rows, size_t shard_elems, uint32_t k,
-                                       RankMtpTopK& out) {
+                                       RankMtpTopK& out, const uint8_t* row_mask = nullptr) {
     out.shard_elems = static_cast<uint32_t>(shard_elems);
     out.k           = k;
     out.num_rows    = num_rows;
@@ -3849,26 +3992,35 @@ inline void extract_rank_mtp_topk_rows(const float* logits, uint32_t num_rows, s
     std::vector<MtpCand> heap;
     heap.reserve(k);
     for (uint32_t s = 0u; s < num_rows; ++s) {
+        if (row_mask != nullptr && row_mask[s] == 0u) continue;
         heap.clear();
         const float* row = logits + size_t(s) * shard_elems;
-        for (size_t i = 0u; i < shard_elems; ++i) {
+        size_t i = 0u;
+        for (; i < shard_elems && heap.size() < k; ++i) {
             const float x = row[i];
             if (!std::isfinite(x)) continue;
-            const int32_t id = static_cast<int32_t>(i);
-            if (heap.size() < k) {
-                heap.push_back(MtpCand{x, id});
-                if (heap.size() == k) std::make_heap(heap.begin(), heap.end(), worse);
-            } else {
+            heap.push_back(MtpCand{x, static_cast<int32_t>(i)});
+        }
+        if (heap.size() == k) {
+            std::make_heap(heap.begin(), heap.end(), worse);
+            float min_val = heap.front().val;
+            for (; i < shard_elems; ++i) {
+                const float x = row[i];
+                // Single-compare fast reject skips x < min_val, -inf, and NaN (~99.8% of vocab).
+                if (!(x >= min_val)) continue;
+                if (!std::isfinite(x)) continue;
+                const int32_t id = static_cast<int32_t>(i);
                 const MtpCand& worst = heap.front();
                 if (x > worst.val || (x == worst.val && id < worst.id)) {
                     std::pop_heap(heap.begin(), heap.end(), worse);
                     heap.back() = MtpCand{x, id};
                     std::push_heap(heap.begin(), heap.end(), worse);
+                    min_val = heap.front().val;
                 }
             }
         }
         MtpCand* dst = out.rows.data() + size_t(s) * k;
-        for (size_t i = 0u; i < heap.size(); ++i) dst[i] = heap[i];
+        for (size_t j = 0u; j < heap.size(); ++j) dst[j] = heap[j];
     }
 }
 
@@ -3996,20 +4148,25 @@ inline bool mtp_draft_batch_topk(Rank& r, const std::vector<MtpDraftItem>& items
     }
     const size_t   shard_elems = size_t(len / 4u);
     const uint64_t copy_bytes  = uint64_t(active_rows) * len;
+    std::vector<uint8_t> row_mask(active_rows, 0u);
+    for (size_t idx = 0u; idx < items.size(); ++idx) {
+        const uint32_t keep = std::min(items[idx].depth, kMtpDraftRows);
+        for (uint32_t j = 0u; j < keep; ++j) row_mask[idx * kMtpDraftRows + j] = 1u;
+    }
     auto&          dev         = r.card.dev();
     if (dev.scratch_host_ptr() != nullptr && dev.scratch_dev_va() != 0ULL && copy_bytes <= dev.scratch_bytes()) {
         if (!dev.memcpy_d2h(dev.scratch_dev_va(), d->arena + buf->offset, copy_bytes, nullptr, &err)) {
             return (err = "DSpark batch draft logits read back: " + err, false);
         }
         extract_rank_mtp_topk_rows(reinterpret_cast<const float*>(dev.scratch_host_ptr()), active_rows, shard_elems, k,
-                                   topk_out);
+                                   topk_out, row_mask.data());
         return true;
     }
     std::vector<float> tmp(size_t(copy_bytes / 4u));
     if (!r.card.get(d->arena + buf->offset, tmp.data(), copy_bytes, err)) {
         return (err = "DSpark batch draft logits read back: " + err, false);
     }
-    extract_rank_mtp_topk_rows(tmp.data(), active_rows, shard_elems, k, topk_out);
+    extract_rank_mtp_topk_rows(tmp.data(), active_rows, shard_elems, k, topk_out, row_mask.data());
     return true;
 }
 

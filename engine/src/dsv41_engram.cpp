@@ -446,21 +446,41 @@ bool EngramHost::gather(uint32_t li, const int64_t* ids, size_t n, uint32_t worl
 // act_quant(x, 32, ue8m0) of the FP8 linear wkv as P2's port computes it (amax floor 1e-4, power of two scale, E4M3
 // round half to even within +-448, back to BF16).
 void engram_block(const uint8_t* codes, uint8_t e8m0, bool plus_zero, uint16_t* out) noexcept {
-    const auto& lut   = e4m3_table();
-    const float scale = engram_e8m0_value(e8m0);
-    float       amax  = 0.0f;
-    bool        nan   = false;
+    // 2 x 256 x 256 exact BF16 lookup table (256 KiB, fits in L2) indexed by [plus_zero][e8m0][code].
+    struct EngramBf16Lut {
+        uint16_t tbl[2][256][256];
+        EngramBf16Lut() noexcept {
+            const auto& lut = e4m3_table();
+            for (uint32_t e = 0u; e < 256u; ++e) {
+                const float scale = engram_e8m0_value(static_cast<uint8_t>(e));
+                for (uint32_t c = 0u; c < 256u; ++c) {
+                    const uint16_t b0 = engram_bf16(lut[c] * scale);
+                    tbl[0][e][c]      = b0;
+                    tbl[1][e][c]      = (b0 == 0x8000u) ? 0u : b0;
+                }
+            }
+        }
+    };
+    static const EngramBf16Lut kBf16Lut{};
+    const uint16_t* const      row     = kBf16Lut.tbl[plus_zero ? 1 : 0][e8m0];
+    uint16_t                   max_abs = 0u;
     for (uint32_t i = 0; i < kBlock; ++i) {
-        uint16_t b = engram_bf16(lut[codes[i]] * scale);
-        if (plus_zero && b == 0x8000u) b = 0u;
-        out[i]        = b;
-        const float m = std::fabs(bf16_value(b));
-        nan           = nan || m != m;
-        amax          = m > amax ? m : amax;
+        const uint16_t b  = row[codes[i]];
+        out[i]            = b;
+        const uint16_t ab = static_cast<uint16_t>(b & 0x7FFFu);
+        if (ab > max_abs) max_abs = ab;
     }
     // act_quant is the identity here: every value is an E4M3 code times 2^k, exact in BF16 when amax >= 1e-4, and
     // s = 2^ceil(log2(amax * fl(1/448))) <= 2^k (448 * fl(1/448) rounds to 1), so x / s keeps its 3 mantissa bits
-    // and stays within +-448. Tiny, NaN or infinite blocks take the full act_quant.
+    // and stays within +-448. BF16 0x38D2 = 1.00136e-4 >= 1e-4, and < 0x7F80 guarantees finite & non-NaN.
+    if (max_abs >= 0x38D2u && max_abs < 0x7F80u) return;
+    float amax = 0.0f;
+    bool  nan  = false;
+    for (uint32_t i = 0; i < kBlock; ++i) {
+        const float m = std::fabs(bf16_value(out[i]));
+        nan           = nan || (m != m);
+        if (m > amax) amax = m;
+    }
     if (!nan && amax >= kAmaxFloor && amax <= std::numeric_limits<float>::max()) return;
     requant_block(out, nan, amax);
 }

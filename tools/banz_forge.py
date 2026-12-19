@@ -4666,10 +4666,12 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
         lines.extend([
             "# Proven MoE + MLA + Engram Day-1 speed stack (zero-alloc batched ovf, 6-bank MME attn, async FP32 RS+AG, prefix reuse).",
             'export BANZ_DSV41_BATCH_STEP="${BANZ_DSV41_BATCH_STEP:-1}"',
-            'export BANZ_DSV41_BUCKETS="${BANZ_DSV41_BUCKETS:-1,8,32,128,2048}"',
+            'export BANZ_DSV41_BUCKETS="${BANZ_DSV41_BUCKETS:-1,8,32,64,128,2048}"',
+            'export BANZ_DSV41_SHARED_BUCKET_ARENA="${BANZ_DSV41_SHARED_BUCKET_ARENA:-1}"',
             'export BANZ_DSV41_COMPACT_MOE_MME="${BANZ_DSV41_COMPACT_MOE_MME:-1}"',
             'export BANZ_DSV41_COMPACT_MOE_ARENA="${BANZ_DSV41_COMPACT_MOE_ARENA:-1}"',
             'export BANZ_DSV41_COMPACT_MOE_M="${BANZ_DSV41_COMPACT_MOE_M:-128}"',
+            'export BANZ_DSV41_COMPACT_MOE_ASYNC="${BANZ_DSV41_COMPACT_MOE_ASYNC:-1}"',
             'export BANZ_DSV41_BATCH_OVF="${BANZ_DSV41_BATCH_OVF:-1}"',
             'export BANZ_DSV41_MME_ATTN="${BANZ_DSV41_MME_ATTN:-1}"',
             'export BANZ_DSV41_MME_ATTN_MAX_CH="${BANZ_DSV41_MME_ATTN_MAX_CH:-8192}"',

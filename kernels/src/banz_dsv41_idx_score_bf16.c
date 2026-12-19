@@ -148,13 +148,13 @@ static float128 idx_cross_phase(float128 acc, int h0, int hn) {
   return acc;
 }
 
-// Row r's query heads (VLM) and bf16(w[h] * w_scale) broadcast to every lane.
-static void idx_stage_row(int row, int H, float w_scale, tensor q, tensor w) {
+// Row r's query heads (VLM) at slot base_h..base_h+H-1 and bf16(w[h] * w_scale) broadcast to every lane.
+static void idx_stage_row_at(int row, int base_h, int H, float w_scale, tensor q, tensor w) {
   for (int h = 0; h < H; ++h) {
     const int5 c = {0, h, row, 0, 0};
     const float128 x = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, q), 0);
-    g_q1[h] = x.v1;
-    g_q2[h] = x.v2;
+    g_q1[base_h + h] = x.v1;
+    g_q2[base_h + h] = x.v2;
   }
   const int5 cw = {0, row, 0, 0, 0};
   const float128 wv = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(cw, w), 0);
@@ -163,12 +163,16 @@ static void idx_stage_row(int row, int H, float w_scale, tensor q, tensor w) {
     float128 s;
     s.v1 = dsv4_all_add(v_f32_sel_eq_u32_b(lid, (unsigned int)(h >> 1), (h & 1) ? wv.v2 : wv.v1, 0.0f)) * w_scale;
     s.v2 = s.v1;
-    g_w[h] = idx_bf16_round(s).v1;
+    g_w[base_h + h] = idx_bf16_round(s).v1;
   }
 }
 
-static void idx_score_tile(int t, int row, int C, int H, int use_cand, tensor bt, tensor cand, tensor keys,
-                           tensor scores) {
+static void idx_stage_row(int row, int H, float w_scale, tensor q, tensor w) {
+  idx_stage_row_at(row, 0, H, w_scale, q, w);
+}
+
+static void idx_score_tile_at(int t, int row, int base_h, int C, int H, int use_cand, tensor bt, tensor cand,
+                              tensor keys, tensor scores) {
   const int nv = idx_tile_groups(t, row, C, use_cand, bt, cand, (int)get_dim_size(keys, 1));
   g_nv = nv;
   float128 acc;
@@ -176,14 +180,113 @@ static void idx_score_tile(int t, int row, int C, int H, int use_cand, tensor bt
   acc.v2 = 0.0f;
   for (int h0 = 0; nv > 0 && h0 < H; h0 += 8) {
     const int hn = H - h0 < 8 ? H - h0 : 8;
-    idx_oct_phase(h0, hn, keys);
-    acc = idx_cross_phase(acc, h0, hn);
+    idx_oct_phase(base_h + h0, hn, keys);
+    acc = idx_cross_phase(acc, base_h + h0, hn);
   }
   const int64 s = (int64)(read_lane_id_4b_b() << 1u);
   acc.v1 = v_f32_sel_less_i32_b(s, nv, acc.v1, idx_f32_bits(0xFF800000u));
   acc.v2 = v_f32_sel_less_i32_b(s + 1, nv, acc.v2, idx_f32_bits(0xFF800000u));
   const int5 c = {128 * t, row, 0, 0, 0};
   v_bf16_st_tnsr(c, scores, convert_float128_to_bfloat128(acc, SW_RHNE));
+}
+
+static void idx_score_tile(int t, int row, int C, int H, int use_cand, tensor bt, tensor cand, tensor keys,
+                           tensor scores) {
+  idx_score_tile_at(t, row, 0, C, H, use_cand, bt, cand, keys, scores);
+}
+
+// 4-row tiled score for a full tile (nv == 128) with identical block_tables across r0..r0+3 (use_cand == 0, H <= 8).
+// Uses a single non-unrolled loop over T=0..1, step=0..7 so code size stays compact (~75 KiB) in TPC I-cache
+// while computing bit-exact idx_fold_lo(p0..p7) in-place across g_oct[0..127] with 4x fewer HBM key loads.
+static void idx_score_tile_4rows(int t, int r0, int H, tensor keys, tensor scores) {
+  static const int kU[8]    = {0, 4, 2, 6, 1, 5, 3, 7};
+  static const int kMode[8] = {0, 1, 0, 2, 0, 1, 0, 3};
+  static const int kDst[8]  = {0, 0, 32, 0, 32, 32, 64, 0};
+  static const int kS1[8]   = {0, 0, 0, 32, 0, 0, 0, 32};
+  static const int kS2[8]   = {0, 0, 0, 0, 0, 0, 0, 64};
+  const int total_h = 4 * H;
+  g_nv = 128;
+#pragma clang loop unroll(disable)
+  for (int T = 0; T < 2; ++T) {
+    const int base = T * 32;
+#pragma clang loop unroll(disable)
+    for (int step = 0; step < 8; ++step) {
+      const int u = 8 * T + kU[step];
+      const int so = 2 * (u & 7) + (u >> 3), hb = so >> 3, off = so & 7;
+      const float128 k0 = idx_leaf(0, hb, off, keys), k1 = idx_leaf(1, hb, off, keys);
+      const float128 k2 = idx_leaf(2, hb, off, keys), k3 = idx_leaf(3, hb, off, keys);
+      const float128 k4 = idx_leaf(4, hb, off, keys), k5 = idx_leaf(5, hb, off, keys);
+      const float128 k6 = idx_leaf(6, hb, off, keys), k7 = idx_leaf(7, hb, off, keys);
+      const int mode = kMode[step], dst = base + kDst[step], s1 = base + kS1[step], s2 = base + kS2[step];
+      for (int i = 0; i < total_h; ++i) {
+        const float64 q1 = g_q1[i], q2 = g_q2[i];
+        const float64 p = idx_fold_hi(idx_dot_part(q1, q2, k0), idx_dot_part(q1, q2, k1), idx_dot_part(q1, q2, k2),
+                                      idx_dot_part(q1, q2, k3), idx_dot_part(q1, q2, k4), idx_dot_part(q1, q2, k5),
+                                      idx_dot_part(q1, q2, k6), idx_dot_part(q1, q2, k7));
+        if (mode == 0) {
+          g_oct[dst + i] = p;
+        } else if (mode == 1) {
+          g_oct[dst + i] = idx_comb2(g_oct[dst + i], p);
+        } else if (mode == 2) {
+          g_oct[dst + i] = idx_comb1(g_oct[dst + i], idx_comb2(g_oct[s1 + i], p));
+        } else {
+          const float64 c1 = idx_comb1(g_oct[s1 + i], idx_comb2(g_oct[s2 + i], p));
+          g_oct[dst + i] = idx_comb0(g_oct[dst + i], c1);
+        }
+      }
+    }
+  }
+  for (int k = 0; k < 4; ++k) {
+    const int base_h = k * H;
+    float128 acc;
+    acc.v1 = 0.0f;
+    acc.v2 = 0.0f;
+    for (int h = 0; h < H; ++h) {
+      float128 d;
+      d.v1 = g_oct[base_h + h];
+      d.v2 = g_oct[32 + base_h + h];
+      d = idx_bf16_round(d);
+      d.v1 = v_f32_max_b(d.v1, 0.0f) * g_w[base_h + h];
+      d.v2 = v_f32_max_b(d.v2, 0.0f) * g_w[base_h + h];
+      d = idx_bf16_round(d);
+      acc.v1 = acc.v1 + d.v1;
+      acc.v2 = acc.v2 + d.v2;
+    }
+    const int5 c = {128 * t, r0 + k, 0, 0, 0};
+    v_bf16_st_tnsr(c, scores, convert_float128_to_bfloat128(acc, SW_RHNE));
+  }
+}
+
+// Check if rows r0..r0+3 share identical block_tables entries on full tile t (use_cand == 0) and populate g_blk/g_row.
+static int idx_tile_groups_4rows(int t, int r0, int min_C, tensor bt, int bsz) {
+  const int ci0 = 128 * t;
+  const int ci1 = ci0 + 127;
+  if (ci1 >= min_C) return 0;
+  const int mb = (int)get_dim_size(bt, 0);
+  const int lb0 = ci0 / bsz;
+  const int lb1 = ci1 / bsz;
+  if (lb1 >= mb) return 0;
+  for (int lb = lb0; lb <= lb1; ++lb) {
+    const int5 c0 = {lb, r0, 0, 0, 0};
+    const int b0 = s_i32_ld_g(gen_addr(c0, bt));
+    for (int k = 1; k < 4; ++k) {
+      const int5 ck = {lb, r0 + k, 0, 0, 0};
+      if (s_i32_ld_g(gen_addr(ck, bt)) != b0) return 0;
+    }
+  }
+  int last = -1, blk = 0;
+  for (int g = 0; g < 16; ++g) {
+    const int ci = ci0 + 8 * g;
+    const int lb = ci / bsz;
+    if (lb != last) {
+      const int5 c = {lb, r0, 0, 0, 0};
+      blk = s_i32_ld_g(gen_addr(c, bt));
+      last = lb;
+    }
+    g_blk[g] = blk;
+    g_row[g] = ci % bsz;
+  }
+  return 1;
 }
 
 static int idx_launch_ok(tensor q, tensor w, tensor keys, tensor cand, tensor scores, int ratio, int use_cand) {
@@ -199,12 +302,63 @@ void main(tensor q, tensor w, tensor positions, tensor block_tables, tensor keys
   if (!idx_launch_ok(q, w, keys, cand, scores, ratio, use_cand)) return;
   const int5 off = get_index_space_offset(), size = get_index_space_size();
   const int H = (int)get_dim_size(q, 1), mc = (int)get_dim_size(cand, 0), st = (int)get_dim_size(scores, 0) / 128;
-  for (int row = off[1]; row < off[1] + size[1]; ++row) {
+  const int bsz = (int)get_dim_size(keys, 1);
+  const int row_end = off[1] + size[1];
+  const int t_end_cap = off[0] + size[0];
+  int row = off[1];
+  if (!use_cand && H <= 8) {
+    while (row + 3 < row_end) {
+      int pos4[4], C4[4], tn4[4];
+      int all_ok = 1;
+      int min_C = 0x7FFFFFFF;
+      int max_tn = off[0];
+      for (int k = 0; k < 4; ++k) {
+        const int5 cp = {row + k, 0, 0, 0, 0};
+        const int p = s_i32_ld_g(gen_addr(cp, positions));
+        const int C = p < 0 ? 0 : (p + 1) / ratio;
+        const int need = (C + 127) / 128;
+        const int tn = need < t_end_cap ? need : t_end_cap;
+        pos4[k] = p;
+        C4[k] = C;
+        tn4[k] = tn;
+        if (p < 0 || need > st || off[0] >= tn) {
+          all_ok = 0;
+        } else {
+          if (C < min_C) min_C = C;
+          if (tn > max_tn) max_tn = tn;
+        }
+      }
+      if (!all_ok || min_C < 128) {
+        for (int k = 0; k < 4; ++k) {
+          const int need = (C4[k] + 127) / 128;
+          if (pos4[k] < 0 || need > st || off[0] >= tn4[k]) continue;
+          idx_stage_row(row + k, H, w_scale, q, w);
+          for (int t = off[0]; t < tn4[k]; ++t) {
+            idx_score_tile(t, row + k, C4[k], H, 0, block_tables, cand, keys, scores);
+          }
+        }
+        row += 4;
+        continue;
+      }
+      for (int k = 0; k < 4; ++k) idx_stage_row_at(row + k, k * H, H, w_scale, q, w);
+      for (int t = off[0]; t < max_tn; ++t) {
+        if (idx_tile_groups_4rows(t, row, min_C, block_tables, bsz)) {
+          idx_score_tile_4rows(t, row, H, keys, scores);
+        } else {
+          for (int k = 0; k < 4; ++k) {
+            if (t < tn4[k]) idx_score_tile_at(t, row + k, k * H, C4[k], H, 0, block_tables, cand, keys, scores);
+          }
+        }
+      }
+      row += 4;
+    }
+  }
+  for (; row < row_end; ++row) {
     const int5 cp = {row, 0, 0, 0, 0};
     const int pos = s_i32_ld_g(gen_addr(cp, positions));
     const int C = pos < 0 ? 0 : (pos + 1) / ratio, nb = (C + 7) / 8;
     const int need = (8 * (nb < mc ? nb : mc) * use_cand + C * (1 - use_cand) + 127) / 128;
-    const int tn = need < off[0] + size[0] ? need : off[0] + size[0];
+    const int tn = need < t_end_cap ? need : t_end_cap;
     if (pos < 0 || need > st || off[0] >= tn) continue;
     idx_stage_row(row, H, w_scale, q, w);
     for (int t = off[0]; t < tn; ++t) idx_score_tile(t, row, C, H, use_cand, block_tables, cand, keys, scores);

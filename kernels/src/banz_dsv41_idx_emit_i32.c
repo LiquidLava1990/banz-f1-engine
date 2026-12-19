@@ -13,21 +13,39 @@
 //   below 1); a row whose n needs more bits or summ words than the tensors hold, or more candidate entries than MC,
 //   keeps no entries (all -1 from entry0).
 
-static __local__ int g_st[2];  // next entry, equal slots still to take
+static __local__ int   g_st[4];   // [0]=next entry, [1]=equal slots left, [2]=vbuf base, [3]=vbuf count
+static __local__ int64 g_vbuf;    // 64-int VLM write coalescing buffer (256 B coalesced HBM vector stores)
 
 static inline int emit_ld(tensor t, int a, int row) {
   const int5 c = {a, row, 0, 0, 0};
   return s_i32_ld_g(gen_addr(c, t));
 }
 
-static inline int emit_value(int s, int row, int C, int mode, int use_cand, int voff, tensor cand) {
-  if (mode) return s >> 3;
-  int p = s;
-  if (use_cand) {
-    const int cb = emit_ld(cand, s >> 3, row);
-    p = cb < 0 ? -1 : 8 * cb + (s & 7);
+static inline void emit_push(int val, int row, int L, tensor list) {
+  const int e = g_st[0];
+  if (e >= L) return;
+  if (g_st[3] == 0 && (e & 63) == 0 && e + 64 <= L) {
+    g_st[2] = e;
   }
-  return p >= 0 && p < C ? p + voff : -1;
+  if (g_st[2] >= 0) {
+    const int idx = g_st[3];
+    const uint64 lid = read_lane_id_4b_b();
+    g_vbuf = v_i32_sel_eq_u32_b(lid, (unsigned int)idx, (int64)val, g_vbuf);
+    const int nidx = idx + 1;
+    g_st[0] = e + 1;
+    if (nidx == 64) {
+      const int5 c = {g_st[2], row, 0, 0, 0};
+      v_i32_st_tnsr(c, list, g_vbuf);
+      g_st[3] = 0;
+      g_st[2] = (e + 1 + 64 <= L) ? (e + 1) : -1;
+    } else {
+      g_st[3] = nidx;
+    }
+    return;
+  }
+  const int5 c = {e, row, 0, 0, 0};
+  s_i32_st_g(gen_addr(c, list), val);
+  g_st[0] = e + 1;
 }
 
 // One 16 slot word: its above bits plus equal bits while the budget lasts, in slot order.
@@ -40,12 +58,28 @@ static void emit_word(int word, int slot0, int row, int C, int mode, int use_can
     eq &= eq - 1;
     g_st[1] -= 1;
   }
+  if (take == 0 || g_st[0] >= L) return;
+  int cb0 = -1, cb1 = -1;
+  if (!mode && use_cand) {
+    if (take & 0xFF) cb0 = emit_ld(cand, slot0 >> 3, row);
+    if (take & 0xFF00) cb1 = emit_ld(cand, (slot0 >> 3) + 1, row);
+  }
   while (take != 0 && g_st[0] < L) {
     const int i = (int)s_u32_find_first((unsigned int)take, SW_FIND_ONE | SW_LSB);
-    const int5 c = {g_st[0], row, 0, 0, 0};
     take &= take - 1;
-    s_i32_st_g(gen_addr(c, list), emit_value(slot0 + i, row, C, mode, use_cand, voff, cand));
-    g_st[0] += 1;
+    const int s = slot0 + i;
+    int val;
+    if (mode) {
+      val = s >> 3;
+    } else {
+      int p = s;
+      if (use_cand) {
+        const int cb = (i < 8) ? cb0 : cb1;
+        p = cb < 0 ? -1 : 8 * cb + (s & 7);
+      }
+      val = (p >= 0 && p < C) ? (p + voff) : -1;
+    }
+    emit_push(val, row, L, list);
   }
 }
 
@@ -57,6 +91,12 @@ static void emit_batch(int b, int row, int C, int mode, int use_cand, int voff, 
   const int f2 = emit_ld(summ, sb + 32, row), f3 = emit_ld(summ, sb + 48, row);
   if ((f0 | f1 | f2 | f3) == 0) return;
   for (int c = 0; c < 8; ++c) {
+    // Check if any group g=0..7 has chunk c set before looping over g.
+    const int m01 = (f0 >> c) & 0x0101;
+    const int m23 = (f1 >> c) & 0x0101;
+    const int m45 = (f2 >> c) & 0x0101;
+    const int m67 = (f3 >> c) & 0x0101;
+    if ((m01 | m23 | m45 | m67) == 0) continue;
     for (int g = 0; g < 8; ++g) {
       const int w = 8 * g + c, f = w < 16 ? f0 : w < 32 ? f1 : w < 48 ? f2 : f3;
       if ((f >> (w & 15)) & 1)
@@ -77,13 +117,36 @@ static void emit_row(int row, int mode, int ratio, int use_cand, int entry0, int
                      tensor bits, tensor summ, tensor cand, tensor list) {
   const int pos = emit_ld(positions, row, 0);
   if (pos < 0) return;
+  const int L = (int)get_dim_size(list, 0);
   const int C = (pos + 1) / ratio, K = emit_ld(meta, 1, row), n = emit_ld(meta, 2, row);
   g_st[0] = entry0;
   g_st[1] = emit_ld(meta, 0, row);
+  g_st[2] = ((entry0 & 63) == 0 && entry0 + 64 <= L) ? entry0 : -1;
+  g_st[3] = 0;
   if (K > 0 && emit_fits(n, mode, use_cand, bits, summ, cand)) {
     for (int b = 0; b < (n + 1023) / 1024; ++b) emit_batch(b, row, C, mode, use_cand, voff, bits, summ, cand, list);
   }
-  for (int e = g_st[0]; e < (int)get_dim_size(list, 0); ++e) {
+  const int64 neg1 = -1;
+  int e = g_st[0];
+  if (g_st[2] >= 0 && g_st[3] > 0) {
+    // Pad remaining lanes of the active 64-int vector buffer with -1 and flush as one 256 B vector store.
+    const int64 lid = (int64)read_lane_id_4b_b();
+    const int64 out_v = v_i32_sel_less_i32_b(lid, g_st[3], g_vbuf, neg1);
+    const int5 c = {g_st[2], row, 0, 0, 0};
+    v_i32_st_tnsr(c, list, out_v);
+    e = g_st[2] + 64;
+  }
+  while ((e & 63) != 0 && e < L) {
+    const int5 c = {e, row, 0, 0, 0};
+    s_i32_st_g(gen_addr(c, list), -1);
+    ++e;
+  }
+  while (e + 64 <= L) {
+    const int5 c = {e, row, 0, 0, 0};
+    v_i32_st_tnsr(c, list, neg1);
+    e += 64;
+  }
+  for (; e < L; ++e) {
     const int5 c = {e, row, 0, 0, 0};
     s_i32_st_g(gen_addr(c, list), -1);
   }
