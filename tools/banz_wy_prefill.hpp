@@ -188,6 +188,8 @@ struct WyKernelVas {
     uint64_t diag_inv16_va  = 0ULL; // Optional gdn_diag_inv16_bf16.o (.text HBM VA)
     uint64_t kda_causal_va  = 0ULL; // Optional kda_prefill_causal_bf16.o (.text HBM VA, for KDA C=64)
     uint64_t wy_ops_hilo_va = 0ULL; // Optional banz_wy_prefill_ops_hilo_bf16.o (required iff cfg.state_hilo_fp32)
+    uint64_t wy_fast_va     = 0ULL; // Optional vectorized GDN C=64 Mode0/Mode1 fast ELF
+    uint32_t wy_fast_modes  = 3u;   // Bitmask: 1=Mode0, 2=Mode1, 3=both
 };
 
 struct WyPlan {
@@ -693,6 +695,10 @@ inline bool build_plan(ge::DirectScalCard& card,
         auto tp = make_wy_tp(is_kda ? 2u : 0u, C,
                              io.start, seq_end, nc, cfg.fuse_gating ? 1u : 0u, pflags,
                              cfg.q_scale, cfg.lower_bound, HV, nc);
+        if (!is_kda && C == 64u && cfg.fuse_gating && !cfg.full_hilo && !cfg.state_hilo_fp32 &&
+            kvas.wy_fast_va != 0ULL && (kvas.wy_fast_modes & 1u) != 0u) {
+            tp.kernel_text_hbm_va = kvas.wy_fast_va;
+        }
         tp.tensors[0] = make_tpc_tensor_nd(io.q, ge::kTpcDtBf16, 128u, H, io.t_total);
         tp.tensors[1] = make_tpc_tensor_nd(io.k, ge::kTpcDtBf16, 128u, H, io.t_total);
         tp.tensors[2] = make_tpc_tensor_nd(io.v, ge::kTpcDtBf16, 128u, HV, io.t_total);
@@ -809,6 +815,10 @@ inline bool build_plan(ge::DirectScalCard& card,
         const uint32_t m1_out_b = cfg.full_hilo ? (2u * b_ch) : b_ch;
         auto tp = make_wy_tp(1u, C, HV, H, nc, is_kda ? 1u : 0u, m1_flags,
                              0.0f, 0.0f, b_ch, 1u);
+        if (!is_kda && C == 64u && !ext_inv16 && !cfg.full_hilo && !cfg.state_hilo_fp32 &&
+            kvas.wy_fast_va != 0ULL && (kvas.wy_fast_modes & 2u) != 0u) {
+            tp.kernel_text_hbm_va = kvas.wy_fast_va;
+        }
         tp.tensors[0] = make_tpc_tensor_nd(L.kk_raw, m1_in_dt, C, C, b_in);
         tp.tensors[1] = make_tpc_tensor_nd(L.qk_raw, m1_in_dt, C, C, b_in);
         tp.tensors[2] = is_kda ? dummy_t : make_tpc_tensor_nd(L.aux0, ge::kTpcDtFp32, C + 1u, b_ch);

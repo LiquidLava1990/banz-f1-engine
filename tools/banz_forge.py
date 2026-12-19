@@ -99,10 +99,10 @@ MME_BATCH_ROWS_P7: Tuple[int, ...] = (
 SHORTLIST_VOCAB_SIZE: int = 32768
 CANONICAL_KV_BLOCK_TOKENS: int = 128
 # 126 mapped kernels, 4 diagnostic companions and 4 runner variants in kernels/src, plus 7 standalone kernels.
-ELF_CATALOG_TOTAL: int = 134
+ELF_CATALOG_TOTAL: int = 137
 ELF_CATALOG_TOTAL_W16: int = 85
 ELF_CATALOG_TOTAL_W20: int = 98
-ELF_CATALOG_TOTAL_W23: int = 141
+ELF_CATALOG_TOTAL_W23: int = 144
 DEFAULT_TPC_KERNELS_DIR = REPO_ROOT / "tpc_kernels"
 
 # Standalone Direct-SCAL TPC-C kernels in tpc_kernels/.
@@ -327,6 +327,18 @@ RUNNER_VARIANT_KERNELS: Dict[str, Tuple[str, str]] = {
     "qwen4_hc_post_norm_fast.c": (
         "qwen4_hc_post_norm_fused_bf16.c",
         "Fast 4x-unrolled VLM-cached fused 4-stream HC post-mix + RMSNorm kernel (0-ULP bit-exact); banz_qwen4_runner only",
+    ),
+    "qwen4_hc_mean_fast_v1b.c": (
+        "qwen4_hc_ops_bf16.c",
+        "Zero-spill 0-ULP bit-exact unrolled Qwen4 HC gated mean4 kernel (mode=1); banz_qwen4_runner only",
+    ),
+    "qwen4_sh_add_fast.c": (
+        "qwen4_hc_ops_bf16.c",
+        "VLM-cached 0-ULP bit-exact Qwen4 shared_gate_add_bf16 kernel (mode=5); banz_qwen4_runner only",
+    ),
+    "qwen4_wy_gdn_fast_v2.c": (
+        "banz_wy_prefill_ops_bf16.c",
+        "Vectorized 0-ULP bit-exact GDN C=64 Mode0/Mode1 WY prefill kernel; banz_qwen4_runner only",
     ),
 }
 

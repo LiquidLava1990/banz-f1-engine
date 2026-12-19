@@ -3830,6 +3830,8 @@ public:
     double                    tot_unpack_ms       = 0.0;
     double                    tot_run_ms          = 0.0;
     double                    tot_unpad_ms        = 0.0;
+    uint64_t                  wy_fast_va          = 0ULL;
+    uint32_t                  wy_fast_modes       = 3u;
 
     uint64_t cached_plan_bytes() const noexcept {
         uint64_t total = 0ULL;
@@ -4059,6 +4061,8 @@ public:
         banz_wy::WyKernelVas kvas{};
         kvas.wy_ops_va     = wy_ops_va;
         kvas.diag_inv16_va = diag_inv16_va;
+        kvas.wy_fast_va    = wy_fast_va;
+        kvas.wy_fast_modes = wy_fast_modes;
 
         banz_wy::WyIoAddrs io{};
         io.q         = vq;

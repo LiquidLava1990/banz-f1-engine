@@ -7356,6 +7356,10 @@ public:
     // Pass-3 optional TPC kernels (all LUT-free, small_vlm=false)
     LoadedKernel k_moe_mme_ops{};     // banz_moe_mme_ops_bf16.o (Modes 0..4, Mode 1 4.83x dequant)
     LoadedKernel k_wy_ops{};          // banz_wy_prefill_ops_bf16.o (parallel WY C=64/16 GDN)
+    LoadedKernel k_wy_fast{};         // optional vectorized GDN C=64 Mode0/Mode1 fast ELF
+    bool         has_wy_fast = false;
+    LoadedKernel k_sh_add_fast{};     // optional VLM-cached shared_gate_add_bf16 fast ELF
+    bool         has_sh_add_fast = false;
     LoadedKernel k_diag_inv16{};      // gdn_diag_inv16_bf16.o
     LoadedKernel k_fused_norm_f8{};   // banz_fused_norm_hc_f8.o (zero-barrier FP8_143 fuse)
     LoadedKernel k_gdn_slim{};        // banz_decode_slim_kda_bf16.o (<24 KiB slim decode ELF)
@@ -12309,6 +12313,14 @@ public:
         add_opt_multi(&k_moe_mme_ops,   p3_moe_mme_elf_path,      "banz_moe_mme_ops_bf16.o",     "banz_moe_mme_ops_bf16",     &has_moe_mme_ops);
 #endif
         add_opt_multi(&k_wy_ops,        p3_wy_ops_elf_path,       "banz_wy_prefill_ops_bf16.o",  "banz_wy_prefill_ops_bf16",  &has_wy_ops);
+        {
+            const char* env_wf = std::getenv("BANZ_WY_FAST_ELF");
+            if (env_wf && env_wf[0]) add_opt(&k_wy_fast, env_wf, "qwen4_wy_gdn_fast", &has_wy_fast);
+        }
+        {
+            const char* env_sa = std::getenv("BANZ_SH_ADD_ELF");
+            if (env_sa && env_sa[0]) add_opt(&k_sh_add_fast, env_sa, "qwen4_sh_add_fast", &has_sh_add_fast);
+        }
         add_opt_multi(&k_diag_inv16,    "",                       "gdn_diag_inv16_bf16.o",       "gdn_diag_inv16_bf16",       &has_diag_inv16);
         add_opt_multi(&k_fused_norm_f8, p3_fused_norm_f8_elf_path,"banz_fused_norm_hc_f8.o",     "banz_fused_norm_hc_f8",     &has_fused_norm_f8);
         add_opt_multi(&k_gdn_slim,      p3_slim_gdn_elf_path,     "banz_decode_slim_kda_bf16.o", "banz_decode_slim_kda_bf16", &has_gdn_slim);
@@ -12355,6 +12367,10 @@ public:
         add_opt_multi(&k_gu_split_n, "", "banz_gu_split_n.o", "banz_gu_split_n", &has_gu_split_n);
         add_opt_multi(&k_paired_down, "", "banz_paired_down.o", "banz_paired_down", &has_paired_down);
         add_opt_multi(&k_hc_act, "", "banz_hc_act.o", "banz_hc_act", &has_hc_act);
+        {
+            const char* env_p = std::getenv("BANZ_HC_MEAN_ELF");
+            if (env_p && env_p[0]) add_opt(&k_hc_mean, env_p, "qwen4_hc_mean_fast_v1b", &has_hc_mean);
+        }
         add_opt_multi(&k_hc_mean, "", "banz_hc_mean.o", "banz_hc_mean", &has_hc_mean);
         add_opt_multi(&k_hc_epi, "", "banz_hc_epi.o", "banz_hc_epi", &has_hc_epi);
 
@@ -15713,6 +15729,12 @@ public:
                 }
             }
             (void)wy_ctx.init(p3_mme_wy_cache_path, &perr);
+            if (has_wy_fast && k_wy_fast.va != 0ULL) {
+                wy_ctx.wy_fast_va = k_wy_fast.va;
+                const char* wm = std::getenv("BANZ_WY_FAST_MODES");
+                if (wm && wm[0]) wy_ctx.wy_fast_modes = static_cast<uint32_t>(std::atoi(wm));
+                std::fprintf(stderr, "[INIT] WY fast GDN C=64 ACTIVE va=0x%llx modes=%u\n", (unsigned long long)wy_ctx.wy_fast_va, wy_ctx.wy_fast_modes);
+            }
             wy_ctx.pool_headroom_bytes = uint64_t(levers.wy_pool_headroom_mib) << 20;
             wy_ctx.pool_free_bytes = [this] { return async_stream.hbm_shared_snapshot().free_bytes; };
             const std::string fcp = !p5_mme_flash_cache_path.empty()
@@ -20083,7 +20105,8 @@ public:
                 }
                 if (!pf_mme(M_pad, T, kMoeInter, kHidden, s_sh_act, lw.sh_down, s_sh_out, false, shb_dn)) return false;
             }
-            if (!sync_tpc(make_tpc_params(k_hc_ops,
+            const LoadedKernel& sh_add_k = (has_sh_add_fast && k_sh_add_fast.va != 0ULL) ? k_sh_add_fast : k_hc_ops;
+            if (!sync_tpc(make_tpc_params(sh_add_k,
                 {ge::make_tpc_tensor_2d(s_mixed, ge::kTpcDtBf16, kHidden, T),
                  ge::make_tpc_tensor_2d(lw.sh_expert_gate, ge::kTpcDtBf16, kHidden, 1u),
                  ge::make_tpc_tensor_2d(s_sh_out, ge::kTpcDtBf16, kHidden, T),
