@@ -782,7 +782,8 @@ struct MmeAttnCache {
         }
         std::vector<::ge::ChainOpSpec> ops;
         build_tile_ops(pi, lp, q_chunk, tile_kind, ops);
-        const auto opts = CompactMoeCache::default_chain_opts();
+        auto opts = CompactMoeCache::default_chain_opts();
+        opts.min_hbm_slab_free_bytes = 110ULL * 1024ULL * 1024ULL;
         ChainEntry ent{};
         ent.last_use = ++use_tick;
         std::string prep_err;
@@ -823,7 +824,8 @@ struct MmeAttnCache {
         std::vector<::ge::ChainOpSpec> ops;
         build_tile_ops(pi, lp, q_chunk, tile_kind, ops);
 
-        const auto opts = CompactMoeCache::default_chain_opts();
+        auto opts = CompactMoeCache::default_chain_opts();
+        opts.min_hbm_slab_free_bytes = 110ULL * 1024ULL * 1024ULL;
         ChainEntry ent{};
         ent.last_use = ++use_tick;
         std::string prep_err;
@@ -1104,7 +1106,7 @@ struct MmeAttnCache {
                     dst_used = need;
                     uint32_t* base = dst_slab.data() + out_off;
                     std::fill_n(base, kMmeAttnBk, 0xFFFFFFFFu);
-                    std::memset(base + 1024u, 0, kMmeAttnBk * sizeof(uint32_t));
+                    std::memset(base + 1024u, 0xFF, kMmeAttnBk * sizeof(uint32_t));
                     std::memset(base + 2048u, 0, kMmeAttnBq * kMmeAttnMaskW * sizeof(uint32_t));
                     ws.metas.push_back(TileMeta{qc, 0u, target_sp ? tid : 0u, out_off});
                 };

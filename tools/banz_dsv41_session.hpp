@@ -1528,7 +1528,8 @@ inline dw::CollectiveCb collective(Rank& r) {
 inline bool launch_active_idx_op(
     Rank& r, dw::RankDriver& d, uint64_t arena,
     const std::function<bool(const banz::OpDispatchRecord&, ::ge::TpcLaunchParams&, std::string*)>& tpc_cb,
-    const ActiveIdxLayerOps& lo, uint32_t kind, uint32_t s_act, std::string* err) {
+    const ActiveIdxLayerOps& lo, uint32_t kind, uint32_t s_act, std::string* err,
+    bool async_launch = false) {
     const banz::OpDispatchRecord* op = kind == 0u ? lo.score : (kind == 1u ? lo.cand_select : lo.select);
     if (op == nullptr) {
         if (err != nullptr) *err = "active_idx: missing op record for kind " + std::to_string(kind);
@@ -1611,7 +1612,9 @@ inline bool launch_active_idx_op(
                 it = r.active_idx.launches.end();
                 if (dev.prepare_tpc_launch(params, pl, &perr, /*invalidate_icache=*/true)) {
                     it = r.active_idx.launches.insert_or_assign(key, std::move(pl)).first;
-                    return dev.launch_prepared_sync(it->second, nullptr, err, it->second.code_hash);
+                    return (async_launch && dev.has_async_chain())
+                               ? dev.launch_prepared_async(it->second, err, it->second.code_hash)
+                               : dev.launch_prepared_sync(it->second, nullptr, err, it->second.code_hash);
                 }
             }
             return dev.launch_tpc_sync(params, nullptr, err);
@@ -1619,7 +1622,9 @@ inline bool launch_active_idx_op(
         if (it != r.active_idx.launches.end() && it->second.valid()) dev.free_prepared_launch(it->second);
         it = r.active_idx.launches.insert_or_assign(key, std::move(pl)).first;
     }
-    return dev.launch_prepared_sync(it->second, nullptr, err, it->second.code_hash);
+    return (async_launch && dev.has_async_chain())
+               ? dev.launch_prepared_async(it->second, err, it->second.code_hash)
+               : dev.launch_prepared_sync(it->second, nullptr, err, it->second.code_hash);
 }
 
 inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs& in, dw::CollectiveCb cb,
@@ -1653,11 +1658,11 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
                 return v == nullptr || v[0] != '0';
             }();
             static const size_t async_idx_min_bytes = []() noexcept -> size_t {
-                size_t base = 65536u;
-                if (const char* v = std::getenv("BANZ_DSV41_ROCE_MIN_BYTES"); v != nullptr && v[0] != '\0') {
+                size_t base = 4096u;
+                if (const char* v = std::getenv("BANZ_DSV41_ASYNC_IDX_MIN_BYTES"); v != nullptr && v[0] != '\0') {
                     char* end = nullptr;
                     const unsigned long long n = std::strtoull(v, &end, 10);
-                    if (end != v && *end == '\0' && n > base) base = static_cast<size_t>(n);
+                    if (end != v && *end == '\0' && n >= 1024ull) base = static_cast<size_t>(n);
                 }
                 return base;
             }();
@@ -1770,12 +1775,13 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
                         const size_t lid = static_cast<size_t>(rec.layer_idx);
                         if (active_slots[lid] != 0u && cand_layers[lid] != 0u && rec.op_name == "idx_cand_emit") {
                             return launch_active_idx_op(r, d, arena, *tpc_cb, idx.layers.at(rec.layer_idx), 2u,
-                                                        active_slots[lid], e);
+                                                        active_slots[lid], e, /*async_launch=*/true);
                         }
                         if (active_slots[lid] != 0u && split_idx_layers[lid] != 0u && rec.op_name == "idx_wproj") {
                             const auto& lo = idx.layers.at(rec.layer_idx);
                             const uint32_t s_act = active_slots[lid];
-                            if (!launch_active_idx_op(r, d, arena, *tpc_cb, lo, 0u, s_act, e)) {
+                            const bool score_async = (async_idx_kick[lid] == 0u);
+                            if (!launch_active_idx_op(r, d, arena, *tpc_cb, lo, 0u, s_act, e, score_async)) {
                                 r.reduce->abort();
                                 return false;
                             }
@@ -1823,7 +1829,8 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
                         if (aidx_ptr->trimmed) {
                             const auto& lo = idx.layers.at(rec.layer_idx);
                             const uint32_t next_kind = lo.cand_select != nullptr ? 1u : 2u;
-                            if (!launch_active_idx_op(r, d, arena, *tpc_cb, lo, next_kind, aidx_ptr->s_act, e)) {
+                            if (!launch_active_idx_op(r, d, arena, *tpc_cb, lo, next_kind, aidx_ptr->s_act, e,
+                                                      /*async_launch=*/true)) {
                                 r.reduce->abort();
                                 return false;
                             }
@@ -1864,7 +1871,8 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
                             }
                         }
                         const uint32_t next_kind = lo.cand_select != nullptr ? 1u : 2u;
-                        if (!launch_active_idx_op(r, d, arena, *tpc_cb, lo, next_kind, s_act, e)) {
+                        if (!launch_active_idx_op(r, d, arena, *tpc_cb, lo, next_kind, s_act, e,
+                                                  /*async_launch=*/true)) {
                             r.reduce->abort();
                             return false;
                         }

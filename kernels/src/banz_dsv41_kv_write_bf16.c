@@ -38,49 +38,62 @@ static inline int kw_holds(tensor positions, tensor row_slots, int row, int rows
   return (int)(kw_i32(positions, row, 0) == q) & (int)(kw_i32(row_slots, row, 0) == slot);
 }
 
+static inline int kw_ctz_pow2(int v) {
+  int s = 0;
+  while (v > 1) { v >>= 1; ++s; }
+  return s;
+}
+
 // Mode 0: where row `row` lands in its slot's ring, {0, p % B, 0, slot, 0}; at[3] = -1 leaves the row untouched.
-static inline int5 kw_ring_at(tensor positions, tensor row_slots, tensor dst, int row, int rows) {
+static inline int5 kw_ring_at(tensor positions, tensor row_slots, int row, int rows, int ring, int ring_pow2,
+                              int n_slots) {
   int5      at   = {0, 0, 0, -1, 0};
   const int p    = kw_i32(positions, row, 0);
   const int slot = kw_i32(row_slots, row, 0);
-  const int ring = KW_DIM(dst, 1);
-  if (p < 0 || slot < 0 || slot >= KW_DIM(dst, 3)) return at;
+  if (p < 0 || slot < 0 || slot >= n_slots) return at;
   if (kw_holds(positions, row_slots, row + ring, rows, p + ring, slot)) return at;
-  at[1] = p % ring;
+  at[1] = ring_pow2 ? (p & (ring - 1)) : (p % ring);
   at[3] = slot;
   return at;
 }
 
 // Mode 1: where row `row`'s compressed row lands, {0, ci % B, 0, block, 0}; at[3] = -1 leaves the row untouched.
-static inline int5 kw_block_at(tensor positions, tensor block_tables, tensor dst, int row, int ratio) {
+static inline int5 kw_block_at(tensor positions, tensor block_tables, int row, int ratio, int ratio_pow2,
+                               int ratio_sh, int per, int per_pow2, int per_sh, int max_blocks, int n_blocks) {
   int5      at  = {0, 0, 0, -1, 0};
   const int p   = kw_i32(positions, row, 0);
-  const int per = KW_DIM(dst, 1);
-  if (p < 0 || p % ratio != ratio - 1) return at;
-  const int ci    = p / ratio;
-  const int entry = ci / per;
-  if (entry >= KW_DIM(block_tables, 0)) return at;
+  if (p < 0) return at;
+  const int rem = ratio_pow2 ? (p & (ratio - 1)) : (p % ratio);
+  if (rem != ratio - 1) return at;
+  const int ci    = ratio_pow2 ? (p >> ratio_sh) : (p / ratio);
+  const int entry = per_pow2 ? (ci >> per_sh) : (ci / per);
+  if (entry >= max_blocks) return at;
   const int block = kw_i32(block_tables, entry, row);
-  if (block < 0 || block >= KW_DIM(dst, 3)) return at;
-  at[1] = ci % per;
+  if (block < 0 || block >= n_blocks) return at;
+  at[1] = per_pow2 ? (ci & (per - 1)) : (ci % per);
   at[3] = block;
   return at;
 }
 
-// Where row `row` lands in this launch's mode; at[3] = -1 leaves it untouched.
-static inline int5 kw_dst_at(tensor positions, tensor row_slots, tensor block_tables, tensor dst, int row, int rows,
-                             int mode, int ratio) {
-  if (mode == 0) return kw_ring_at(positions, row_slots, dst, row, rows);
-  return kw_block_at(positions, block_tables, dst, row, ratio);
-}
-
-// Copies the 128-value chunks c_begin .. c_end - 1 of src row `row` to dst at `to`, bit for bit.
+// Copies the 128-value chunks c_begin .. c_end - 1 of src row `row` to dst at `to`, bit for bit (4-vec pipelined).
 static inline void kw_copy_row(tensor src, tensor dst, int row, int5 to, int c_begin, int c_end) {
+  int c = c_begin;
+  for (; c + 4 <= c_end; c += 4) {
+    const int x0 = c << 7;
+    const bfloat128 v0 = v_bf16_ld_tnsr_b((int5){x0,       row, 0, 0, 0}, src, SW_L0CS);
+    const bfloat128 v1 = v_bf16_ld_tnsr_b((int5){x0 + 128, row, 0, 0, 0}, src, SW_L0CS);
+    const bfloat128 v2 = v_bf16_ld_tnsr_b((int5){x0 + 256, row, 0, 0, 0}, src, SW_L0CS);
+    const bfloat128 v3 = v_bf16_ld_tnsr_b((int5){x0 + 384, row, 0, 0, 0}, src, SW_L0CS);
+    to[0] = x0;       v_bf16_st_tnsr(to, dst, v0);
+    to[0] = x0 + 128; v_bf16_st_tnsr(to, dst, v1);
+    to[0] = x0 + 256; v_bf16_st_tnsr(to, dst, v2);
+    to[0] = x0 + 384; v_bf16_st_tnsr(to, dst, v3);
+  }
   int5 from = {0, row, 0, 0, 0};
-  for (int c = c_begin; c < c_end; ++c) {
+  for (; c < c_end; ++c) {
     from[0] = c << 7;
     to[0]   = c << 7;
-    v_bf16_st_tnsr(to, dst, v_bf16_ld_tnsr_b(from, src));
+    v_bf16_st_tnsr(to, dst, v_bf16_ld_tnsr_b(from, src, SW_L0CS));
   }
 }
 
@@ -105,8 +118,24 @@ void main(tensor src, tensor positions, tensor row_slots, tensor block_tables, t
   const int  rows  = KW_DIM(src, 1);
   const int  c_end = s_i32_min(end[0], KW_DIM(src, 0) >> 7);
   const int  r_end = s_i32_min(end[1], rows);
-  for (int row = begin[1]; row < r_end; ++row) {
-    const int5 to = kw_dst_at(positions, row_slots, block_tables, dst, row, rows, mode, ratio);
-    if (to[3] >= 0) kw_copy_row(src, dst, row, to, begin[0], c_end);
+  const int  d1    = KW_DIM(dst, 1);
+  const int  d3    = KW_DIM(dst, 3);
+  const int  d1_p2 = (d1 > 0) && ((d1 & (d1 - 1)) == 0);
+  if (mode == 0) {
+    #pragma clang loop unroll(disable)
+    for (int row = begin[1]; row < r_end; ++row) {
+      const int5 to = kw_ring_at(positions, row_slots, row, rows, d1, d1_p2, d3);
+      if (to[3] >= 0) kw_copy_row(src, dst, row, to, begin[0], c_end);
+    }
+  } else {
+    const int ratio_p2 = (ratio > 0) && ((ratio & (ratio - 1)) == 0);
+    const int ratio_sh = ratio_p2 ? kw_ctz_pow2(ratio) : 0;
+    const int d1_sh    = d1_p2 ? kw_ctz_pow2(d1) : 0;
+    const int max_blk  = KW_DIM(block_tables, 0);
+    #pragma clang loop unroll(disable)
+    for (int row = begin[1]; row < r_end; ++row) {
+      const int5 to = kw_block_at(positions, block_tables, row, ratio, ratio_p2, ratio_sh, d1, d1_p2, d1_sh, max_blk, d3);
+      if (to[3] >= 0) kw_copy_row(src, dst, row, to, begin[0], c_end);
+    }
   }
 }

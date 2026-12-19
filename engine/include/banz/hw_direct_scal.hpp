@@ -574,6 +574,8 @@ struct ChainBuildOptions {
     bool enable_qman_delta_compaction  = false; // Wave 24 T1-04: per-engine delta-register elision + shared broadcast TPC descriptors (2.5x-5x smaller ECB footprint)
     bool enable_mme_b2b_no_eb          = false; // Omit inter-op MME EB only for planner-verified disjoint VA footprints
     bool enable_tpc_icache_prefetch    = false; // Program unsecured ICACHE_BASE_ADDERESS + TPC_CMD prefetch bit on cold switch
+    // Minimum free bytes to preserve in the HBM chain slab when staging this chain (0 = always try HBM slab first).
+    uint64_t min_hbm_slab_free_bytes   = 0ULL;
 };
 
 // Deterministic TPC engine assignment result for a single `ChainOpSpec` (Fable Wave 2 #12).
@@ -920,6 +922,11 @@ public:
                               LaunchTimingUs* timing = nullptr,
                               std::string* err_msg = nullptr,
                               uint64_t expected_code_hash = 0ULL);
+    // Asynchronous variant of launch_prepared_sync on force-ordered compute0 (zero host wait;
+    // falls back to launch_prepared_sync if !has_async_chain()).
+    bool launch_prepared_async(const PreparedLaunch& pl,
+                               std::string* err_msg = nullptr,
+                               uint64_t expected_code_hash = 0ULL);
 
     // Opt-in multi-op hardware SOB+Monitor+FENCE chaining API (PreparedChain).
     // Packs N back-to-back TPC and/or MME ops into at most 2 multi-chunk per-engine Static ECBs
@@ -1119,7 +1126,8 @@ private:
 
     enum class SlabStage { kPlaced, kNoRoom, kFailed };
     bool      stage_chain_image(const std::vector<uint8_t>& img, void*& out_buf, ChainSlabAllocator::Block& out_block,
-                                uint64_t& out_va, uint32_t& out_ca, std::string* err_msg);
+                                uint64_t& out_va, uint32_t& out_ca, std::string* err_msg,
+                                uint64_t min_hbm_slab_free_bytes = 0ULL);
     SlabStage stage_chain_image_in_slab(const std::vector<uint8_t>& img, ChainSlabAllocator::Block& out_block,
                                         uint64_t& out_va, uint32_t& out_ca, std::string* err_msg);
     void      release_chain_image(void* buf, const ChainSlabAllocator::Block& block) noexcept;

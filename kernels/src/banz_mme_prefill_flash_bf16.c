@@ -1456,6 +1456,91 @@ PF_INL void pf_merge_steady(const __local__ PfTensors *ten, const __local__ PfLa
                         v_f32_sel_eq_u32_b(lid, 0u, (float64)mn, (float64)ln), 1, 0, 0);
 }
 
+// Fast 4-vector unrolled first-tile reset accumulate (tile_kind == 1: lo == 0, lt > 0, !fin_bf):
+// preserves exact `v_f32_mac_b(van, t0, zf, 0)` matching `pf_merge_col` bit-for-bit.
+PF_INL void pf_merge_rst_steady(const __local__ PfTensors *ten, const __local__ PfLanes *lanes, int n_tiles,
+                                const __local__ PfMergeRow *mr) {
+  const tensor t0 = ten->t0, t2 = ten->t2;
+  const uint64 lid = lanes->lid;
+  const float64 zf = lanes->zf;
+  const int r = mr->r;
+  const float mn = mr->mn, ln = mr->ln;
+  const float64 van = (float64)(mr->an * mr->ps);
+  int5 cl = {0, r, 0, 0, 0}, cs = {0, r, 0, 0, 0};
+  #pragma clang loop unroll(disable)
+  for (int ti = 0; ti < n_tiles; ++ti) {
+    const float64 b0 = v_f32_ld_tnsr_b(cl, t0); cl[0] += 64;
+    const float64 b1 = v_f32_ld_tnsr_b(cl, t0); cl[0] += 64;
+    const float64 b2 = v_f32_ld_tnsr_b(cl, t0); cl[0] += 64;
+    const float64 b3 = v_f32_ld_tnsr_b(cl, t0); cl[0] += 64;
+    v_f32_st_tnsr(cs, t2, v_f32_mac_b(van, b0, zf, 0)); cs[0] += 64;
+    v_f32_st_tnsr(cs, t2, v_f32_mac_b(van, b1, zf, 0)); cs[0] += 64;
+    v_f32_st_tnsr(cs, t2, v_f32_mac_b(van, b2, zf, 0)); cs[0] += 64;
+    v_f32_st_tnsr(cs, t2, v_f32_mac_b(van, b3, zf, 0)); cs[0] += 64;
+  }
+  v_f32_st_tnsr_partial((int5){0, r, 0, 0, 0}, ten->t3,
+                        v_f32_sel_eq_u32_b(lid, 0u, (float64)mn, (float64)ln), 1, 0, 0);
+}
+
+// Fast 4-vector unrolled finalize path (tile_kind == 0 or 3: fin_bf && !unswz && !nan_row && lt > 0):
+// preserves exact `a * vao`, `v_f32_mac_b(van, b, q, 0)`, and sink / inv_ls math bit-for-bit.
+PF_INL void pf_merge_fin_steady(const __local__ PfTensors *ten, const __local__ PfCfg *cfg,
+                                const __local__ PfLanes *lanes, const __local__ PfMergeCfg *mc,
+                                const __local__ PfMergeRow *mr) {
+  const tensor t0 = ten->t0, t2 = ten->t2, t4 = ten->t4;
+  const int n_tiles = mc->n_tiles, head_maj = cfg->head_maj;
+  const int r = mr->r, q_tok = mr->q_tok, h = mr->h;
+  const float mn = mr->mn, ao = mr->ao, an = mr->an, ps = mr->ps, lo = mr->lo;
+  const float64 zf = lanes->zf;
+  const uint64 lid = lanes->lid;
+  float ln = mr->ln;
+#ifdef PF_ATTN_SINK
+  if ((cfg->flags & PF_FLAG_SINK) && ln > 0.0f) {
+    ln += pf_sexp2_sink(s_f32_ld_g(gen_addr((int5){h, 0, 0, 0, 0}, ten->t6)) * PF_LOG2E_F32 - mn);
+  }
+#endif
+  const float inv_ls = pf_srcp(ln);
+  const float64 vao  = (float64)(ao * inv_ls);
+  const float64 van  = (float64)(an * ps * inv_ls);
+  const int c1 = head_maj ? q_tok : h;
+  const int c2 = head_maj ? h : q_tok;
+  int5 cl = {0, r, 0, 0, 0};
+  int5 co = {0, c1, c2, 0, 0};
+  if (lo > 0.0f) {
+    #pragma clang loop unroll(disable)
+    for (int ti = 0; ti < n_tiles; ++ti) {
+      const float64 a0 = v_f32_ld_tnsr_b(cl, t2); const float64 b0 = v_f32_ld_tnsr_b(cl, t0); cl[0] += 64;
+      const float64 a1 = v_f32_ld_tnsr_b(cl, t2); const float64 b1 = v_f32_ld_tnsr_b(cl, t0); cl[0] += 64;
+      const float64 a2 = v_f32_ld_tnsr_b(cl, t2); const float64 b2 = v_f32_ld_tnsr_b(cl, t0); cl[0] += 64;
+      const float64 a3 = v_f32_ld_tnsr_b(cl, t2); const float64 b3 = v_f32_ld_tnsr_b(cl, t0); cl[0] += 64;
+      const float64 q0 = v_f32_mac_b(van, b0, a0 * vao, 0);
+      const float64 q1 = v_f32_mac_b(van, b1, a1 * vao, 0);
+      const float64 q2 = v_f32_mac_b(van, b2, a2 * vao, 0);
+      const float64 q3 = v_f32_mac_b(van, b3, a3 * vao, 0);
+      v_bf16_st_tnsr(co, t4, convert_float128_to_bfloat128((float128){q0, q1}, SW_LINEAR | SW_RHNE)); co[0] += 128;
+      v_bf16_st_tnsr(co, t4, convert_float128_to_bfloat128((float128){q2, q3}, SW_LINEAR | SW_RHNE)); co[0] += 128;
+    }
+  } else {
+    #pragma clang loop unroll(disable)
+    for (int ti = 0; ti < n_tiles; ++ti) {
+      const float64 b0 = v_f32_ld_tnsr_b(cl, t0); cl[0] += 64;
+      const float64 b1 = v_f32_ld_tnsr_b(cl, t0); cl[0] += 64;
+      const float64 b2 = v_f32_ld_tnsr_b(cl, t0); cl[0] += 64;
+      const float64 b3 = v_f32_ld_tnsr_b(cl, t0); cl[0] += 64;
+      const float64 q0 = v_f32_mac_b(van, b0, zf, 0);
+      const float64 q1 = v_f32_mac_b(van, b1, zf, 0);
+      const float64 q2 = v_f32_mac_b(van, b2, zf, 0);
+      const float64 q3 = v_f32_mac_b(van, b3, zf, 0);
+      v_bf16_st_tnsr(co, t4, convert_float128_to_bfloat128((float128){q0, q1}, SW_LINEAR | SW_RHNE)); co[0] += 128;
+      v_bf16_st_tnsr(co, t4, convert_float128_to_bfloat128((float128){q2, q3}, SW_LINEAR | SW_RHNE)); co[0] += 128;
+    }
+  }
+  if (mc->wr_ml) {
+    const float64 ml = v_f32_sel_eq_u32_b(lid, 0u, (float64)(mn * 0.6931471805599453f), (float64)ln);
+    v_f32_st_tnsr_partial((int5){0, c1, c2, 0, 0}, ten->t5, ml, 1, 0, 0);
+  }
+}
+
 // One merged 64-column vector: acc * vao + tile * van, or the NaN of a NaN row.
 PF_INL float64 pf_merge_col(const __local__ PfTensors *ten, const __local__ PfMergeRow *mr, float64 zf,
                             float64 vao, float64 van, int cq) {
@@ -1572,8 +1657,16 @@ PF_INL void pf_merge(const __local__ PfTensors *ten, const __local__ PfCfg *cfg,
     pf_merge_load(ten, rst_acc, PF_REF(mr));
     if (!mr.nan_row && mr.lt <= 0.0f && !rst_acc && !fin_bf) continue;
     pf_merge_weights(PF_REF(mr));
-    if (!mr.nan_row && !fin_bf && mr.lo > 0.0f && mr.lt > 0.0f) {
-      pf_merge_steady(ten, lanes, mc.n_tiles, PF_REF(mr));
+    if (!mr.nan_row && !fin_bf && mr.lt > 0.0f) {
+      if (mr.lo > 0.0f) {
+        pf_merge_steady(ten, lanes, mc.n_tiles, PF_REF(mr));
+      } else {
+        pf_merge_rst_steady(ten, lanes, mc.n_tiles, PF_REF(mr));
+      }
+      continue;
+    }
+    if (!mr.nan_row && fin_bf && !mc.unswz && mr.lt > 0.0f) {
+      pf_merge_fin_steady(ten, cfg, lanes, PF_REF(mc), PF_REF(mr));
       continue;
     }
     pf_merge_general(ten, cfg, lanes, PF_REF(mc), PF_REF(mr));

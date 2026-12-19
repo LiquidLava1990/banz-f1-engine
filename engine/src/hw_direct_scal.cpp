@@ -2357,6 +2357,46 @@ bool DirectScalCard::launch_prepared_sync(const PreparedLaunch& pl,
     return true;
 }
 
+bool DirectScalCard::launch_prepared_async(const PreparedLaunch& pl,
+                                           std::string* err_msg,
+                                           uint64_t expected_code_hash) {
+    if (!has_async_chain()) return launch_prepared_sync(pl, nullptr, err_msg, expected_code_hash);
+    uint16_t dispatch_static_chunks = 0u;
+    if (!validate_and_select_prepared_chunks(pl, expected_code_hash, dispatch_static_chunks, err_msg)) {
+        return false;
+    }
+    if (!is_open()) {
+        if (err_msg) *err_msg = "DirectScalCard is not open";
+        return false;
+    }
+    uint64_t* last_base = (pl.engine_group == kScalGroupTpc) ? &last_recipe_base0_tpc_
+                        : (pl.engine_group == kScalGroupMme) ? &last_recipe_base0_mme_
+                                                             : nullptr;
+    CommandStreamBuilder ccb;
+    if (!build_sync_launch_ccb(pl.engine_group,
+                               pl.exec_dev_va,
+                               pl.dyn_core_addr,
+                               dispatch_static_chunks,
+                               pl.single_static,
+                               pl.single_dynamic,
+                               pl.eng_offset_chunks,
+                               ccb,
+                               err_msg)) {
+        return false;
+    }
+    uint64_t target = 0ULL;
+    if (!submit_stream_ccb(compute_, ccb.bytes(), &target, nullptr, err_msg)) {
+        if (last_base) *last_base = 0ULL;
+        return false;
+    }
+    if (last_base) *last_base = pl.exec_dev_va;
+    async_chain_target_ = target;
+    if (pl.engine_group == kScalGroupTpc && pl.tpc_kernel_va != 0ULL) {
+        last_tpc_isa_va_ = pl.tpc_kernel_va;
+    }
+    return true;
+}
+
 bool DirectScalCard::launch_tpc_sync(const TpcLaunchParams& params,
                                      LaunchTimingUs* timing,
                                      std::string* err_msg) {
@@ -5695,7 +5735,7 @@ bool DirectScalCard::prepare_chain(const std::vector<ChainOpSpec>& ops,
         out.tpc_eng_off_chunks = compiled.tpc_eng_off_chunks;
         out.tpc_single_static  = compiled.tpc_single_static;
         if (!stage_chain_image(compiled.tpc_img, out.tpc_scal_buf, out.tpc_slab_block, out.tpc_exec_dev_va,
-                               out.tpc_dyn_core_addr, err_msg)) {
+                               out.tpc_dyn_core_addr, err_msg, opts.min_hbm_slab_free_bytes)) {
             free_prepared_chain(out);
             return false;
         }
@@ -5706,7 +5746,7 @@ bool DirectScalCard::prepare_chain(const std::vector<ChainOpSpec>& ops,
         out.mme_eng_off_chunks = compiled.mme_eng_off_chunks;
         out.mme_single_static  = compiled.mme_single_static;
         if (!stage_chain_image(compiled.mme_img, out.mme_scal_buf, out.mme_slab_block, out.mme_exec_dev_va,
-                               out.mme_dyn_core_addr, err_msg)) {
+                               out.mme_dyn_core_addr, err_msg, opts.min_hbm_slab_free_bytes)) {
             free_prepared_chain(out);
             return false;
         }
@@ -5728,19 +5768,28 @@ void DirectScalCard::free_prepared_chain(PreparedChain& ch) noexcept {
 // (preventing mass LRU eviction thrashing when multi-bucket working sets exceed 200 MiB hbm_shared).
 bool DirectScalCard::stage_chain_image(const std::vector<uint8_t>& img, void*& out_buf,
                                        ChainSlabAllocator::Block& out_block, uint64_t& out_va, uint32_t& out_ca,
-                                       std::string* err_msg) {
+                                       std::string* err_msg, uint64_t min_hbm_slab_free_bytes) {
     bool slab_active = false;
+    bool defer_slab_for_host = false;
     if (hbm_shared_pool_) {
-        slab_active = (chain_slab_.stats().slab_bytes > 0ULL);
-        const SlabStage slab = stage_chain_image_in_slab(img, out_block, out_va, out_ca, err_msg);
-        if (slab != SlabStage::kNoRoom) return slab == SlabStage::kPlaced;
+        const auto st = chain_slab_.stats();
+        slab_active = (st.slab_bytes > 0ULL);
+        const uint64_t free_b = st.slab_bytes > st.used_bytes ? (st.slab_bytes - st.used_bytes) : 0ULL;
+        if (slab_active && min_hbm_slab_free_bytes > 0ULL && host_pool_ != nullptr &&
+            free_b < min_hbm_slab_free_bytes + img.size()) {
+            defer_slab_for_host = true;
+        } else {
+            const SlabStage slab = stage_chain_image_in_slab(img, out_block, out_va, out_ca, err_msg);
+            if (slab != SlabStage::kNoRoom) return slab == SlabStage::kPlaced;
+        }
     }
     auto fn_alloc_buf = reinterpret_cast<FnScalAllocBuf>(scal_api_.scal_allocate_buffer);
     auto fn_buf_info  = reinterpret_cast<FnScalBufInfo>(scal_api_.scal_buffer_get_info);
     auto fn_free_buf  = reinterpret_cast<FnScalFreeBuf>(scal_api_.scal_free_buffer);
     void* buf    = nullptr;
     bool  in_hbm = false;
-    if (!slab_active && hbm_shared_pool_ && fn_alloc_buf(hbm_shared_pool_, img.size(), &buf) == 0 && buf) {
+    if (!slab_active && !defer_slab_for_host && hbm_shared_pool_ &&
+        fn_alloc_buf(hbm_shared_pool_, img.size(), &buf) == 0 && buf) {
         in_hbm = true;
     }
     if (!buf && host_pool_) {
@@ -5748,7 +5797,7 @@ bool DirectScalCard::stage_chain_image(const std::vector<uint8_t>& img, void*& o
             const char* v = std::getenv("BANZ_CHAIN_HOST_SPILL");
             return v == nullptr || v[0] != '0';
         }();
-        if (host_spill && fn_alloc_buf(host_pool_, img.size(), &buf) == 0 && buf) {
+        if ((host_spill || defer_slab_for_host) && fn_alloc_buf(host_pool_, img.size(), &buf) == 0 && buf) {
             in_hbm = false;
             static std::atomic<uint64_t> spill_cnt{0ULL};
             const uint64_t sc = spill_cnt.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
@@ -5757,6 +5806,10 @@ bool DirectScalCard::stage_chain_image(const std::vector<uint8_t>& img, void*& o
                              static_cast<unsigned long long>(sc), img.size());
             }
         }
+    }
+    if (!buf && defer_slab_for_host && hbm_shared_pool_) {
+        const SlabStage slab = stage_chain_image_in_slab(img, out_block, out_va, out_ca, err_msg);
+        if (slab != SlabStage::kNoRoom) return slab == SlabStage::kPlaced;
     }
     if (!buf && slab_active && hbm_shared_pool_ && fn_alloc_buf(hbm_shared_pool_, img.size(), &buf) == 0 && buf) {
         in_hbm = true;

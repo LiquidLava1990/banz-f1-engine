@@ -371,6 +371,16 @@ bool load_engram_tables(const std::string& path, EngramTables& out, std::string*
 
 bool engram_hash(const EngramTables& t, NgramState& state, const int64_t* tokens, const uint8_t* keep, size_t n,
                  int64_t* out, std::string* err) {
+    if (n == 1u) {
+        const int64_t cid = compressed_id(t, tokens[0], keep == nullptr || keep[0] != 0u);
+        if (cid == std::numeric_limits<int64_t>::min()) {
+            return fail(err, "engram hash: token " + std::to_string(tokens[0]) + " at 0 is outside the tokenizer's " +
+                                 std::to_string(t.token_map.size()) + " ids");
+        }
+        hash_one(t, state, cid, out);
+        push_recent(state, cid, t.max_ngram);
+        return true;
+    }
     std::vector<int64_t> ids;
     if (!map_tokens(t, tokens, keep, n, ids, err)) return false;
     const size_t per_pos = size_t(t.layers()) * t.cols();

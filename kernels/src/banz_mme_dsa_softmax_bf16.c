@@ -138,19 +138,23 @@ static inline float64 dsa_vexp2_deg5(float64 s, float scale_log2e, float64 neg_m
 
 // Per-`q_tok` lane masks (all ones = token selected) for the whole K-tile, expanded once and reused by
 // every head row of that query token and by both passes. 64 tokens per vector, tile_len <= 8,192.
+// g_blk_kind[b] classifies each 256-col block (0 = all-zero, 1 = partial, 2 = all-ones).
 #define DSA_SM_MAX_VECS  128
-static __local__ uint64 g_keep[DSA_SM_MAX_VECS];
+#define DSA_SM_MAX_BLKS  32
+static __local__ uint64       g_keep[DSA_SM_MAX_VECS];
+static __local__ unsigned int g_blk_kind[DSA_SM_MAX_BLKS];
 
 static inline uint64 dsa_expand(unsigned int lo, unsigned int hi, uint64 is_lo32, uint64 bit_m) {
   const uint64 wv = v_u32_sel_eq_u32_b(is_lo32, 1u, (uint64)lo, (uint64)hi);
   return v_u32_sel_eq_u32_b(wv & bit_m, 0u, 0u, 0xFFFFFFFFu);
 }
 
-// Fill `g_keep[0, tile_len / 64)` for `q_tok`; returns nonzero when any token is selected.
+// Fill `g_keep[0, tile_len / 64)` and `g_blk_kind[0, c4 / 256)` for `q_tok`; returns nonzero when any token selected.
 static inline unsigned int dsa_load_keep(tensor t1, int w_base, int q_tok, int c_val, int tile_len,
                                          uint64 is_lo32, uint64 bit_m) {
   unsigned int any_w = 0u;
   const int c_end = (c_val + 127) & ~127;
+  const int c4    = c_end & ~255;
   int5 cp = {w_base, q_tok, 0, 0, 0};
   #pragma clang loop unroll(disable)
   for (int pw = 0; pw < (c_end >> 5); pw += 32) {
@@ -158,18 +162,38 @@ static inline unsigned int dsa_load_keep(tensor t1, int w_base, int q_tok, int c
     prefetch(gen_addr(cp, t1), 0);
   }
   #pragma clang loop unroll(disable)
-  for (int c = 0; c < c_end; c += 128) {
-    const dsa_u32x4 mv = dsa_load4_clip(t1, w_base, c >> 5, q_tok, c_val);
+  for (int c = 0; c < c4; c += 256) {
+    const dsa_u32x4 m0 = dsa_load4_clip(t1, w_base, (c + 0) >> 5, q_tok, c_val);
+    const dsa_u32x4 m1 = dsa_load4_clip(t1, w_base, (c + 128) >> 5, q_tok, c_val);
+    const unsigned int bor  = m0.w0 | m0.w1 | m0.w2 | m0.w3 | m1.w0 | m1.w1 | m1.w2 | m1.w3;
+    const unsigned int band = m0.w0 & m0.w1 & m0.w2 & m0.w3 & m1.w0 & m1.w1 & m1.w2 & m1.w3;
+    any_w |= bor;
+    const int blk = c >> 8;
+    if (bor == 0u) {
+      g_blk_kind[blk] = 0u;
+    } else if (band == 0xFFFFFFFFu) {
+      g_blk_kind[blk] = 2u;
+    } else {
+      g_blk_kind[blk] = 1u;
+      const int v = c >> 6;
+      g_keep[v + 0] = dsa_expand(m0.w0, m0.w1, is_lo32, bit_m);
+      g_keep[v + 1] = dsa_expand(m0.w2, m0.w3, is_lo32, bit_m);
+      g_keep[v + 2] = dsa_expand(m1.w0, m1.w1, is_lo32, bit_m);
+      g_keep[v + 3] = dsa_expand(m1.w2, m1.w3, is_lo32, bit_m);
+    }
+  }
+  if (c4 < c_end) {
+    const dsa_u32x4 mv = dsa_load4_clip(t1, w_base, c4 >> 5, q_tok, c_val);
     any_w |= (mv.w0 | mv.w1 | mv.w2 | mv.w3);
-    g_keep[(c >> 6) + 0] = dsa_expand(mv.w0, mv.w1, is_lo32, bit_m);
-    g_keep[(c >> 6) + 1] = dsa_expand(mv.w2, mv.w3, is_lo32, bit_m);
+    g_keep[(c4 >> 6) + 0] = dsa_expand(mv.w0, mv.w1, is_lo32, bit_m);
+    g_keep[(c4 >> 6) + 1] = dsa_expand(mv.w2, mv.w3, is_lo32, bit_m);
   }
   #pragma clang loop unroll(disable)
   for (int c = c_end; c < tile_len; c += 64) g_keep[c >> 6] = (uint64)0u;
   return any_w;
 }
 
-// Pass 1: `max(S * scale_log2e)` over the selected tokens, 4 vectors per step, no branches.
+// Pass 1: `max(S * scale_log2e)` over selected tokens, skipping all-zero 256-col blocks and unmasked on all-ones.
 static inline float64 dsa_row_max(tensor t0, int r, int c_end, float scale_log2e) {
   const float64 sent = (float64)PF_MASK_SENT;
   float64 m0 = sent, m1 = sent, m2 = sent, m3 = sent;
@@ -178,14 +202,24 @@ static inline float64 dsa_row_max(tensor t0, int r, int c_end, float scale_log2e
   int v = 0;
   #pragma clang loop unroll(disable)
   for (int c = 0; c < c4; c += 256) {
-    const float64 s0 = v_f32_ld_tnsr_b(c0, t0) * scale_log2e;
-    const float64 s1 = v_f32_ld_tnsr_b(c1, t0) * scale_log2e;
-    const float64 s2 = v_f32_ld_tnsr_b(c2, t0) * scale_log2e;
-    const float64 s3 = v_f32_ld_tnsr_b(c3, t0) * scale_log2e;
-    m0 = v_f32_max_b(m0, v_f32_sel_eq_u32_b(g_keep[v + 0], 0u, sent, s0));
-    m1 = v_f32_max_b(m1, v_f32_sel_eq_u32_b(g_keep[v + 1], 0u, sent, s1));
-    m2 = v_f32_max_b(m2, v_f32_sel_eq_u32_b(g_keep[v + 2], 0u, sent, s2));
-    m3 = v_f32_max_b(m3, v_f32_sel_eq_u32_b(g_keep[v + 3], 0u, sent, s3));
+    const unsigned int kind = g_blk_kind[c >> 8];
+    if (kind != 0u) {
+      const float64 s0 = v_f32_ld_tnsr_b(c0, t0) * scale_log2e;
+      const float64 s1 = v_f32_ld_tnsr_b(c1, t0) * scale_log2e;
+      const float64 s2 = v_f32_ld_tnsr_b(c2, t0) * scale_log2e;
+      const float64 s3 = v_f32_ld_tnsr_b(c3, t0) * scale_log2e;
+      if (kind == 2u) {
+        m0 = v_f32_max_b(m0, s0);
+        m1 = v_f32_max_b(m1, s1);
+        m2 = v_f32_max_b(m2, s2);
+        m3 = v_f32_max_b(m3, s3);
+      } else {
+        m0 = v_f32_max_b(m0, v_f32_sel_eq_u32_b(g_keep[v + 0], 0u, sent, s0));
+        m1 = v_f32_max_b(m1, v_f32_sel_eq_u32_b(g_keep[v + 1], 0u, sent, s1));
+        m2 = v_f32_max_b(m2, v_f32_sel_eq_u32_b(g_keep[v + 2], 0u, sent, s2));
+        m3 = v_f32_max_b(m3, v_f32_sel_eq_u32_b(g_keep[v + 3], 0u, sent, s3));
+      }
+    }
     c0[0] += 256; c1[0] += 256; c2[0] += 256; c3[0] += 256;
     v += 4;
   }
@@ -322,22 +356,45 @@ void main(tensor t0,
     const float64 m_vec = dsa_red(dsa_row_max(t0, r, c_end, scale_log2e), 0, m_xor4, m_xor2, m_xor1);
     const float64 neg_m = zf - m_vec;
 
-    // Pass 2: 4-way interleaved Horner deg-5 `exp2` -> linear BF16 P_tile[r], no branches.
-    // Even and odd vectors keep their own running sum in token order, so `l` is the same to the bit.
+    // Pass 2: 3-case 256-col specialized Horner deg-5 `exp2` -> linear BF16 P_tile[r].
+    // All-zero blocks skip S loads, exp2, and +0.0f adds (bit-exact since sm0/sm1 >= +0.0f).
     float64 sm0 = zf, sm1 = zf;
     int5 c0 = {0, r, 0, 0, 0}, c1 = {64, r, 0, 0, 0}, c2 = {128, r, 0, 0, 0}, c3 = {192, r, 0, 0, 0};
     int5 co = {0, r, 0, 0, 0}, cp = {128, r, 0, 0, 0};
     int v = 0;
     #pragma clang loop unroll(disable)
     for (int c = 0; c < c4; c += 256) {
-      const float64 e0 = dsa_keep_exp2(v_f32_ld_tnsr_b(c0, t0), g_keep[v + 0], scale_log2e, neg_m);
-      const float64 e1 = dsa_keep_exp2(v_f32_ld_tnsr_b(c1, t0), g_keep[v + 1], scale_log2e, neg_m);
-      const float64 e2 = dsa_keep_exp2(v_f32_ld_tnsr_b(c2, t0), g_keep[v + 2], scale_log2e, neg_m);
-      const float64 e3 = dsa_keep_exp2(v_f32_ld_tnsr_b(c3, t0), g_keep[v + 3], scale_log2e, neg_m);
-      sm0 = (sm0 + e0) + e2;
-      sm1 = (sm1 + e1) + e3;
-      v_bf16_st_tnsr(co, t2, convert_float128_to_bfloat128((float128){e0, e1}, SW_LINEAR | SW_RHNE));
-      v_bf16_st_tnsr(cp, t2, convert_float128_to_bfloat128((float128){e2, e3}, SW_LINEAR | SW_RHNE));
+      const unsigned int kind = g_blk_kind[c >> 8];
+      if (kind == 0u) {
+        v_bf16_st_tnsr(co, t2, zb);
+        v_bf16_st_tnsr(cp, t2, zb);
+      } else if (kind == 2u) {
+        const float64 s0 = v_f32_ld_tnsr_b(c0, t0);
+        const float64 s1 = v_f32_ld_tnsr_b(c1, t0);
+        const float64 s2 = v_f32_ld_tnsr_b(c2, t0);
+        const float64 s3 = v_f32_ld_tnsr_b(c3, t0);
+        const float64 e0 = dsa_vexp2_deg5(s0, scale_log2e, neg_m, zf);
+        const float64 e1 = dsa_vexp2_deg5(s1, scale_log2e, neg_m, zf);
+        const float64 e2 = dsa_vexp2_deg5(s2, scale_log2e, neg_m, zf);
+        const float64 e3 = dsa_vexp2_deg5(s3, scale_log2e, neg_m, zf);
+        sm0 = (sm0 + e0) + e2;
+        sm1 = (sm1 + e1) + e3;
+        v_bf16_st_tnsr(co, t2, convert_float128_to_bfloat128((float128){e0, e1}, SW_LINEAR | SW_RHNE));
+        v_bf16_st_tnsr(cp, t2, convert_float128_to_bfloat128((float128){e2, e3}, SW_LINEAR | SW_RHNE));
+      } else {
+        const float64 s0 = v_f32_ld_tnsr_b(c0, t0);
+        const float64 s1 = v_f32_ld_tnsr_b(c1, t0);
+        const float64 s2 = v_f32_ld_tnsr_b(c2, t0);
+        const float64 s3 = v_f32_ld_tnsr_b(c3, t0);
+        const float64 e0 = dsa_keep_exp2(s0, g_keep[v + 0], scale_log2e, neg_m);
+        const float64 e1 = dsa_keep_exp2(s1, g_keep[v + 1], scale_log2e, neg_m);
+        const float64 e2 = dsa_keep_exp2(s2, g_keep[v + 2], scale_log2e, neg_m);
+        const float64 e3 = dsa_keep_exp2(s3, g_keep[v + 3], scale_log2e, neg_m);
+        sm0 = (sm0 + e0) + e2;
+        sm1 = (sm1 + e1) + e3;
+        v_bf16_st_tnsr(co, t2, convert_float128_to_bfloat128((float128){e0, e1}, SW_LINEAR | SW_RHNE));
+        v_bf16_st_tnsr(cp, t2, convert_float128_to_bfloat128((float128){e2, e3}, SW_LINEAR | SW_RHNE));
+      }
       c0[0] += 256; c1[0] += 256; c2[0] += 256; c3[0] += 256; co[0] += 256; cp[0] += 256;
       v += 4;
     }
