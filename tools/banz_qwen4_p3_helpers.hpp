@@ -88,6 +88,7 @@
 #endif
 #include <sys/mman.h>
 #include <sys/stat.h>
+#include <future>
 #include <unistd.h>
 #endif
 
@@ -2387,6 +2388,8 @@ struct FastMoeBucketScratch {
     std::vector<int32_t>        h_ids;
     std::vector<float>          h_w;
     std::vector<int32_t>        h_exp_ids;
+    std::vector<int32_t>        uniq_map;
+    std::vector<uint32_t>       bucket_uniq_idx;
     std::vector<uint8_t>        h2d_slab;
     std::vector<uint8_t>        d2h_slab;
     banz_moe_mme::MoeBucketPlan plan{};
@@ -2440,17 +2443,18 @@ inline void plan_qwen4_moe_buckets_fast(uint32_t num_tokens,
     sc.grps.clear();
     if (sc.grps.capacity() < num_experts) sc.grps.reserve(num_experts);
     bool std_pow2 = true;
-    uint32_t bin_cnt[8]{}; // 128, 64, 32, 16, 8, 4, 2, 1
+    uint32_t bin_cnt[9]{}; // 256, 128, 64, 32, 16, 8, 4, 2, 1
     auto mp_bin = [](uint32_t mp) noexcept -> int {
         switch (mp) {
-            case 128u: return 0;
-            case 64u:  return 1;
-            case 32u:  return 2;
-            case 16u:  return 3;
-            case 8u:   return 4;
-            case 4u:   return 5;
-            case 2u:   return 6;
-            case 1u:   return 7;
+            case 256u: return 0;
+            case 128u: return 1;
+            case 64u:  return 2;
+            case 32u:  return 3;
+            case 16u:  return 4;
+            case 8u:   return 5;
+            case 4u:   return 6;
+            case 2u:   return 7;
+            case 1u:   return 8;
             default:   return -1;
         }
     };
@@ -2471,8 +2475,8 @@ inline void plan_qwen4_moe_buckets_fast(uint32_t num_tokens,
     const std::vector<FastMoeBucketScratch::RawGrp>* ordered = &sc.grps;
     if (sort_by_mpad && sc.grps.size() > 1u) {
         if (std_pow2) {
-            uint32_t bin_off[8]{};
-            for (int b = 1; b < 8; ++b) bin_off[b] = bin_off[b - 1] + bin_cnt[b - 1];
+            uint32_t bin_off[9]{};
+            for (int b = 1; b < 9; ++b) bin_off[b] = bin_off[b - 1] + bin_cnt[b - 1];
             sc.sorted_grps.resize(sc.grps.size());
             for (const auto& g : sc.grps) {
                 sc.sorted_grps[bin_off[mp_bin(g.mp)]++] = g;
@@ -2578,6 +2582,108 @@ public:
     uint64_t                      layers_dispatched = 0ULL;
     uint64_t                      ecb_cache_hits  = 0ULL;
     uint64_t                      ecb_cache_misses = 0ULL;
+    double                                            bk_d2h_plan_ms      = 0.0;
+    double                                            bk_ecb_build_ms     = 0.0;
+    double                                            bk_h2d_ms           = 0.0;
+    double                                            bk_gather_ms        = 0.0;
+    double                                            bk_deq_gu_ms        = 0.0;
+    double                                            bk_mme_gu_ms        = 0.0;
+    double                                            bk_swiglu_ms        = 0.0;
+    double                                            bk_deq_dn_ms        = 0.0;
+    double                                            bk_mme_dn_ms        = 0.0;
+    double                                            bk_scatter_ms       = 0.0;
+    uint64_t                                          bk_n_act_sum        = 0ULL;
+    uint64_t                                          bk_n_uniq_sum       = 0ULL;
+    uint64_t                                          bk_m_tot_sum        = 0ULL;
+    uint64_t                                          bk_sram_layers      = 0ULL;
+    uint64_t                                          bk_layers           = 0ULL;
+    banz_moe_mme::StaticEcbImage                      re_gu_img{};
+    banz_moe_mme::StaticEcbImage                      re_dn_img{};
+    uint32_t                                          re_gu_cap           = 0u;
+    uint32_t                                          re_dn_cap           = 0u;
+    uint32_t                                          re_gu_base_ca       = 0u;
+    uint32_t                                          re_dn_base_ca       = 0u;
+    bool                                              re_gu_is_hbm        = false;
+    bool                                              re_dn_is_hbm        = false;
+    double                                            bk_ovl_ms           = 0.0;
+    struct EcbJob {
+        const std::vector<banz_moe_mme::MmeOpItem>* ops = nullptr;
+        const banz_moe_mme::BatchedMmeBuildOpts* bopts = nullptr;
+        std::vector<uint8_t>* raw = nullptr;
+        uint32_t* d = nullptr;
+        uint32_t* s = nullptr;
+        uint16_t* e = nullptr;
+        bool* ss = nullptr;
+        std::string* err = nullptr;
+    };
+    struct EcbWorker {
+        std::mutex mu;
+        std::condition_variable cv_work;
+        std::condition_variable cv_done;
+        std::thread thr;
+        EcbJob job{};
+        bool has_job = false;
+        bool done = true;
+        bool ok = false;
+        bool stopping = false;
+        std::vector<uint8_t> gu_raw;
+        std::vector<uint8_t> dn_raw;
+        void start() {
+            if (thr.joinable()) return;
+            gu_raw.reserve(2u * 1024u * 1024u);
+            dn_raw.reserve(2u * 1024u * 1024u);
+            thr = std::thread([this]() { loop(); });
+        }
+        void stop() noexcept {
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                stopping = true;
+                has_job = false;
+            }
+            cv_work.notify_all();
+            if (thr.joinable()) thr.join();
+        }
+        ~EcbWorker() { stop(); }
+        void loop() {
+            for (;;) {
+                EcbJob cur{};
+                {
+                    std::unique_lock<std::mutex> lk(mu);
+                    cv_work.wait(lk, [this]() { return stopping || has_job; });
+                    if (stopping) return;
+                    cur = job;
+                    has_job = false;
+                }
+                const bool r = banz_moe_mme::build_batched_mme_static_image(
+                    *cur.ops, *cur.bopts, *cur.raw, *cur.d, *cur.s, *cur.e, *cur.ss, cur.err);
+                {
+                    std::lock_guard<std::mutex> lk(mu);
+                    ok = r;
+                    done = true;
+                }
+                cv_done.notify_one();
+            }
+        }
+        void submit(const EcbJob& j) {
+            start();
+            {
+                std::lock_guard<std::mutex> lk(mu);
+                job = j;
+                done = false;
+                ok = false;
+                has_job = true;
+            }
+            cv_work.notify_one();
+        }
+        bool wait() {
+            std::unique_lock<std::mutex> lk(mu);
+            cv_done.wait(lk, [this]() { return done; });
+            return ok;
+        }
+    };
+    std::unique_ptr<EcbWorker> ecb_worker;
+    std::vector<banz_moe_mme::MmeOpItem> re_gu_ops;
+    std::vector<banz_moe_mme::MmeOpItem> re_dn_ops;
     uint64_t                      ecb_evictions   = 0ULL; // [Wave 12 #7/#8] Single-entry LRU eviction counter
     uint64_t                      bound_kernel_epoch = 0ULL;
     static constexpr size_t       kMaxEcbCacheEntries = 32u;
@@ -2638,10 +2744,76 @@ public:
     }
 
     void destroy(ge::DirectScalCard& card) noexcept {
+        if (ecb_worker) { ecb_worker->stop(); ecb_worker.reset(); }
         clear_ecb_cache();
         bank.by_key.clear();
+        if (re_gu_img.valid()) { pool.free_image(re_gu_img); re_gu_cap = 0u; }
+        if (re_dn_img.valid()) { pool.free_image(re_dn_img); re_dn_cap = 0u; }
         if (scratch.valid()) card.free_hbm(scratch);
         pool_ready = false;
+    }
+
+    bool stage_reusable_image(ge::DirectScalCard& card,
+                              banz_moe_mme::StaticEcbImage& slot,
+                              uint32_t& cap, uint32_t& base_ca, bool& is_hbm,
+                              const std::vector<uint8_t>& raw,
+                              uint32_t d_off, uint32_t s_off, uint16_t e_ch, bool s_stat,
+                              bool prefer_hbm, std::string* err) {
+        if (raw.empty() || (raw.size() & 255u) != 0u) return false;
+        const uint32_t need = static_cast<uint32_t>(raw.size());
+        if (!slot.valid() || cap < need || is_hbm != prefer_hbm) {
+            const uint32_t new_cap = std::max<uint32_t>((need + 4095u) & ~4095u, 131072u);
+            std::vector<uint8_t> pad(new_cap, 0u);
+            std::memcpy(pad.data(), raw.data(), need);
+            if (!pool.upload_image(card, pad, ge::kScalGroupMme, d_off, s_off, e_ch, s_stat,
+                                   prefer_hbm, slot, err)) return false;
+            cap = new_cap;
+            is_hbm = prefer_hbm;
+            base_ca = slot.dyn_core_addr - d_off;
+            return true;
+        }
+        if (prefer_hbm) {
+            if (card.scratch_bytes() < need || !card.scratch_host_ptr()) return false;
+            std::memcpy(card.scratch_host_ptr(), raw.data(), need);
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            if (!card.memcpy_h2d(slot.exec_dev_va, card.scratch_dev_va(), need, nullptr, err)) return false;
+        } else {
+            if (!slot.host_ptr) return false;
+            std::memcpy(slot.host_ptr, raw.data(), need);
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+        }
+        slot.dyn_core_addr     = base_ca + d_off;
+        slot.static_chunks     = static_cast<uint16_t>((s_off - d_off) / ge::kEcbChunkBytes);
+        slot.eng_offset_chunks = e_ch;
+        slot.image_bytes       = need;
+        slot.single_static     = s_stat;
+        slot.single_dynamic    = true;
+        return true;
+    }
+
+    bool submit_mme_image_async_only(ge::DirectScalCard& card,
+                                     const banz_moe_mme::StaticEcbImage& img,
+                                     uint64_t& out_target,
+                                     std::string* err = nullptr) const {
+        out_target = 0ULL;
+        if (!img.valid()) return true;
+        static constexpr uint8_t kMmeOnly[1] = {ge::kScalGroupMme};
+        const uint16_t mme_tgt = static_cast<uint16_t>(
+            card.mme_completions() + (card.compute_force_order() ? card.compute_force_order_inc() : 0u));
+        ge::CommandStreamBuilder ccb;
+        ccb.set_command_alignment(card.compute_cmd_align());
+        ccb.emit_alloc_barrier_v2(static_cast<uint8_t>(card.compute_cg_index()),
+                                  mme_tgt, kMmeOnly, 1u, true, true, 1u, false);
+        banz_moe_mme::enqueue_static_image(ccb, img, nullptr);
+        ccb.emit_dispatch_barrier(kMmeOnly, 1u);
+        ccb.pad_to_256();
+        if (ccb.has_error()) {
+            if (err) *err = "GroupedMoeContext async MME CCB build error";
+            return false;
+        }
+        const bool ok = card.submit_compute_ccb(ccb.bytes(), &out_target, nullptr, err);
+        card.reset_recipe_base_trackers();
+        return ok;
     }
 
     // Submits one prebuilt MME StaticEcbImage on compute0 and waits synchronously.
@@ -2696,7 +2868,9 @@ public:
                        const GroupedMoeRunOpts& opts,
                        std::function<bool(const void*, uint64_t, size_t)> h2d_fn,
                        std::function<bool(void*, uint64_t, size_t)> d2h_fn,
-                       std::function<bool(const ge::TpcLaunchParams&, const char*)> run_tpc_fn) {
+                       std::function<bool(const ge::TpcLaunchParams&, const char*)> run_tpc_fn,
+                       std::function<bool(const ge::TpcLaunchParams&, uint64_t&, ge::PreparedLaunch&)> submit_tpc_async_fn = {},
+                       std::function<bool(uint64_t, ge::PreparedLaunch&)> wait_tpc_async_fn = {}) {
         if (!pool_ready || moe_ops_va == 0ULL || T == 0u) return false;
         const uint32_t gu_n = 2u * I_local;
         // Strict kernel preconditions: TP1 (I=512), TP2 (I=256), and TP4 SramBf16 (I=128 via swiglu_bf16.o).
@@ -2721,6 +2895,11 @@ public:
             bound_kernel_epoch = card.kernel_epoch();
         }
 
+        auto mbk_now = []() -> double {
+            using C = std::chrono::steady_clock;
+            return std::chrono::duration<double, std::milli>(C::now().time_since_epoch()).count();
+        };
+        const double mbk_t0 = mbk_now();
         const ge::MmeDescriptorCache& cache = has_extra_cache ? extra_cache : primary_cache;
         const size_t total_routes = static_cast<size_t>(T) * top_k;
         const uint64_t r_bytes = static_cast<uint64_t>(total_routes) * 4ULL;
@@ -2747,14 +2926,21 @@ public:
         }
 
         auto& plan = fast_sc.plan;
+        static const uint32_t env_max_bkt = []() -> uint32_t {
+            const char* s = std::getenv("BANZ_MOE_MAX_BUCKET_M");
+            if (!s || !s[0]) return banz_moe_mme::kDefaultMaxBucketM;
+            const int v = std::atoi(s);
+            return (v >= 128 && v <= 512) ? uint32_t(v) : banz_moe_mme::kDefaultMaxBucketM;
+        }();
+        const uint32_t max_bkt_m = opts.is_decode ? banz_moe_mme::kDefaultMaxBucketM : env_max_bkt;
         const bool allow_m1_m2 = opts.is_decode || (T <= 16u);
         if (use_fast_patch) {
             plan_qwen4_moe_buckets_fast(T, top_k, num_experts, h_ids.data(), h_w.data(),
-                                        allow_m1_m2, banz_moe_mme::kDefaultMaxBucketM,
+                                        allow_m1_m2, max_bkt_m,
                                         /*sort_by_mpad=*/true, fast_sc, plan);
         } else {
             banz_moe_mme::plan_moe_buckets(T, top_k, num_experts, h_ids.data(), h_w.data(),
-                                           allow_m1_m2, banz_moe_mme::kDefaultMaxBucketM,
+                                           allow_m1_m2, max_bkt_m,
                                            /*sort_by_mpad=*/true, plan);
         }
         if (plan.buckets.empty() || plan.m_tot == 0u) return false;
@@ -2767,6 +2953,8 @@ public:
         const uint64_t m_tot = plan.m_tot;
         const uint64_t in_eb = is_sram_bf ? 2ULL : 1ULL;
         const uint32_t n_act = static_cast<uint32_t>(plan.buckets.size());
+        const double mbk_t_plan = mbk_now();
+        bk_d2h_plan_ms += (mbk_t_plan - mbk_t0);
 
         // Compute scratch footprint and lazily grow reusable HBM arena.
         uint64_t off = 0ULL;
@@ -2797,7 +2985,37 @@ public:
         const uint64_t max_deq_e  = std::max(exp_gu_bf, exp_dn_bf);
         const bool use_sram_deq   = is_sram_bf && (opts.sram_deq_va != 0ULL) &&
                                     (opts.sram_deq_bytes >= uint64_t(n_act) * max_deq_e);
-        const uint64_t o_hbm_deq  = (is_sram_bf && !use_sram_deq) ? alloc_off(uint64_t(n_act) * max_deq_e) : 0ULL;
+        static const bool moe_ecb_host = (std::getenv("BANZ_MOE_ECB_HOST") && std::getenv("BANZ_MOE_ECB_HOST")[0] == '1');
+        static const bool moe_async_ecb = (std::getenv("BANZ_MOE_ASYNC_ECB") && std::getenv("BANZ_MOE_ASYNC_ECB")[0] == '1');
+        static const bool moe_dual_pipe = (std::getenv("BANZ_MOE_DUAL_PIPE") && std::getenv("BANZ_MOE_DUAL_PIPE")[0] == '1');
+        const bool do_fast_pipe = is_sram_bf && !use_sram_deq && !opts.is_decode &&
+                                  !opts.rmw_bf16_add && !opts.dual_out_03ff && !use_ext_swiglu_bf16 &&
+                                  (moe_ecb_host || moe_async_ecb || moe_dual_pipe);
+        static const bool moe_dedup_deq = (std::getenv("BANZ_MOE_DEDUP_DEQ") && std::getenv("BANZ_MOE_DEDUP_DEQ")[0] == '1');
+        static const bool moe_ecb_worker = (std::getenv("BANZ_MOE_ECB_WORKER") && std::getenv("BANZ_MOE_ECB_WORKER")[0] == '1');
+        const bool do_dedup = do_fast_pipe && moe_dedup_deq;
+        uint32_t n_deq_exp = n_act;
+        if (do_dedup) {
+            if (fast_sc.uniq_map.size() < size_t(num_experts)) fast_sc.uniq_map.assign(size_t(num_experts), -1);
+            fast_sc.bucket_uniq_idx.resize(n_act);
+            fast_sc.h_exp_ids.clear();
+            fast_sc.h_exp_ids.reserve(std::min<uint32_t>(n_act, num_experts));
+            for (uint32_t i = 0u; i < n_act; ++i) {
+                const uint32_t eid = plan.buckets[i].expert_id;
+                if (eid >= num_experts) return false;
+                int32_t& slot_u = fast_sc.uniq_map[eid];
+                if (slot_u < 0) {
+                    slot_u = static_cast<int32_t>(fast_sc.h_exp_ids.size());
+                    fast_sc.h_exp_ids.push_back(static_cast<int32_t>(eid));
+                }
+                fast_sc.bucket_uniq_idx[i] = static_cast<uint32_t>(slot_u);
+            }
+            for (int32_t eid : fast_sc.h_exp_ids) fast_sc.uniq_map[size_t(eid)] = -1;
+            n_deq_exp = static_cast<uint32_t>(fast_sc.h_exp_ids.size());
+        }
+        const bool do_dual_ovl  = do_fast_pipe && moe_dual_pipe && bool(submit_tpc_async_fn) && bool(wait_tpc_async_fn);
+        const uint64_t o_hbm_deq    = (is_sram_bf && !use_sram_deq) ? alloc_off(uint64_t(n_deq_exp) * max_deq_e) : 0ULL;
+        const uint64_t o_hbm_deq_dn = do_dual_ovl ? alloc_off(uint64_t(n_deq_exp) * exp_dn_bf) : o_hbm_deq;
 
         std::string err;
         if (!scratch.valid() || scratch.bytes < off) {
@@ -2866,13 +3084,216 @@ public:
         const bool use_decode_builder = opts.is_decode && !is_splitk;
         auto& deq_plan = fast_sc.deq_plan;
         auto& h_exp_ids = fast_sc.h_exp_ids;
-        if (is_sram_bf) {
+        if (is_sram_bf && !do_dedup) {
             deq_plan = plan;
             h_exp_ids.resize(n_act);
             for (uint32_t i = 0u; i < n_act; ++i) {
                 h_exp_ids[i] = static_cast<int32_t>(plan.buckets[i].expert_id);
                 deq_plan.buckets[i].expert_id = i;
             }
+        }
+
+        if (do_fast_pipe) {
+            const uint64_t v_deq_gu = sb + o_hbm_deq;
+            const uint64_t v_deq_dn = sb + o_hbm_deq_dn;
+            const uint64_t gu_stride = uint64_t(H) * gu_n * 2ULL;
+            const uint64_t dn_stride = uint64_t(I_local) * H * 2ULL;
+            const bool use_hbm_ecb = moe_ecb_host ? false : opts.prefer_hbm_ecb;
+            // Pre-load MME templates on main thread (100% thread-safe) into reused vectors
+            auto& gu_ops = re_gu_ops;
+            auto& dn_ops = re_dn_ops;
+            gu_ops.clear(); dn_ops.clear();
+            gu_ops.reserve(n_act); dn_ops.reserve(n_act);
+            for (uint32_t i = 0u; i < n_act; ++i) {
+                const auto& b = plan.buckets[i];
+                const uint32_t u_idx = do_dedup ? fast_sc.bucket_uniq_idx[i] : i;
+                const ge::MmeShapeKey gk{b.m_pad, H, gu_n, ge::MmeDType::BF16, 0u, geom.trans_b, ge::MmeDType::BF16, 1u};
+                const ge::MmeShapeKey dk{b.m_pad, I_local, H, ge::MmeDType::BF16, 0u, geom.trans_b, ge::MmeDType::BF16, 1u};
+                const auto* gt = bank.get_or_load(cache, gk);
+                const auto* dt = bank.get_or_load(cache, dk);
+                if (!gt || !dt) return false;
+                gu_ops.push_back(banz_moe_mme::MmeOpItem{gt,
+                    v_x_bkt + uint64_t(b.slot_start) * H * 2ULL,
+                    v_deq_gu + uint64_t(u_idx) * gu_stride,
+                    v_gu_bkt + uint64_t(b.slot_start) * gu_n * 2ULL, 0ULL, false, false});
+                dn_ops.push_back(banz_moe_mme::MmeOpItem{dt,
+                    v_mid_bkt + uint64_t(b.slot_start) * I_local * 2ULL,
+                    v_deq_dn + uint64_t(u_idx) * dn_stride,
+                    v_dn_bkt + uint64_t(b.slot_start) * H * 2ULL, 0ULL, false, false});
+            }
+            // Build GU static ECB on persistent 1-thread worker while GPU runs H2D+gather+deq_gu!
+            if (moe_ecb_worker && !ecb_worker) ecb_worker = std::make_unique<EcbWorker>();
+            std::vector<uint8_t> gu_raw_loc, dn_raw_loc;
+            std::vector<uint8_t>& gu_raw = moe_ecb_worker ? ecb_worker->gu_raw : gu_raw_loc;
+            std::vector<uint8_t>& dn_raw = moe_ecb_worker ? ecb_worker->dn_raw : dn_raw_loc;
+            uint32_t gu_d = 0u, gu_s = 0u, dn_d = 0u, dn_s = 0u;
+            uint16_t gu_e = 0u, dn_e = 0u;
+            bool gu_ss = true, dn_ss = true;
+            std::string gu_err, dn_err;
+            std::future<bool> gu_fut, dn_fut;
+            bool gu_done = true, dn_done = true;
+            bool wk_gu_inflight = false, wk_dn_inflight = false;
+            struct FutGuard {
+                std::future<bool>& gf; bool& gd; std::future<bool>& df; bool& dd;
+                EcbWorker* wk; bool& wgi; bool& wdi;
+                ~FutGuard() {
+                    if (!gd && gf.valid()) gf.wait();
+                    if (!dd && df.valid()) df.wait();
+                    if (wk && (wgi || wdi)) wk->wait();
+                }
+            } fg{gu_fut, gu_done, dn_fut, dn_done, ecb_worker.get(), wk_gu_inflight, wk_dn_inflight};
+            if (moe_ecb_worker) {
+                wk_gu_inflight = true;
+                ecb_worker->submit(EcbJob{&gu_ops, &bopts, &gu_raw, &gu_d, &gu_s, &gu_e, &gu_ss, &gu_err});
+            } else if (moe_async_ecb) {
+                gu_done = false; dn_done = false;
+                gu_fut = std::async(std::launch::async, [&]() {
+                    return banz_moe_mme::build_batched_mme_static_image(gu_ops, bopts, gu_raw, gu_d, gu_s, gu_e, gu_ss, &gu_err);
+                });
+                dn_fut = std::async(std::launch::async, [&]() {
+                    return banz_moe_mme::build_batched_mme_static_image(dn_ops, bopts, dn_raw, dn_d, dn_s, dn_e, dn_ss, &dn_err);
+                });
+            }
+            // Coalesced routing tables H2D
+            const uint64_t h2d_end = o_exp_ids + uint64_t(h_exp_ids.size()) * 4ULL;
+            auto& slab = fast_sc.h2d_slab;
+            if (slab.size() < size_t(h2d_end)) slab.resize(size_t(h2d_end));
+            std::memcpy(slab.data() + o_slot_tok, plan.slot_tok.data(), plan.slot_tok.size() * 4u);
+            std::memcpy(slab.data() + o_slot_exp, plan.slot_exp.data(), plan.slot_exp.size() * 4u);
+            std::memcpy(slab.data() + o_slot_rw,  plan.slot_rw.data(),  plan.slot_rw.size() * 4u);
+            std::memcpy(slab.data() + o_tok_slot, plan.tok_slot.data(), plan.tok_slot.size() * 4u);
+            std::memcpy(slab.data() + o_tok_w,    plan.tok_w.data(),    plan.tok_w.size() * 4u);
+            if (!h_exp_ids.empty()) std::memcpy(slab.data() + o_exp_ids, h_exp_ids.data(), h_exp_ids.size() * 4u);
+            const double tp_h0 = mbk_now();
+            if (!h2d_fn(slab.data(), sb, size_t(h2d_end))) return false;
+            const double tp_h1 = mbk_now();
+            bk_h2d_ms += (tp_h1 - tp_h0);
+            // Stage 1: Gather + deq_gu_m1
+            const auto dum = banz_moe_mme::make_tpc_tensor(dummy_va, ge::kTpcDtBf16, 16u);
+            const uint32_t mb0 = std::max(1u, static_cast<uint32_t>((m_tot + 23ULL) / 24ULL));
+            {
+                const std::array<ge::BlockTpcTensor, 6> ts = {
+                    banz_moe_mme::make_tpc_tensor(x_bf16_va, ge::kTpcDtUint8, 2u * H, T),
+                    banz_moe_mme::make_tpc_tensor(v_slot_tok, ge::kTpcDtInt32, static_cast<uint32_t>(m_tot)),
+                    dum,
+                    banz_moe_mme::make_tpc_tensor(v_x_bkt, ge::kTpcDtUint8, 2u * H, static_cast<uint32_t>(m_tot)),
+                    dum, dum,
+                };
+                if (!run_tpc_fn(banz_moe_mme::make_moe_ops_params(
+                        moe_ops_va, ts, 0, static_cast<int32_t>(2u * H), static_cast<int32_t>(m_tot), 0,
+                        /*flags=*/4, 0.0f, static_cast<uint32_t>(m_tot), 1u, 1u, mb0, 1u, 1u, moe_ops_hash),
+                        "moe_mme_gather_bf16")) return false;
+            }
+            const double tp_g1 = mbk_now();
+            bk_gather_ms += (tp_g1 - tp_h1);
+            if (!run_tpc_fn(make_fast_fp8_dequant_mode1_params(
+                    moe_ops_va, moe_ops_hash, w_gu_va, sc_gu_va, v_deq_gu, v_exp_ids, dummy_va,
+                    gu_n, H, num_experts, n_deq_exp, /*fast_bf16_scale=*/true, false, 0u),
+                    "moe_mme_deq_gu_m1")) return false;
+            const double tp_dgu1 = mbk_now();
+            bk_deq_gu_ms += (tp_dgu1 - tp_g1);
+            // Join GU ECB build, upload into reusable host_shared slot, and immediately start DN ECB on worker!
+            if (moe_ecb_worker) {
+                const bool gok = ecb_worker->wait();
+                wk_gu_inflight = false;
+                if (!gok) return false;
+                wk_dn_inflight = true;
+                ecb_worker->submit(EcbJob{&dn_ops, &bopts, &dn_raw, &dn_d, &dn_s, &dn_e, &dn_ss, &dn_err});
+            } else if (moe_async_ecb) {
+                if (!gu_fut.get()) return false;
+                gu_done = true;
+            } else {
+                if (!banz_moe_mme::build_batched_mme_static_image(gu_ops, bopts, gu_raw, gu_d, gu_s, gu_e, gu_ss, &err)) return false;
+            }
+            if (!stage_reusable_image(card, re_gu_img, re_gu_cap, re_gu_base_ca, re_gu_is_hbm,
+                                      gu_raw, gu_d, gu_s, gu_e, gu_ss, use_hbm_ecb, &err)) return false;
+            const double tp_e1 = mbk_now();
+            bk_ecb_build_ms += (tp_e1 - tp_dgu1);
+            // Stage 2+4a: Overlap MME gate_up (compute0 {MME}) || TPC deq_dn_m1 (compute1 {TPC})!
+            if (do_dual_ovl) {
+                uint64_t mme_tgt = 0ULL, tpc_tgt = 0ULL;
+                ge::PreparedLaunch dn_pl{};
+                const auto ddn_params = make_fast_fp8_dequant_mode1_params(
+                    moe_ops_va, moe_ops_hash, w_dn_va, sc_dn_va, v_deq_dn, v_exp_ids, dummy_va,
+                    H, I_local, num_experts, n_act, /*fast_bf16_scale=*/true, false, 0u);
+                if (!submit_mme_image_async_only(card, re_gu_img, mme_tgt, &err)) return false;
+                const bool tpc_ok = submit_tpc_async_fn(ddn_params, tpc_tgt, dn_pl);
+                const bool mme_ok = card.wait_compute_cg(mme_tgt, 15000.0, &err);
+                const bool wt_ok  = tpc_ok ? wait_tpc_async_fn(tpc_tgt, dn_pl) : false;
+                card.reset_recipe_base_trackers();
+                if (!mme_ok || !tpc_ok || !wt_ok) return false;
+                const double tp_ov1 = mbk_now();
+                bk_mme_gu_ms += (tp_ov1 - tp_e1);
+                bk_ovl_ms += (tp_ov1 - tp_e1);
+            } else {
+                if (!submit_mme_image_sync(card, re_gu_img, &err)) return false;
+                bk_mme_gu_ms += (mbk_now() - tp_e1);
+            }
+            // Stage 3: SwiGLU
+            const double tp_sw0 = mbk_now();
+            {
+                const std::array<ge::BlockTpcTensor, 6> ts = {
+                    ge::make_tpc_tensor_2d(v_gu_bkt, ge::kTpcDtBf16, gu_n, static_cast<uint32_t>(m_tot)),
+                    dum,
+                    banz_moe_mme::make_tpc_tensor(v_x_sc, ge::kTpcDtFp32, static_cast<uint32_t>(m_tot)),
+                    banz_moe_mme::make_tpc_tensor(v_mid_bkt, ge::kTpcDtBf16, I_local, static_cast<uint32_t>(m_tot)),
+                    banz_moe_mme::make_tpc_tensor(v_mid_sc, ge::kTpcDtFp32, static_cast<uint32_t>(m_tot)),
+                    dum,
+                };
+                if (!run_tpc_fn(banz_moe_mme::make_moe_ops_params(
+                        moe_ops_va, ts, 3, static_cast<int32_t>(I_local), static_cast<int32_t>(m_tot), 0,
+                        12, 0.0f, static_cast<uint32_t>(m_tot), 1u, 1u, mb0, 1u, 1u, moe_ops_hash),
+                        "moe_mme_swiglu_m3")) return false;
+            }
+            const double tp_sw1 = mbk_now();
+            bk_swiglu_ms += (tp_sw1 - tp_sw0);
+            if (!do_dual_ovl) {
+                if (!run_tpc_fn(make_fast_fp8_dequant_mode1_params(
+                        moe_ops_va, moe_ops_hash, w_dn_va, sc_dn_va, v_deq_dn, v_exp_ids, dummy_va,
+                        H, I_local, num_experts, n_deq_exp, /*fast_bf16_scale=*/true, false, 0u),
+                        "moe_mme_deq_dn_m1")) return false;
+                bk_deq_dn_ms += (mbk_now() - tp_sw1);
+            }
+            const double tp_de0 = mbk_now();
+            if (moe_ecb_worker) {
+                const bool dok = ecb_worker->wait();
+                wk_dn_inflight = false;
+                if (!dok) return false;
+            } else if (moe_async_ecb) {
+                if (!dn_fut.get()) return false;
+                dn_done = true;
+            } else {
+                if (!banz_moe_mme::build_batched_mme_static_image(dn_ops, bopts, dn_raw, dn_d, dn_s, dn_e, dn_ss, &err)) return false;
+            }
+            if (!stage_reusable_image(card, re_dn_img, re_dn_cap, re_dn_base_ca, re_dn_is_hbm,
+                                      dn_raw, dn_d, dn_s, dn_e, dn_ss, use_hbm_ecb, &err)) return false;
+            const double tp_de1 = mbk_now();
+            bk_ecb_build_ms += (tp_de1 - tp_de0);
+            if (!submit_mme_image_sync(card, re_dn_img, &err)) return false;
+            const double tp_mdn1 = mbk_now();
+            bk_mme_dn_ms += (tp_mdn1 - tp_de1);
+            {
+                uint32_t sb0 = 1u, sb1 = 1u;
+                banz_moe_mme::choose_scatter_add_boxes(H, T, sb0, sb1);
+                const std::array<ge::BlockTpcTensor, 6> ts = {
+                    ge::make_tpc_tensor_2d(v_dn_bkt, ge::kTpcDtBf16, H, static_cast<uint32_t>(m_tot)),
+                    ge::make_tpc_tensor_2d(v_tok_slot, ge::kTpcDtInt32, top_k, T),
+                    ge::make_tpc_tensor_2d(v_tok_w, ge::kTpcDtFp32, top_k, T),
+                    banz_moe_mme::make_tpc_tensor(v_mid_sc, ge::kTpcDtFp32, static_cast<uint32_t>(m_tot)),
+                    ge::make_tpc_tensor_2d(out_bf16_va, ge::kTpcDtBf16, H, T),
+                    dum,
+                };
+                if (!run_tpc_fn(banz_moe_mme::make_moe_ops_params(
+                        moe_ops_va, ts, 4, static_cast<int32_t>(H), static_cast<int32_t>(T),
+                        static_cast<int32_t>(top_k), 2, 0.0f,
+                        H / 128u, T, 1u, sb0, sb1, 1u, moe_ops_hash),
+                        "moe_mme_scatter_m4")) return false;
+            }
+            bk_scatter_ms += (mbk_now() - tp_mdn1);
+            last_gu_ops = n_act; last_dn_ops = n_act;
+            ++layers_dispatched; ++bk_layers;
+            bk_n_act_sum += n_act; bk_n_uniq_sum += n_deq_exp; bk_m_tot_sum += m_tot;
+            return true;
         }
 
         // [P6-16] Static ECB template cache for `kSramBf16Dequant` (dense expert IDs 0..n_act-1)
@@ -2972,6 +3393,8 @@ public:
             borrowed_from_cache = true;
         }
 
+        const double mbk_t_ecb = mbk_now();
+        bk_ecb_build_ms += (mbk_t_ecb - mbk_t_plan);
         auto cleanup = [&]() {
             if (!borrowed_from_cache) {
                 pool.free_image(stage.gu_mme_img);
@@ -3042,6 +3465,8 @@ public:
             return true;
         };
 
+        const double mbk_t_h2d = mbk_now();
+        bk_h2d_ms += (mbk_t_h2d - mbk_t_ecb);
         // Stage 1: Gather (+ dynamic FP8 row quant unless BF16 SRAM-deq mode)
         if (is_sram_bf) {
             const std::array<ge::BlockTpcTensor, 6> ts = {
@@ -3057,13 +3482,16 @@ public:
                     "moe_mme_gather_bf16")) {
                 cleanup(); return false;
             }
+            const double mbk_t_gat = mbk_now();
+            bk_gather_ms += (mbk_t_gat - mbk_t_h2d);
             // Fast Mode 1 FP8->BF16 gate_up dequant (4.83x faster than legacy fp8_dequant_bf16.o!)
             if (!run_tpc_fn(make_fast_fp8_dequant_mode1_params(
                     moe_ops_va, moe_ops_hash, w_gu_va, sc_gu_va, v_deq, v_exp_ids, dummy_va,
-                    gu_n, H, num_experts, n_act, /*fast_bf16_scale=*/true, false, 0u),
+                    gu_n, H, num_experts, n_deq_exp, /*fast_bf16_scale=*/true, false, 0u),
                     "moe_mme_deq_gu_m1")) {
                 cleanup(); return false;
             }
+            bk_deq_gu_ms += (mbk_now() - mbk_t_gat);
         } else {
             const std::array<ge::BlockTpcTensor, 6> ts = {
                 ge::make_tpc_tensor_2d(x_bf16_va, ge::kTpcDtBf16, H, T),
@@ -3085,7 +3513,9 @@ public:
         }
 
         // Stage 2: Single-ECB batched gate_up MME (+ Mode 2 block-128 scale accum for Split-K / perNblk128)
+        const double mbk_t_gu0 = mbk_now();
         if (!submit_mme_image_sync(card, stage.gu_mme_img, &err)) { cleanup(); return false; }
+        bk_mme_gu_ms += (mbk_now() - mbk_t_gu0);
         if (is_splitk || is_pernblk) {
             uint32_t b0 = 1u, b1 = 1u;
             banz_wy::balance_grid_2d(gu_n / 128u, static_cast<uint32_t>(m_tot), b0, b1, 24u);
@@ -3142,12 +3572,14 @@ public:
                                               static_cast<uint32_t>(m_tot)),
                 dum,
             };
+            const double mbk_t_sw0 = mbk_now();
             if (!run_tpc_fn(banz_moe_mme::make_moe_ops_params(
                     moe_ops_va, ts, 3, static_cast<int32_t>(I_local), static_cast<int32_t>(m_tot), 0,
                     sw_flags, 0.0f, static_cast<uint32_t>(m_tot), 1u, 1u, mb0, 1u, 1u, moe_ops_hash),
                     "moe_mme_swiglu_m3")) {
                 cleanup(); return false;
             }
+            bk_swiglu_ms += (mbk_now() - mbk_t_sw0);
             if (is_splitk && !pack_k128(v_mid_bkt, v_mid_k128, I_local, "moe_mme_pack_mid_k128")) {
                 cleanup(); return false;
             }
@@ -3155,18 +3587,22 @@ public:
 
         // Stage 4: Optional Mode 1 fast dequant for down_proj + zero-init for RMW + single-ECB down MME
         if (is_sram_bf) {
+            const double mbk_t_dd0 = mbk_now();
             if (!run_tpc_fn(make_fast_fp8_dequant_mode1_params(
                     moe_ops_va, moe_ops_hash, w_dn_va, sc_dn_va, v_deq, v_exp_ids, dummy_va,
-                    H, I_local, num_experts, n_act, /*fast_bf16_scale=*/true, false, 0u),
+                    H, I_local, num_experts, n_deq_exp, /*fast_bf16_scale=*/true, false, 0u),
                     "moe_mme_deq_dn_m1")) {
                 cleanup(); return false;
             }
+            bk_deq_dn_ms += (mbk_now() - mbk_t_dd0);
             if (do_rmw_direct) {
                 std::vector<uint8_t> zeros(size_t(T) * H * 2u, 0u);
                 if (!h2d_fn(zeros.data(), out_bf16_va, zeros.size())) { cleanup(); return false; }
             }
         }
+        const double mbk_t_dn0 = mbk_now();
         if (!submit_mme_image_sync(card, stage.dn_mme_img, &err)) { cleanup(); return false; }
+        bk_mme_dn_ms += (mbk_now() - mbk_t_dn0);
 
         if (is_splitk || is_pernblk) {
             uint32_t b0 = 1u, b1 = 1u;
@@ -3203,6 +3639,7 @@ public:
                 ge::make_tpc_tensor_2d(out_bf16_va, ge::kTpcDtBf16, H, T),
                 dum,
             };
+            const double mbk_t_sc0 = mbk_now();
             if (!run_tpc_fn(banz_moe_mme::make_moe_ops_params(
                     moe_ops_va, ts, 4, static_cast<int32_t>(H), static_cast<int32_t>(T),
                     static_cast<int32_t>(top_k), sc_flags, 0.0f,
@@ -3210,11 +3647,16 @@ public:
                     "moe_mme_scatter_m4")) {
                 cleanup(); return false;
             }
+            bk_scatter_ms += (mbk_now() - mbk_t_sc0);
         }
 
         last_gu_ops = stage.gu_op_count;
         last_dn_ops = stage.dn_op_count;
         ++layers_dispatched;
+        ++bk_layers;
+        bk_n_act_sum += n_act;
+        bk_m_tot_sum += m_tot;
+        if (use_sram_deq) ++bk_sram_layers;
         cleanup();
         return true;
     }
@@ -3385,6 +3827,9 @@ public:
     uint64_t                  pool_headroom_bytes = 0ULL;
     uint64_t                  largest_plan_bytes  = 0ULL;
     uint64_t                  headroom_evictions  = 0ULL;
+    double                    tot_unpack_ms       = 0.0;
+    double                    tot_run_ms          = 0.0;
+    double                    tot_unpad_ms        = 0.0;
 
     uint64_t cached_plan_bytes() const noexcept {
         uint64_t total = 0ULL;
@@ -3522,7 +3967,9 @@ public:
                        uint64_t free_sram_bytes,
                        std::function<bool(const ge::TpcLaunchParams&, const char*)> run_tpc_fn,
                        bool evict_cold_init_on_continue = false,
-                       std::function<bool(const std::vector<ge::TpcLaunchParams>&, const char*)> run_tpc_batch_fn = {}) {
+                       std::function<bool(const std::vector<ge::TpcLaunchParams>&, const char*)> run_tpc_batch_fn = {},
+                       uint64_t conv_st_src_va = 0ULL, uint32_t conv_st_src_stride = 0u,
+                       uint64_t conv_st_dst_va = 0ULL, uint32_t conv_st_dim = 0u) {
         if (wy_ops_va == 0ULL || hc_ops_va == 0ULL) return false;
         if (T <= 1u || T < std::max(16u, min_t) || T > kQwen4MaxPrefillChunk) return false;
         if (H_v < 8u || H_qk == 0u || (H_v % H_qk) != 0u || slot >= num_slots) return false;
@@ -3553,7 +4000,10 @@ public:
         cfg.lower_bound    = 0.0f;
         cfg.dh_fp32        = true;
         cfg.use_diag_inv16 = use_diag_inv16 && (cfg.chunk_size == 16u) && (diag_inv16_va != 0ULL);
-        cfg.overlap_o_inter = true;
+        static const bool wy_ovl_inter = !(std::getenv("BANZ_WY_OVL_INTER") && std::getenv("BANZ_WY_OVL_INTER")[0] == '0');
+        static const bool wy_ovl_intra = (std::getenv("BANZ_WY_OVL_INTRA") && std::getenv("BANZ_WY_OVL_INTRA")[0] == '1');
+        cfg.overlap_o_inter = wy_ovl_inter;
+        cfg.overlap_o_intra = wy_ovl_intra;
         cfg.use_epoch_snap  = use_epoch_snap;
         const uint64_t need_sram = banz_wy::required_sram_bytes(cfg);
         cfg.use_sram_state = (free_sram_va != 0ULL && free_sram_bytes >= need_sram);
@@ -3669,7 +4119,7 @@ public:
                 return false;
             }
             largest_plan_bytes = std::max(largest_plan_bytes, wy_plan_pool_bytes(built));
-            if (plan_cache.size() >= 32u) clear_plan_cache(card);
+            if (plan_cache.size() >= 96u) clear_plan_cache(card);
             pit = plan_cache.emplace(pkey, std::move(built)).first;
             plan_has_init[pkey] = has_init;
         }
@@ -3719,18 +4169,27 @@ public:
             return p;
         };
 
-        // [Wave 24 R4-09] When caller provides `run_tpc_batch_fn`, coalesce all 5 disjoint WY unpack ops
-        // (q, k, v, a, b) into 1 single batched submission instead of 5 synchronous host-device stalls (-120 syncs/chunk!).
+        auto wy_now_ms = []() -> double {
+            using C = std::chrono::steady_clock;
+            return std::chrono::duration<double, std::milli>(C::now().time_since_epoch()).count();
+        };
+        const uint64_t ssm_slot_va = ssm_state_va + uint64_t(slot) * uint64_t(H_v) * 128ULL * 128ULL * 4ULL;
+        const uint32_t ssm_rows = H_v * 128u;
+        const double tw0 = wy_now_ms();
         bool ok = false;
         if (run_tpc_batch_fn) {
             std::vector<ge::TpcLaunchParams> unpack_ops;
-            unpack_ops.reserve(5u);
+            const bool do_conv_cp = (conv_st_src_va != 0ULL && conv_st_dst_va != 0ULL && conv_st_dim > 0u);
+            unpack_ops.reserve(5u + (do_conv_cp ? 1u : 0u));
             unpack_ops.push_back(make_copy_bf16(s_qkvz_va, q_dim, qkvz_stride_bf16, vq, q_pad_dim, T));
             unpack_ops.push_back(make_copy_bf16(s_qkvz_va + uint64_t(q_dim) * 2ULL, k_dim, qkvz_stride_bf16, vk, k_pad_dim, T));
             unpack_ops.push_back(make_copy_bf16(s_qkvz_va + uint64_t(q_dim + k_dim) * 2ULL, v_dim, qkvz_stride_bf16, vv, v_pad_dim, T));
             unpack_ops.push_back(make_cast_ab(s_ab_bf_va, H_v, ab_stride_bf16, va, eff_hv));
             unpack_ops.push_back(make_cast_ab(s_ab_bf_va + uint64_t(H_v) * 2ULL, H_v, ab_stride_bf16, vb, eff_hv));
-            ok = run_tpc_batch_fn(unpack_ops, "wy_unpack_fused5");
+            if (do_conv_cp) {
+                unpack_ops.push_back(make_copy_bf16(conv_st_src_va, conv_st_dim, conv_st_src_stride, conv_st_dst_va, conv_st_dim, 3u));
+            }
+            ok = run_tpc_batch_fn(unpack_ops, do_conv_cp ? "wy_unpack_fused6" : "wy_unpack_fused5");
         } else {
             ok = run_tpc_fn(make_copy_bf16(s_qkvz_va, q_dim, qkvz_stride_bf16, vq, q_pad_dim, T), "wy_unpack_q") &&
                  run_tpc_fn(make_copy_bf16(s_qkvz_va + uint64_t(q_dim) * 2ULL, k_dim, qkvz_stride_bf16, vk, k_pad_dim, T), "wy_unpack_k") &&
@@ -3738,8 +4197,6 @@ public:
                  run_tpc_fn(make_cast_ab(s_ab_bf_va, H_v, ab_stride_bf16, va, eff_hv), "wy_unpack_a") &&
                  run_tpc_fn(make_cast_ab(s_ab_bf_va + uint64_t(H_v) * 2ULL, H_v, ab_stride_bf16, vb, eff_hv), "wy_unpack_b");
         }
-        const uint64_t ssm_slot_va = ssm_state_va + uint64_t(slot) * uint64_t(H_v) * 128ULL * 128ULL * 4ULL;
-        const uint32_t ssm_rows = H_v * 128u;
         if (ok && use_padded_hv) {
             // Raw bitwise copy of H_v FP32 scalars (= 2*H_v BF16 elements) into zero-padded head vectors.
             ok = copy_bf16(a_log_va, H_v * 2u, H_v * 2u, val_pad, eff_hv * 2u, 1u, "wy_pad_alog") &&
@@ -3749,9 +4206,13 @@ public:
                 ok = copy_bf16(ssm_slot_va, 256u, 256u, vssm_pad, 256u, ssm_rows, "wy_pad_ssm_in");
             }
         }
+        const double tw1 = wy_now_ms();
+        tot_unpack_ms += (tw1 - tw0);
         if (ok) {
             ok = banz_wy::run_sync(card, plan, nullptr, 15000.0, &err);
             card.reset_recipe_base_trackers();
+            const double tw2 = wy_now_ms();
+            tot_run_ms += (tw2 - tw1);
             if (!ok) {
                 std::fprintf(stderr, "[P3-WY-GDN] run_sync error (quarantining plan): %s\n", err.c_str());
                 // [internal W7 P2-4] Detach failed/timed-out WY plan so evict_cold_init_plans / clear_plan_cache
@@ -3763,6 +4224,7 @@ public:
             } else if (use_padded_hv) {
                 ok = copy_bf16(vout_pad, v_dim, v_pad_dim, out_va, v_dim, T, "wy_unpad_out") &&
                      copy_bf16(vssm_pad, 256u, 256u, ssm_slot_va, 256u, ssm_rows, "wy_unpad_ssm_out");
+                tot_unpad_ms += (wy_now_ms() - tw2);
             }
             if (ok) {
                 ++layers_dispatched;

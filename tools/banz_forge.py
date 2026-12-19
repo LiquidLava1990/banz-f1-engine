@@ -98,11 +98,11 @@ MME_BATCH_ROWS_P7: Tuple[int, ...] = (
 )
 SHORTLIST_VOCAB_SIZE: int = 32768
 CANONICAL_KV_BLOCK_TOKENS: int = 128
-# 126 mapped kernels, 4 diagnostic companions and 2 runner variants in kernels/src, plus 7 standalone kernels.
-ELF_CATALOG_TOTAL: int = 132
+# 126 mapped kernels, 4 diagnostic companions and 4 runner variants in kernels/src, plus 7 standalone kernels.
+ELF_CATALOG_TOTAL: int = 134
 ELF_CATALOG_TOTAL_W16: int = 85
 ELF_CATALOG_TOTAL_W20: int = 98
-ELF_CATALOG_TOTAL_W23: int = 139
+ELF_CATALOG_TOTAL_W23: int = 141
 DEFAULT_TPC_KERNELS_DIR = REPO_ROOT / "tpc_kernels"
 
 # Standalone Direct-SCAL TPC-C kernels in tpc_kernels/.
@@ -320,6 +320,14 @@ RUNNER_VARIANT_KERNELS: Dict[str, Tuple[str, str]] = {
         "banz_mme_prefill_flash_bf16.c",
         "Fast paged swizzled INT4 to BF16 K/V stage (D=512) for the tiled prefill attention; banz_glm53_runner only",
     ),
+    "qwen4_conv1d_pf_bf16_v5.c": (
+        "causal_conv1d_bf16.c",
+        "Fast zero-spill parallel-in-T BF16 causal Conv1d prefill kernel with 7 VLM ring slots; banz_qwen4_runner only",
+    ),
+    "qwen4_hc_post_norm_fast.c": (
+        "qwen4_hc_post_norm_fused_bf16.c",
+        "Fast 4x-unrolled VLM-cached fused 4-stream HC post-mix + RMSNorm kernel (0-ULP bit-exact); banz_qwen4_runner only",
+    ),
 }
 
 # Queued standalone `.c` kernels: EMPTY since `gdn_recurrent.c` and `sigmoid_mul_bf16.c`
@@ -381,7 +389,8 @@ ALWAYS_REJECTED_QWEN4_LEVERS: FrozenSet[str] = frozenset({
 # excluding keys that unconditionally return false). Cross-checked verbatim against C++ in pytest!
 ACCEPTED_LEVERS_QWEN4_TP1: FrozenSet[str] = CANONICAL_LEVERS_76 | frozenset({
     "async_shadow_prefix_ckpt", "async_step_ring_v2", "auto_sram_activations", "b16_wall_opt",
-    "batch_prefill_allow_sys_ckpt", "batched_dflash2_serve", "compact_slot_decode", "dense_fp8_mme",
+    "batch_prefill_allow_sys_ckpt", "batched_dflash2_max_b", "batched_dflash2_serve", "compact_slot_decode", "dense_fp8_mme",
+    "mixed_keep_df2",
     "df2_draft_fp8", "gdn_mega_24tpc", "hc_pre_mix_t1_fp8", "hc_silu_f8", "host_pdma_opt",
     "inchain_topk64", "lazy_cow_spec", "mega_post_f8", "mixed_prefill_decode", "mme_b2b_no_eb",
     "mme_hw_autosignal", "moe_mme_min_b", "o1_conv1d_cow", "pchain_v2_dag", "prefill_seg_cache",
