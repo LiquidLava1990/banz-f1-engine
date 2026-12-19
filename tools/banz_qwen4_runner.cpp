@@ -19451,6 +19451,30 @@ public:
                     const auto* pt = get_or_prep_tpc(p_hc_gmean(T));
                     const auto* pm = get_or_prep_mme(M_pad, kHidden4, kHcCount, s_h_norm, hc.w_inj, s_hc_inj);
                     if (!pt || !pm) return false;
+                    uint64_t wk = 0x6D77696E6A004431ULL;
+                    if (use_cached_ccb) {
+                        wk = fnv1a_pod(wk, card.kernel_epoch());
+                        wk = fnv1a_pod(wk, T);
+                        wk = fnv1a_pod(wk, M_pad);
+                        wk = fnv1a_pod(wk, hc.w_inj);
+                        wk = fnv1a_pod(wk, s_h_norm);
+                        wk = fnv1a_pod(wk, s_hc_inj);
+                        wk = fnv1a_pod(wk, s_hc_up);
+                        wk = fnv1a_pod(wk, (has_hc_mean && k_hc_mean.valid()) ? k_hc_mean.va : k_hc_ops.va);
+                        wk = fnv1a_pod(wk, uint8_t(active_scratch_is_sram));
+                        wk = fnv1a_pod(wk, uint8_t(levers.prepared_chain));
+                        wk = fnv1a_pod(wk, uint8_t(levers.pchain_autosig));
+                        wk = fnv1a_pod(wk, uint8_t(levers.pchain_dep_waits));
+                        wk = fnv1a_pod(wk, uint8_t(levers.pchain_v2_dag));
+                        wk = fnv1a_pod(wk, uint8_t(levers.effective_epoch_snapshot()));
+                        auto whit = ccb_cache.find(wk);
+                        if (whit != ccb_cache.end()) {
+                            const bool ok = async_stream.submit_prebuilt_and_wait(whit->second.pkt, whit->second.barriers, 5000.0);
+                            if (!ok) return false;
+                            hcb_gm += (now_ms() - tw0);
+                            return true;
+                        }
+                    }
                     async_stream.begin_batch();
                     if (!async_stream.enqueue_barrier_group(pm, pt)) return false;
                     std::vector<uint8_t> pkt;
@@ -19460,7 +19484,12 @@ public:
                     if (!compile_ccb_ex(pkt, nb, pbund, "pf_gm_winj", /*safe_handoff=*/true, 0u, false, &raw_fb)) return false;
                     const bool ok = async_stream.submit_prebuilt_and_wait(pkt, nb, 5000.0);
                     if (!ok) { safe_free_pchain_bundle(pbund); return false; }
-                    banz_pchain::ChainRegistry::free_bundle(card, pbund);
+                    if (should_cache_compiled_ccb(use_cached_ccb, wk, levers.prepared_chain, pbund.chains.empty(), nb, raw_fb)) {
+                        CachedCcb cc{std::move(pkt), nb, 1u, 1u, std::move(pbund)};
+                        cache_ccb_insert(wk, std::move(cc));
+                    } else {
+                        banz_pchain::ChainRegistry::free_bundle(card, pbund);
+                    }
                     hcb_gm += (now_ms() - tw0);
                     return true;
                 }
@@ -27976,7 +28005,7 @@ public:
         const bool use_o1_conv_rb = last_ver_used_o1_conv && (B == 1u) && levers.o1_conv1d_cow;
         // [Wave 24 R4-05] At `B > 1` with `o1_conv1d_cow=on`, skip `8^B`-key throwaway PreparedChain compile/evict!
         const bool cache_rb = levers.df2_fast_draft && use_cached_ccb && async_stream.ready &&
-                              !(levers.o1_conv1d_cow && B > 1u);
+                              (B == 1u || (!use_o1_conv_rb && B <= 2u));
         uint64_t rbk = 0xC04417B000008888ULL;
         if (cache_rb) {
             rbk = fnv1a_pod(rbk, card.kernel_epoch());
@@ -35555,7 +35584,7 @@ int main(int argc, char** argv) {
                 ci.has_custom_levers   = !sp->req.levers_json.empty();
                 ci.serial_only         = false;
                 ci.is_sys_ckpt_pending = (ax.sys_ckpt_next_idx < ax.sys_ckpt_targets.size());
-                ci.needs_df2_ring      = ax.use_df2 && (df2_ring_owner_slot == int32_t(si));
+                ci.needs_df2_ring      = ax.use_df2 && (eng.levers.batched_dflash2_serve || df2_ring_owner_slot == int32_t(si));
                 pcands.push_back(ci);
                 pf_by_slot.emplace(si, sp);
             }
@@ -35567,7 +35596,7 @@ int main(int argc, char** argv) {
                 banz_qwen4_p3::DecodeCandidateInfo di{};
                 di.slot_idx          = si;
                 di.seq_pos           = sp->seq_pos;
-                di.uses_df2_spec     = ax.use_df2 && (df2_ring_owner_slot == int32_t(si));
+                di.uses_df2_spec     = ax.use_df2 && (eng.levers.batched_dflash2_serve || df2_ring_owner_slot == int32_t(si));
                 di.has_custom_levers = !sp->req.levers_json.empty();
                 di.serial_only       = false;
                 dcands.push_back(di);
@@ -35861,7 +35890,7 @@ int main(int argc, char** argv) {
                         ci.sys_ckpt_prefix_hash = hlo ^ (hhi * 0x9E3779B97F4A7C15ULL);
                     }
                 }
-                ci.needs_df2_ring      = owns_df2;
+                ci.needs_df2_ring      = eng.levers.batched_dflash2_serve ? false : owns_df2;
                 pcands.push_back(ci);
                 by_slot.emplace(si, sp);
             }
@@ -35947,14 +35976,43 @@ int main(int argc, char** argv) {
                     bpf_any_pen = true;
                 }
             }
+            bool bpf_any_df2 = false;
+            if (eng.levers.batched_dflash2_serve && eng.df2_ready && eng.s_df2_tap_cat != 0ULL) {
+                for (uint32_t b = 0u; b < pB; ++b) {
+                    if (aux[by_slot[grp_idx[b]]->slot_idx].use_df2) { bpf_any_df2 = true; break; }
+                }
+            }
             if (!eng.forward_prefill_batch(p_flat, p_sids, p_lens, p_pos0, next_toks,
                                            any_host_sample ? &batch_logits : nullptr,
                                            /*compute_logits=*/true,
                                            bpf_use_tk ? &batch_tk_vals : nullptr,
                                            bpf_use_tk ? &batch_tk_ids  : nullptr,
-                                           (bpf_use_tk && bpf_any_pen) ? bpf_pen_views.data() : nullptr)) {
+                                           (bpf_use_tk && bpf_any_pen) ? bpf_pen_views.data() : nullptr,
+                                           bpf_any_df2 ? p_tot : 0u)) {
                 err_out = "forward_prefill_batch failed";
                 return false;
+            }
+            if (bpf_any_df2) {
+                uint32_t qoff_df2 = 0u;
+                for (uint32_t b = 0u; b < pB; ++b) {
+                    auto& sb = *by_slot[grp_idx[b]];
+                    auto& axb = aux[sb.slot_idx];
+                    const uint32_t cl = p_lens[b];
+                    if (axb.use_df2 && cl > 0u) {
+                        std::vector<int32_t> pctx(cl), sctx(cl, int32_t(sb.slot_idx));
+                        for (uint32_t i = 0u; i < cl; ++i) pctx[i] = int32_t(p_pos0[b] + i);
+                        const bool use_ss = (sb.slot_idx != 0u);
+                        if (!eng.df2_ingest_ctx(cl, pctx.data(), use_ss ? sctx.data() : nullptr,
+                                                !use_ss, false, nullptr, "", qoff_df2)) {
+                            axb.use_df2 = false;
+                            if (df2_ring_owner_slot == int32_t(sb.slot_idx)) df2_ring_owner_slot = -1;
+                        } else {
+                            if (sb.slot_idx < kMaxBatchHard) eng.df2_ring_pos_slot[sb.slot_idx] = p_pos0[b] + cl;
+                            if (df2_ring_owner_slot == int32_t(sb.slot_idx)) eng.df2_ring_pos_seq0 = p_pos0[b] + cl;
+                        }
+                    }
+                    qoff_df2 += cl;
+                }
             }
             const double t_done = banz_qwen4_p3::StdioServeLoop::steady_now_ms();
             rr_cursor_out = (grp_idx.back() + 1u) % std::max(1u, eng.max_batch);

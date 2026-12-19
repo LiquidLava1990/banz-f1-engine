@@ -99,10 +99,10 @@ MME_BATCH_ROWS_P7: Tuple[int, ...] = (
 SHORTLIST_VOCAB_SIZE: int = 32768
 CANONICAL_KV_BLOCK_TOKENS: int = 128
 # 126 mapped kernels, 4 diagnostic companions and 23 runner variants in kernels/src, plus 7 standalone kernels.
-ELF_CATALOG_TOTAL: int = 159
+ELF_CATALOG_TOTAL: int = 161
 ELF_CATALOG_TOTAL_W16: int = 85
 ELF_CATALOG_TOTAL_W20: int = 98
-ELF_CATALOG_TOTAL_W23: int = 166
+ELF_CATALOG_TOTAL_W23: int = 168
 DEFAULT_TPC_KERNELS_DIR = REPO_ROOT / "tpc_kernels"
 
 # Standalone Direct-SCAL TPC-C kernels in tpc_kernels/.
@@ -411,6 +411,14 @@ RUNNER_VARIANT_KERNELS: Dict[str, Tuple[str, str]] = {
     "qwen4_wy_v5e.c": (
         "banz_wy_prefill_ops_bf16.c",
         "Q4.27 0-ULP Mode-0 GQA=2 pair sharing + Mode-1 quad-exp/KG16/KG4 WY C=64 kernel (g_wy 75.8->71.7 ms/4K); banz_qwen4_runner only",
+    ),
+    "qwen4_wy_v5g_prep_reg.c": (
+        "banz_wy_prefill_ops_bf16.c",
+        "Q4.33/Q4.39 0-ULP GQA=2 fused raw_a/raw_b prep + register-hoisted WY C=64 kernel (g_wy 71.7->69.8 ms/4K); banz_qwen4_runner only",
+    ),
+    "qwen4_flash_v3_h8_p6.c": (
+        "banz_mme_prefill_flash_bf16.c",
+        "Q4.36 0-ULP branchless clamped ci[0] FlashAttention prefill kernel (q_fa 126.8->123.6 ms/4K, bad_jmp=0); banz_qwen4_runner only",
     ),
     "qwen4_hc_act_quad.c": (
         "qwen4_hc_ops_bf16.c",
@@ -4735,6 +4743,10 @@ def render_deploy_wrapper_sh(spec: Dict[str, Any], plan: Dict[str, Any]) -> str:
             'export BANZ_PF_FA_INLINE_Q="${BANZ_PF_FA_INLINE_Q:-1}"',
             'export BANZ_PF_FA_EPI_OVL="${BANZ_PF_FA_EPI_OVL:-1}"',
             'export BANZ_PF_FA_SYNC_N="${BANZ_PF_FA_SYNC_N:-32}"',
+            'export BANZ_PF_FA_N1_OVL="${BANZ_PF_FA_N1_OVL:-1}"',
+            'export BANZ_MOE_ECB_SORT="${BANZ_MOE_ECB_SORT:-1}"',
+            'export BANZ_BATCHED_DFLASH2_SERVE="${BANZ_BATCHED_DFLASH2_SERVE:-1}"',
+            'export BANZ_BATCHED_DFLASH2_MAX_B="${BANZ_BATCHED_DFLASH2_MAX_B:-2}"',
             'export BANZ_MOE_ECB_EARLY="${BANZ_MOE_ECB_EARLY:-1}"',
             'export BANZ_QWEN4_MAX_C5_ENTRIES="${BANZ_QWEN4_MAX_C5_ENTRIES:-40}"',
             'export BANZ_QWEN4_MAX_C5_MIB="${BANZ_QWEN4_MAX_C5_MIB:-64}"',

@@ -13784,7 +13784,7 @@ struct LazyCowTablePlan {
     uint32_t blk       = 0u;
 
     static inline bool should_activate(bool lever_on, uint32_t B, uint32_t blk) noexcept {
-        return lever_on && (B >= kMinBatchGate) && (blk >= 4u);
+        return lever_on && (B >= kMinBatchGate) && (blk >= 8u);
     }
 
     // Fills `out_tbl[0..blk-1]` for one sequence given candidate `cow_slots[0..blk-1]`.

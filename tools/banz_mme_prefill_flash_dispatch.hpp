@@ -1179,6 +1179,7 @@ inline void emit_flash_kv_loop_ops(std::vector<ge::ChainOpSpec>& ops,
         }
     };
 
+    static const bool fa_n1_ovl = (std::getenv("BANZ_PF_FA_N1_OVL") && std::getenv("BANZ_PF_FA_N1_OVL")[0] == '1');
     if (n == 1u) {
         if (include_stage_q) {
             emit_flash_stage_q_op(ops, tpc_meta_out, d, cfg, kh, q_start, w_pro);
@@ -1186,9 +1187,15 @@ inline void emit_flash_kv_loop_ops(std::vector<ge::ChainOpSpec>& ops,
         } else {
             emit_stage_k(0u, w_pro);
         }
-        if (!sh) emit_stage_v(0u, ge::ChainBarrierMode::kNone);
-        emit_qk(0u, ge::ChainBarrierMode::kWaitTpc);
-        emit_sm(0u, ge::ChainBarrierMode::kWaitMme);
+        if (fa_n1_ovl && !sh) {
+            emit_qk(0u, ge::ChainBarrierMode::kWaitTpc);
+            emit_stage_v(0u, ge::ChainBarrierMode::kWaitTpc);
+            emit_sm(0u, ge::ChainBarrierMode::kWaitAll);
+        } else {
+            if (!sh) emit_stage_v(0u, ge::ChainBarrierMode::kNone);
+            emit_qk(0u, ge::ChainBarrierMode::kWaitTpc);
+            emit_sm(0u, ge::ChainBarrierMode::kWaitMme);
+        }
         emit_pv(0u, ge::ChainBarrierMode::kWaitTpc);
         emit_merge(0u, reset_acc_first, finalize_last, ge::ChainBarrierMode::kWaitMme);
     } else if (n == 2u) {

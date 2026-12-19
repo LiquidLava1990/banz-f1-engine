@@ -677,7 +677,7 @@ struct BatchedMmeBuildOpts {
     }
     uint32_t max_stat_chunks = 1u;
     for (uint8_t eid = 0u; eid < 2u; ++eid) {
-        ge::EngineEcbBuilder probe;
+        thread_local ge::EngineEcbBuilder probe;
         probe.begin(true);
         for (size_t _ci = 0u; _ci < ec_used[eid]; ++_ci) {
             const auto& ec = eng_chunks[eid][_ci];
@@ -706,14 +706,14 @@ struct BatchedMmeBuildOpts {
     }
 
     out_img.resize(static_cast<size_t>(total_bytes));
-    ge::EngineEcbBuilder dyn;
+    thread_local ge::EngineEcbBuilder dyn;
     dyn.begin(true);
     dyn.emit_nop(/*switch_cq=*/true, /*yield=*/false);
     dyn.finish_256();
     std::memcpy(out_img.data() + kDynOff, dyn.bytes().data(), ge::kEcbChunkBytes);
 
     for (uint8_t eid = 0u; eid < 2u; ++eid) {
-        ge::EngineEcbBuilder stat;
+        thread_local ge::EngineEcbBuilder stat;
         stat.begin(true);
         for (size_t _ci = 0u; _ci < ec_used[eid]; ++_ci) {
             const auto& ec = eng_chunks[eid][_ci];
@@ -872,7 +872,7 @@ struct EdmaSramDoubleBuffer {
         }
     }
 
-    ge::EngineEcbBuilder dyn, stat_probe;
+    thread_local ge::EngineEcbBuilder dyn, stat_probe;
     dyn.begin(true);
     dyn.emit_nop(/*switch_cq=*/true, /*yield=*/false);
     dyn.finish_256();
@@ -892,7 +892,7 @@ struct EdmaSramDoubleBuffer {
     const uint32_t payload_base = kStatOff + stat_bytes;
     const uint32_t total_bytes  = align_up_u32(payload_base + cur_rel, 256u);
 
-    ge::EngineEcbBuilder stat;
+    thread_local ge::EngineEcbBuilder stat;
     stat.begin(true);
     for (const auto& ec : all_chunks) {
         stat.emit_static_desc(ec.cpu_index, 1u, payload_base + ec.rel_off,
