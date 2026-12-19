@@ -443,20 +443,29 @@ private:
         r.card.shut();
     }
 
-    // Rank 0's DSpark tap sink: the collapsed hidden tap of the launch rows `fed` names (ascending; one read of their
-    // span, ss::read_hidden_tap) logged by chat slot and position.
+    // Rank 0's DSpark tap sink: the collapsed hidden tap of the launch rows `fed` names (ascending; grouped into
+    // contiguous row runs so mixed decode+prefill launches do not D2H unused middle prefill rows).
     ss::TapSink tap_logger(ss::Rank& r) {
         return [this, &card = r.card](
                    const dw::RankDriver& d, uint64_t arena, const std::vector<ss::TapRow>& fed, std::string& err) {
             if (fed.empty()) return true;
-            const uint32_t        first = fed.front().row, n = fed.back().row + 1u - first;
-            std::vector<uint16_t> rows;
-            if (fed.back().row < first || !ss::read_hidden_tap_card(card, d, arena, first, n, rows, err)) return false;
-            const size_t width = rows.size() / n;
-            for (const ss::TapRow& t : fed) {
-                MtpSlot* s = mtp_slot(t.slot);
-                if (s == nullptr || t.row < first || t.row - first >= n) continue;
-                s->taps.put(t.position, std::span<const uint16_t>(rows.data() + (t.row - first) * width, width));
+            for (size_t i = 0u; i < fed.size();) {
+                size_t j = i + 1u;
+                while (j < fed.size() && fed[j].row <= fed[j - 1u].row + 1u) ++j;
+                const uint32_t        first = fed[i].row;
+                const uint32_t        last  = fed[j - 1u].row;
+                if (last < first) return false;
+                const uint32_t        n = last + 1u - first;
+                std::vector<uint16_t> rows;
+                if (!ss::read_hidden_tap_card(card, d, arena, first, n, rows, err)) return false;
+                const size_t width = rows.size() / n;
+                for (size_t k = i; k < j; ++k) {
+                    const ss::TapRow& t = fed[k];
+                    MtpSlot* s = mtp_slot(t.slot);
+                    if (s == nullptr || t.row < first || t.row - first >= n) continue;
+                    s->taps.put(t.position, std::span<const uint16_t>(rows.data() + (t.row - first) * width, width));
+                }
+                i = j;
             }
             return true;
         };
@@ -1050,6 +1059,13 @@ bool serve_v2(Crew& crew, sv::Wire& wire, sv::Inbox& inbox, const Flags& f, cons
                                          ? static_cast<sv::BatchStepper&>(crew)
                                          : static_cast<sv::BatchStepper&>(serial_adapter);
     sv::BatchLoop          loop(adapter, wire, inbox, vocab, scfg);
+    if (crew.batch_step_enabled()) {
+        uint32_t max_b = 0u;
+        std::string mb_err;
+        if (ss::max_batch_bucket(ss::Kernels::UnpackSram, max_b, mb_err) && max_b > 0u) {
+            loop.set_max_batch_rows(max_b);
+        }
+    }
     if (env_eq("BANZ_RUNNER_TIMING", "1")) {
         loop.set_on_timing([](const sv::RequestTiming& t) { print_timing(t); });
     }

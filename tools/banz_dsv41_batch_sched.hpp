@@ -211,11 +211,18 @@ public:
 
     // Builds the next interleaved step: all active decode slots are scheduled first (zero starvation),
     // then remaining prefill budget is distributed round-robin across active prefill slots.
-    StepPlan plan_step() {
+    // When max_launch_rows > 0 and decode slots are active, clamps prefill budget so
+    // (reserved_decode_rows + scheduled_prefill_tokens) <= max_launch_rows (avoids 2-launch split).
+    StepPlan plan_step(uint32_t reserved_decode_rows = 0u, uint32_t max_launch_rows = 0u) {
         StepPlan plan{};
         uint32_t eos_pending = 0u;
         collect_decodes(plan, eos_pending);
-        const uint32_t budget = plan.decodes.empty() ? cfg_.solo_prefill_budget : cfg_.concurrent_prefill_budget;
+        uint32_t budget = plan.decodes.empty() ? cfg_.solo_prefill_budget : cfg_.concurrent_prefill_budget;
+        if (max_launch_rows > 0u && !plan.decodes.empty()) {
+            const uint32_t dec_rows = std::max<uint32_t>(reserved_decode_rows, static_cast<uint32_t>(plan.decodes.size()));
+            const uint32_t room = max_launch_rows > dec_rows ? (max_launch_rows - dec_rows) : 0u;
+            budget = std::min(budget, room);
+        }
         plan.effective_prefill_budget = budget;
         schedule_prefills(plan, budget);
         apply_policy(plan, eos_pending);

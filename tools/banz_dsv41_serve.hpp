@@ -953,6 +953,8 @@ public:
     void     set_queued_heartbeat_ms(uint32_t ms) noexcept { hb_interval_ms_ = ms; }
     void     set_prefill_batch_size(uint32_t max_rows) noexcept { prefill_batch_size_ = max_rows; }
     uint32_t prefill_batch_size() const noexcept { return prefill_batch_size_; }
+    void     set_max_batch_rows(uint32_t max_rows) noexcept { max_batch_rows_ = max_rows; }
+    uint32_t max_batch_rows() const noexcept { return max_batch_rows_; }
     void set_on_complete(std::function<void()> cb) { on_complete_ = std::move(cb); }
     // DSpark verify for greedy decode slots (nullptr: off, every step exactly as before).
     void set_speculation(SpecDecoder* spec) noexcept { spec_ = spec; }
@@ -969,7 +971,30 @@ public:
     bool tick() {
         process_cancels();
         if (!admit_pending()) return false;
-        const sched::StepPlan plan = sched_.plan_step();
+        uint32_t reserved_dec = 0u;
+        if (max_batch_rows_ > 0u) {
+            uint32_t active_dec = 0u;
+            for (uint32_t sid = 0u; sid < sched_.max_slots(); ++sid) {
+                const sched::SlotInfo& s = sched_.slot(sid);
+                if (s.state == sched::SlotState::kDecode && !s.cancelled && !s.eos_pending) ++active_dec;
+            }
+            if (active_dec > 0u) {
+                const uint32_t pf_gate = mtp_prefill_gate();
+                const bool has_prefill = sched_.count_state(sched::SlotState::kPrefill) > 0u;
+                const bool gate_likely = (pf_gate > 0u && has_prefill);
+                for (uint32_t sid = 0u; sid < sched_.max_slots(); ++sid) {
+                    const sched::SlotInfo& s = sched_.slot(sid);
+                    if (s.state != sched::SlotState::kDecode || s.cancelled || s.eos_pending) continue;
+                    const int32_t pos = s.last_pos + 1;
+                    const uint32_t depth = (spec_ == nullptr || gate_likely)
+                                               ? 0u
+                                               : spec_->depth(active_dec, draft_room(sid, pos),
+                                                              active_[sid].req.sampling);
+                    reserved_dec += 1u + depth;
+                }
+            }
+        }
+        const sched::StepPlan plan = sched_.plan_step(reserved_dec, max_batch_rows_);
         last_plan_                 = plan;
         if (plan.empty()) {
             emit_queued_heartbeats(false);
@@ -1597,6 +1622,7 @@ private:
     Clock::time_point                last_hb_{};
     uint32_t                         hb_interval_ms_     = 2000u;
     uint32_t                         prefill_batch_size_ = 0u;
+    uint32_t                         max_batch_rows_     = 0u;
     uint64_t                         steps_          = 0u;
     uint64_t                         completed_      = 0u;
     std::function<void()>                         on_complete_;

@@ -47,14 +47,20 @@ static float128 sel_block_items(float128 x, int c, int pinned) {
   return x;
 }
 
+#define SEL_VLM_MAX_CH 128
+
 // Chunk c (slots 128 c ..) as items: v1 the even slots, v2 the odd ones, slots from n on -inf (mode 0).
-static float128 sel_items(int row, int c, int n, int mode, int pinned, tensor scores) {
-  const int5 at = {128 * c, row, 0, 0, 0};
-  float128 x = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(at, scores), 0);
+static float128 sel_items_from_raw(bfloat128 raw, int c, int n, int mode, int pinned) {
+  float128 x = v_convert_bf16_to_f32_all_b(raw, 0);
   const int64 s = (int64)(read_lane_id_4b_b() << 1u) + 128 * c;
   x.v1 = v_f32_sel_less_i32_b(s, n, x.v1, sel_f32_bits(0xFF800000u));
   x.v2 = v_f32_sel_less_i32_b(s + 1, n, x.v2, sel_f32_bits(0xFF800000u));
   return mode ? sel_block_items(x, c, pinned) : x;
+}
+
+static float128 sel_items(int row, int c, int n, int mode, int pinned, tensor scores) {
+  const int5 at = {128 * c, row, 0, 0, 0};
+  return sel_items_from_raw(v_bf16_ld_tnsr_b(at, scores), c, n, mode, pinned);
 }
 
 static inline float64 sel_ge(float128 x, float64 v) {
@@ -68,12 +74,33 @@ static inline float64 sel_nan(float128 x) {
 // One 4-way radix step: lo moves to the highest of its 3 pivots whose count of items at or above it, plus the NaN
 // items, still reaches K. Returns {lo, NaN count}.
 static float128 sel_radix_step(float64 lo, float step, float64 kk, int row, int nch, int n, int mode, int pinned,
-                               tensor scores) {
+                               tensor scores, int use_vlm, int fill_vlm, __local__ bfloat128 *vlm_raw,
+                               __local__ float64 *vlm_blk) {
   const float64 p1 = lo + step, p2 = p1 + step, p3 = p2 + step;
   const float64 v1 = sel_key_value(p1), v2 = sel_key_value(p2), v3 = sel_key_value(p3);
+  const float64 ninf = sel_f32_bits(0xFF800000u);
   float64 c1 = 0.0f, c2 = 0.0f, c3 = 0.0f, cn = 0.0f;
   for (int c = 0; c < nch; ++c) {
-    const float128 x = sel_items(row, c, n, mode, pinned, scores);
+    float128 x;
+    if (use_vlm) {
+      if (fill_vlm) {
+        const int5 at = {128 * c, row, 0, 0, 0};
+        const bfloat128 raw = v_bf16_ld_tnsr_b(at, scores);
+        x = sel_items_from_raw(raw, c, n, mode, pinned);
+        if (mode) {
+          vlm_blk[c] = x.v1;
+        } else {
+          vlm_raw[c] = raw;
+        }
+      } else if (mode) {
+        x.v1 = vlm_blk[c];
+        x.v2 = ninf;
+      } else {
+        x = sel_items_from_raw(vlm_raw[c], c, n, 0, pinned);
+      }
+    } else {
+      x = sel_items(row, c, n, mode, pinned, scores);
+    }
     c1 = c1 + sel_ge(x, v1);
     c2 = c2 + sel_ge(x, v2);
     c3 = c3 + sel_ge(x, v3);
@@ -117,11 +144,23 @@ static float64 sel_place_flags(float64 sacc, int64 acc, int b) {
 
 // The bitmap pass: words, summaries and the count of non-NaN items above T.
 static float64 sel_emit_pass(int row, int nch, int n, int mode, int pinned, float64 T, float128 f, float64 qe,
-                             tensor scores, tensor bits, tensor summ) {
+                             tensor scores, tensor bits, tensor summ, int use_vlm, __local__ bfloat128 *vlm_raw,
+                             __local__ float64 *vlm_blk) {
+  const float64 ninf = sel_f32_bits(0xFF800000u);
   float64 cg = 0.0f, sacc = 0.0f;
   int64 acc = 0;
   for (int c = 0; c < nch; ++c) {
-    const float128 x = sel_items(row, c, n, mode, pinned, scores);
+    float128 x;
+    if (use_vlm) {
+      if (mode) {
+        x.v1 = vlm_blk[c];
+        x.v2 = ninf;
+      } else {
+        x = sel_items_from_raw(vlm_raw[c], c, n, 0, pinned);
+      }
+    } else {
+      x = sel_items(row, c, n, mode, pinned, scores);
+    }
     cg = cg + v_f32_sel_grt_f32_b(x.v1, T, 1.0f, 0.0f) + v_f32_sel_grt_f32_b(x.v2, T, 1.0f, 0.0f);
     acc = v_i32_sel_eq_i32_b((int64)(read_lane_id_4b_b() & 7u), c & 7, sel_chunk_word(x, T, f, qe), acc);
     if ((c & 7) != 7 && c != nch - 1) continue;
@@ -147,20 +186,23 @@ static void sel_store_meta(int row, float64 m, int K, int n, float64 cnt, tensor
 
 // Threshold, bitmaps and meta of one row with K >= 1.
 static void sel_row(int row, int n, int K, int mode, int pinned, tensor scores, tensor bits, tensor summ,
-                    tensor meta) {
+                    tensor meta, __local__ bfloat128 *vlm_raw, __local__ float64 *vlm_blk) {
   const int nch = (n + 127) / 128;
+  const int use_vlm = (nch <= SEL_VLM_MAX_CH) ? 1 : 0;
   const float64 kk = (float)K;
   float128 st;
   st.v1 = -32768.0f;
   float step = 16384.0f;
-  for (int p = 0; p < 8; ++p, step *= 0.25f) st = sel_radix_step(st.v1, step, kk, row, nch, n, mode, pinned, scores);
+  for (int p = 0; p < 8; ++p, step *= 0.25f) {
+    st = sel_radix_step(st.v1, step, kk, row, nch, n, mode, pinned, scores, use_vlm, p == 0, vlm_raw, vlm_blk);
+  }
   const float64 nanT = v_f32_sel_geq_f32_b(st.v2, kk, 1.0f, 0.0f);
   const float64 T = v_f32_sel_grt_f32_b(nanT, 0.0f, sel_f32_bits(0x7FC00000u), sel_key_value(st.v1));
   float128 f;
   f.v1 = (1.0f - nanT) * (float)(1 - mode);
   f.v2 = nanT * (float)(1 - mode);
   const float64 qe = 1.0f - (float)mode * v_f32_sel_eq_f32_b(T, sel_f32_bits(0xFF800000u), 1.0f, 0.0f);
-  const float64 cg = sel_emit_pass(row, nch, n, mode, pinned, T, f, qe, scores, bits, summ);
+  const float64 cg = sel_emit_pass(row, nch, n, mode, pinned, T, f, qe, scores, bits, summ, use_vlm, vlm_raw, vlm_blk);
   const float64 cnt = cg + st.v2 * (1.0f - nanT);
   sel_store_meta(row, kk - cnt, K, n, cnt, meta);
 }
@@ -178,6 +220,8 @@ void main(tensor scores, tensor positions, tensor bits, tensor summ, tensor meta
   if (!sel_launch_ok(scores, bits, summ, meta, mode, ratio, use_cand, topk)) return;
   const int5 off = get_index_space_offset(), size = get_index_space_size();
   const int S = (int)get_dim_size(scores, 0);
+  bfloat128 vlm_raw[SEL_VLM_MAX_CH];
+  __local__ float64 *vlm_blk = (__local__ float64 *)(vlm_raw);
   for (int row = off[1]; row < off[1] + size[1]; ++row) {
     const int5 cp = {row, 0, 0, 0, 0};
     const int pos = s_i32_ld_g(gen_addr(cp, positions));
@@ -188,7 +232,7 @@ void main(tensor scores, tensor positions, tensor bits, tensor summ, tensor meta
     int K = want < topk ? want : topk;
     if (n > S) n = K = 0;
     if (pos < 0) continue;
-    if (K > 0) sel_row(row, n, K, mode, nb - 1, scores, bits, summ, meta);
+    if (K > 0) sel_row(row, n, K, mode, nb - 1, scores, bits, summ, meta, (__local__ bfloat128 *)(vlm_raw), vlm_blk);
     if (K <= 0) sel_store_meta(row, 0.0f, 0, n, 0.0f, meta);
   }
 }
