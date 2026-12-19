@@ -130,8 +130,8 @@ inline constexpr uint32_t kQwen4SramBf16CrossoverT = 64u;  // [P6-40] Lowered fr
 // [P6-19] Expanded M-bucket table covering adaptive spec depths, MTP K=1..4, and C=1..32!
 // Graceful round-up helper below selects the smallest entry actually present in the loaded `.bzf1`.
 inline constexpr uint32_t kQwen4ExpandedMBuckets[] = {
-    1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 12u, 16u,
-    18u, 20u, 24u, 32u, 36u, 40u, 48u, 60u, 64u, 72u, 80u, 96u,
+    1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u, 10u, 12u, 14u, 16u,
+    18u, 20u, 24u, 28u, 32u, 36u, 40u, 48u, 56u, 60u, 64u, 72u, 80u, 96u,
     128u, 160u, 192u, 256u, 512u, 1024u, 1536u, 2048u, 3072u, 4096u
 };
 
@@ -5065,19 +5065,27 @@ inline constexpr size_t choose_prefill_interleave_chunk(size_t eff_chunk_base,
                                                         uint32_t n_decoding,
                                                         uint32_t req_budget_tokens,
                                                         uint32_t default_interleave_slice = 256u,
-                                                        bool adaptive_low_concurrency = false) noexcept {
+                                                        bool adaptive_low_concurrency = false,
+                                                        uint32_t active_decode_cap = 0u) noexcept {
     if (n_decoding == 0u) return eff_chunk_base;
     if (req_budget_tokens > 0u) {
         const size_t rb = (req_budget_tokens < 64u) ? 64u : static_cast<size_t>(req_budget_tokens);
         return (eff_chunk_base < rb) ? eff_chunk_base : rb;
     }
     if (default_interleave_slice > 0u) {
-        const uint32_t eff_slice = (adaptive_low_concurrency && n_decoding <= 4u &&
-                                    default_interleave_slice < 1024u)
-                                       ? 1024u
-                                       : default_interleave_slice;
+        uint32_t eff_slice = (adaptive_low_concurrency && n_decoding <= 4u &&
+                              default_interleave_slice < 1024u)
+                                 ? 1024u
+                                 : default_interleave_slice;
+        if (active_decode_cap >= 64u && eff_slice > active_decode_cap) {
+            eff_slice = active_decode_cap;
+        }
         const size_t sl = (eff_slice < 64u) ? 64u : static_cast<size_t>(eff_slice);
         return (eff_chunk_base < sl) ? eff_chunk_base : sl;
+    }
+    if (active_decode_cap >= 64u) {
+        const size_t cap = static_cast<size_t>(active_decode_cap);
+        return (eff_chunk_base < cap) ? eff_chunk_base : cap;
     }
     return eff_chunk_base;
 }
@@ -13627,14 +13635,20 @@ inline bool should_enable_pchain_v2_dag(const char* tag, uint32_t op_count) noex
 inline uint32_t choose_batched_dflash2_block_size(uint32_t batch,
                                                   uint32_t max_block_size,
                                                   bool adaptive_enabled,
-                                                  bool batched_serve) noexcept {
+                                                  bool batched_serve,
+                                                  float p_hat = 1.0f,
+                                                  float min_p8 = 0.65f,
+                                                  float min_p4 = 0.30f) noexcept {
     if (!batched_serve) {
         return choose_adaptive_dflash2_block_size(batch, max_block_size, adaptive_enabled);
     }
     if (batch == 0u || max_block_size < 2u) return 0u;
     if (batch == 1u) return std::min<uint32_t>(kMaxVerifyBlock, max_block_size);
-    if (batch <= 4u) return std::min<uint32_t>(8u, max_block_size);
-    if (batch <= 32u) return std::min<uint32_t>(4u, max_block_size);
+    (void)min_p8;
+    if (batch <= 32u) {
+        if (adaptive_enabled && std::isfinite(p_hat) && p_hat < min_p4) return 0u;
+        return std::min<uint32_t>(4u, max_block_size);
+    }
     return 0u;
 }
 

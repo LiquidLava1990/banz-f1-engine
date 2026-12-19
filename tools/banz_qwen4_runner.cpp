@@ -39,6 +39,7 @@
 #include "banz/scal_packets.hpp"
 #include "banz/silicon_turbo.hpp"
 #include "banz/spec_write_stats.hpp"
+#include "banz/suffix_draft.hpp"
 #include "banz/tpc_elf.hpp"
 #include "banz_dsa_cow_ecb_swap.hpp"
 #include "banz_pchain_adapter.hpp"
@@ -31499,7 +31500,10 @@ int main(int argc, char** argv) {
                                 banz_qwen4_p3::choose_prefill_interleave_chunk(2048u, 1u, 0u, 256u, true) == 1024u &&
                                 banz_qwen4_p3::choose_prefill_interleave_chunk(2048u, 4u, 0u, 256u, true) == 1024u &&
                                 banz_qwen4_p3::choose_prefill_interleave_chunk(2048u, 5u, 0u, 256u, true) == 256u &&
-                                banz_qwen4_p3::choose_prefill_interleave_chunk(2048u, 2u, 384u, 256u, true) == 384u;
+                                banz_qwen4_p3::choose_prefill_interleave_chunk(2048u, 2u, 384u, 256u, true) == 384u &&
+                                banz_qwen4_p3::choose_prefill_interleave_chunk(2048u, 2u, 0u, 1024u, true, 512u) == 512u &&
+                                banz_qwen4_p3::choose_prefill_interleave_chunk(2048u, 0u, 0u, 1024u, true, 512u) == 2048u &&
+                                banz_qwen4_p3::choose_prefill_interleave_chunk(2048u, 4u, 0u, 4096u, true, 512u) == 512u;
                             if (!ic_ok) {
                                 std::fprintf(stderr, "[SELFTEST FAIL] [W12-QWEN4] choose_prefill_interleave_chunk mismatch\n");
                                 w12_ok = false;
@@ -34899,9 +34903,16 @@ int main(int argc, char** argv) {
                     // 9. R3-02 & R4-01: Batched DFlash2 block sizing + `B=64` bitmask safety (ZERO UB).
                     {
                         if (banz_qwen4_p3::choose_batched_dflash2_block_size(1u, 16u, false, true) != 16u ||
-                            banz_qwen4_p3::choose_batched_dflash2_block_size(4u, 16u, false, true) != 8u ||
+                            banz_qwen4_p3::choose_batched_dflash2_block_size(4u, 16u, false, true) != 4u ||
+                            banz_qwen4_p3::choose_batched_dflash2_block_size(4u, 16u, true, true, 0.50f) != 4u ||
+                            banz_qwen4_p3::choose_batched_dflash2_block_size(4u, 16u, true, true, 0.20f) != 0u ||
+                            banz_qwen4_p3::choose_batched_dflash2_block_size(8u, 8u, true, true, 0.20f) != 0u ||
+                            banz_qwen4_p3::choose_batched_dflash2_block_size(8u, 8u, true, true, 0.50f) != 4u ||
                             banz_qwen4_p3::choose_batched_dflash2_block_size(16u, 8u, false, true) != 4u ||
                             banz_qwen4_p3::choose_batched_dflash2_block_size(32u, 8u, false, true) != 4u ||
+                            banz_qwen4_p3::pick_qwen4_m_bucket(14u) != 14u ||
+                            banz_qwen4_p3::pick_qwen4_m_bucket(28u) != 28u ||
+                            banz_qwen4_p3::pick_qwen4_m_bucket(56u) != 56u ||
                             banz_qwen4_p3::low_bits_mask_u64(64u) != ~0ULL ||
                             banz_qwen4_p3::slot_bit_u64(63u) != (1ULL << 63u) ||
                             banz_qwen4_p3::slot_bit_u64(64u) != 0ULL ||
@@ -35142,9 +35153,88 @@ int main(int argc, char** argv) {
             banz_penalty::SlotPenaltyTracker pen_tracker; // [internal W16 P1-9] O(1) incremental per-slot penalty tracker
             banz_qwen4_p3::Df2AdaptiveBlockTracker df2_blk_tracker; // [W20-DFLASH2-WIDE-K] Per-slot EWMA K=8/12/16 ladder
             banz_qwen4_p3::PromptLookupRing pl_ring; // [Wave 24 R57-02] O(1) hash-ring PromptLookup fast-path
+            uint64_t suffix_chat_id = 0ULL; // [Q4.44] Cross-chat SuffixDrafter session key
         };
         std::vector<SlotAux> aux(eng.max_batch);
         uint32_t active_slot_count = 0u;
+        static const bool q444_suffix_en = [] {
+            const char* e = std::getenv("BANZ_SUFFIX_DRAFT");
+            return (!e || !*e) ? true : (std::atoi(e) != 0);
+        }();
+        static const uint32_t q444_pf_antistall_cap = [] {
+            const char* e = std::getenv("BANZ_PF_ANTISTALL_SLICE");
+            if (!e || !*e) return 0u;
+            const long v = std::strtol(e, nullptr, 10);
+            return (v >= 64 && v <= 4096) ? static_cast<uint32_t>(v) : 0u;
+        }();
+        static const bool q444_bdf2_adapt = [] {
+            const char* e = std::getenv("BANZ_BDF2_ADAPT_ENABLE");
+            return (e && *e) ? (std::atoi(e) != 0) : true;
+        }();
+        static const float q444_bdf2_min_p8 = [] {
+            const char* e = std::getenv("BANZ_BDF2_ADAPT_MIN_P8");
+            if (!e || !*e) return 0.65f;
+            const float v = std::strtof(e, nullptr);
+            return std::isfinite(v) ? std::clamp(v, 0.0f, 1.0f) : 0.65f;
+        }();
+        static const float q444_bdf2_min_p4 = [] {
+            const char* e = std::getenv("BANZ_BDF2_ADAPT_MIN_P4");
+            if (!e || !*e) return 0.30f;
+            const float v = std::strtof(e, nullptr);
+            return std::isfinite(v) ? std::clamp(v, 0.0f, 1.0f) : 0.30f;
+        }();
+        static const uint32_t q444_bdf2_force_blk = [] {
+            const char* e = std::getenv("BANZ_BDF2_VERIFY_BLK");
+            if (!e || !*e) return 0u;
+            const long v = std::strtol(e, nullptr, 10);
+            return (v == 4 || v == 8 || v == 12 || v == 16) ? static_cast<uint32_t>(v) : 0u;
+        }();
+        static const bool q444_bdf2_stats = [] {
+            const char* e = std::getenv("BANZ_BDF2_STATS");
+            return (e && *e) ? (std::atoi(e) != 0) : false;
+        }();
+        static const uint32_t q445_bdf2_max_kv = [] {
+            const char* e = std::getenv("BANZ_BDF2_MAX_KV");
+            if (!e || !*e) return 4096u;
+            const long v = std::strtol(e, nullptr, 10);
+            return (v >= 0) ? static_cast<uint32_t>(v) : 4096u;
+        }();
+        banz::spec::SuffixConfig q444_suf_cfg{};
+        q444_suf_cfg.max_depth = 24u;
+        q444_suf_cfg.min_match = 2u;
+        q444_suf_cfg.max_draft = 15u;
+        q444_suf_cfg.min_score = 0.1;
+        q444_suf_cfg.max_nodes = 1u << 20;
+        banz::spec::SuffixDrafter q444_suffix{q444_suf_cfg};
+        uint64_t q444_next_chat_id = 1ULL;
+        uint64_t q444_suf_hits_b1 = 0ULL, q444_suf_hits_bn = 0ULL;
+        auto q444_suffix_try_fill = [&](const std::vector<int32_t>& hist, int32_t anc_tok,
+                                        int32_t* out_blk, uint32_t want_blk, uint32_t& out_bkt,
+                                        bool require_exact) -> uint32_t {
+            out_bkt = 0u;
+            if (!q444_suffix_en || want_blk < 4u || q444_suffix.node_count() <= 1u) return 0u;
+            std::array<int32_t, 24> tail{};
+            const size_t keep_h = std::min<size_t>(hist.size(), 23u);
+            for (size_t i = 0u; i < keep_h; ++i) tail[i] = hist[hist.size() - keep_h + i];
+            tail[keep_h] = anc_tok;
+            const auto prop = q444_suffix.propose(
+                std::span<const int32_t>(tail.data(), keep_h + 1u), nullptr, 0ULL);
+            const uint32_t have_tot = 1u + static_cast<uint32_t>(prop.drafts.size());
+            if (require_exact) {
+                if (have_tot < want_blk) return 0u;
+                out_bkt = want_blk;
+            } else {
+                const uint32_t lim = std::min(want_blk, have_tot);
+                if (lim >= 16u) out_bkt = 16u;
+                else if (lim >= 12u) out_bkt = 12u;
+                else if (lim >= 8u) out_bkt = 8u;
+                else if (lim >= 4u) out_bkt = 4u;
+                else return 0u;
+            }
+            out_blk[0] = anc_tok;
+            for (uint32_t i = 1u; i < out_bkt; ++i) out_blk[i] = prop.drafts[i - 1u];
+            return out_bkt - 1u;
+        };
         // [Wave 12 Item #10] Enable lock-free SPSC AsyncEmitQueue overlapping token emit with step N+1!
         (void)stdio_ch.enable_async_emit(eng.levers.async_host_pipeline);
         // [Wave 12 Item #13] Opt-in bounded multi-step decode ring bookkeeping
@@ -35368,6 +35458,12 @@ int main(int argc, char** argv) {
                          s.req.prompt_ids.size() + 5u <= eng.max_seq &&
                          (eng.mtp_ready || (eng.has_mtp_weights && eng.load_native_mtp(eng.saved_bnzw_path)));
             ax.hist = s.req.prompt_ids;
+            ax.suffix_chat_id = q444_next_chat_id++;
+            if (q444_suffix_en && !ax.hist.empty()) {
+                const size_t obs_n = std::min<size_t>(ax.hist.size(), 2048u);
+                q444_suffix.observe(ax.suffix_chat_id,
+                                    std::span<const int32_t>(ax.hist.data() + (ax.hist.size() - obs_n), obs_n));
+            }
             // [internal #41c NIT-c] RAII revert guard ensures failed admission never leaves mutated levers stuck!
             const EngineLevers prev_lv = eng.levers;
             bool lv_changed = false;
@@ -35523,6 +35619,10 @@ int main(int argc, char** argv) {
                 aux[rel_s.slot_idx].df2_blk_tracker.reset();
                 aux[rel_s.slot_idx].spec_mc_has_next_blk = false;
                 aux[rel_s.slot_idx].spec_mc_next_pos = 0u;
+                if (q444_suffix_en && aux[rel_s.slot_idx].suffix_chat_id != 0ULL) {
+                    q444_suffix.forget(aux[rel_s.slot_idx].suffix_chat_id);
+                    aux[rel_s.slot_idx].suffix_chat_id = 0ULL;
+                }
             }
             if (active_slot_count > 0u) --active_slot_count;
             // [internal #41b N-4] Restore `base_levers` when all active slots drain!
@@ -35788,6 +35888,9 @@ int main(int argc, char** argv) {
                     }
                 }
                 ax.hist.push_back(s.next_tok);
+                if (q444_suffix_en && ax.suffix_chat_id != 0ULL) {
+                    q444_suffix.observe(ax.suffix_chat_id, std::span<const int32_t>(&s.next_tok, 1u));
+                }
                 ++s.seq_pos;
                 s.dec_ms_tot += step_dt;
                 ++s.dec_steps;
@@ -35897,7 +36000,7 @@ int main(int argc, char** argv) {
             const size_t eff_chunk_base = eng.effective_prefill_chunk_for(eng.levers, eng.max_m);
             const size_t grp_budget = banz_qwen4_p3::choose_prefill_interleave_chunk(
                 eff_chunk_base, active_dec_slots, 0u, eng.levers.prefill_interleave_slice,
-                /*adaptive_low_concurrency=*/true);
+                /*adaptive_low_concurrency=*/true, q444_pf_antistall_cap);
             const auto grp_idx = banz_qwen4_p3::plan_batched_prefill_group(
                 pcands, grp_budget, eng.max_seq,
                 std::min<uint32_t>(eng.max_batch, kMaxBatchHard),
@@ -36104,7 +36207,8 @@ int main(int argc, char** argv) {
             eff_chunk = static_cast<uint32_t>(std::max<size_t>(
                 1u, banz_qwen4_p3::choose_prefill_interleave_chunk(
                         eff_chunk, s.active_decode_slots, s.req.prefill_budget_tokens,
-                        ax.lv.prefill_interleave_slice, /*adaptive_low_concurrency=*/true)));
+                        ax.lv.prefill_interleave_slice, /*adaptive_low_concurrency=*/true,
+                        q444_pf_antistall_cap)));
             if (s.req.prefill_budget_tokens > 0u) {
                 eff_chunk = std::max(1u, std::min(eff_chunk, s.req.prefill_budget_tokens));
             }
@@ -36320,6 +36424,13 @@ int main(int argc, char** argv) {
                         if (pl_k > 0u && pl_fast_bkt >= 4u) {
                             ran_pl_fastpath = true;
                             kd = pl_k;
+                        } else {
+                            const uint32_t sk = q444_suffix_try_fill(ax.hist, s.next_tok, blk, draft_blk, pl_fast_bkt, false);
+                            if (sk > 0u && pl_fast_bkt >= 4u) {
+                                ran_pl_fastpath = true;
+                                kd = sk;
+                                ++q444_suf_hits_b1;
+                            }
                         }
                     }
                     // [Wave 23 Stage 3B / Exotic Area 3A] Opt-in K=1 Fused Speculative Mega-Chain:
@@ -36365,6 +36476,9 @@ int main(int argc, char** argv) {
                             eng.write_stats.note_one_lane_step(banz::spec::WritePath::kSpecOne, draft_blk, draft_blk - 1u, acc,
                                                                now_ms() - td0);
                             for (uint32_t r = 0u; r < acc; ++r) ax.hist.push_back(blk[r]);
+                            if (q444_suffix_en && ax.suffix_chat_id != 0ULL && acc > 0u) {
+                                q444_suffix.observe(ax.suffix_chat_id, std::span<const int32_t>(blk, acc));
+                            }
                             bool kg = true;
                             for (uint32_t r = 1u; r < acc && kg; ++r) {
                                 kg = emit_slot_tok(s, out, blk[r], 1.0, 0.0, false);
@@ -36489,6 +36603,9 @@ int main(int argc, char** argv) {
                         ++s.spec_ver_steps;
                         eng.write_stats.note_one_lane_step(banz::spec::WritePath::kSpecOne, vblk, vblk - 1u, acc, now_ms() - td0);
                         for (uint32_t r = 0u; r < acc; ++r) ax.hist.push_back(blk[r]);
+                        if (q444_suffix_en && ax.suffix_chat_id != 0ULL && acc > 0u) {
+                            q444_suffix.observe(ax.suffix_chat_id, std::span<const int32_t>(blk, acc));
+                        }
                         bool kg = true;
                         for (uint32_t r = 1u; r < acc && kg; ++r) {
                             const double pr = s.need_host_sample ? svr.row_sr[r - 1u].prob : 1.0;
@@ -36588,6 +36705,11 @@ int main(int argc, char** argv) {
                 for (uint32_t b = 0u; b < B; ++b) {
                     const auto& s = *active[b];
                     if (s.slot_idx != b || b >= kMaxBatchHard) { bdf2_elig = false; break; }
+                    if (q445_bdf2_max_kv > 0u && !eng.kv_direct_int4_layout &&
+                        s.seq_pos + 4u >= q445_bdf2_max_kv) {
+                        bdf2_elig = false;
+                        break;
+                    }
                     const auto& ax = aux[b];
                     const bool samp_ok = !s.need_host_sample ||
                                          (ax.lv.spec_sampled_verify && !s.req.vocab_bitmask.has_value());
@@ -36604,8 +36726,20 @@ int main(int argc, char** argv) {
                     const uint32_t rem_b = (kv_lim > s.seq_pos) ? (kv_lim - s.seq_pos) : 0u;
                     min_rem_kv = std::min(min_rem_kv, rem_b);
                 }
-                uint32_t step_blk = banz_qwen4_p3::choose_batched_dflash2_block_size(
-                    B, min_cap, bdf2_any_adapt, true);
+                float bdf2_p_sum = 0.0f;
+                uint32_t bdf2_p_n = 0u;
+                for (uint32_t b = 0u; b < B; ++b) {
+                    if (aux[b].df2_blk_tracker.steps >= 2u) {
+                        bdf2_p_sum += aux[b].df2_blk_tracker.p_hat();
+                        ++bdf2_p_n;
+                    }
+                }
+                const float bdf2_p_hat = (bdf2_p_n > 0u) ? (bdf2_p_sum / float(bdf2_p_n)) : 1.0f;
+                uint32_t step_blk = (q444_bdf2_force_blk >= 4u)
+                    ? std::min(q444_bdf2_force_blk, min_cap)
+                    : banz_qwen4_p3::choose_batched_dflash2_block_size(
+                          B, min_cap, (bdf2_any_adapt && q444_bdf2_adapt), true,
+                          bdf2_p_hat, q444_bdf2_min_p8, q444_bdf2_min_p4);
                 const uint32_t row_cap = static_cast<uint32_t>(std::min<uint64_t>(eng.max_m, eng.df2_max_rows_alloc));
                 while (step_blk > 4u && (uint64_t(B) * step_blk > row_cap || step_blk > min_rem_kv)) {
                     step_blk = (step_blk > 8u) ? 8u : 4u;
@@ -36628,12 +36762,15 @@ int main(int argc, char** argv) {
                     if (all_pl_hit) {
                         for (uint32_t b = 0u; b < B; ++b) {
                             uint32_t pl_bkt = 0u;
-                            if (aux[b].pl_ring.probe_draft(aux[b].hist, anc[b],
-                                                           blk_pack.data() + size_t(b) * step_blk,
-                                                           step_blk, pl_bkt) == 0u ||
+                            int32_t* dst_b = blk_pack.data() + size_t(b) * step_blk;
+                            if (aux[b].pl_ring.probe_draft(aux[b].hist, anc[b], dst_b, step_blk, pl_bkt) == 0u ||
                                 pl_bkt < step_blk) {
-                                all_pl_hit = false;
-                                break;
+                                if (q444_suffix_try_fill(aux[b].hist, anc[b], dst_b, step_blk, pl_bkt, true) == 0u ||
+                                    pl_bkt < step_blk) {
+                                    all_pl_hit = false;
+                                    break;
+                                }
+                                ++q444_suf_hits_bn;
                             }
                         }
                     }
@@ -36717,6 +36854,9 @@ int main(int argc, char** argv) {
                             s.spec_acc_tot += a_b;
                             ++s.spec_ver_steps;
                             for (uint32_t r = 0u; r < a_b; ++r) ax.hist.push_back(blk_b[r]);
+                            if (q444_suffix_en && ax.suffix_chat_id != 0ULL && a_b > 0u) {
+                                q444_suffix.observe(ax.suffix_chat_id, std::span<const int32_t>(blk_b, a_b));
+                            }
                             bool kg = true;
                             for (uint32_t r = 1u; r < a_b && kg; ++r) {
                                 const double pr = s.need_host_sample ? svrs[b].row_sr[r - 1u].prob : 1.0;
@@ -36732,6 +36872,15 @@ int main(int argc, char** argv) {
                             const bool b_sn   = s.need_host_sample ? svrs[b].row_sr[a_b - 1u].score_nan : false;
                             s.next_tok = bonus;
                             if (kg) (void)emit_slot_tok(s, out, bonus, b_pr, b_lp, b_sn);
+                        }
+                        if (q444_bdf2_stats) {
+                            uint32_t sum_a = 0u;
+                            for (uint32_t b = 0u; b < B; ++b) sum_a += acc[b];
+                            std::fprintf(stderr, "[BDF2] B=%u blk=%u T=%u acc_sum=%u acc_avg=%.2f p_hat=%.3f dt_ms=%.2f pl_all=%d suf_b1=%llu suf_bn=%llu\n",
+                                         B, step_blk, T_ver, sum_a, double(sum_a) / double(B), double(bdf2_p_hat),
+                                         step_dt, int(all_pl_hit),
+                                         (unsigned long long)q444_suf_hits_b1,
+                                         (unsigned long long)q444_suf_hits_bn);
                         }
                         return true;
                     }
@@ -36940,6 +37089,9 @@ int main(int argc, char** argv) {
                         }
                     }
                     aux[s.slot_idx].hist.push_back(s.next_tok);
+                    if (q444_suffix_en && aux[s.slot_idx].suffix_chat_id != 0ULL) {
+                        q444_suffix.observe(aux[s.slot_idx].suffix_chat_id, std::span<const int32_t>(&s.next_tok, 1u));
+                    }
                     ++s.seq_pos;
                     s.dec_ms_tot += step_dt;
                     ++s.dec_steps;
