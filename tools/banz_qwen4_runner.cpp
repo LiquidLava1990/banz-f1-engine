@@ -7257,6 +7257,7 @@ public:
     uint64_t gdn_conv_cow[30]{};        // [8192, 3, total_conv_slots] BF16
     uint64_t s_gdn_cow_tbl = 0;         // INT32 [cow_table_stride, max_batch]
     uint64_t s_conv_cow_tbl = 0;        // INT32 [cow_table_stride, max_batch]
+    uint64_t s_conv_cow_b_tbl = 0;      // [Q4.3] INT32 [cow_table_stride + 1, max_batch] (row k_tbl = cur_slot[b])
     uint64_t s_ple_gvn_save = 0;        // BF16  [8192, VROWS]
     uint64_t s_qsa_bt_v8 = 0;           // INT32 [max_blocks_per_seq, VROWS]
     std::array<int32_t, kMaxBatchHard> cur_gdn_slot{};
@@ -15238,6 +15239,7 @@ public:
         const uint64_t o_ginit_tail = aalloc(16ULL); // [P6-04] odd WY tail init {1}
         const uint64_t o_gcowt = aalloc(KTBL * max_batch * 4ULL);
         const uint64_t o_ccowt = aalloc(KTBL * max_batch * 4ULL);
+        const uint64_t o_ccowbt = aalloc((KTBL + 1ULL) * max_batch * 4ULL);
         const uint64_t o_dum = aalloc(256ULL);
         const uint64_t o_rl = aalloc(M * kNumExperts * 2ULL);
         const uint64_t o_tids = aalloc(M * kTopK * 4ULL), o_tw = aalloc(M * kTopK * 4ULL);
@@ -15327,7 +15329,7 @@ public:
         s_kv_q_pos = ab + o_kvq_pos;
         s_gdn_qsl = ab + o_gqsl; s_gdn_qsl_tail = ab + o_gqsl_tail;
         s_gdn_cidx = ab + o_gcidx; s_gdn_init = ab + o_ginit; s_gdn_init_tail = ab + o_ginit_tail;
-        s_gdn_cow_tbl = ab + o_gcowt; s_conv_cow_tbl = ab + o_ccowt;
+        s_gdn_cow_tbl = ab + o_gcowt; s_conv_cow_tbl = ab + o_ccowt; s_conv_cow_b_tbl = ab + o_ccowbt;
         s_dummy = ab + o_dum;
         s_rlogits = ab + o_rl; s_topk_ids = ab + o_tids; s_topk_w = ab + o_tw;
 #ifdef BANZ_ROUTE_CAPTURE
@@ -19572,6 +19574,7 @@ public:
                 const bool use_fast_conv = pf_fast_conv && has_conv1d_pf && !(hook && hook->active) &&
                                            T >= (pf_conv_all_t ? 64u : 256u) && have_wy_cand && wsplit.use_wy &&
                                            (pf_conv_all_t || wsplit.aligned_t == T) && use_wy_batch_cb;
+                bool gdn_qkv_in_hnorm = false;
                 if (use_fast_conv) {
                     const uint32_t n_tc = (T + pf_conv_chunk - 1u) / pf_conv_chunk;
                     uint32_t cb0 = 1u, cb1 = 1u;
@@ -21402,8 +21405,9 @@ public:
         const bool custom_slots = (slot_ids != nullptr);
         const bool custom_pos   = (per_seq_pos != nullptr);
         bool compact_slot_mode  = false;
+        bool is_contig_slots    = true;
+        uint32_t contig_prefix  = 0u;
         if (custom_slots && B > 1u) {
-            uint32_t contig_prefix = 0u;
             uint64_t seen_mask = 0ULL;
             bool all_distinct_valid = true;
             for (uint32_t b = 0u; b < B; ++b) {
