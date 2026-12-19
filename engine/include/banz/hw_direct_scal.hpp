@@ -957,6 +957,13 @@ public:
                                 const ChainBuildOptions& opts = {},
                                 std::string* err_msg = nullptr,
                                 double timeout_ms = 5000.0);
+    // Compiles and submits a transient multi-op chain asynchronously on force-ordered compute0
+    // using ping-pong 2 MiB halves of `ecb_hbm_dev_va_` (zero SCAL pool allocs, zero host stall).
+    // Falls back cleanly to `launch_temp_chain_sync` if `total_bytes > ecb_size_/2` or `!has_async_chain()`.
+    bool launch_temp_chain_async(const std::vector<ChainOpSpec>& ops,
+                                 const ChainBuildOptions& opts = {},
+                                 std::string* err_msg = nullptr,
+                                 double timeout_ms = 5000.0);
     // The CCB of `launch_chain_sync` (its own ALLOC_BARRIER_V2 / DISPATCH_BARRIER pair, one CCB a chain so
     // `compute_.cg_target` stays exact and the 64 KiB ring's credit check backpressures a long run) submitted with no
     // host wait. Takes chains prepared with `in_chain_sob_reset=true` only, and needs `has_async_chain()`.
@@ -1077,6 +1084,7 @@ private:
                          std::string* err_msg) const;
 
     bool stage_hbm_image(uint64_t dst_hbm_va, const uint8_t* data, size_t bytes, std::string* err_msg);
+    bool drain_temp_ecb(std::string* err_msg, double timeout_ms = 5000.0);
     bool ensure_chain_sync_ready(std::string* err_msg);
     bool enqueue_chain_impl(CommandStreamBuilder& ccb,
                             const PreparedChain& ch,
@@ -1145,6 +1153,8 @@ private:
 
     uint64_t kernel_epoch_          = 1ULL;
     uint64_t async_chain_target_    = 0ULL;  // compute0 target of the last launch_chain_async not yet waited on
+    uint64_t temp_ecb_targets_[2]   = {0ULL, 0ULL}; // compute0 targets of ping-pong async temp ECB halves
+    uint8_t  temp_ecb_slot_         = 0u;
     uint64_t last_tpc_isa_va_       = 0ULL;
     uint64_t last_recipe_base0_tpc_ = 0ULL;
     uint64_t last_recipe_base0_mme_ = 0ULL;

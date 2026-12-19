@@ -490,6 +490,7 @@ struct Rank {
     void*                                 wb_ar_host   = nullptr; // NUMA-local WB-cached THP host AR staging
     uint64_t                              wb_ar_dev_va = 0ULL;    // card device VA mapped via map_host()
     size_t                                wb_ar_bytes  = 0u;
+    Inputs                                cached_batch_in;        // persistent StepIn buffers (zero mmap/munmap churn)
 };
 
 // Chat slots of a rank's KV room (Config::max_slots, at least 1).
@@ -1592,7 +1593,7 @@ inline bool launch_active_idx_op(
             params.box_size[1]  = std::max(1u, (lo.rows + kTpcs - 1u) / kTpcs);
             params.box_size[2]  = 1u;
         }
-        if (r.active_idx.launches.size() >= 256u) {
+        if (r.active_idx.launches.size() >= 512u) {
             for (auto& kv : r.active_idx.launches) {
                 if (kv.second.valid()) dev.free_prepared_launch(kv.second);
             }
@@ -2949,7 +2950,7 @@ inline bool batch_inputs(Rank& r, const BatchRow* rows, const Launch& l, const a
                     if ((*buf)[li].size() < n * width) (*buf)[li].resize(n * width);
                     out_ptrs[li] = (*buf)[li].data();
                 }
-                const uint32_t workers = std::max(engram_threads(), n >= 512u ? 24u : 16u);
+                const uint32_t workers = std::max(engram_threads(), 24u);
                 if (!st->pool || st->pool->workers() != workers) {
                     st->pool = std::make_unique<dw::EngramGatherPool>(*r.cfg->engram, workers);
                 }
@@ -2994,14 +2995,13 @@ inline bool batch_inputs(Rank& r, const BatchRow* rows, const Launch& l, const a
         const size_t row_bytes = width * sizeof(uint16_t);
         const size_t bkt = l.bucket;
         const int32_t pad_slot = static_cast<int32_t>(slots_of(r));
-        in.clear();
         auto make_i32 = [&](const std::string& name, size_t expected, int32_t pad_val, auto fn) -> bool {
-            Bytes buf(bkt * 4u, 0u);
+            if (bkt * 4u != expected) return false;
+            Bytes& buf = in[name];
+            if (buf.size() != expected) buf.resize(expected);
             int32_t* p = reinterpret_cast<int32_t*>(buf.data());
             for (size_t j = 0; j < n; ++j) p[j] = fn(rows[l.at[j]]);
             for (size_t j = n; j < bkt; ++j) p[j] = pad_val;
-            if (buf.size() != expected) return false;
-            in.emplace(name, std::move(buf));
             return true;
         };
         bool direct_ok = true;
@@ -3020,15 +3020,17 @@ inline bool batch_inputs(Rank& r, const BatchRow* rows, const Launch& l, const a
             } else if (pb.name == "step.ffn_pre") {
                 const size_t need = bkt * hc * 4u;
                 if (pb.bytes == need) {
-                    Bytes buf(need, 0u);
+                    Bytes& buf = in[pb.name];
+                    if (buf.size() != need) buf.resize(need);
+                    std::memset(buf.data(), 0, need);
                     float* p = reinterpret_cast<float*>(buf.data());
                     for (size_t j = 0; j < bkt; ++j) p[j] = 1.0f;
-                    in.emplace(pb.name, std::move(buf));
                 } else if (pb.bytes == hc * 4u) {
-                    Bytes buf(hc * 4u, 0u);
+                    Bytes& buf = in[pb.name];
+                    if (buf.size() != hc * 4u) buf.resize(hc * 4u);
+                    std::memset(buf.data(), 0, hc * 4u);
                     float* p = reinterpret_cast<float*>(buf.data());
                     p[0] = 1.0f;
-                    in.emplace(pb.name, std::move(buf));
                 } else {
                     direct_ok = false;
                 }
@@ -3037,11 +3039,11 @@ inline bool batch_inputs(Rank& r, const BatchRow* rows, const Launch& l, const a
                 for (uint32_t li = 0; li < layers; ++li) {
                     if (pb.name == ("L" + std::to_string(t.layer_ids[li]) + ".eg_rows")) {
                         if (pb.bytes != bkt * row_bytes) { direct_ok = false; break; }
-                        Bytes buf(pb.bytes);
+                        Bytes& buf = in[pb.name];
+                        if (buf.size() != pb.bytes) buf.resize(pb.bytes);
                         const size_t copy_b = n * row_bytes;
                         std::memcpy(buf.data(), (*gathered_sp)[li].data(), copy_b);
                         if (copy_b < pb.bytes) std::memset(buf.data() + copy_b, 0, pb.bytes - copy_b);
-                        in.emplace(pb.name, std::move(buf));
                         matched = true;
                         break;
                     }
@@ -3247,7 +3249,7 @@ inline bool step_launch(Rank& r, const BatchRow* rows, const Launch& l, std::vec
     const auto t0 = do_p ? clk::now() : clk::time_point{};
     BucketPlan* b = bucket_of(r, l.bucket, err);
     if (b != nullptr && b->driver.traces_batch_diff()) b->driver.set_trace_rows(trace_rows(rows, l));
-    Inputs in;
+    Inputs& in = r.cached_batch_in;
     if (b == nullptr || !point_batch_tables(r, *b, launch_slots(rows, l), err)) return false;
     const auto t1 = do_p ? clk::now() : t0;
     const bool defer_meta_h2d = dw::mme_attn_on() && l.bucket >= 256u && r.cfg != nullptr && r.cfg->indexer;
@@ -4004,6 +4006,30 @@ inline void extract_rank_mtp_topk_rows(const float* logits, uint32_t num_rows, s
         if (heap.size() == k) {
             std::make_heap(heap.begin(), heap.end(), worse);
             float min_val = heap.front().val;
+#if defined(__AVX2__)
+            __m256 vmin = _mm256_set1_ps(min_val);
+            for (; i + 8u <= shard_elems; i += 8u) {
+                const __m256 v = _mm256_loadu_ps(row + i);
+                // Ordered >= (GE_OQ) selects only finite/inf lanes with x >= min_val (skips x < min_val, -inf, NaN).
+                int mask = _mm256_movemask_ps(_mm256_cmp_ps(v, vmin, _CMP_GE_OQ));
+                while (mask != 0) {
+                    const int bit = __builtin_ctz(static_cast<unsigned>(mask));
+                    mask &= (mask - 1);
+                    const size_t idx = i + static_cast<size_t>(bit);
+                    const float x = row[idx];
+                    if (!std::isfinite(x)) continue;
+                    const int32_t id = static_cast<int32_t>(idx);
+                    const MtpCand& worst = heap.front();
+                    if (x > worst.val || (x == worst.val && id < worst.id)) {
+                        std::pop_heap(heap.begin(), heap.end(), worse);
+                        heap.back() = MtpCand{x, id};
+                        std::push_heap(heap.begin(), heap.end(), worse);
+                        min_val = heap.front().val;
+                        vmin = _mm256_set1_ps(min_val);
+                    }
+                }
+            }
+#endif
             for (; i < shard_elems; ++i) {
                 const float x = row[i];
                 // Single-compare fast reject skips x < min_val, -inf, and NaN (~99.8% of vocab).

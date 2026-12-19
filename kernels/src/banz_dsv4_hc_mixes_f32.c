@@ -16,7 +16,7 @@
 #include "banz_dsv4_lanes.h"
 
 #define HM_BLOCK 8
-#define HM_TBLK 16
+#define HM_TBLK 20
 
 static __local__ float64 g_acc[HM_BLOCK * HM_TBLK];
 static __local__ float64 g_sq[HM_TBLK];

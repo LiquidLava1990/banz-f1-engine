@@ -318,6 +318,7 @@ struct MmeAttnCache {
     std::vector<uint32_t>                     ring_ep, ring_uid;
     std::vector<uint32_t>                     comp_ep, comp_uid;
     uint32_t                                  flat_epoch = 1u;
+    bool                                      pending_async_attn = false;
 
     static uint64_t mix(uint64_t h, uint64_t v) noexcept {
         return (h ^ v) * 1099511628211ULL;
@@ -466,6 +467,11 @@ struct MmeAttnCache {
 
     void clear_chains(::ge::DirectScalCard& dev) noexcept {
         if (dev.is_open()) {
+            if (pending_async_attn) {
+                std::string we;
+                (void)dev.wait_chain(&we, 5000.0);
+                pending_async_attn = false;
+            }
             for (auto& kv : chains) {
                 if (kv.second.ch.valid()) dev.free_prepared_chain(kv.second.ch);
             }
@@ -1251,6 +1257,9 @@ struct MmeAttnCache {
                             }
                         }
                     } else {
+                        const bool bt_pow2 = bt_tok > 0 && (bt_tok & (bt_tok - 1)) == 0;
+                        const int32_t bt_shift = bt_pow2 ? __builtin_ctz(static_cast<unsigned>(bt_tok)) : 0;
+                        const int32_t bt_mask  = bt_tok - 1;
                         w_reset_ht();
                         for (uint32_t q = q0; q < q1; ++q) {
                             const uint32_t ql = q - q0;
@@ -1290,10 +1299,10 @@ struct MmeAttnCache {
                                     }
                                 } else {
                                     const int32_t ci = e - w;
-                                    const int32_t lb = ci / bt_tok;
+                                    const int32_t lb = bt_pow2 ? (ci >> bt_shift) : (ci / bt_tok);
                                     if (lb < rb && bt_row != nullptr) {
                                         const int32_t phys = bt_row[lb];
-                                        if (phys >= 0 && phys < n_cb) { pb = phys; sl = ci % bt_tok; }
+                                        if (phys >= 0 && phys < n_cb) { pb = phys; sl = bt_pow2 ? (ci & bt_mask) : (ci % bt_tok); }
                                     }
                                 }
                                 if (sl < 0) continue;
@@ -1452,6 +1461,10 @@ struct MmeAttnCache {
                                       last_hbm_scr_tag == run_slab_tag &&
                                       last_hbm_scr_cnt == cnt;
                 if (!skip_h2d) {
+                    if (pending_async_attn) {
+                        if (!dev.wait_chain(err, 5000.0)) return false;
+                        pending_async_attn = false;
+                    }
                     // Coalesce contiguous used slots directly into pinned scratch_host_ptr() with async PDMA + 1 CG wait.
                     auto* sb = static_cast<uint8_t*>(dev.scratch_host_ptr());
                     const uint64_t s_dev = dev.scratch_dev_va();
@@ -1524,7 +1537,12 @@ struct MmeAttnCache {
                 auto t_h1 = prof_on ? now() : t_b1;
                 if (prof_on) ma_h2d += ms(t_h0, t_h1);
                 if (!dev.launch_chains_batch_async(batch_ch.data(), batch_ch.size(), err)) return false;
-                if (!dev.wait_chain(err, 5000.0)) return false;
+                if (is_final) {
+                    pending_async_attn = true;
+                } else {
+                    if (!dev.wait_chain(err, 5000.0)) return false;
+                    pending_async_attn = false;
+                }
                 if (prof_on) ma_launch += ms(t_h1, now());
                 batch_ch.clear();
                 used.fill(0u);
@@ -1538,13 +1556,21 @@ struct MmeAttnCache {
                 }
                 const ::ge::PreparedChain* ch = find_cached_tile(pi, lp, tm.qc, tm.kind);
                 if (ch == nullptr) {
-                    // Flush before any prepare_cached_tile that could LRU-evict an active pointer.
+                    // Flush & drain any async attention before prepare_cached_tile can LRU-evict an active chain.
                     if (!batch_ch.empty()) {
                         if (!flush_batch(false)) return false;
+                    }
+                    if (pending_async_attn) {
+                        if (!dev.wait_chain(err, 5000.0)) return false;
+                        pending_async_attn = false;
                     }
                     ch = prepare_cached_tile(dev, pi, lp, tm.qc, tm.kind);
                     if (ch == nullptr) {
                         if (!flush_batch(false)) return false;
+                        if (pending_async_attn) {
+                            if (!dev.wait_chain(err, 5000.0)) return false;
+                            pending_async_attn = false;
+                        }
                         used_single_fallback = true;
                         last_hbm_scr_metas = nullptr;
                         last_hbm_scr_tag   = 0ULL;

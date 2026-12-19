@@ -1061,7 +1061,10 @@ void DirectScalCard::close() noexcept {
     hbm_pool_ = nullptr;
     hbm_shared_pool_ = nullptr;
     compute_ = StreamCtx{};
-    async_chain_target_ = 0ULL;
+    async_chain_target_  = 0ULL;
+    temp_ecb_targets_[0] = 0ULL;
+    temp_ecb_targets_[1] = 0ULL;
+    temp_ecb_slot_       = 0u;
     pdma_tx_ = StreamCtx{};
     pdma_rx_ = StreamCtx{};
     sram_base_addr_   = 0ULL;
@@ -1313,11 +1316,21 @@ bool DirectScalCard::submit_compute_ccb(const std::vector<uint8_t>& pkt,
     return ok;
 }
 
+bool DirectScalCard::drain_temp_ecb(std::string* err_msg, double timeout_ms) {
+    const uint64_t t = std::max(temp_ecb_targets_[0], temp_ecb_targets_[1]);
+    if (t == 0ULL) return true;
+    if (!wait_compute_cg(t, timeout_ms, err_msg)) return false;
+    temp_ecb_targets_[0] = 0ULL;
+    temp_ecb_targets_[1] = 0ULL;
+    return true;
+}
+
 bool DirectScalCard::stage_hbm_image(uint64_t dst_hbm_va,
                                      const uint8_t* data,
                                      size_t bytes,
                                      std::string* err_msg) {
     if (!check_ecb_owner_thread(owner_thread_, "stage_hbm_image", err_msg)) return false;
+    if (!drain_temp_ecb(err_msg)) return false;
     if (!data || bytes == 0u || !ecb_host_ || ecb_size_ == 0u) {
         if (err_msg) *err_msg = "Invalid HBM image staging parameters";
         return false;
@@ -2369,6 +2382,7 @@ bool DirectScalCard::launch_tpc_sync(const TpcLaunchParams& params,
         return false;
     }
 
+    if (!drain_temp_ecb(err_msg)) return false;
     std::memcpy(ecb_host_, img.data(), img.size());
     __atomic_thread_fence(__ATOMIC_RELEASE);
 
@@ -2444,6 +2458,7 @@ bool DirectScalCard::launch_mme_sync(const MmeDescriptorTemplate& tmpl,
         return false;
     }
 
+    if (!drain_temp_ecb(err_msg)) return false;
     std::memcpy(ecb_host_, img.data(), img.size());
     __atomic_thread_fence(__ATOMIC_RELEASE);
 
@@ -6016,9 +6031,12 @@ bool DirectScalCard::launch_chains_batch_async(const PreparedChain* const* chain
 
 // A failed wait leaves the target set: the card is poisoned then, and close() clears both.
 bool DirectScalCard::wait_chain(std::string* err_msg, double timeout_ms) {
-    if (async_chain_target_ == 0ULL) return true;
-    if (!wait_compute_cg(async_chain_target_, timeout_ms, err_msg)) return false;
-    async_chain_target_ = 0ULL;
+    const uint64_t target = std::max(async_chain_target_, std::max(temp_ecb_targets_[0], temp_ecb_targets_[1]));
+    if (target == 0ULL) return true;
+    if (!wait_compute_cg(target, timeout_ms, err_msg)) return false;
+    async_chain_target_  = 0ULL;
+    temp_ecb_targets_[0] = 0ULL;
+    temp_ecb_targets_[1] = 0ULL;
     return true;
 }
 
@@ -6105,6 +6123,8 @@ bool DirectScalCard::launch_temp_chain_sync(const std::vector<ChainOpSpec>& ops,
     if (!compute_.inflight.empty()) {
         if (!wait_compute_cg(compute_.inflight.back().first, timeout_ms, err_msg)) return false;
     }
+    temp_ecb_targets_[0] = 0ULL;
+    temp_ecb_targets_[1] = 0ULL;
 
     if (tpc_sz > 0u) std::memcpy(ecb_host_, compiled.tpc_img.data(), tpc_sz);
     if (mme_sz > 0u) std::memcpy(ecb_host_ + tpc_aligned, compiled.mme_img.data(), mme_sz);
@@ -6152,6 +6172,109 @@ bool DirectScalCard::launch_temp_chain_sync(const std::vector<ChainOpSpec>& ops,
     reset_recipe_base_trackers();
     const bool ok = launch_chain_sync(tmp, nullptr, err_msg, timeout_ms);
     reset_recipe_base_trackers();
+    return ok;
+}
+
+bool DirectScalCard::launch_temp_chain_async(const std::vector<ChainOpSpec>& ops,
+                                             const ChainBuildOptions& opts,
+                                             std::string* err_msg,
+                                             double timeout_ms) {
+    if (!check_not_poisoned(err_msg)) return false;
+    if (!is_open()) {
+        if (err_msg) *err_msg = "DirectScalCard is not open";
+        return false;
+    }
+    if (ops.empty()) return true;
+    if (!has_async_chain()) return launch_temp_chain_sync(ops, opts, err_msg, timeout_ms);
+    if (!ensure_chain_sync_ready(err_msg)) return false;
+    if (!ecb_host_ || ecb_size_ < 512u) {
+        if (err_msg) *err_msg = "launch_temp_chain_async: ECB staging buffer unavailable";
+        return false;
+    }
+
+    ChainSyncConfig sync_cfg{};
+    sync_cfg.sm_index         = chain_sync_.sm_index;
+    sync_cfg.sm_base_addr     = chain_sync_.sm_base_addr;
+    sync_cfg.num_tpc          = chain_sync_.num_tpc;
+    sync_cfg.num_mme          = chain_sync_.num_mme;
+    sync_cfg.tpc_sink_sob_lbw = tpc_sink_sob_lbw_;
+    for (uint32_t k = 0u; k < ChainSyncState::kNumTpcSobs; ++k) sync_cfg.tpc_sobs[k] = chain_sync_.tpc_sobs[k];
+    for (uint32_t k = 0u; k < ChainSyncState::kNumMmeSobs; ++k) sync_cfg.mme_sobs[k] = chain_sync_.mme_sobs[k];
+    for (uint32_t i = 0u; i < chain_sync_.num_tpc && i < 24u; ++i) sync_cfg.mon_tpc[i] = chain_sync_.mon_tpc[i];
+    for (uint32_t j = 0u; j < chain_sync_.num_mme && j < 2u; ++j) sync_cfg.mon_mme[j] = chain_sync_.mon_mme[j];
+
+    ChainBuildOptions aopts = opts;
+    aopts.in_chain_sob_reset = true;
+    CompiledChainImages compiled{};
+    if (!compile_chain_images(ops, sync_cfg, aopts, compiled, err_msg)) {
+        return false;
+    }
+    const size_t tpc_sz      = compiled.tpc_op_count > 0u ? compiled.tpc_img.size() : 0u;
+    const size_t mme_sz      = compiled.mme_op_count > 0u ? compiled.mme_img.size() : 0u;
+    const size_t tpc_aligned = (tpc_sz + 255u) & ~static_cast<size_t>(255u);
+    const size_t total_bytes = tpc_aligned + mme_sz;
+    const size_t half_size   = (static_cast<size_t>(ecb_size_) / 2u) & ~static_cast<size_t>(255u);
+    if (total_bytes == 0u) return true;
+    if (total_bytes > half_size) {
+        return launch_temp_chain_sync(ops, opts, err_msg, timeout_ms);
+    }
+
+    const uint8_t slot = static_cast<uint8_t>(temp_ecb_slot_ & 1u);
+    temp_ecb_slot_     = static_cast<uint8_t>(slot ^ 1u);
+    if (temp_ecb_targets_[slot] != 0ULL) {
+        if (!wait_compute_cg(temp_ecb_targets_[slot], timeout_ms, err_msg)) return false;
+        temp_ecb_targets_[slot] = 0ULL;
+    }
+
+    const size_t slot_off = slot == 0u ? 0u : half_size;
+    if (tpc_sz > 0u) std::memcpy(ecb_host_ + slot_off, compiled.tpc_img.data(), tpc_sz);
+    if (mme_sz > 0u) std::memcpy(ecb_host_ + slot_off + tpc_aligned, compiled.mme_img.data(), mme_sz);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+
+    uint64_t base_va = ecb_dev_va_ + slot_off;
+    uint32_t base_ca = ecb_core_addr_ + static_cast<uint32_t>(slot_off);
+    if (ecb_hbm_dev_va_ != 0ULL) {
+        if (!memcpy_h2d(ecb_hbm_dev_va_ + slot_off, ecb_dev_va_ + slot_off, total_bytes, nullptr, err_msg)) {
+            return false;
+        }
+        base_va = ecb_hbm_dev_va_ + slot_off;
+        base_ca = ecb_hbm_core_addr_ + static_cast<uint32_t>(slot_off);
+    }
+
+    PreparedChain tmp{};
+    tmp.owner_scal         = scal_;
+    tmp.owner_instance_id  = scal_instance_id_;
+    tmp.kernel_epoch       = kernel_epoch_;
+    tmp.op_count           = compiled.op_count;
+    tmp.tpc_op_count       = compiled.tpc_op_count;
+    tmp.mme_op_count       = compiled.mme_op_count;
+    tmp.wave_op9_count     = compiled.wave_op9_count;
+    tmp.barrier_count      = compiled.barrier_count;
+    tmp.mme_eb_emitted     = compiled.mme_eb_emitted;
+    tmp.mme_eb_elided      = compiled.mme_eb_elided;
+    tmp.mme_eb_deferred    = compiled.mme_eb_deferred;
+    tmp.in_chain_sob_reset = compiled.in_chain_sob_reset;
+    tmp.used_sobs          = std::move(compiled.used_sobs);
+    if (tpc_sz > 0u) {
+        tmp.tpc_exec_dev_va    = base_va;
+        tmp.tpc_dyn_core_addr  = base_ca;
+        tmp.tpc_stat_chunks    = compiled.tpc_stat_chunks;
+        tmp.tpc_eng_off_chunks = compiled.tpc_eng_off_chunks;
+        tmp.tpc_single_static  = compiled.tpc_single_static;
+        tmp.tpc_image_bytes    = static_cast<uint32_t>(tpc_sz);
+    }
+    if (mme_sz > 0u) {
+        tmp.mme_exec_dev_va    = base_va + tpc_aligned;
+        tmp.mme_dyn_core_addr  = base_ca + static_cast<uint32_t>(tpc_aligned);
+        tmp.mme_stat_chunks    = compiled.mme_stat_chunks;
+        tmp.mme_eng_off_chunks = compiled.mme_eng_off_chunks;
+        tmp.mme_single_static  = compiled.mme_single_static;
+        tmp.mme_image_bytes    = static_cast<uint32_t>(mme_sz);
+    }
+    reset_recipe_base_trackers();
+    const bool ok = launch_chain_async(tmp, err_msg);
+    reset_recipe_base_trackers();
+    if (ok) temp_ecb_targets_[slot] = async_chain_target_;
     return ok;
 }
 

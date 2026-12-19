@@ -531,8 +531,8 @@ void Builder::place() {
                                          au256(uint64_t(m_exp) * up_rb) +
                                          au256(uint64_t(m_exp) * act_rb) +
                                          au256(uint64_t(cap) * sizeof(int32_t)) +
-                                         au256(uint64_t(m_exp) * sizeof(int32_t)) +
-                                         au256(uint64_t(m_exp) * sizeof(float)) + 4096ULL;
+                                         au256(uint64_t(cap) * sizeof(int32_t)) +
+                                         au256(uint64_t(cap) * sizeof(float)) + 4096ULL;
                 const uint64_t gu_total = au256(need_gu + 4096ULL) + scratch + 4096ULL;
                 std::unordered_map<std::string, uint32_t> gu_idx, rt_idx;
                 auto ends_with = [](const std::string& s, const char* suf) {
@@ -667,3 +667,4 @@ bool plan_mme_addrs(const ActivationPlan& plan, uint64_t arena_va, const OpDispa
 }
 
 } // namespace banz::act
+

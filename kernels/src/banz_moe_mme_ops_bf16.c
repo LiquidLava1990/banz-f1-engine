@@ -199,12 +199,41 @@ static inline void moe_gather_u8(tensor x_in,
     const int valid = (tok >= 0 && tok < t_max);
     int5 lp = (int5){0, tok, 0, 0, 0};
     int5 sp = (int5){0, m, 0, 0, 0};
-    #pragma clang loop unroll(disable)
-    for (int c = 0; c < chunks; ++c) {
-      const uchar256 v = valid ? v_u8_ld_tnsr_b(lp, x_in, 0) : zu;
-      v_u8_st_tnsr(sp, x_bkt, v, 0);
-      lp[0] += 256;
-      sp[0] += 256;
+    if (valid) {
+      int c = 0;
+      #pragma clang loop unroll(disable)
+      for (; c + 4 <= chunks; c += 4) {
+        const int5 lp0 = lp;
+        const int5 lp1 = (int5){lp[0] + 256, tok, 0, 0, 0};
+        const int5 lp2 = (int5){lp[0] + 512, tok, 0, 0, 0};
+        const int5 lp3 = (int5){lp[0] + 768, tok, 0, 0, 0};
+        const uchar256 v0 = v_u8_ld_tnsr_b(lp0, x_in, SW_L0CS);
+        const uchar256 v1 = v_u8_ld_tnsr_b(lp1, x_in, SW_L0CS);
+        const uchar256 v2 = v_u8_ld_tnsr_b(lp2, x_in, SW_L0CS);
+        const uchar256 v3 = v_u8_ld_tnsr_b(lp3, x_in, SW_L0CS);
+        v_u8_st_tnsr(sp, x_bkt, v0, 0);
+        sp[0] += 256;
+        v_u8_st_tnsr(sp, x_bkt, v1, 0);
+        sp[0] += 256;
+        v_u8_st_tnsr(sp, x_bkt, v2, 0);
+        sp[0] += 256;
+        v_u8_st_tnsr(sp, x_bkt, v3, 0);
+        sp[0] += 256;
+        lp[0] += 1024;
+      }
+      #pragma clang loop unroll(disable)
+      for (; c < chunks; ++c) {
+        const uchar256 v = v_u8_ld_tnsr_b(lp, x_in, SW_L0CS);
+        v_u8_st_tnsr(sp, x_bkt, v, 0);
+        lp[0] += 256;
+        sp[0] += 256;
+      }
+    } else {
+      #pragma clang loop unroll(disable)
+      for (int c = 0; c < chunks; ++c) {
+        v_u8_st_tnsr(sp, x_bkt, zu, 0);
+        sp[0] += 256;
+      }
     }
     if (wr_sc) {
       float out_s = 0.0f;
