@@ -294,6 +294,8 @@ static const LayoutRow kGeneratedLayouts[] = {
      "T:x_in,T:w_fp8,T:w_scales,T:route_expert,T:route_tok,T:route_weight,T:out,I:num_routes,I:num_tokens,I:fp8_fmt,I:x_per_route,I:use_router_w,I:accum_out,F:x_scale"},
     {"qwen4_conv1d_pf_bf16_v5", "kernels/src/qwen4_conv1d_pf_bf16_v5.c:26", "",
      "T:in_x,T:weight,T:conv_state_in,T:out_y,I:apply_silu,I:has_init_state,I:t_chunk,I:channels"},
+    {"qwen4_gdn_norm_sig_fast", "kernels/src/qwen4_gdn_norm_sig_fast.c:80", "",
+     "T:x_io,T:gamma,T:gate,F:epsilon"},
     {"qwen4_hc_mean_fast_v1b", "kernels/src/qwen4_hc_mean_fast_v1b.c:7", "",
      "T:a,T:b,T:c,T:out,I:mode,I:param0,F:scale"},
     {"qwen4_hc_ops_bf16", "kernels/src/qwen4_hc_ops_bf16.c:71", "",

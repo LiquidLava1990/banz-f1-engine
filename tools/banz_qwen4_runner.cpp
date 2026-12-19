@@ -7360,6 +7360,8 @@ public:
     bool         has_wy_fast = false;
     LoadedKernel k_sh_add_fast{};     // optional VLM-cached shared_gate_add_bf16 fast ELF
     bool         has_sh_add_fast = false;
+    LoadedKernel k_gdn_ns_fast{};     // optional fused 0-ULP GDN RMSNorm + sigmoid_mul ELF
+    bool         has_gdn_ns_fast = false;
     LoadedKernel k_diag_inv16{};      // gdn_diag_inv16_bf16.o
     LoadedKernel k_fused_norm_f8{};   // banz_fused_norm_hc_f8.o (zero-barrier FP8_143 fuse)
     LoadedKernel k_gdn_slim{};        // banz_decode_slim_kda_bf16.o (<24 KiB slim decode ELF)
@@ -12320,6 +12322,10 @@ public:
         {
             const char* env_sa = std::getenv("BANZ_SH_ADD_ELF");
             if (env_sa && env_sa[0]) add_opt(&k_sh_add_fast, env_sa, "qwen4_sh_add_fast", &has_sh_add_fast);
+        }
+        {
+            const char* env_ns = std::getenv("BANZ_GDN_NS_ELF");
+            if (env_ns && env_ns[0]) add_opt(&k_gdn_ns_fast, env_ns, "qwen4_gdn_norm_sig_fast", &has_gdn_ns_fast);
         }
         add_opt_multi(&k_diag_inv16,    "",                       "gdn_diag_inv16_bf16.o",       "gdn_diag_inv16_bf16",       &has_diag_inv16);
         add_opt_multi(&k_fused_norm_f8, p3_fused_norm_f8_elf_path,"banz_fused_norm_hc_f8.o",     "banz_fused_norm_hc_f8",     &has_fused_norm_f8);
@@ -19217,7 +19223,7 @@ public:
         static const bool log_pf_bk2 = (std::getenv("BANZ_PF_BREAKDOWN") && std::getenv("BANZ_PF_BREAKDOWN")[0] == '1');
         double bk2_gconv = 0.0, bk2_gwy = 0.0, bk2_gnorm = 0.0, bk2_gsig = 0.0;
         double hcb_norm = 0.0, hcb_wdn = 0.0, hcb_silu = 0.0, hcb_wup = 0.0, hcb_gm = 0.0, hcb_inj = 0.0, hcb_pa = 0.0, hcb_pm = 0.0;
-        double shb_gu = 0.0, shb_sw = 0.0, shb_dn = 0.0, shb_add = 0.0;
+        double shb_gu = 0.0, shb_sw = 0.0, shb_dn = 0.0, shb_add = 0.0, shb_wait = 0.0;
         double bk2_qnorm = 0.0, bk2_knorm = 0.0, bk2_qrope = 0.0, bk2_krope = 0.0, bk2_qfa = 0.0, bk2_qsig = 0.0;
         static const bool pf_fused_ns = (std::getenv("BANZ_PF_FUSED_NS") && std::getenv("BANZ_PF_FUSED_NS")[0] == '1');
         const bool pf_fused = levers.prefill_fused_ops && !(hook && hook->active);
@@ -19583,7 +19589,14 @@ public:
                         (wy_done_t > 0u) ? "gdn_rec_tail" : "gdn_rec", pf_allow_prep, timers.gdn_tpc_ms)) return false;
                 }
                 // Plain-w RMSNorm (offset=0.0f) + sigmoid(z) (z strided inside s_qkvz!)
-                if (pf_use_gdn_fused) {
+                if (has_gdn_ns_fast && k_gdn_ns_fast.va != 0ULL && (kGdnZDim % 1024u == 0u)) {
+                    if (!sync_tpc(make_tpc_params(k_gdn_ns_fast,
+                        {ge::make_tpc_tensor_2d(s_gdn_out, ge::kTpcDtBf16, kGdnZDim, T),
+                         make_tpc_1d(lw.gdn_norm, ge::kTpcDtBf16, 128u),
+                         make_tpc_2d_strided(s_qkvz + 8192ULL * 2ULL, ge::kTpcDtBf16, kGdnZDim, T, kGdnQkvzDim)},
+                        {f2u(kRmsEps)}, {T, 1, 1, 1, 1},
+                        {std::max(1u, (T + 23u) / 24u), 1, 1, 1, 1}), "gdn_ns_fast", false, bk2_gnorm)) return false;
+                } else if (pf_use_gdn_fused) {
                     if (!sync_tpc(p_gdn_norm_sig_fused(lw, T), "gdn_norm_sig_pf", false, timers.gdn_tpc_ms)) return false;
                 } else {
                     const uint32_t nrows = 32u * T;
@@ -19948,6 +19961,7 @@ public:
 #else
             constexpr bool wave_gate_up_only = false;
 #endif
+            bool ran_shared_async = false;
             // Pass-3 single-ECB batched MME MoE prefill (modes a/b exact, c2/c1 oracle-gated fail-closed;
             // requires linear N-fastest !swz_f8 weights; falls back cleanly to TPC prmoe when unavailable).
             if (!ran_mme_moe_pf && levers.mme_grouped_moe_prefill && has_moe_mme_ops && !swz_f8 &&
@@ -19968,6 +19982,61 @@ public:
                 mopts.sram_deq_bytes        = sram_free_tail_bytes;
                 mopts.swiglu_bf16_va        = k_swiglu.va;
                 mopts.swiglu_bf16_hash      = k_swiglu.code_hash;
+                static const bool pf_sh_async = (std::getenv("BANZ_PF_SH_ASYNC") && std::getenv("BANZ_PF_SH_ASYNC")[0] == '1');
+                static const bool pf_sh_sw_q_top = (std::getenv("BANZ_PF_SH_SW_QUAD") && std::getenv("BANZ_PF_SH_SW_QUAD")[0] == '1');
+                const bool can_sh_async = pf_sh_async && pf_sh_sw_q_top && has_moe_mme_ops &&
+                                          !(dense_fp8_loaded && levers.dense_fp8_mme) &&
+                                          (kMoeInter % 256u == 0u) && (T >= 16u);
+                uint64_t sh_async_tgt = 0ULL;
+                std::function<bool()> sh_launch_fn{};
+                std::function<bool()> sh_wait_fn{};
+                if (can_sh_async) {
+                    sh_launch_fn = [&]() -> bool {
+                        std::string serr;
+                        const auto* p_gu = get_or_prep_mme(M_pad, kHidden, kMoeGateUp, s_mixed, lw.sh_gate_up, s_sh_gu, ge::MmeDType::BF16);
+                        const auto* p_dn = get_or_prep_mme(M_pad, kMoeInter, kHidden, s_sh_act, lw.sh_down, s_sh_out, ge::MmeDType::BF16);
+                        const auto dum_s = banz_moe_mme::make_tpc_tensor(s_dummy, ge::kTpcDtBf16, 16u);
+                        const uint32_t sb0_s = std::max(1u, (T + 23u) / 24u);
+                        const std::array<ge::BlockTpcTensor, 6> ts_s = {
+                            ge::make_tpc_tensor_2d(s_sh_gu, ge::kTpcDtBf16, kMoeGateUp, T),
+                            dum_s,
+                            banz_moe_mme::make_tpc_tensor(s_dummy, ge::kTpcDtFp32, 16u),
+                            ge::make_tpc_tensor_2d(s_sh_act, ge::kTpcDtBf16, kMoeInter, T),
+                            banz_moe_mme::make_tpc_tensor(s_dummy, ge::kTpcDtFp32, 16u),
+                            dum_s,
+                        };
+                        const auto sw_tp = banz_moe_mme::make_moe_ops_params(
+                            k_moe_mme_ops.va, ts_s, 3, static_cast<int32_t>(kMoeInter), static_cast<int32_t>(T), 0,
+                            12, 0.0f, T, 1u, 1u, sb0_s, 1u, 1u, k_moe_mme_ops.code_hash);
+                        const auto* p_sw = get_or_prep_tpc(sw_tp);
+                        if (!p_gu || !p_sw || !p_dn) return false;
+                        auto sub_one = [&](const ge::PreparedLaunch& pl, uint64_t& out_tgt) -> bool {
+                            ge::CommandStreamBuilder ccb;
+                            if (!card.build_sync_launch_ccb(pl.engine_group, pl.exec_dev_va, pl.dyn_core_addr,
+                                                            pl.static_chunks, pl.single_static,
+                                                            pl.single_dynamic, pl.eng_offset_chunks, ccb, &serr)) {
+                                return false;
+                            }
+                            const bool ok = card.submit_compute_ccb(ccb.bytes(), &out_tgt, nullptr, &serr);
+                            card.reset_recipe_base_trackers();
+                            return ok;
+                        };
+                        uint64_t t1 = 0ULL, t2 = 0ULL, t3 = 0ULL;
+                        if (!sub_one(*p_gu, t1)) return false;
+                        if (!sub_one(*p_sw, t2)) { (void)card.wait_compute_cg(t1, 15000.0, &serr); return false; }
+                        if (!sub_one(*p_dn, t3)) { (void)card.wait_compute_cg(t2, 15000.0, &serr); return false; }
+                        sh_async_tgt = t3;
+                        ran_shared_async = true;
+                        return true;
+                    };
+                    sh_wait_fn = [&]() -> bool {
+                        const double tw0 = now_ms();
+                        std::string werr;
+                        const bool ok = card.wait_compute_cg(sh_async_tgt, 15000.0, &werr);
+                        shb_wait += (now_ms() - tw0);
+                        return ok;
+                    };
+                }
                 const double t_moe0 = now_ms();
                 ran_mme_moe_pf = moe_mme_ctx.try_run_layer(
                     card, has_fp8_mme ? fp8_mme_cache : mme_cache,
@@ -20012,7 +20081,9 @@ public:
                         const bool ok = async_stream.wait_cg(cg_tgt, 15000.0);
                         card.free_prepared_launch(pl);
                         return ok;
-                    });
+                    },
+                    sh_launch_fn,
+                    sh_wait_fn);
                 if (ran_mme_moe_pf) timers.moe_gu_ms += (now_ms() - t_moe0);
             }
             if (!ran_mme_moe_pf) {
@@ -20064,7 +20135,8 @@ public:
                     "moe_sum", false, timers.moe_sum_ms)) return false;
             }
             }
-            // Shared expert
+            // Shared expert (skipped when already executed asynchronously inside try_run_layer)
+            if (!ran_shared_async) {
             const bool sh_df8_pf = dense_fp8_loaded && levers.dense_fp8_mme && has_moe_mme_ops &&
                                    has_swiglu_f8_for(kMoeInter) &&
                                    dense_fp8_w_scale_map.count(lw.sh_down) != 0u;
@@ -20105,6 +20177,7 @@ public:
                 }
                 if (!pf_mme(M_pad, T, kMoeInter, kHidden, s_sh_act, lw.sh_down, s_sh_out, false, shb_dn)) return false;
             }
+            } // !ran_shared_async
             const LoadedKernel& sh_add_k = (has_sh_add_fast && k_sh_add_fast.va != 0ULL) ? k_sh_add_fast : k_hc_ops;
             if (!sync_tpc(make_tpc_params(sh_add_k,
                 {ge::make_tpc_tensor_2d(s_mixed, ge::kTpcDtBf16, kHidden, T),
@@ -20267,8 +20340,8 @@ public:
                 (unsigned long long)wy_ctx.layers_dispatched);
             std::fprintf(stderr, "[PF-BK2] T=%u pos0=%u g_conv=%.1f g_wy=%.1f g_norm=%.1f g_sig=%.1f q_norm=%.1f k_norm=%.1f q_rope=%.1f k_rope=%.1f q_fa=%.1f q_sig=%.1f\n",
                 T, pos0, bk2_gconv, bk2_gwy, bk2_gnorm, bk2_gsig, bk2_qnorm, bk2_knorm, bk2_qrope, bk2_krope, bk2_qfa, bk2_qsig);
-            std::fprintf(stderr, "[HC-SH] T=%u pos0=%u norm=%.1f wdn=%.1f silu=%.1f wup=%.1f gm=%.1f inj=%.1f pa=%.1f pm=%.1f | sh_gu=%.1f sh_sw=%.1f sh_dn=%.1f sh_add=%.1f\n",
-                T, pos0, hcb_norm, hcb_wdn, hcb_silu, hcb_wup, hcb_gm, hcb_inj, hcb_pa, hcb_pm, shb_gu, shb_sw, shb_dn, shb_add);
+            std::fprintf(stderr, "[HC-SH] T=%u pos0=%u norm=%.1f wdn=%.1f silu=%.1f wup=%.1f gm=%.1f inj=%.1f pa=%.1f pm=%.1f | sh_gu=%.1f sh_sw=%.1f sh_dn=%.1f sh_w=%.1f sh_add=%.1f\n",
+                T, pos0, hcb_norm, hcb_wdn, hcb_silu, hcb_wup, hcb_gm, hcb_inj, hcb_pa, hcb_pm, shb_gu, shb_sw, shb_dn, shb_wait, shb_add);
             std::fprintf(stderr, "[MOE-BK] d2h_p=%.1f ecb=%.1f h2d=%.1f gat=%.1f dgu=%.1f mgu=%.1f sw=%.1f ddn=%.1f mdn=%.1f scat=%.1f L=%llu nact=%llu nuniq=%llu mtot=%llu sram=%llu hit=%llu miss=%llu\n",
                 moe_mme_ctx.bk_d2h_plan_ms, moe_mme_ctx.bk_ecb_build_ms, moe_mme_ctx.bk_h2d_ms,
                 moe_mme_ctx.bk_gather_ms, moe_mme_ctx.bk_deq_gu_ms, moe_mme_ctx.bk_mme_gu_ms,

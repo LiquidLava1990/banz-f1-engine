@@ -2870,7 +2870,9 @@ public:
                        std::function<bool(void*, uint64_t, size_t)> d2h_fn,
                        std::function<bool(const ge::TpcLaunchParams&, const char*)> run_tpc_fn,
                        std::function<bool(const ge::TpcLaunchParams&, uint64_t&, ge::PreparedLaunch&)> submit_tpc_async_fn = {},
-                       std::function<bool(uint64_t, ge::PreparedLaunch&)> wait_tpc_async_fn = {}) {
+                       std::function<bool(uint64_t, ge::PreparedLaunch&)> wait_tpc_async_fn = {},
+                       std::function<bool()> launch_shared_async_fn = {},
+                       std::function<bool()> wait_shared_async_fn = {}) {
         if (!pool_ready || moe_ops_va == 0ULL || T == 0u) return false;
         const uint32_t gu_n = 2u * I_local;
         // Strict kernel preconditions: TP1 (I=512), TP2 (I=256), and TP4 SramBf16 (I=128 via swiglu_bf16.o).
@@ -2900,6 +2902,16 @@ public:
             return std::chrono::duration<double, std::milli>(C::now().time_since_epoch()).count();
         };
         const double mbk_t0 = mbk_now();
+        static const bool sh_async_pre = (std::getenv("BANZ_PF_SH_ASYNC_PRE") && std::getenv("BANZ_PF_SH_ASYNC_PRE")[0] == '1');
+        bool sh_async_inflight = false;
+        struct ShAsyncGuard {
+            bool& inflight;
+            std::function<bool()>& wait_fn;
+            ~ShAsyncGuard() { if (inflight && wait_fn) (void)wait_fn(); }
+        } sh_guard{sh_async_inflight, wait_shared_async_fn};
+        if (sh_async_pre && launch_shared_async_fn) {
+            if (launch_shared_async_fn()) sh_async_inflight = true;
+        }
         const ge::MmeDescriptorCache& cache = has_extra_cache ? extra_cache : primary_cache;
         const size_t total_routes = static_cast<size_t>(T) * top_k;
         const uint64_t r_bytes = static_cast<uint64_t>(total_routes) * 4ULL;
@@ -2923,6 +2935,9 @@ public:
         } else {
             if (!d2h_fn(h_ids.data(), topk_ids_va, total_routes * sizeof(int32_t))) return false;
             if (!d2h_fn(h_w.data(), topk_w_va, total_routes * sizeof(float))) return false;
+        }
+        if (!sh_async_pre && launch_shared_async_fn) {
+            if (launch_shared_async_fn()) sh_async_inflight = true;
         }
 
         auto& plan = fast_sc.plan;
@@ -3168,6 +3183,11 @@ public:
             if (!h2d_fn(slab.data(), sb, size_t(h2d_end))) return false;
             const double tp_h1 = mbk_now();
             bk_h2d_ms += (tp_h1 - tp_h0);
+            if (sh_async_inflight && wait_shared_async_fn) {
+                const bool swok = wait_shared_async_fn();
+                sh_async_inflight = false;
+                if (!swok) return false;
+            }
             // Stage 1: Gather + deq_gu_m1
             const auto dum = banz_moe_mme::make_tpc_tensor(dummy_va, ge::kTpcDtBf16, 16u);
             const uint32_t mb0 = std::max(1u, static_cast<uint32_t>((m_tot + 23ULL) / 24ULL));

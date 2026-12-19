@@ -99,10 +99,10 @@ MME_BATCH_ROWS_P7: Tuple[int, ...] = (
 SHORTLIST_VOCAB_SIZE: int = 32768
 CANONICAL_KV_BLOCK_TOKENS: int = 128
 # 126 mapped kernels, 4 diagnostic companions and 4 runner variants in kernels/src, plus 7 standalone kernels.
-ELF_CATALOG_TOTAL: int = 137
+ELF_CATALOG_TOTAL: int = 138
 ELF_CATALOG_TOTAL_W16: int = 85
 ELF_CATALOG_TOTAL_W20: int = 98
-ELF_CATALOG_TOTAL_W23: int = 144
+ELF_CATALOG_TOTAL_W23: int = 145
 DEFAULT_TPC_KERNELS_DIR = REPO_ROOT / "tpc_kernels"
 
 # Standalone Direct-SCAL TPC-C kernels in tpc_kernels/.
@@ -327,6 +327,10 @@ RUNNER_VARIANT_KERNELS: Dict[str, Tuple[str, str]] = {
     "qwen4_hc_post_norm_fast.c": (
         "qwen4_hc_post_norm_fused_bf16.c",
         "Fast 4x-unrolled VLM-cached fused 4-stream HC post-mix + RMSNorm kernel (0-ULP bit-exact); banz_qwen4_runner only",
+    ),
+    "qwen4_gdn_norm_sig_fast.c": (
+        "rms_norm_bf16.c",
+        "Zero-spill 0-ULP bit-exact fused GDN RMSNorm + sigmoid_mul prefill kernel; banz_qwen4_runner only",
     ),
     "qwen4_hc_mean_fast_v1b.c": (
         "qwen4_hc_ops_bf16.c",
