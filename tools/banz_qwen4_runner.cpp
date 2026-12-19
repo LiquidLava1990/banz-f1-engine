@@ -25387,9 +25387,21 @@ public:
         const uint32_t V_df2 = hook ? kVocabSize : df2_active_vocab();
         // [W20-DFLASH2-WIDE-K] Keep M_lm=7 compact path for B==1 && blk==8; disable compact_tk for
         // K=12/16 so lm_head hits ALREADY-baked M=12/16 shapes in `.bzf1` (ZERO MME rebake!).
-        const bool compact_tk = (!hook && B == 1u && blk == kDf2BlockSize);
-        const uint32_t M_lm = compact_tk ? (blk - 1u) : M;
-        const uint64_t hf_lm_va = compact_tk ? (s_df2_hf + uint64_t(kHidden) * 2ULL) : s_df2_hf;
+        static const bool q449_compact_tk_bn = [] {
+            const char* e = std::getenv("BANZ_DF2_COMPACT_TK_BN");
+            return (!e || !*e) ? true : (std::atoi(e) != 0);
+        }();
+        const uint32_t m_lm_bn = B * (blk - 1u);
+        const bool bn_fp8_lm = (!hook) && use_lm_head_fp8_for(m_lm_bn, V_df2);
+        const bool compact_bn = q449_compact_tk_bn && !hook && B > 1u && blk >= 2u &&
+                                s_df2_fc_out != 0ULL && m_lm_bn <= std::max<uint32_t>(max_m, 64u) &&
+                                get_mme_tmpl(m_lm_bn, kHidden, V_df2,
+                                             bn_fp8_lm ? ge::MmeDType::FP8_143 : ge::MmeDType::BF16,
+                                             /*quiet=*/true) != nullptr;
+        const bool compact_tk = (!hook && B == 1u && blk == kDf2BlockSize) || compact_bn;
+        const uint32_t M_lm = compact_tk ? m_lm_bn : M;
+        const uint64_t hf_lm_va = compact_bn ? s_df2_fc_out
+                                : (compact_tk ? (s_df2_hf + uint64_t(kHidden) * 2ULL) : s_df2_hf);
         const bool use_df2_lm_fp8 = (!hook) && use_lm_head_fp8_for(M_lm, V_df2);
 
         const uint64_t df2_sh = q446_slots_hash(B, slot_ids);
@@ -25887,6 +25899,19 @@ public:
                         if (!et(p_df2_conv2(s_df2_ao, s_df2_cf, dl.mlp_base_k, s_df2_ao2, 1u, M, blk))) return false;
                         if (!et(p_df2_res_rmsnorm(s_df2_ao2, s_df2_x, ng, s_df2_x, no, M))) return false;
                     }
+                }
+                if (compact_bn) {
+                    const uint32_t pk_w = (blk - 1u) * kHidden;
+                    const uint32_t pk_g0 = pk_w / 128u;
+                    const auto dd_pk = make_tpc_1d(s_dummy, ge::kTpcDtBf16, 16u);
+                    uint32_t pb0 = 1u, pb1 = 1u;
+                    choose_boxes_2d(pk_g0, B, pb0, pb1, 24u);
+                    if (!et(make_tpc_params(k_hc_ops,
+                        {make_tpc_2d_strided(s_df2_hf + uint64_t(kHidden) * 2ULL,
+                                             ge::kTpcDtBf16, pk_w, B, blk * kHidden),
+                         dd_pk, dd_pk,
+                         ge::make_tpc_tensor_2d(s_df2_fc_out, ge::kTpcDtBf16, pk_w, B)},
+                        {3u, 1u, f2u(1.0f)}, {pk_g0, B, 1u, 1u, 1u}, {pb0, pb1, 1u, 1u, 1u}))) return false;
                 }
                 if (use_split_topk) {
                     // [Fable #18] 21-TPC 3-way 128-aligned column split on UNCHANGED `dsa_kpool_topk_bf16.o`!
@@ -26743,7 +26768,12 @@ public:
         ck = fnv1a_pod(ck, has_init);
         ck = fnv1a_pod(ck, uint8_t(do_tap_capture));
         ck = fnv1a_pod(ck, uint8_t(early_ov));
+        static const bool q450_ver_paired_dn_ck = [] {
+            const char* e = std::getenv("BANZ_VERIFY_PAIRED_DN");
+            return (!e || !*e) ? true : (std::atoi(e) != 0);
+        }();
         ck = fnv1a_pod(ck, uint8_t(use_early_ov_fused));
+        ck = fnv1a_pod(ck, uint8_t(q450_ver_paired_dn_ck && has_paired_down));
         ck = fnv1a_pod(ck, uint8_t(use_post_norm));
         ck = fnv1a_pod(ck, uint8_t(use_moe_epi));
         ck = fnv1a_pod(ck, uint8_t(use_gdn_fused));
@@ -27787,7 +27817,11 @@ public:
                             if (!et(p_f8_quant_only(s_exp_act, s_exp_act_f8, s_exp_act_f8_sc, kMoeInter, nr_r))) return false;
                         }
                     }
-                    if (!et(p_prmoe_dn(lw, T, true))) return false;
+                    static const bool q450_ver_paired_dn = [] {
+                        const char* e = std::getenv("BANZ_VERIFY_PAIRED_DN");
+                        return (!e || !*e) ? true : (std::atoi(e) != 0);
+                    }();
+                    if (!et(p_prmoe_dn(lw, T, true, q450_ver_paired_dn))) return false;
                 } else if (!ran_mme_moe_v) {
                     if (!did_v_router) {
                         if (!em(kHidden, kNumExperts, s_mixed, lw.router_w, s_rlogits)) return false;
@@ -28004,7 +28038,7 @@ public:
         }
         if (!use_incr_deq_v8) {
             for (uint32_t b = 0u; b < B; ++b) {
-                const uint32_t sb = (B == 1u) ? slot0 : b;
+                const uint32_t sb = slot_ids ? slot_ids[b] : ((B == 1u) ? slot0 : b);
                 if (sb < kMaxBatchHard) slot_deq_pl_valid_hi[sb] = 0u;
             }
         }
