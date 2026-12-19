@@ -287,6 +287,18 @@ public:
         return run(w, err);
     }
 
+    uint32_t max_prefix_truncate_room() const override {
+        return prefix_truncate_room_ == std::numeric_limits<uint32_t>::max() ? 0u : prefix_truncate_room_;
+    }
+
+    bool resume_slot(uint32_t slot_id, std::span<const int32_t> tail, uint64_t committed,
+                     bool clear_mtp, std::string& err) override {
+        (void)clear_mtp;
+        if (!rollback_slot(slot_id, tail, committed, err)) return false;
+        if (slot_id < mtp_slots_.size()) mtp_slots_[slot_id].reset();
+        return true;
+    }
+
     void stop() {
         {
             const std::lock_guard<std::mutex> lock(mu_);
@@ -438,8 +450,13 @@ private:
 
     void note_verify_depth(const ss::Rank& r) {
         const uint32_t depth = cfg_.mtp ? ss::max_verify_depth(r) : 0u;
+        const ss::ChunkLimits lim = ss::chunk_limits(r.views, r.chunk, r.max_bucket);
+        const uint32_t min_room   = std::min(lim.ring_room, lim.tail_room);
+        const uint32_t raw_room   = min_room > 0u ? (min_room - 1u) : 0u;
+        const uint32_t troom      = raw_room > 16u ? (raw_room - 16u) : 0u;
         const std::lock_guard<std::mutex> lock(mu_);
-        verify_depth_ = std::min(verify_depth_, depth);
+        verify_depth_         = std::min(verify_depth_, depth);
+        prefix_truncate_room_ = std::min(prefix_truncate_room_, troom);
     }
 
     void note_free(ss::Rank& r) {
@@ -503,7 +520,8 @@ private:
     bool                                   failed_   = false;
     bool                                   stopped_  = false;
     uint64_t                               free_hbm_ = ge::kGaudi2UsableHbmBytes;
-    uint32_t                               verify_depth_ = std::numeric_limits<uint32_t>::max();
+    uint32_t                               verify_depth_         = std::numeric_limits<uint32_t>::max();
+    uint32_t                               prefix_truncate_room_ = std::numeric_limits<uint32_t>::max();
     std::string                            err_;
 };
 

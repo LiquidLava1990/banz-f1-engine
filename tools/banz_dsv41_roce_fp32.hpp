@@ -495,7 +495,7 @@ inline bool init_roce_fp32_hook(RoceFp32State& state,
                         }
                         std::string perr;
                         ::ge::PreparedLaunch pl{};
-                        if (rk.prepared.size() >= 512u) {
+                        if (rk.prepared.size() >= 64u) {
                             for (auto& kv : rk.prepared) rk.card->free_prepared_launch(kv.second);
                             rk.prepared.clear();
                         }
@@ -562,7 +562,7 @@ inline bool init_roce_fp32_hook(RoceFp32State& state,
                         params.small_vlm = rk.bf16_kernel.small_vlm;
                         std::string perr;
                         ::ge::PreparedLaunch pl{};
-                        if (rk.bf16_prepared.size() >= 512u) {
+                        if (rk.bf16_prepared.size() >= 64u) {
                             for (auto& kv : rk.bf16_prepared) rk.card->free_prepared_launch(kv.second);
                             rk.bf16_prepared.clear();
                         }

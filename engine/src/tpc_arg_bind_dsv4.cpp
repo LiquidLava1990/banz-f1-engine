@@ -142,7 +142,7 @@ void rule_dsv4_engram_gate(Rule& r) {
     r.f32_fixed("inv_sqrt_d", static_cast<float>(1.0 / std::sqrt(static_cast<double>(dim))));
     r.f32("clamp", 1e-6f);
     r.i32("use_mask", 1);
-    r.space2(copies, t);
+    r.space2_1wave(copies, t);
 }
 
 // banz_dsv4_moe_combine_f32.c: {ceil(D/128), N}. route_out is the expert GEMM output, a BF16 view [D, rows] whose
@@ -232,7 +232,7 @@ void rule_dsv4_hc_mixes(Rule& r) {
     checked(r, "mixes", tensor_2d(0, kF32, t, mixes));
     checked(r, "ms", tensor_1d(0, kF32, t));
     r.i32("flags", 1);
-    r.space2(mixes / 8u, t);
+    r.space2_1wave(mixes / 8u, t);
 }
 
 // log2 of the expert parallel world when it is 1, 2, 4 or 8 ranks that own every expert e as e % world; else -1.
@@ -303,7 +303,7 @@ void rule_dsv41_csa_pool(Rule& r) {
     checked(r, "score_state", tensor_4d(0, kF32, d.width, d.ring, 1u, d.slots));
     checked(r, "out", tensor_2d(0, kBf16, d.width, t));
     r.i32_fixed("ratio", static_cast<int32_t>(d.ratio));
-    r.space2(d.width / 128u, t);
+    r.space2_1wave(d.width / 128u, t);
 }
 
 // The KV write's sizes: width, mode and ratio from its node; rows a ring or block and chat slots or blocks from dst.
@@ -375,7 +375,7 @@ void rule_dsv41_kv_write(Rule& r) {
     r.view("dst");
     r.i32_fixed("mode", static_cast<int32_t>(d.mode));
     r.i32_fixed("ratio", static_cast<int32_t>(d.ratio));
-    r.space2(d.width / 128u, t);
+    r.space2_1wave(d.width / 128u, t);
 }
 
 } // namespace

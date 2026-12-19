@@ -108,6 +108,12 @@ public:
         choose_boxes(boxes(), g0, g1, b0, b1);
         space({g0, g1, 1u}, {b0, b1, 1u});
     }
+    // 2D index space packed to a single 24-TPC wave (BoxPolicy::QwenFast).
+    void space2_1wave(uint32_t g0, uint32_t g1) {
+        uint32_t b0 = 1u, b1 = 1u;
+        choose_boxes(BoxPolicy::QwenFast, g0, g1, b0, b1);
+        space({g0, g1, 1u}, {b0, b1, 1u});
+    }
     void fail(const std::string& msg) {
         if (error.empty()) error = msg;
     }

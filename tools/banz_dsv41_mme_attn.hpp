@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -161,6 +162,19 @@ struct MmeAttnCache {
         uint32_t kind     = 0u;
         size_t   slab_off = 0u;
     };
+    struct BuildWorkerScratch {
+        std::vector<uint32_t> ring_ep, ring_uid, comp_ep, comp_uid;
+        uint32_t              flat_epoch = 1u;
+        std::vector<uint64_t> ht_keys;
+        std::vector<uint32_t> ht_vals;
+        std::vector<uint32_t> ht_epoch;
+        uint32_t              cur_ht_epoch = 1u;
+        std::vector<TileMeta> metas;
+        std::vector<uint32_t> slab;
+        uint32_t              max_u = 0u;
+        uint64_t              fast_cnt = 0u;
+    };
+    std::vector<BuildWorkerScratch> build_workers;
     struct SharedLayerTiles {
         std::vector<TileMeta> metas;
         std::vector<uint32_t> slab;
@@ -828,199 +842,283 @@ struct MmeAttnCache {
                 return true;
             };
 
-            if (w > 0 && static_cast<int32_t>(ring_ep.size()) < rr) {
-                ring_ep.assign(size_t(rr), 0u);
-                ring_uid.assign(size_t(rr), 0u);
-            }
-            const int32_t max_ci = std::max(0, max_kv_len - w);
-            if (needs_bt && max_ci <= 131072 && static_cast<int32_t>(comp_ep.size()) < max_ci) {
-                comp_ep.assign(size_t(max_ci), 0u);
-                comp_uid.assign(size_t(max_ci), 0u);
-            }
-
-            size_t qc_offs[128];
-            for (uint32_t qc = 0u; qc < n_qchunks; ++qc) {
-                const uint32_t q0 = qc * kMmeAttnBq;
-                const uint32_t q1 = std::min(q0 + kMmeAttnBq, eff_rows);
-                const size_t base_meta = tile_metas.size();
-                uint32_t u_tot = 0u;
-                uint32_t n_qc_tiles = 0u;
-
-                // Check if all active queries in [q0, q1) share one slot (enables L1/L2 flat epoch path).
-                int32_t common_slot = -2;
-                uint32_t common_q = q0;
-                bool same_slot = (max_ci <= 131072);
-                for (uint32_t q = q0; q < q1; ++q) {
+            // Pre-fetch block_tables rows for all unique active slots once on the owner thread so
+            // parallel q-chunk builders never touch device PDMA or mutate step_bt_rows.
+            if (needs_bt) {
+                for (uint32_t q = 0u; q < eff_rows; ++q) {
                     if (seq_meta[size_t(q) * 4u + 1u] < 0) continue;
                     const int32_t sl = h_row_slots[q];
-                    if (common_slot == -2) { common_slot = sl; common_q = q; }
-                    else if (sl != common_slot) { same_slot = false; break; }
+                    if (sl < 0) continue;
+                    const int32_t* dummy_bt = nullptr;
+                    if (!get_bt_row(sl, q, dummy_bt)) return false;
                 }
+            }
 
-                if (same_slot && common_slot >= 0) {
-                    if (prof_on) ++ma_fast;
-                    if (++flat_epoch == 0u) {
-                        std::fill(ring_ep.begin(), ring_ep.end(), 0u);
-                        std::fill(comp_ep.begin(), comp_ep.end(), 0u);
-                        flat_epoch = 1u;
+            const int32_t max_ci = std::max(0, max_kv_len - w);
+            const uint32_t n_thr = (n_qchunks >= 8u && eff_rows >= 512u)
+                                       ? std::min<uint32_t>(8u, n_qchunks / 2u)
+                                       : 1u;
+            if (build_workers.size() < n_thr) build_workers.resize(n_thr);
+
+            auto run_worker = [&](uint32_t tid, uint32_t qc_beg, uint32_t qc_end) {
+                BuildWorkerScratch& ws = build_workers[tid];
+                ws.metas.clear();
+                ws.slab.clear();
+                ws.max_u = 0u;
+                ws.fast_cnt = 0u;
+                if (w > 0 && static_cast<int32_t>(ws.ring_ep.size()) < rr) {
+                    ws.ring_ep.assign(size_t(rr), 0u);
+                    ws.ring_uid.assign(size_t(rr), 0u);
+                }
+                if (needs_bt && max_ci <= 131072 && static_cast<int32_t>(ws.comp_ep.size()) < max_ci) {
+                    ws.comp_ep.assign(size_t(max_ci), 0u);
+                    ws.comp_uid.assign(size_t(max_ci), 0u);
+                }
+                auto w_alloc_tile = [&](uint32_t qc, size_t& out_off) {
+                    out_off = ws.slab.size();
+                    ws.slab.resize(out_off + kTileWords);
+                    uint32_t* base = ws.slab.data() + out_off;
+                    std::fill_n(base, kMmeAttnBk, 0xFFFFFFFFu);
+                    std::memset(base + 2048u, 0, kMmeAttnBk * sizeof(uint32_t));
+                    std::memset(base + 4096u, 0, kMmeAttnBq * kMmeAttnMaskW * sizeof(uint32_t));
+                    ws.metas.push_back(TileMeta{qc, 0u, out_off});
+                };
+                auto w_reset_ht = [&]() {
+                    if (ws.ht_keys.size() != (kHtMask + 1u)) {
+                        ws.ht_keys.assign(kHtMask + 1u, 0ULL);
+                        ws.ht_vals.assign(kHtMask + 1u, 0u);
+                        ws.ht_epoch.assign(kHtMask + 1u, 0u);
+                        ws.cur_ht_epoch = 1u;
                     }
-                    const uint32_t ep = flat_epoch;
-                    const int32_t rslot = (w > 0 && common_slot < rs) ? common_slot : -1;
-                    const int32_t ring_pb = ~rslot;
-                    const int32_t* bt_row = nullptr;
-                    uint32_t* rep = ring_ep.data();
-                    uint32_t* ruid = ring_uid.data();
-                    uint32_t* cep = comp_ep.data();
-                    uint32_t* cuid = comp_uid.data();
-
-                    for (uint32_t q = q0; q < q1; ++q) {
-                        const uint32_t ql = q - q0;
-                        const int32_t kv_len = seq_meta[size_t(q) * 4u + 0u];
-                        const int32_t q_pos  = seq_meta[size_t(q) * 4u + 1u];
-                        const int32_t sc     = std::min<int32_t>(seq_meta[size_t(q) * 4u + 3u],
-                                                                 static_cast<int32_t>(lp.list_width));
-                        if (q_pos < 0 || sc <= 0 || kv_len <= 0) continue;
-                        const int32_t qw = (w > 0) ? (w_pow2 ? (q_pos & w_mask) : (q_pos % w)) : 0;
-                        const int32_t qr = (w > 0) ? (q_pos % rr) : 0;
-                        const int32_t* lst = mask_lst.data() + size_t(q) * lp.list_width;
-                        const uint32_t m_row_off = 4096u + ql * kMmeAttnMaskW;
-
-                        for (int32_t s = 0; s < sc; ++s) {
-                            const int32_t e = lst[s];
-                            if (e < 0 || e >= kv_len) continue;
-                            uint32_t uid = 0u;
-                            if (e < w) {
-                                if (e > q_pos || rslot < 0) continue;
-                                int32_t back = w_pow2 ? ((qw - e) & w_mask) : (qw - e + (qw < e ? w : 0));
-                                int32_t row = qr - back;
-                                if (row < 0) row += rr;
-                                if (rep[row] == ep) {
-                                    uid = ruid[row];
-                                } else {
-                                    uid = u_tot++;
-                                    rep[row] = ep;
-                                    ruid[row] = uid;
-                                    const uint32_t ti = uid >> 10u;
-                                    if (ti >= n_qc_tiles) {
-                                        size_t off = 0u;
-                                        while (n_qc_tiles <= ti) {
-                                            alloc_tile(qc, off);
-                                            qc_offs[n_qc_tiles++] = off;
-                                        }
-                                    }
-                                    uint32_t* b = tile_slab.data() + qc_offs[ti];
-                                    const uint32_t loc = uid & 1023u;
-                                    b[loc] = static_cast<uint32_t>(ring_pb);
-                                    b[2048u + loc] = static_cast<uint32_t>(row);
-                                }
-                            } else {
-                                const int32_t ci = e - w;
-                                if (cep[ci] == ep) {
-                                    uid = cuid[ci];
-                                } else {
-                                    const int32_t lb = bt_pow2 ? (ci >> bt_shift) : (ci / bt_tok);
-                                    if (lb >= rb) continue;
-                                    if (bt_row == nullptr) {
-                                        if (!get_bt_row(common_slot, common_q, bt_row)) return false;
-                                    }
-                                    const int32_t phys = bt_row[lb];
-                                    if (phys < 0 || phys >= n_cb) continue;
-                                    const int32_t sl = bt_pow2 ? (ci & bt_mask) : (ci % bt_tok);
-                                    uid = u_tot++;
-                                    cep[ci] = ep;
-                                    cuid[ci] = uid;
-                                    const uint32_t ti = uid >> 10u;
-                                    if (ti >= n_qc_tiles) {
-                                        size_t off = 0u;
-                                        while (n_qc_tiles <= ti) {
-                                            alloc_tile(qc, off);
-                                            qc_offs[n_qc_tiles++] = off;
-                                        }
-                                    }
-                                    uint32_t* b = tile_slab.data() + qc_offs[ti];
-                                    const uint32_t loc = uid & 1023u;
-                                    b[loc] = static_cast<uint32_t>(phys);
-                                    b[2048u + loc] = static_cast<uint32_t>(sl);
-                                }
-                            }
-                            const uint32_t ti = uid >> 10u;
-                            const uint32_t loc = uid & 1023u;
-                            tile_slab[qc_offs[ti] + m_row_off + (loc >> 5u)] |= (1u << (loc & 31u));
+                    if (++ws.cur_ht_epoch == 0u) {
+                        std::fill(ws.ht_epoch.begin(), ws.ht_epoch.end(), 0u);
+                        ws.cur_ht_epoch = 1u;
+                    }
+                };
+                auto w_ht_find_or_insert = [&](uint64_t key, uint32_t next_id, uint32_t& out_id) -> bool {
+                    uint32_t idx = static_cast<uint32_t>(mix(key, 0x9e3779b97f4a7c15ULL)) & kHtMask;
+                    while (true) {
+                        if (ws.ht_epoch[idx] != ws.cur_ht_epoch) {
+                            ws.ht_epoch[idx] = ws.cur_ht_epoch;
+                            ws.ht_keys[idx]  = key;
+                            ws.ht_vals[idx]  = next_id;
+                            out_id           = next_id;
+                            return true;
                         }
+                        if (ws.ht_keys[idx] == key) {
+                            out_id = ws.ht_vals[idx];
+                            return false;
+                        }
+                        idx = (idx + 1u) & kHtMask;
                     }
-                } else {
-                    // General multi-slot fallback via epoch-stamped hash table
-                    reset_ht();
-                    for (uint32_t q = q0; q < q1; ++q) {
-                        const uint32_t ql = q - q0;
-                        const int32_t kv_len = seq_meta[size_t(q) * 4u + 0u];
-                        const int32_t q_pos  = seq_meta[size_t(q) * 4u + 1u];
-                        const int32_t sc     = std::min<int32_t>(seq_meta[size_t(q) * 4u + 3u],
-                                                                 static_cast<int32_t>(lp.list_width));
-                        const int32_t slot   = h_row_slots[q];
-                        if (q_pos < 0 || sc <= 0 || kv_len <= 0) continue;
-                        const int32_t qw = (w > 0) ? (q_pos % w) : 0;
-                        const int32_t qr = (w > 0) ? (q_pos % rr) : 0;
-                        const int32_t rslot = (w > 0 && slot >= 0 && slot < rs) ? slot : -1;
-                        const int32_t* bt_row = nullptr;
-                        const int32_t* lst = mask_lst.data() + size_t(q) * lp.list_width;
-                        const uint32_t m_row_off = 4096u + ql * kMmeAttnMaskW;
+                };
+                auto w_lookup_bt = [&](int32_t slot) -> const int32_t* {
+                    const uint64_t bkey = mix(lp.bt_va, static_cast<uint64_t>(uint32_t(slot)));
+                    auto bit = step_bt_rows.find(bkey);
+                    return (bit != step_bt_rows.end()) ? bit->second.data() : nullptr;
+                };
 
-                        for (int32_t s = 0; s < sc; ++s) {
-                            const int32_t e = lst[s];
-                            if (e < 0 || e >= kv_len) continue;
-                            int32_t pb = 0, sl = -1;
-                            if (e < w) {
-                                if (e <= q_pos && rslot >= 0) {
-                                    int32_t back = qw - e;
-                                    if (back < 0) back += w;
+                size_t qc_offs[128];
+                for (uint32_t qc = qc_beg; qc < qc_end; ++qc) {
+                    const uint32_t q0 = qc * kMmeAttnBq;
+                    const uint32_t q1 = std::min(q0 + kMmeAttnBq, eff_rows);
+                    const size_t base_meta = ws.metas.size();
+                    uint32_t u_tot = 0u;
+                    uint32_t n_qc_tiles = 0u;
+
+                    int32_t common_slot = -2;
+                    bool same_slot = (max_ci <= 131072);
+                    for (uint32_t q = q0; q < q1; ++q) {
+                        if (seq_meta[size_t(q) * 4u + 1u] < 0) continue;
+                        const int32_t sl = h_row_slots[q];
+                        if (common_slot == -2) { common_slot = sl; }
+                        else if (sl != common_slot) { same_slot = false; break; }
+                    }
+
+                    if (same_slot && common_slot >= 0) {
+                        ++ws.fast_cnt;
+                        if (++ws.flat_epoch == 0u) {
+                            std::fill(ws.ring_ep.begin(), ws.ring_ep.end(), 0u);
+                            std::fill(ws.comp_ep.begin(), ws.comp_ep.end(), 0u);
+                            ws.flat_epoch = 1u;
+                        }
+                        const uint32_t ep = ws.flat_epoch;
+                        const int32_t rslot = (w > 0 && common_slot < rs) ? common_slot : -1;
+                        const int32_t ring_pb = ~rslot;
+                        const int32_t* bt_row = needs_bt ? w_lookup_bt(common_slot) : nullptr;
+                        uint32_t* rep = ws.ring_ep.data();
+                        uint32_t* ruid = ws.ring_uid.data();
+                        uint32_t* cep = ws.comp_ep.data();
+                        uint32_t* cuid = ws.comp_uid.data();
+
+                        for (uint32_t q = q0; q < q1; ++q) {
+                            const uint32_t ql = q - q0;
+                            const int32_t kv_len = seq_meta[size_t(q) * 4u + 0u];
+                            const int32_t q_pos  = seq_meta[size_t(q) * 4u + 1u];
+                            const int32_t sc     = std::min<int32_t>(seq_meta[size_t(q) * 4u + 3u],
+                                                                     static_cast<int32_t>(lp.list_width));
+                            if (q_pos < 0 || sc <= 0 || kv_len <= 0) continue;
+                            const int32_t qw = (w > 0) ? (w_pow2 ? (q_pos & w_mask) : (q_pos % w)) : 0;
+                            const int32_t qr = (w > 0) ? (q_pos % rr) : 0;
+                            const int32_t* lst = mask_lst.data() + size_t(q) * lp.list_width;
+                            const uint32_t m_row_off = 4096u + ql * kMmeAttnMaskW;
+
+                            for (int32_t s = 0; s < sc; ++s) {
+                                const int32_t e = lst[s];
+                                if (e < 0 || e >= kv_len) continue;
+                                uint32_t uid = 0u;
+                                if (e < w) {
+                                    if (e > q_pos || rslot < 0) continue;
+                                    int32_t back = w_pow2 ? ((qw - e) & w_mask) : (qw - e + (qw < e ? w : 0));
                                     int32_t row = qr - back;
                                     if (row < 0) row += rr;
-                                    pb = ~rslot;
-                                    sl = row;
-                                }
-                            } else {
-                                const int32_t ci = e - w;
-                                const int32_t lb = ci / bt_tok;
-                                if (lb < rb) {
-                                    if (bt_row == nullptr) {
-                                        if (!get_bt_row(slot, q, bt_row)) return false;
+                                    if (rep[row] == ep) {
+                                        uid = ruid[row];
+                                    } else {
+                                        uid = u_tot++;
+                                        rep[row] = ep;
+                                        ruid[row] = uid;
+                                        const uint32_t ti = uid >> 10u;
+                                        if (ti >= n_qc_tiles) {
+                                            size_t off = 0u;
+                                            while (n_qc_tiles <= ti) {
+                                                w_alloc_tile(qc, off);
+                                                qc_offs[n_qc_tiles++] = off;
+                                            }
+                                        }
+                                        uint32_t* b = ws.slab.data() + qc_offs[ti];
+                                        const uint32_t loc = uid & 1023u;
+                                        b[loc] = static_cast<uint32_t>(ring_pb);
+                                        b[2048u + loc] = static_cast<uint32_t>(row);
                                     }
-                                    const int32_t phys = bt_row[lb];
-                                    if (phys >= 0 && phys < n_cb) { pb = phys; sl = ci % bt_tok; }
+                                } else {
+                                    const int32_t ci = e - w;
+                                    if (cep[ci] == ep) {
+                                        uid = cuid[ci];
+                                    } else {
+                                        const int32_t lb = bt_pow2 ? (ci >> bt_shift) : (ci / bt_tok);
+                                        if (lb >= rb || bt_row == nullptr) continue;
+                                        const int32_t phys = bt_row[lb];
+                                        if (phys < 0 || phys >= n_cb) continue;
+                                        const int32_t sl = bt_pow2 ? (ci & bt_mask) : (ci % bt_tok);
+                                        uid = u_tot++;
+                                        cep[ci] = ep;
+                                        cuid[ci] = uid;
+                                        const uint32_t ti = uid >> 10u;
+                                        if (ti >= n_qc_tiles) {
+                                            size_t off = 0u;
+                                            while (n_qc_tiles <= ti) {
+                                                w_alloc_tile(qc, off);
+                                                qc_offs[n_qc_tiles++] = off;
+                                            }
+                                        }
+                                        uint32_t* b = ws.slab.data() + qc_offs[ti];
+                                        const uint32_t loc = uid & 1023u;
+                                        b[loc] = static_cast<uint32_t>(phys);
+                                        b[2048u + loc] = static_cast<uint32_t>(sl);
+                                    }
                                 }
+                                const uint32_t ti = uid >> 10u;
+                                const uint32_t loc = uid & 1023u;
+                                ws.slab[qc_offs[ti] + m_row_off + (loc >> 5u)] |= (1u << (loc & 31u));
                             }
-                            if (sl < 0) continue;
-                            const uint64_t pkey = (static_cast<uint64_t>(static_cast<uint32_t>(pb)) << 32u) |
-                                                  static_cast<uint64_t>(static_cast<uint32_t>(sl));
-                            uint32_t uid = 0u;
-                            const bool added = ht_find_or_insert(pkey, u_tot, uid);
-                            const uint32_t ti = uid >> 10u;
-                            const uint32_t loc = uid & 1023u;
-                            while (n_qc_tiles <= ti) {
-                                size_t off = 0u;
-                                alloc_tile(qc, off);
-                                qc_offs[n_qc_tiles++] = off;
+                        }
+                    } else {
+                        w_reset_ht();
+                        for (uint32_t q = q0; q < q1; ++q) {
+                            const uint32_t ql = q - q0;
+                            const int32_t kv_len = seq_meta[size_t(q) * 4u + 0u];
+                            const int32_t q_pos  = seq_meta[size_t(q) * 4u + 1u];
+                            const int32_t sc     = std::min<int32_t>(seq_meta[size_t(q) * 4u + 3u],
+                                                                     static_cast<int32_t>(lp.list_width));
+                            const int32_t slot   = h_row_slots[q];
+                            if (q_pos < 0 || sc <= 0 || kv_len <= 0) continue;
+                            const int32_t qw = (w > 0) ? (q_pos % w) : 0;
+                            const int32_t qr = (w > 0) ? (q_pos % rr) : 0;
+                            const int32_t rslot = (w > 0 && slot >= 0 && slot < rs) ? slot : -1;
+                            const int32_t* bt_row = (needs_bt && slot >= 0) ? w_lookup_bt(slot) : nullptr;
+                            const int32_t* lst = mask_lst.data() + size_t(q) * lp.list_width;
+                            const uint32_t m_row_off = 4096u + ql * kMmeAttnMaskW;
+
+                            for (int32_t s = 0; s < sc; ++s) {
+                                const int32_t e = lst[s];
+                                if (e < 0 || e >= kv_len) continue;
+                                int32_t pb = 0, sl = -1;
+                                if (e < w) {
+                                    if (e <= q_pos && rslot >= 0) {
+                                        int32_t back = qw - e;
+                                        if (back < 0) back += w;
+                                        int32_t row = qr - back;
+                                        if (row < 0) row += rr;
+                                        pb = ~rslot;
+                                        sl = row;
+                                    }
+                                } else {
+                                    const int32_t ci = e - w;
+                                    const int32_t lb = ci / bt_tok;
+                                    if (lb < rb && bt_row != nullptr) {
+                                        const int32_t phys = bt_row[lb];
+                                        if (phys >= 0 && phys < n_cb) { pb = phys; sl = ci % bt_tok; }
+                                    }
+                                }
+                                if (sl < 0) continue;
+                                const uint64_t pkey = (static_cast<uint64_t>(static_cast<uint32_t>(pb)) << 32u) |
+                                                      static_cast<uint64_t>(static_cast<uint32_t>(sl));
+                                uint32_t uid = 0u;
+                                const bool added = w_ht_find_or_insert(pkey, u_tot, uid);
+                                const uint32_t ti = uid >> 10u;
+                                const uint32_t loc = uid & 1023u;
+                                while (n_qc_tiles <= ti) {
+                                    size_t off = 0u;
+                                    w_alloc_tile(qc, off);
+                                    qc_offs[n_qc_tiles++] = off;
+                                }
+                                if (added) {
+                                    ++u_tot;
+                                    uint32_t* b = ws.slab.data() + qc_offs[ti];
+                                    b[loc] = static_cast<uint32_t>(pb);
+                                    b[2048u + loc] = static_cast<uint32_t>(sl);
+                                }
+                                ws.slab[qc_offs[ti] + m_row_off + (loc >> 5u)] |= (1u << (loc & 31u));
                             }
-                            if (added) {
-                                ++u_tot;
-                                uint32_t* b = tile_slab.data() + qc_offs[ti];
-                                b[loc] = static_cast<uint32_t>(pb);
-                                b[2048u + loc] = static_cast<uint32_t>(sl);
-                            }
-                            tile_slab[qc_offs[ti] + m_row_off + (loc >> 5u)] |= (1u << (loc & 31u));
                         }
                     }
+                    if (n_qc_tiles == 0u) {
+                        size_t off = 0u;
+                        w_alloc_tile(qc, off);
+                        n_qc_tiles = 1u;
+                    }
+                    for (uint32_t ti = 0u; ti < n_qc_tiles; ++ti) {
+                        ws.metas[base_meta + ti].kind =
+                            (n_qc_tiles == 1u) ? 0u : (ti == 0u ? 1u : (ti + 1u == n_qc_tiles ? 3u : 2u));
+                    }
+                    if (u_tot > ws.max_u) ws.max_u = u_tot;
                 }
-                if (n_qc_tiles == 0u) {
-                    size_t off = 0u;
-                    alloc_tile(qc, off);
-                    n_qc_tiles = 1u;
+            };
+
+            if (n_thr == 1u) {
+                run_worker(0u, 0u, n_qchunks);
+            } else {
+                std::vector<std::thread> thrs;
+                thrs.reserve(n_thr - 1u);
+                for (uint32_t t = 1u; t < n_thr; ++t) {
+                    const uint32_t b = (n_qchunks * t) / n_thr;
+                    const uint32_t e = (n_qchunks * (t + 1u)) / n_thr;
+                    thrs.emplace_back(run_worker, t, b, e);
                 }
-                for (uint32_t ti = 0u; ti < n_qc_tiles; ++ti) {
-                    tile_metas[base_meta + ti].kind = (n_qc_tiles == 1u) ? 0u : (ti == 0u ? 1u : (ti + 1u == n_qc_tiles ? 3u : 2u));
+                run_worker(0u, 0u, n_qchunks / n_thr);
+                for (auto& th : thrs) th.join();
+            }
+
+            for (uint32_t t = 0u; t < n_thr; ++t) {
+                const BuildWorkerScratch& ws = build_workers[t];
+                const size_t slab_base = tile_slab.size();
+                tile_slab.insert(tile_slab.end(), ws.slab.begin(), ws.slab.end());
+                for (const TileMeta& m : ws.metas) {
+                    tile_metas.push_back(TileMeta{m.qc, m.kind, slab_base + m.slab_off});
                 }
-                if (u_tot > layer_max_u) layer_max_u = u_tot;
+                if (ws.max_u > layer_max_u) layer_max_u = ws.max_u;
+                if (prof_on) ma_fast += ws.fast_cnt;
             }
             cit = step_packed_tiles.emplace(ckey, CachedTiles{first_meta, tile_metas.size() - first_meta, layer_max_u, {}}).first;
         } else if (prof_on) {

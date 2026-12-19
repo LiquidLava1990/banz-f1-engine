@@ -101,9 +101,9 @@ DEFAULT_TOGGLES: tuple[ToggleSpec, ...] = (
     ToggleSpec("BANZ_CHAIN_TURBO", "BANZ_CHAIN_TURBO", ("1", "0")),
     ToggleSpec("BANZ_CHAIN_MME_B2B", "BANZ_CHAIN_MME_B2B", ("1", "0")),
     ToggleSpec("BANZ_CHAIN_BATCH_CCB", "BANZ_CHAIN_BATCH_CCB", ("1", "0")),
-    ToggleSpec("BANZ_DSV41_CHAIN_SLAB_MIB", "BANZ_DSV41_CHAIN_SLAB_MIB", ("192", "176", "128")),
-    ToggleSpec("BANZ_DSV41_BUCKETS", "BANZ_DSV41_BUCKETS", ("1,8,32,2048", "1,8,32,512", "1,8,32", "1,4,8,16,32")),
-    ToggleSpec("BANZ_DSV41_ENGRAM_THREADS", "BANZ_DSV41_ENGRAM_THREADS", ("4", "2", "1")),
+    ToggleSpec("BANZ_DSV41_CHAIN_SLAB_MIB", "BANZ_DSV41_CHAIN_SLAB_MIB", ("200", "192", "176", "128")),
+    ToggleSpec("BANZ_DSV41_BUCKETS", "BANZ_DSV41_BUCKETS", ("1,8,32,2048", "1,8,32,1024,4096", "1,8,32,512", "1,8,32", "1,4,8,16,32")),
+    ToggleSpec("BANZ_DSV41_ENGRAM_THREADS", "BANZ_DSV41_ENGRAM_THREADS", ("16", "8", "4", "2", "1")),
     ToggleSpec("BANZ_DSV41_CACHE_DENSE_BF16", "BANZ_DSV41_CACHE_DENSE_BF16", ("0", "1")),
     ToggleSpec("BANZ_DSV41_BATCH_STEP", "BANZ_DSV41_BATCH_STEP", ("1", "0")),
     ToggleSpec("BANZ_DSV41_PREFILL_DENSE_MOE", "BANZ_DSV41_PREFILL_DENSE_MOE", ("0", "1")),
@@ -117,12 +117,17 @@ DEFAULT_TOGGLES: tuple[ToggleSpec, ...] = (
     ToggleSpec("BANZ_DSV41_MERGE_ROUTED_RUNS", "BANZ_DSV41_MERGE_ROUTED_RUNS", ("1", "0")),
     ToggleSpec("BANZ_DSV41_COMPACT_MOE_MME", "BANZ_DSV41_COMPACT_MOE_MME", ("1", "0")),
     ToggleSpec("BANZ_DSV41_COMPACT_MOE_ARENA", "BANZ_DSV41_COMPACT_MOE_ARENA", ("1", "0")),
-    ToggleSpec("BANZ_DSV41_COMPACT_MOE_M", "BANZ_DSV41_COMPACT_MOE_M", ("128", "64", "256", "32", "16")),
+    ToggleSpec("BANZ_DSV41_COMPACT_MOE_M", "BANZ_DSV41_COMPACT_MOE_M", ("256", "128", "64", "32", "16")),
     ToggleSpec("BANZ_DSV41_MME_ATTN", "BANZ_DSV41_MME_ATTN", ("1", "0")),
-    ToggleSpec("BANZ_DSV41_MME_ATTN_MAX_CH", "BANZ_DSV41_MME_ATTN_MAX_CH", ("1536", "512", "256")),
+    ToggleSpec("BANZ_DSV41_MME_ATTN_MAX_CH", "BANZ_DSV41_MME_ATTN_MAX_CH", ("4096", "1536", "512", "256")),
+    ToggleSpec("BANZ_DSV41_SHARED_MME_ATTN", "BANZ_DSV41_SHARED_MME_ATTN", ("1", "0")),
     ToggleSpec("BANZ_DSV41_SWZ_WEIGHTS", "BANZ_DSV41_SWZ_WEIGHTS", ("1", "0")),
     ToggleSpec("BANZ_DSV41_SHARED_ENGRAM", "BANZ_DSV41_SHARED_ENGRAM", ("1", "0")),
     ToggleSpec("BANZ_DSV41_ROCE_MIN_BYTES", "BANZ_DSV41_ROCE_MIN_BYTES", ("65536", "0")),
+    ToggleSpec("BANZ_DSV41_FP32_RS_AG", "BANZ_DSV41_FP32_RS_AG", ("1", "0")),
+    ToggleSpec("BANZ_DSV41_WB_AR", "BANZ_DSV41_WB_AR", ("1", "0")),
+    ToggleSpec("BANZ_CHAIN_HOST_SPILL", "BANZ_CHAIN_HOST_SPILL", ("1", "0")),
+    ToggleSpec("BANZ_DSV41_PREFIX_REUSE", "BANZ_DSV41_PREFIX_REUSE", ("1", "0")),
     ToggleSpec("BANZ_TILE_OVERLAP", "BANZ_TILE_OVERLAP", ("0", "1")),
     ToggleSpec("BANZ_DSV41_K3_MOE", "BANZ_DSV41_K3_MOE", ("0", "1")),
     ToggleSpec("BANZ_DSV41_SPLIT_MOE_ROWS", "BANZ_DSV41_SPLIT_MOE_ROWS", ("0", "1")),
@@ -137,7 +142,7 @@ DEFAULT_TOGGLES: tuple[ToggleSpec, ...] = (
     ToggleSpec(
         "prefill_budget",
         "BANZ_DSV41_PREFILL_BUDGET",
-        ("512", "1024", "2048"),
+        ("512", "1024", "2048", "4096"),
         req_field="prefill_budget_tokens",
     ),
     ToggleSpec("nextn", "BANZ_DSV41_NEXTN", ("0", "3", "5")),
@@ -1301,6 +1306,7 @@ def main(argv: list[str] | None = None) -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
+
 
 
 

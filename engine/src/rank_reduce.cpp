@@ -167,7 +167,21 @@ bool RankOrderReduce::all_reduce(uint32_t rank, void* data, size_t bytes, Reduce
                                             reinterpret_cast<uintptr_t>(p2) | reinterpret_cast<uintptr_t>(p3)) &
                                            3u) == 0u);
                     if (aligned) {
-                        for (size_t i = beg; i < end; ++i) {
+                        size_t i = beg;
+#if defined(__AVX512F__)
+                        for (; i + 16u <= end; i += 16u) {
+                            const __m512 v0 = _mm512_loadu_ps(p0 + i);
+                            const __m512 v1 = _mm512_loadu_ps(p1 + i);
+                            const __m512 v2 = _mm512_loadu_ps(p2 + i);
+                            const __m512 v3 = _mm512_loadu_ps(p3 + i);
+                            const __m512 s  = _mm512_add_ps(_mm512_add_ps(_mm512_add_ps(v0, v1), v2), v3);
+                            _mm512_storeu_ps(p0 + i, s);
+                            _mm512_storeu_ps(p1 + i, s);
+                            _mm512_storeu_ps(p2 + i, s);
+                            _mm512_storeu_ps(p3 + i, s);
+                        }
+#endif
+                        for (; i < end; ++i) {
                             const float s = ((p0[i] + p1[i]) + p2[i]) + p3[i];
                             p0[i]         = s;
                             p1[i]         = s;

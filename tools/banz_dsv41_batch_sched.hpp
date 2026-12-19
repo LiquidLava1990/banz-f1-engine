@@ -144,14 +144,16 @@ public:
                       uint32_t max_tokens,
                       uint32_t prefill_budget_hint = 0u,
                       int32_t slot_affinity = -1,
-                      uint32_t* out_slot = nullptr) noexcept {
+                      uint32_t* out_slot = nullptr,
+                      uint32_t resume_pos = 0u) noexcept {
         if (prompt_len == 0u) return AdmitStatus::kInvalidPrompt;
         if (max_tokens == 0u) return AdmitStatus::kInvalidMaxTokens;
         if (prompt_len >= cfg_.max_positions) return AdmitStatus::kPromptTooLong;
         if (find_slot(req_id).has_value()) return AdmitStatus::kDuplicateId;
         const std::optional<uint32_t> picked = pick_free_slot(slot_affinity);
         if (!picked.has_value()) return AdmitStatus::kFull;
-        init_slot(*picked, req_id, prompt_len, max_tokens, prefill_budget_hint);
+        if (resume_pos > prompt_len) resume_pos = 0u;
+        init_slot(*picked, req_id, prompt_len, max_tokens, prefill_budget_hint, resume_pos);
         if (out_slot != nullptr) *out_slot = *picked;
         return AdmitStatus::kOk;
     }
@@ -275,13 +277,17 @@ private:
                    uint64_t req_id,
                    uint32_t prompt_len,
                    uint32_t max_tokens,
-                   uint32_t prefill_budget_hint) noexcept {
+                   uint32_t prefill_budget_hint,
+                   uint32_t resume_pos = 0u) noexcept {
         SlotInfo& s           = slots_[sid];
         s                     = SlotInfo{};
         s.slot_id             = sid;
         s.req_id              = req_id;
-        s.state               = SlotState::kPrefill;
+        s.state               = (resume_pos >= prompt_len) ? SlotState::kDecode : SlotState::kPrefill;
         s.prompt_len          = prompt_len;
+        s.prefilled           = resume_pos;
+        s.last_pos            = resume_pos > 0u ? static_cast<int32_t>(resume_pos - 1u) : -1;
+        s.needs_reset         = (resume_pos == 0u);
         s.max_tokens          = max_tokens;
         s.prefill_budget_hint = prefill_budget_hint;
         s.yoco_retained_kv    = yoco::total_retained_kv_tokens(prompt_len, cfg_.yoco_cfg);

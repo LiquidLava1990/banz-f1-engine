@@ -377,6 +377,7 @@ struct OnlineCurveKBucket {
 struct PreparedChainCacheEntry {
     ::ge::PreparedChain chain{};
     uint64_t            signature = 0ull;
+    uint32_t            seg_len   = 0u;
     LaunchPort*         owner = nullptr;
     // What the last full check of the segment saw (LiveDispatch::chain_fits): a later step under the same nonzero
     // bind key, plan, record pass, registry reload and icache mode launches the chain without building it again.
@@ -2460,7 +2461,7 @@ void StepExecutor::LiveReadiness::check_step() {
             errors.push_back(lever_err);
         }
     }
-    // internal A R2 / P1-6: refuse EDMA SRAM ping-pong on live hardware until 2-engine gate passes.
+    // / P1-6: refuse EDMA SRAM ping-pong on live hardware until 2-engine gate passes.
     if (ex.config_.enable_sram_ping_pong && !::ge::kEdmaPingPongSiliconValidated) {
         errors.push_back("enable_sram_ping_pong=true refused on live path: ge::kEdmaPingPongSiliconValidated is false");
     }
@@ -2659,7 +2660,7 @@ bool StepExecutor::LiveDispatch::fail(std::string msg) {
 }
 
 // Steps 3 to 5 of a live step: the compiled plan and its pre-flight, the port's abort binding at the step's epoch
-// (internal A P0-4), eviction of cached launches and chains on a kernel epoch bump, the levers and the chain switch.
+//, eviction of cached launches and chains on a kernel epoch bump, the levers and the chain switch.
 bool StepExecutor::LiveDispatch::plan() {
     if (!take_plan() || !preflight()) {
         return false;
@@ -3152,10 +3153,10 @@ bool StepExecutor::LiveDispatch::chain_tpc(const OpDispatchRecord& op, ::ge::Cha
     return true;
 }
 
-// The chain cache key of a segment: padded row bucket, position and length.
-uint64_t StepExecutor::LiveDispatch::segment_key(size_t op_pos, size_t seg_len) const noexcept {
-    return (static_cast<uint64_t>(row_bucket & 0xFFFFu) << 48u) | ((static_cast<uint64_t>(op_pos) & 0xFFFFFFu) << 24u) |
-           (static_cast<uint64_t>(seg_len) & 0xFFFFFFu);
+// The chain cache key of a segment: padded row bucket and start op_pos (seg_len is validated on the entry
+// so varying sparse-MoE active run lengths replace in place instead of leaking O(N^2) slab entries).
+uint64_t StepExecutor::LiveDispatch::segment_key(size_t op_pos, size_t /*seg_len*/) const noexcept {
+    return (static_cast<uint64_t>(row_bucket & 0xFFFFu) << 48u) | (static_cast<uint64_t>(op_pos) & 0xFFFFFFFFFFFFull);
 }
 
 // True when `entry` was prepared or last checked in full for this step's port, bind key, plan, registry reload and
@@ -3184,7 +3185,7 @@ std::shared_ptr<PreparedChainCacheEntry> StepExecutor::LiveDispatch::kept_chain(
         return nullptr;
     }
     const auto it = aux->second.chain_cache.find(segment_key(op_pos, seg_len));
-    if (it == aux->second.chain_cache.end() || !chain_fits(*it->second)) {
+    if (it == aux->second.chain_cache.end() || it->second->seg_len != seg_len || !chain_fits(*it->second)) {
         return nullptr;
     }
     touch_chain_locked(*it->second);
@@ -3248,6 +3249,7 @@ bool StepExecutor::LiveDispatch::launch_chain(size_t op_pos, size_t seg_len, uin
         if (entry == nullptr) {
             return false;
         }
+        entry->seg_len = static_cast<uint32_t>(seg_len);
         keep_chain(op_pos, seg_len, entry);
     }
     return launch_entry(entry, op_pos);
@@ -3268,7 +3270,7 @@ std::shared_ptr<PreparedChainCacheEntry> StepExecutor::LiveDispatch::cached_chai
     if (it == aux.chain_cache.end()) {
         return nullptr;
     }
-    if (it->second->signature != seg_sig || !it->second->chain.valid()) {
+    if (it->second->seg_len != seg_len || it->second->signature != seg_sig || !it->second->chain.valid()) {
         aux.chain_cache.erase(it);
         return nullptr;
     }
@@ -3326,6 +3328,24 @@ bool StepExecutor::LiveDispatch::make_chain_room(const void* device) {
     uint64_t freed = 0ull;
     {
         std::unique_lock<std::shared_mutex> lock(aux_state_mutex());
+        static std::atomic<bool> logged_once{false};
+        if (!logged_once.exchange(true, std::memory_order_relaxed)) {
+            std::unordered_map<uint32_t, std::pair<uint64_t, uint64_t>> by_bucket;
+            for (const auto& [exec_p, st] : aux_state_map()) {
+                for (const auto& [key, ent] : st.chain_cache) {
+                    if (ent->device != device) continue;
+                    auto& acc = by_bucket[key_row_bucket(key)];
+                    acc.first  += 1ull;
+                    acc.second += uint64_t(ent->chain.tpc_image_bytes) + uint64_t(ent->chain.mme_image_bytes);
+                }
+            }
+            std::fprintf(stderr, "[CHAIN_EVICT_DIAG] first eviction on device=%p (cur_bucket=%u):", device, row_bucket);
+            for (const auto& [rb, p] : by_bucket) {
+                std::fprintf(stderr, " b=%u(n=%llu,%.1fMiB)", rb,
+                             static_cast<unsigned long long>(p.first), double(p.second) / (1024.0 * 1024.0));
+            }
+            std::fprintf(stderr, "\n");
+        }
         freed = free_oldest_chains_locked(device, port);
     }
     note_chain_evictions(freed);
@@ -3470,7 +3490,7 @@ const ::ge::TpcLaunchParams* StepExecutor::LiveDispatch::bound_launch(const OpDi
 bool StepExecutor::LiveDispatch::tpc_params(const OpDispatchRecord& op, ::ge::TpcLaunchParams& params) {
     const ::ge::TpcKernelSlot* slot = ex.tpc_registry_.find(op.tpc_kernel_name);
     params.kernel_text_hbm_va = slot->hbm_va;
-    params.small_vlm          = slot->image.small_vlm;  // internal A P1-11: honor `.tpc_metadata[4]`
+    params.small_vlm          = slot->image.small_vlm;  // honor `.tpc_metadata[4]`
     params.code_hash          = (slot->code_hash != 0ull) ? slot->code_hash : slot->fnv1a_hash;
     params.grid_size[0]       = op.tpc_grid_x;
     params.box_size[0]        = 1u;
@@ -3481,7 +3501,7 @@ bool StepExecutor::LiveDispatch::tpc_params(const OpDispatchRecord& op, ::ge::Tp
 }
 
 // The MME's A and C: from mme_addrs_cb (the step's activation plan) when set; else the activations in, and for C the
-// residual for a fused RMW add or the activations out. Never act_out with RMW add on (internal A P1-4).
+// residual for a fused RMW add or the activations out. Never act_out with RMW add on.
 bool StepExecutor::LiveDispatch::mme_addrs(const OpDispatchRecord& op, uint64_t& a_va, uint64_t& out_va) {
     if (bufs.mme_addrs_cb) {
         return bufs.mme_addrs_cb(op, a_va, out_va, &err) ? true

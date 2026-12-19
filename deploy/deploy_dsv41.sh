@@ -171,7 +171,7 @@ server_cmd() {
     forward_tuning_env
     [[ -z "$numa" ]] || CMD+=(--cpuset-mems "$numa")
     [[ -z "$cpus" ]] || CMD+=(--cpuset-cpus "$cpus")
-    CMD+=("$IMAGE" nice -n 10 "$SERVER_BIN" --serve --live --backend runner --bind "0.0.0.0:$port"
+    CMD+=("$IMAGE" "$SERVER_BIN" --serve --live --backend runner --bind "0.0.0.0:$port"
           --model "$MODEL_NAME" --spec "$SPEC" --tokenizer "$TOKENIZER" --weights "$PACK"
           --tp "$TP" --rank 0 --runner-bin "$RUNNER_WRAP" --runner-startup-timeout-secs 900 --runner-watchdog-timeout-secs 120 --runner-prefill-timeout-secs 900
           --max-context-tokens "$MAX_CONTEXT" --reasoning-effort high)
@@ -224,3 +224,4 @@ main() {
 }
 
 main "$@"
+

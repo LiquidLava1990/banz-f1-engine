@@ -43,6 +43,9 @@
 #include <limits>
 #include <memory>
 #include <mutex>
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 #include <optional>
 #include <span>
 #include <tuple>
@@ -340,6 +343,17 @@ struct Rank {
         mme_attn.clear(card.dev());
         compact_moe.clear(card.dev());
         active_idx.clear(card.dev());
+        if (wb_ar_dev_va != 0ULL && card.dev().is_open()) {
+            card.dev().unmap_host(wb_ar_dev_va);
+            wb_ar_dev_va = 0ULL;
+        }
+#if defined(__linux__)
+        if (wb_ar_host != nullptr && wb_ar_bytes > 0u) {
+            ::munmap(wb_ar_host, wb_ar_bytes);
+            wb_ar_host  = nullptr;
+            wb_ar_bytes = 0u;
+        }
+#endif
         roce_fp32.reset();
         roce = nullptr;
         roce_mesh.reset();
@@ -376,6 +390,9 @@ struct Rank {
     ActiveIdxCache                        active_idx;   // cached active-slot indexer prepared launches
     dw::CompactMoeCache                   compact_moe;  // cached bucketed compact MoE MME chains (prefill)
     dw::MmeAttnCache                      mme_attn;     // cached MME FlashAttention chains (prefill)
+    void*                                 wb_ar_host   = nullptr; // NUMA-local WB-cached THP host AR staging
+    uint64_t                              wb_ar_dev_va = 0ULL;    // card device VA mapped via map_host()
+    size_t                                wb_ar_bytes  = 0u;
 };
 
 // Chat slots of a rank's KV room (Config::max_slots, at least 1).
@@ -1050,6 +1067,34 @@ inline void open_roce_fp32(Rank& r, bool setup_ok) {
 // setup_rank, then (BANZ_DSV41_ROCE_FP32=1 only) the FP32 Direct-RoCE vote every rank takes part in.
 inline bool setup(Rank& r, std::string& err) {
     const bool ok = setup_rank(r, err);
+    if (ok && r.card.dev().is_open()) {
+        const char* wb_env = std::getenv("BANZ_DSV41_WB_AR");
+        const bool  wb_on  = (wb_env == nullptr || wb_env[0] != '0');
+#if defined(__linux__)
+        if (wb_on && r.wb_ar_host == nullptr) {
+            constexpr size_t kWbArBytes = 2u * 1024u * 1024u;
+            void* p = ::mmap(nullptr, kWbArBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (p != MAP_FAILED) {
+                (void)::madvise(p, kWbArBytes, MADV_HUGEPAGE);
+                std::memset(p, 0, kWbArBytes);
+                std::string merr;
+                const uint64_t dva = r.card.dev().map_host(p, kWbArBytes, &merr);
+                if (dva != 0ULL) {
+                    r.wb_ar_host   = p;
+                    r.wb_ar_dev_va = dva;
+                    r.wb_ar_bytes  = kWbArBytes;
+                    if (r.rank == 0u) {
+                        std::fprintf(stderr, "[INFO] dsv41 wb_ar: enabled (2 MiB NUMA-local WB THP via map_host)\n");
+                    }
+                } else {
+                    ::munmap(p, kWbArBytes);
+                }
+            }
+        }
+#else
+        (void)wb_on;
+#endif
+    }
     open_roce_fp32(r, ok);
     return ok;
 }
@@ -1307,6 +1352,14 @@ inline dw::CollectiveCb roce_fp32_collective(Rank& r, const act::ActivationPlan&
                                                   std::string* err) mutable {
         const act::PlannedBuffer* x = dw::collective_x(*p, rec);
         if (x == nullptr) return host(rec, token, err);
+        static const size_t roce_min_bytes = []() -> size_t {
+            const char* v = std::getenv("BANZ_DSV41_ROCE_MIN_BYTES");
+            if (v == nullptr || v[0] == '\0') return 0u;
+            char* end = nullptr;
+            const unsigned long long n = std::strtoull(v, &end, 10);
+            return (end != v && *end == '\0') ? static_cast<size_t>(n) : 0u;
+        }();
+        if (x->bytes < roce_min_bytes) return host(rec, token, err);
         if (x->dtype == ge::kTpcDtBf16) {
             if (r.roce != nullptr && r.roce->has_deterministic_reduce_hook() &&
                 x->bytes > 0u && (x->bytes % sizeof(uint16_t)) == 0u) {
@@ -1325,14 +1378,6 @@ inline dw::CollectiveCb roce_fp32_collective(Rank& r, const act::ActivationPlan&
             }
             return false;
         }
-        static const size_t roce_min_bytes = []() -> size_t {
-            const char* v = std::getenv("BANZ_DSV41_ROCE_MIN_BYTES");
-            if (v == nullptr || v[0] == '\0') return 0u;
-            char* end = nullptr;
-            const unsigned long long n = std::strtoull(v, &end, 10);
-            return (end != v && *end == '\0') ? static_cast<size_t>(n) : 0u;
-        }();
-        if (x->bytes < roce_min_bytes) return host(rec, token, err);
         const uint64_t va = arena + x->offset;
         return r.roce->allreduce_device_fp32_deterministic_rank(r.rank, va, va, x->bytes / sizeof(float),
                                                                 kRoceFp32TimeoutMs, err);
@@ -1350,18 +1395,23 @@ inline dw::CollectiveCb collective_on(Rank& r, const dw::RankDriver& d, uint64_t
                                 const banz::OpDispatchRecord& rec, uint64_t token, std::string* err) mutable {
         const act::PlannedBuffer* x = dw::collective_x(*p, rec);
         auto& dev = r.card.dev();
-        if (x == nullptr || (x->dtype != ge::kTpcDtBf16 && x->dtype != ge::kTpcDtFp32) ||
-            !dev.is_open() || x->bytes > dev.scratch_bytes() || dev.scratch_host_ptr() == nullptr) {
+        if (x == nullptr || (x->dtype != ge::kTpcDtBf16 && x->dtype != ge::kTpcDtFp32) || !dev.is_open()) {
             return fallback(rec, token, err);
         }
+        const bool use_wb = (r.wb_ar_host != nullptr && r.wb_ar_dev_va != 0ULL && x->bytes <= r.wb_ar_bytes);
+        if (!use_wb && (x->bytes > dev.scratch_bytes() || dev.scratch_host_ptr() == nullptr)) {
+            return fallback(rec, token, err);
+        }
+        const uint64_t dst_dev_va = use_wb ? r.wb_ar_dev_va : dev.scratch_dev_va();
+        void* const    host_ptr   = use_wb ? r.wb_ar_host : dev.scratch_host_ptr();
         const uint64_t va = arena + x->offset;
         const banz::ReduceDtype dt = x->dtype == ge::kTpcDtBf16 ? banz::ReduceDtype::Bf16 : banz::ReduceDtype::Fp32;
-        if (!dev.memcpy_d2h(dev.scratch_dev_va(), va, x->bytes, nullptr, err)) {
+        if (!dev.memcpy_d2h(dst_dev_va, va, x->bytes, nullptr, err)) {
             r.reduce->abort();
             return false;
         }
-        if (!r.reduce->all_reduce(r.rank, dev.scratch_host_ptr(), x->bytes, dt, err)) return false;
-        return dev.memcpy_h2d(va, dev.scratch_dev_va(), x->bytes, nullptr, err);
+        if (!r.reduce->all_reduce(r.rank, host_ptr, x->bytes, dt, err)) return false;
+        return dev.memcpy_h2d(va, dst_dev_va, x->bytes, nullptr, err);
     };
     if (!roce_fp32_on()) return host;
     return roce_fp32_collective(r, d.activation_plan(), arena, std::move(host));
@@ -1445,8 +1495,29 @@ inline bool launch_active_idx_op(
             params.box_size[1]  = std::max(1u, (lo.rows + kTpcs - 1u) / kTpcs);
             params.box_size[2]  = 1u;
         }
+        if (r.active_idx.launches.size() >= 128u) {
+            for (auto& kv : r.active_idx.launches) {
+                if (kv.second.valid()) dev.free_prepared_launch(kv.second);
+            }
+            r.active_idx.launches.clear();
+            it = r.active_idx.launches.end();
+        }
         ::ge::PreparedLaunch pl{};
-        if (!dev.prepare_tpc_launch(params, pl, err, /*invalidate_icache=*/true)) return false;
+        std::string perr;
+        if (!dev.prepare_tpc_launch(params, pl, &perr, /*invalidate_icache=*/true)) {
+            if (!r.active_idx.launches.empty()) {
+                for (auto& kv : r.active_idx.launches) {
+                    if (kv.second.valid()) dev.free_prepared_launch(kv.second);
+                }
+                r.active_idx.launches.clear();
+                it = r.active_idx.launches.end();
+                if (dev.prepare_tpc_launch(params, pl, &perr, /*invalidate_icache=*/true)) {
+                    it = r.active_idx.launches.insert_or_assign(key, std::move(pl)).first;
+                    return dev.launch_prepared_sync(it->second, nullptr, err, it->second.code_hash);
+                }
+            }
+            return dev.launch_tpc_sync(params, nullptr, err);
+        }
         if (it != r.active_idx.launches.end() && it->second.valid()) dev.free_prepared_launch(it->second);
         it = r.active_idx.launches.insert_or_assign(key, std::move(pl)).first;
     }

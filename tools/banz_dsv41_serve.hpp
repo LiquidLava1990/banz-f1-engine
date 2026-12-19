@@ -92,6 +92,15 @@ public:
         (void)committed;
         return (err = "this stepper takes no speculative verify", false);
     }
+    // Maximum safe truncation depth (ring - window) for bit-exact in-HBM prefix reuse; 0 disables reuse.
+    virtual uint32_t max_prefix_truncate_room() const { return 0u; }
+    // Resumes an idle slot at `committed` positions for in-HBM prefix reuse; restores n-gram state and
+    // optionally clears DSpark MTP state when `clear_mtp` is true (truncation).
+    virtual bool resume_slot(uint32_t slot_id, std::span<const int32_t> tail, uint64_t committed,
+                             bool clear_mtp, std::string& err) {
+        (void)clear_mtp;
+        return rollback_slot(slot_id, tail, committed, err);
+    }
 };
 
 // ---- DSpark / MTP speculative decode (BANZ_DSV41_NEXTN, greedy requests only, opt in) ----
@@ -685,6 +694,11 @@ public:
           vocab_(vocab),
           sched_(cfg),
           active_(sched_.max_slots()),
+          slot_tokens_(sched_.max_slots()),
+          slot_needs_resume_(sched_.max_slots(), false),
+          slot_resume_clear_mtp_(sched_.max_slots(), false),
+          slot_cached_prompt_len_(sched_.max_slots(), 0u),
+          slot_prompt_end_logits_(sched_.max_slots()),
           last_hb_(Clock::now()) {}
 
     void     set_queued_heartbeat_ms(uint32_t ms) noexcept { hb_interval_ms_ = ms; }
@@ -705,7 +719,7 @@ public:
     // Executes one scheduler iteration (cancel handling, admission, one interleaved batch step).
     bool tick() {
         process_cancels();
-        admit_pending();
+        if (!admit_pending()) return false;
         const sched::StepPlan plan = sched_.plan_step();
         last_plan_                 = plan;
         if (plan.empty()) {
@@ -776,12 +790,16 @@ private:
         if (!sched_.cancel(id, &sid)) return false;
         const ActiveReq& ar = active_[sid];
         emit_cancel(ar.req.id, ar.v2_frame, ar.thinking, ar.stats);
+        slot_tokens_[sid].clear();
+        slot_needs_resume_[sid] = false;
+        slot_cached_prompt_len_[sid] = 0u;
+        slot_prompt_end_logits_[sid].clear();
         active_[sid] = ActiveReq{};
         sched_.release(sid);
         return true;
     }
 
-    void admit_pending() {
+    bool admit_pending() {
         p3::StdioGenerateReq incoming;
         bool                 had_incoming = false;
         while (inbox_.try_next(incoming)) {
@@ -809,19 +827,106 @@ private:
                 blocked_new = had_incoming;
                 break;
             }
-            admit_one(std::move(r));
+            p3::StdioGenerateReq moved = std::move(r);
             pending_.pop_front();
+            if (!admit_one(std::move(moved))) return false;
         }
         if (blocked_new) emit_queued_heartbeats(true);
+        return true;
     }
 
-    void admit_one(p3::StdioGenerateReq req) {
+    static bool prefix_reuse_on() noexcept {
+        static const bool on = []() noexcept {
+            const char* v = std::getenv("BANZ_DSV41_PREFIX_REUSE");
+            return v != nullptr && v[0] == '1';
+        }();
+        return on;
+    }
+
+    static uint32_t common_prefix_len(const std::vector<int32_t>& a, const std::vector<int32_t>& b) noexcept {
+        const size_t lim = std::min(a.size(), b.size());
+        size_t i = 0u;
+        while (i < lim && a[i] == b[i]) ++i;
+        return static_cast<uint32_t>(i);
+    }
+
+    bool admit_one(p3::StdioGenerateReq req) {
+        int32_t  affinity   = req.slot_affinity;
+        uint32_t resume_pos = 0u;
+        uint32_t best_trunc = 0u;
+        bool     exact_hit  = false;
+        const uint32_t trunc_room = stepper_.max_prefix_truncate_room();
+        const uint32_t plen       = static_cast<uint32_t>(req.prompt_ids.size());
+        if (prefix_reuse_on() && trunc_room > 0u && plen > 64u) {
+            constexpr uint32_t kMinPrefixReuse = 64u;
+            int32_t  best_sid = -1;
+            uint32_t best_lcp = 0u;
+            bool     best_exact = false;
+            const uint32_t max_lcp = plen - 1u;
+            for (uint32_t i = 0u; i < sched_.max_slots(); ++i) {
+                if (sched_.slot(i).state != sched::SlotState::kFree) continue;
+                const std::vector<int32_t>& cached = slot_tokens_[i];
+                if (cached.size() < kMinPrefixReuse) continue;
+                const uint32_t prev_n  = static_cast<uint32_t>(cached.size());
+                const uint32_t raw_lcp = common_prefix_len(cached, req.prompt_ids);
+                if (raw_lcp >= plen && slot_cached_prompt_len_[i] == plen && !slot_prompt_end_logits_[i].empty()) {
+                    const uint32_t trunc = prev_n - plen;
+                    if (trunc <= trunc_room) {
+                        if (!best_exact || plen > best_lcp ||
+                            (plen == best_lcp && static_cast<int32_t>(i) == req.slot_affinity)) {
+                            best_exact = true;
+                            best_lcp   = plen;
+                            best_sid   = static_cast<int32_t>(i);
+                            best_trunc = trunc;
+                        }
+                        continue;
+                    }
+                }
+                if (best_exact) continue;
+                uint32_t lcp = raw_lcp > max_lcp ? max_lcp : raw_lcp;
+                lcp &= ~1u; // align even for ratio=2 compressor groups (bit-exact tails)
+                if (lcp < kMinPrefixReuse) continue;
+                const uint32_t trunc = prev_n - lcp;
+                if (trunc > trunc_room) continue;
+                if (lcp > best_lcp || (lcp == best_lcp && static_cast<int32_t>(i) == req.slot_affinity)) {
+                    best_lcp   = lcp;
+                    best_sid   = static_cast<int32_t>(i);
+                    best_trunc = trunc;
+                }
+            }
+            if (best_sid >= 0 && best_lcp >= kMinPrefixReuse) {
+                affinity   = best_sid;
+                resume_pos = best_lcp;
+                exact_hit  = best_exact;
+            }
+        }
         uint32_t                 sid = 0u;
-        const sched::AdmitStatus st  = sched_.admit(req.id, uint32_t(req.prompt_ids.size()), req.max_tokens,
-                                                   req.prefill_budget_tokens, req.slot_affinity, &sid);
+        const sched::AdmitStatus st  = sched_.admit(req.id, plen, req.max_tokens,
+                                                   req.prefill_budget_tokens, affinity, &sid, resume_pos);
         if (st != sched::AdmitStatus::kOk) {
             wire_.put(p3::format_error_jsonl(req.id, "request admission rejected", req.is_v2_enqueue));
-            return;
+            return true;
+        }
+        if (resume_pos > 0u) {
+            const bool truncated        = resume_pos < slot_tokens_[sid].size();
+            slot_resume_clear_mtp_[sid] = truncated;
+            slot_tokens_[sid].resize(resume_pos);
+            slot_needs_resume_[sid] = true;
+            if (!exact_hit) {
+                slot_cached_prompt_len_[sid] = 0u;
+                slot_prompt_end_logits_[sid].clear();
+            }
+            ++prefix_reuse_hits_;
+            prefix_reuse_tokens_ += resume_pos;
+            std::fprintf(stderr, "[PREFIX_REUSE] slot=%u hit=%u/%u exact=%u trunc=%u total_hits=%llu\n",
+                         sid, resume_pos, plen, exact_hit ? 1u : 0u, best_trunc,
+                         static_cast<unsigned long long>(prefix_reuse_hits_));
+        } else {
+            slot_tokens_[sid].clear();
+            slot_needs_resume_[sid]      = false;
+            slot_resume_clear_mtp_[sid]  = false;
+            slot_cached_prompt_len_[sid] = 0u;
+            slot_prompt_end_logits_[sid].clear();
         }
         ActiveReq ar{};
         ar.v2_frame             = req.is_v2_enqueue;
@@ -833,11 +938,51 @@ private:
         ar.thinking             = req.prompt_ids.back() == kThinkOpen;
         ar.req                  = std::move(req);
         active_[sid]            = std::move(ar);
+        if (exact_hit) {
+            ActiveReq& cur = active_[sid];
+            cur.prefill_end  = Clock::now();
+            cur.prefill_done = true;
+            if (cur.v2_frame) {
+                wire_.put(p3::format_progress_v2_jsonl(cur.req.id, plen, false));
+            } else {
+                wire_.put(p3::format_progress_jsonl(cur.req.id, plen));
+            }
+            if (spec_ != nullptr) cur.tail.reset(cur.req.prompt_ids);
+            if (!handle_sampled(sid, slot_prompt_end_logits_[sid])) return false;
+        }
+        return true;
     }
 
     bool reset_new_prefills(const sched::StepPlan& plan, std::string& err) {
         for (const sched::ScheduledPrefill& pf : plan.prefills) {
-            if (pf.needs_reset && !stepper_.reset_slot(pf.slot_id, err)) return false;
+            if (pf.needs_reset) {
+                slot_tokens_[pf.slot_id].clear();
+                slot_needs_resume_[pf.slot_id]      = false;
+                slot_cached_prompt_len_[pf.slot_id] = 0u;
+                slot_prompt_end_logits_[pf.slot_id].clear();
+                if (!stepper_.reset_slot(pf.slot_id, err)) return false;
+            } else if (slot_needs_resume_[pf.slot_id]) {
+                const std::vector<int32_t>& toks = slot_tokens_[pf.slot_id];
+                const size_t keep = std::min(toks.size(), kTailTokens);
+                std::span<const int32_t> tail(toks.data() + (toks.size() - keep), keep);
+                if (!stepper_.resume_slot(pf.slot_id, tail, toks.size(), slot_resume_clear_mtp_[pf.slot_id], err)) {
+                    return false;
+                }
+                slot_needs_resume_[pf.slot_id]     = false;
+                slot_resume_clear_mtp_[pf.slot_id] = false;
+            }
+        }
+        for (const sched::ScheduledDecode& dec : plan.decodes) {
+            if (slot_needs_resume_[dec.slot_id]) {
+                const std::vector<int32_t>& toks = slot_tokens_[dec.slot_id];
+                const size_t keep = std::min(toks.size(), kTailTokens);
+                std::span<const int32_t> tail(toks.data() + (toks.size() - keep), keep);
+                if (!stepper_.resume_slot(dec.slot_id, tail, toks.size(), slot_resume_clear_mtp_[dec.slot_id], err)) {
+                    return false;
+                }
+                slot_needs_resume_[dec.slot_id]     = false;
+                slot_resume_clear_mtp_[dec.slot_id] = false;
+            }
         }
         return true;
     }
@@ -937,8 +1082,10 @@ private:
         std::string    err;
         if (!lane.drafts.empty() && !spec_->accept(lane, logits, err)) return fail_all(err);
         for (uint32_t i = 0; i <= lane.accepted; ++i) {
+            const int32_t tok = i == 0u ? lane.anchor : lane.drafts[i - 1u];
             sched_.commit_decode(sid);
-            if (spec_ != nullptr) active_[sid].tail.push(i == 0u ? lane.anchor : lane.drafts[i - 1u]);
+            slot_tokens_[sid].push_back(tok);
+            if (spec_ != nullptr) active_[sid].tail.push(tok);
             if (!handle_sampled(sid, logits[lane.first_row + i])) return false;
             if (!live(sid, id)) return true;
         }
@@ -953,6 +1100,12 @@ private:
             sched_.commit_prefill(pf.slot_id, pf.chunk_len);
             ActiveReq&   ar   = active_[pf.slot_id];
             const size_t done = size_t(pf.start_offset + pf.chunk_len);
+            if (slot_tokens_[pf.slot_id].size() == pf.start_offset) {
+                slot_tokens_[pf.slot_id].insert(
+                    slot_tokens_[pf.slot_id].end(),
+                    ar.req.prompt_ids.begin() + std::ptrdiff_t(pf.start_offset),
+                    ar.req.prompt_ids.begin() + std::ptrdiff_t(done));
+            }
             if (ar.v2_frame) {
                 wire_.put(p3::format_progress_v2_jsonl(ar.req.id, done, false));
             } else {
@@ -961,6 +1114,8 @@ private:
             if (pf.is_final_chunk) {
                 ar.prefill_end  = Clock::now();
                 ar.prefill_done = true;
+                slot_cached_prompt_len_[pf.slot_id] = static_cast<uint32_t>(ar.req.prompt_ids.size());
+                slot_prompt_end_logits_[pf.slot_id] = logits[pf_logit_idx[i]];
                 if (spec_ != nullptr) ar.tail.reset(ar.req.prompt_ids);
                 if (!handle_sampled(pf.slot_id, logits[pf_logit_idx[i]])) return false;
             }
@@ -973,6 +1128,9 @@ private:
         if (inbox_.cancelled(ar.req.id)) {
             emit_cancel(ar.req.id, ar.v2_frame, ar.thinking, ar.stats);
             inbox_.clear_cancel(ar.req.id);
+            slot_tokens_[sid].clear();
+            slot_cached_prompt_len_[sid] = 0u;
+            slot_prompt_end_logits_[sid].clear();
             release_slot(sid, false);
             return true;
         }
@@ -1049,6 +1207,10 @@ private:
     bool fail_all(const std::string& err) {
         const std::string msg = "the 1214 runner's step failed: " + err;
         for (uint32_t sid = 0u; sid < sched_.max_slots(); ++sid) {
+            slot_tokens_[sid].clear();
+            slot_needs_resume_[sid]      = false;
+            slot_cached_prompt_len_[sid] = 0u;
+            slot_prompt_end_logits_[sid].clear();
             if (sched_.slot(sid).state == sched::SlotState::kFree) continue;
             wire_.put(p3::format_error_jsonl(active_[sid].req.id, msg, active_[sid].v2_frame));
             release_slot(sid, false);
@@ -1066,6 +1228,13 @@ private:
     size_t                           vocab_;
     sched::BatchScheduler            sched_;
     std::vector<ActiveReq>           active_;
+    std::vector<std::vector<int32_t>> slot_tokens_;
+    std::vector<bool>                slot_needs_resume_;
+    std::vector<bool>                slot_resume_clear_mtp_;
+    std::vector<uint32_t>            slot_cached_prompt_len_;
+    std::vector<std::vector<float>>  slot_prompt_end_logits_;
+    uint64_t                         prefix_reuse_hits_   = 0u;
+    uint64_t                         prefix_reuse_tokens_ = 0u;
     std::deque<p3::StdioGenerateReq> pending_;
     sched::StepPlan                  last_plan_{};
     Clock::time_point                last_hb_{};
@@ -1080,4 +1249,5 @@ private:
 };
 
 } // namespace banz::dsv41::serve
+
 
