@@ -433,8 +433,8 @@ struct BatchedMmeBuildOpts {
             const bool addrs_in_hdr = (tmpl.a_addr_lo_idx + 1u < 8u && tmpl.b_addr_lo_idx + 1u < 8u &&
                                        tmpl.c_addr_lo_idx + 1u < 8u &&
                                        (op.addr_cout1 == 0ULL || tmpl.cout1_addr_lo_idx + 1u < 8u) &&
-                                       (tmpl.sob_addr_idx == 0xFFFFFFFFu ||
-                                        (tmpl.sob_addr_idx < ge::kGaudi2MmeDescDwords && raw_dw[tmpl.sob_addr_idx] == 0u)));
+                                       (tmpl.sob_addr_idx >= ge::kGaudi2MmeDescDwords ||
+                                        raw_dw[tmpl.sob_addr_idx] == 0u));
             if (!addrs_in_hdr) return false;
             patch_pair(tmpl.a_addr_lo_idx, op.addr_a, tmpl.delta_a, da);
             patch_pair(tmpl.b_addr_lo_idx, op.addr_b, tmpl.delta_b, db);
