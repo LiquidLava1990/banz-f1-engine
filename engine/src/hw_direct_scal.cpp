@@ -5983,7 +5983,12 @@ bool DirectScalCard::enqueue_chain(CommandStreamBuilder& ccb,
 bool DirectScalCard::finalize_chain_sync_ccb(CommandStreamBuilder& ccb,
                                              std::string* err_msg) {
     const uint8_t all_grps[4] = {kScalGroupMme, kScalGroupTpc, kScalGroupEdma, kScalGroupRtr};
-    ccb.emit_dispatch_barrier(all_grps, 4u);
+    const uint8_t mt_grps[2]  = {kScalGroupMme, kScalGroupTpc};
+    static const bool use_mt_barrier = []() noexcept {
+        const char* v = std::getenv("BANZ_CHAIN_MT_BARRIER");
+        return v == nullptr || v[0] != '0';
+    }();
+    ccb.emit_dispatch_barrier(use_mt_barrier ? mt_grps : all_grps, use_mt_barrier ? 2u : 4u);
     ccb.pad_to_256();
     if (ccb.has_error()) {
         // clear unsubmitted chain recipe_base0 trackers on finalization error.
@@ -5994,17 +5999,21 @@ bool DirectScalCard::finalize_chain_sync_ccb(CommandStreamBuilder& ccb,
     return true;
 }
 
-// ALLOC_BARRIER_V2 over every group, the chain, then DISPATCH_BARRIER padded to 256 B. Pass-7 P0-1: the chain always
-// emits UPDATE_RECIPE_BASE_V2 (trackers reset first); P1-1: trackers reset again on every failure, so an unsubmitted
-// base never lingers.
+// ALLOC_BARRIER_V2 over {MME, TPC} (or all 4 groups), the chain, then DISPATCH_BARRIER padded to 256 B.
 bool DirectScalCard::build_chain_ccb(const PreparedChain& ch,
                                      bool allow_host_sob_reset,
                                      CommandStreamBuilder& ccb,
                                      std::string* err_msg) {
     const uint8_t all_grps[4] = {kScalGroupMme, kScalGroupTpc, kScalGroupEdma, kScalGroupRtr};
+    const uint8_t mt_grps[2]  = {kScalGroupMme, kScalGroupTpc};
+    static const bool use_mt_barrier = []() noexcept {
+        const char* v = std::getenv("BANZ_CHAIN_MT_BARRIER");
+        return v == nullptr || v[0] != '0';
+    }();
     ccb.set_command_alignment(compute_.cmd_align);
     ccb.emit_alloc_barrier_v2(static_cast<uint8_t>(compute_.cg_index),
-                              compute_all_barrier_target(), all_grps, 4u, true, true, 1u);
+                              use_mt_barrier ? compute_mt_barrier_target() : compute_all_barrier_target(),
+                              use_mt_barrier ? mt_grps : all_grps, use_mt_barrier ? 2u : 4u, true, true, 1u);
     reset_recipe_base_trackers();
     if (!enqueue_chain_impl(ccb, ch, allow_host_sob_reset, err_msg)) {
         reset_recipe_base_trackers();

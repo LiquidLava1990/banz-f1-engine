@@ -379,7 +379,9 @@ struct CompactMoeCache {
             }
         }
         if (rows < 256u) return nullptr;
-        const uint32_t m_exp = compact_moe_bucket_m();
+        const uint32_t base_m = compact_moe_bucket_m();
+        const uint32_t m_exp  = (rows <= 512u) ? std::min(base_m, 32u)
+                                               : ((rows <= 1024u) ? std::min(base_m, 64u) : base_m);
         if (m_exp == 0u || m_exp >= rows) return nullptr;
 
         uint64_t key = 14695981039346656037ULL;

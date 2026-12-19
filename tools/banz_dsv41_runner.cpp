@@ -1132,6 +1132,7 @@ bool serve_v2(Crew& crew, sv::Wire& wire, sv::Inbox& inbox, const Flags& f, cons
         scfg.solo_prefill_budget       = f.prefill_budget;
         scfg.concurrent_prefill_budget = f.prefill_budget;
     }
+    scfg.shortest_remaining_prefill_first = !env_eq("BANZ_DSV41_SRPF", "0");
     {
         uint32_t pc = 0u;
         std::string pc_err;

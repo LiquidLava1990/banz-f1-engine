@@ -978,6 +978,7 @@ public:
     // Packs `count` in-chain-SOB-reset PreparedChains into one or more minimal-padding CCB submits
     // (each keeping its own ALLOC_BARRIER_V2 / DISPATCH_BARRIER pair, incrementing cg_target by count).
     bool launch_chains_batch_async(const PreparedChain* const* chains, size_t count, std::string* err_msg = nullptr);
+    uint64_t last_async_chain_target() const noexcept { return async_chain_target_; }
     // Waits for the last `launch_chain_async` (a completion group only grows, so every earlier chain is done too);
     // true at once when none is pending.
     bool wait_chain(std::string* err_msg = nullptr, double timeout_ms = 5000.0);

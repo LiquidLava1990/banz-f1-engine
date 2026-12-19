@@ -82,6 +82,7 @@ struct SchedConfig {
     uint32_t               concurrent_prefill_budget = kDefaultConcurrentBudget;
     uint32_t               max_slot_prefill_chunk    = 0u;
     bool                   indexer_active            = false;
+    bool                   shortest_remaining_prefill_first = false;
     zos::AdaptiveZosPolicy zos_policy{};
     yoco::YocoLadderConfig yoco_cfg{};
 };
@@ -320,6 +321,35 @@ private:
     void schedule_prefills(StepPlan& plan, uint32_t budget) {
         if (plan.active_prefill_count == 0u || budget == 0u) return;
         uint32_t remaining = budget;
+        if (cfg_.shortest_remaining_prefill_first && plan.active_prefill_count > 1u) {
+            std::vector<uint32_t> order;
+            order.reserve(plan.active_prefill_count);
+            for (uint32_t idx = 0u; idx < cfg_.max_slots; ++idx) {
+                const SlotInfo& s = slots_[idx];
+                if (s.state == SlotState::kPrefill && !s.cancelled && s.prefilled < s.prompt_len) {
+                    order.push_back(idx);
+                }
+            }
+            std::sort(order.begin(), order.end(), [this](uint32_t a, uint32_t b) noexcept {
+                const uint32_t ra = slots_[a].prompt_len - slots_[a].prefilled;
+                const uint32_t rb = slots_[b].prompt_len - slots_[b].prefilled;
+                return ra != rb ? ra < rb : a < b;
+            });
+            for (uint32_t idx : order) {
+                if (remaining == 0u) break;
+                const SlotInfo& s = slots_[idx];
+                const uint32_t prompt_rem = s.prompt_len - s.prefilled;
+                uint32_t       slot_cap   = remaining;
+                if (cfg_.max_slot_prefill_chunk > 0u) slot_cap = std::min(slot_cap, cfg_.max_slot_prefill_chunk);
+                if (s.prefill_budget_hint > 0u) slot_cap = std::min(slot_cap, s.prefill_budget_hint);
+                const uint32_t chunk = std::min(prompt_rem, slot_cap);
+                const bool     final = (s.prefilled + chunk == s.prompt_len);
+                plan.prefills.push_back(ScheduledPrefill{s.slot_id, s.req_id, s.prefilled, chunk, final, s.needs_reset});
+                remaining -= chunk;
+                plan.scheduled_prefill_tokens += chunk;
+            }
+            return;
+        }
         uint32_t last_idx  = prefill_cursor_;
         bool     took_any  = false;
         for (uint32_t step = 0u; step < cfg_.max_slots && remaining > 0u; ++step) {
