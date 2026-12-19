@@ -48,7 +48,7 @@ static inline void cb_partial(tensor route_out, tensor y, cb_slots s, int col, i
   float64 a1 = 0.0f, a2 = 0.0f;
   for (int i = 0; i < s.n; ++i) {
     const int5 at = {col, s.row[i], 0, 0, 0};
-    const float128 v = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b(at, route_out), SW_LINEAR);
+    const float128 v = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b(at, route_out, 0, SW_L0CS), SW_LINEAR);
     a1 = a1 + v.v1;
     a2 = a2 + v.v2;
   }
@@ -58,14 +58,53 @@ static inline void cb_partial(tensor route_out, tensor y, cb_slots s, int col, i
   v_f32_st_tnsr(hi, y, a2);
 }
 
+static inline void cb_partial2(tensor route_out, tensor y, cb_slots s, int col0, int col1, int tok) {
+  float64 a1 = 0.0f, a2 = 0.0f, b1 = 0.0f, b2 = 0.0f;
+  for (int i = 0; i < s.n; ++i) {
+    const int r = s.row[i];
+    const bfloat128 raw0 = v_bf16_ld_tnsr_b((int5){col0, r, 0, 0, 0}, route_out, 0, SW_L0CS);
+    const bfloat128 raw1 = v_bf16_ld_tnsr_b((int5){col1, r, 0, 0, 0}, route_out, 0, SW_L0CS);
+    const float128 v0 = convert_bfloat128_to_float128(raw0, SW_LINEAR);
+    const float128 v1 = convert_bfloat128_to_float128(raw1, SW_LINEAR);
+    a1 = a1 + v0.v1;
+    a2 = a2 + v0.v2;
+    b1 = b1 + v1.v1;
+    b2 = b2 + v1.v2;
+  }
+  v_f32_st_tnsr((int5){col0, tok, 0, 0, 0}, y, a1);
+  v_f32_st_tnsr((int5){col0 + 64, tok, 0, 0, 0}, y, a2);
+  v_f32_st_tnsr((int5){col1, tok, 0, 0, 0}, y, b1);
+  v_f32_st_tnsr((int5){col1 + 64, tok, 0, 0, 0}, y, b2);
+}
+
 static inline void cb_final(tensor y, tensor shared, tensor out, int col, int tok) {
   const int5 lo = {col, tok, 0, 0, 0};
   const int5 hi = {col + 64, tok, 0, 0, 0};
-  const float128 s = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b(lo, shared), SW_LINEAR);
+  const float128 s = convert_bfloat128_to_float128(v_bf16_ld_tnsr_b(lo, shared, 0, SW_L0CS), SW_LINEAR);
   float128 o;
-  o.v1 = v_f32_ld_tnsr_b(lo, y) + s.v1;
-  o.v2 = v_f32_ld_tnsr_b(hi, y) + s.v2;
+  o.v1 = v_f32_ld_tnsr_b(lo, y, 0, SW_L0CS) + s.v1;
+  o.v2 = v_f32_ld_tnsr_b(hi, y, 0, SW_L0CS) + s.v2;
   v_bf16_st_tnsr(lo, out, convert_float128_to_bfloat128(o, SW_LINEAR | SW_RHNE));
+}
+
+static inline void cb_final2(tensor y, tensor shared, tensor out, int col0, int col1, int tok) {
+  const int5 lo0 = {col0, tok, 0, 0, 0}, hi0 = {col0 + 64, tok, 0, 0, 0};
+  const int5 lo1 = {col1, tok, 0, 0, 0}, hi1 = {col1 + 64, tok, 0, 0, 0};
+  const bfloat128 sh0 = v_bf16_ld_tnsr_b(lo0, shared, 0, SW_L0CS);
+  const bfloat128 sh1 = v_bf16_ld_tnsr_b(lo1, shared, 0, SW_L0CS);
+  const float64 y0l = v_f32_ld_tnsr_b(lo0, y, 0, SW_L0CS);
+  const float64 y0h = v_f32_ld_tnsr_b(hi0, y, 0, SW_L0CS);
+  const float64 y1l = v_f32_ld_tnsr_b(lo1, y, 0, SW_L0CS);
+  const float64 y1h = v_f32_ld_tnsr_b(hi1, y, 0, SW_L0CS);
+  const float128 s0 = convert_bfloat128_to_float128(sh0, SW_LINEAR);
+  const float128 s1 = convert_bfloat128_to_float128(sh1, SW_LINEAR);
+  float128 o0, o1;
+  o0.v1 = y0l + s0.v1;
+  o0.v2 = y0h + s0.v2;
+  o1.v1 = y1l + s1.v1;
+  o1.v2 = y1h + s1.v2;
+  v_bf16_st_tnsr(lo0, out, convert_float128_to_bfloat128(o0, SW_LINEAR | SW_RHNE));
+  v_bf16_st_tnsr(lo1, out, convert_float128_to_bfloat128(o1, SW_LINEAR | SW_RHNE));
 }
 
 void main(tensor route_out, tensor slot_row, tensor slot_eid, tensor y, tensor shared, tensor out, int mode,
@@ -75,12 +114,18 @@ void main(tensor route_out, tensor slot_row, tensor slot_eid, tensor y, tensor s
   const int dim = get_dim_size(y, 0);
   const int toks = get_dim_size(y, 1);
   const int k = top_k < 0 ? 0 : (top_k > CB_MAXK ? CB_MAXK : top_k);
+  const int c_lim = (dim + 127) >> 7;
+  const int c_end = end[0] < c_lim ? end[0] : c_lim;
   for (int tok = begin[1]; tok < end[1] && tok < toks; ++tok) {
     if (mode != 0) {
-      for (int c = begin[0]; c < end[0] && c * 128 < dim; ++c) cb_final(y, shared, out, c * 128, tok);
+      int c = begin[0];
+      for (; c + 1 < c_end; c += 2) cb_final2(y, shared, out, c * 128, (c + 1) * 128, tok);
+      if (c < c_end) cb_final(y, shared, out, c * 128, tok);
       continue;
     }
     const cb_slots s = cb_gather(slot_row, slot_eid, tok, k);
-    for (int c = begin[0]; c < end[0] && c * 128 < dim; ++c) cb_partial(route_out, y, s, c * 128, tok);
+    int c = begin[0];
+    for (; c + 1 < c_end; c += 2) cb_partial2(route_out, y, s, c * 128, (c + 1) * 128, tok);
+    if (c < c_end) cb_partial(route_out, y, s, c * 128, tok);
   }
 }

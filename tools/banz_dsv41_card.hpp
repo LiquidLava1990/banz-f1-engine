@@ -196,6 +196,7 @@ inline bool fill_inputs(Card& card, const act::ActivationPlan& plan, uint64_t ar
         if (b.kind != act::Role::StepIn) continue;
         if (dev_va_overrides != nullptr) {
             if (const auto oit = dev_va_overrides->find(b.name); oit != dev_va_overrides->end() && oit->second != 0ULL) {
+                if (oit->second == ~0ULL) continue;
                 slices.push_back(Card::PutSlice{arena + b.offset, nullptr, b.bytes, oit->second});
                 continue;
             }

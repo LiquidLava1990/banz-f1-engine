@@ -1279,48 +1279,84 @@ struct MmeAttnCache {
                             const int32_t* lst = mask_ptr ? (mask_ptr + size_t(q) * lp.list_width) : nullptr;
                             const uint32_t m_row_off = 2048u + ql * kMmeAttnMaskW;
 
-                            for (int32_t s = 0; s < sc; ++s) {
-                                int32_t e = -1;
-                                if (s < w) {
-                                    int32_t cand = oldest + s;
-                                    if (cand >= w) cand -= w;
-                                    e = (cand > q_pos) ? -1 : cand;
-                                } else if (lst != nullptr) {
-                                    e = lst[s];
-                                }
-                                if (e < 0 || e >= kv_len) continue;
-                                uint32_t uid = 0u;
-                                if (e < w) {
-                                    if (e > q_pos || rslot < 0) continue;
-                                    int32_t back = w_pow2 ? ((qw - e) & w_mask) : (qw - e + (qw < e ? w : 0));
-                                    int32_t row = qr - back;
+                            // 1) Sliding window loop (s < w): zero s<w / e<w branches; fast consecutive walk when q_pos >= w-1.
+                            const int32_t w_sc = (w > 0 && rslot >= 0) ? std::min<int32_t>(w, sc) : 0;
+                            if (w_sc > 0) {
+                                if (q_pos >= w - 1 && kv_len >= w) {
+                                    int32_t row = qr - (w - 1);
                                     if (row < 0) row += rr;
-                                    if (rep[row] == ep) {
-                                        uid = ruid[row];
-                                    } else {
-                                        uid = u_tot++;
-                                        rep[row] = ep;
-                                        ruid[row] = uid;
-                                        const uint32_t ti = uid >> 10u;
-                                        if (ti >= n_qc_tiles) {
-                                            size_t off = 0u;
-                                            while (n_qc_tiles <= ti) {
-                                                w_alloc_tile(qc, off);
-                                                qc_offs[n_qc_tiles++] = off;
+                                    for (int32_t s = 0; s < w_sc; ++s) {
+                                        uint32_t uid;
+                                        if (rep[row] == ep) {
+                                            uid = ruid[row];
+                                        } else {
+                                            uid = u_tot++;
+                                            rep[row] = ep;
+                                            ruid[row] = uid;
+                                            const uint32_t ti = uid >> 10u;
+                                            if (ti >= n_qc_tiles) {
+                                                size_t off = 0u;
+                                                while (n_qc_tiles <= ti) {
+                                                    w_alloc_tile(qc, off);
+                                                    qc_offs[n_qc_tiles++] = off;
+                                                }
                                             }
+                                            uint32_t* b = dst_slab.data() + qc_offs[ti];
+                                            const uint32_t loc = uid & 1023u;
+                                            b[loc] = static_cast<uint32_t>(ring_pb);
+                                            b[1024u + loc] = static_cast<uint32_t>(row);
                                         }
-                                        uint32_t* b = dst_slab.data() + qc_offs[ti];
+                                        const uint32_t ti = uid >> 10u;
                                         const uint32_t loc = uid & 1023u;
-                                        b[loc] = static_cast<uint32_t>(ring_pb);
-                                        b[1024u + loc] = static_cast<uint32_t>(row);
+                                        dst_slab[qc_offs[ti] + m_row_off + (loc >> 5u)] |= (1u << (loc & 31u));
+                                        if (++row == rr) row = 0;
                                     }
                                 } else {
+                                    for (int32_t s = 0; s < w_sc; ++s) {
+                                        int32_t cand = oldest + s;
+                                        if (cand >= w) cand -= w;
+                                        if (cand > q_pos || cand >= kv_len) continue;
+                                        int32_t back = w_pow2 ? ((qw - cand) & w_mask) : (qw - cand + (qw < cand ? w : 0));
+                                        int32_t row = qr - back;
+                                        if (row < 0) row += rr;
+                                        uint32_t uid;
+                                        if (rep[row] == ep) {
+                                            uid = ruid[row];
+                                        } else {
+                                            uid = u_tot++;
+                                            rep[row] = ep;
+                                            ruid[row] = uid;
+                                            const uint32_t ti = uid >> 10u;
+                                            if (ti >= n_qc_tiles) {
+                                                size_t off = 0u;
+                                                while (n_qc_tiles <= ti) {
+                                                    w_alloc_tile(qc, off);
+                                                    qc_offs[n_qc_tiles++] = off;
+                                                }
+                                            }
+                                            uint32_t* b = dst_slab.data() + qc_offs[ti];
+                                            const uint32_t loc = uid & 1023u;
+                                            b[loc] = static_cast<uint32_t>(ring_pb);
+                                            b[1024u + loc] = static_cast<uint32_t>(row);
+                                        }
+                                        const uint32_t ti = uid >> 10u;
+                                        const uint32_t loc = uid & 1023u;
+                                        dst_slab[qc_offs[ti] + m_row_off + (loc >> 5u)] |= (1u << (loc & 31u));
+                                    }
+                                }
+                            }
+                            // 2) Compressed KV loop (s >= w): branch-free hoisted bt_row path.
+                            if (lst != nullptr && bt_row != nullptr && sc > w) {
+                                for (int32_t s = w; s < sc; ++s) {
+                                    const int32_t e = lst[s];
+                                    if (e < w || e >= kv_len) continue;
                                     const int32_t ci = e - w;
+                                    uint32_t uid;
                                     if (cep[ci] == ep) {
                                         uid = cuid[ci];
                                     } else {
                                         const int32_t lb = bt_pow2 ? (ci >> bt_shift) : (ci / bt_tok);
-                                        if (lb >= rb || bt_row == nullptr) continue;
+                                        if (lb >= rb) continue;
                                         const int32_t phys = bt_row[lb];
                                         if (phys < 0 || phys >= n_cb) continue;
                                         const int32_t sl = bt_pow2 ? (ci & bt_mask) : (ci % bt_tok);
@@ -1340,10 +1376,10 @@ struct MmeAttnCache {
                                         b[loc] = static_cast<uint32_t>(phys);
                                         b[1024u + loc] = static_cast<uint32_t>(sl);
                                     }
+                                    const uint32_t ti = uid >> 10u;
+                                    const uint32_t loc = uid & 1023u;
+                                    dst_slab[qc_offs[ti] + m_row_off + (loc >> 5u)] |= (1u << (loc & 31u));
                                 }
-                                const uint32_t ti = uid >> 10u;
-                                const uint32_t loc = uid & 1023u;
-                                dst_slab[qc_offs[ti] + m_row_off + (loc >> 5u)] |= (1u << (loc & 31u));
                             }
                         }
                     } else {
