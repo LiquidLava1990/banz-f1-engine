@@ -101,7 +101,7 @@ std::string tile_expand_name(const std::string& op, size_t tile, size_t load);
 // rows of experts a token picked, so a tile with no picked expert can be left out exactly.
 inline constexpr const char* kMoeUpOp   = "dsv4_moe_up";
 inline constexpr const char* kMoeDownOp = "dsv4_moe_down";
-inline constexpr uint32_t    kMaxLocalExperts = 128u;  // banz_dsv4_moe_slots_f32's E_local bound
+inline constexpr uint32_t    kMaxLocalExperts = 384u;  // banz_dsv4_moe_slots_f32's E_local bound (a TP-sharded rank)
 using ExpertMask = std::bitset<kMaxLocalExperts>;
 
 // The local experts [first, last] of `layer` one tile record serves.

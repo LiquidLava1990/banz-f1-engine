@@ -29,8 +29,10 @@
 #define BANZ_ATTN_MAX_DQ_CHUNKS 10  // 10 * 64 = 640 FP32 lanes (covers 576 MLA)
 #define MLA_FLAG_SOFTCAP        (1 << 17)
 #define MLA_FLAG_SHARED_KV      (1 << 18)
-#define MLA_DSV4_KV_VLM_KEYS    42
+#define MLA_FLAG_TREE_MASK      (1 << 19)
+#define MLA_DSV4_KV_VLM_KEYS    32
 
+#ifndef MLA_ATTN_SINK
 static inline float mla_srcp_pos(float x) {
   union { float f; int i; unsigned int u; } u;
   u.f = x;
@@ -73,6 +75,7 @@ static inline float64 mla_tanh_f32_compact(float64 x) {
   const float64 res = (float64)(sign | (uint64)mag);
   return v_f32_sel_grt_u32_b(xabs, 0x7F800000u, x, res);
 }
+#endif
 
 #define MLA_BCAST_DG(V, DG) \
   v_f32_mov_dual_group_all_b((V), 0xFFFFFFFFu, (DG), (DG), (DG), (DG), MkWrA(3, 3, 3, 3), 0)
@@ -80,6 +83,19 @@ static inline float64 mla_tanh_f32_compact(float64 x) {
 #define MLA_ROT_DG(V) \
   v_f32_mov_dual_group_all_b((V), 0xFFFFFFFFu, 1, 2, 3, 0, MkWrA(3, 3, 3, 3), 0)
 
+#ifdef MLA_ATTN_SINK
+// Duplicate group 0 -> group 1 (or group 1 -> group 0) inside every dual group for 8-head lane packing.
+#define MLA_DUP_G0(V) \
+  v_f32_mov_group_b((V), 0xFFFFFFFFu, \
+                    SW_GROUP1_EN | SW_DUAL_GROUP0_EN | SW_DUAL_GROUP1_EN | \
+                        SW_DUAL_GROUP2_EN | SW_DUAL_GROUP3_EN, (V))
+#define MLA_DUP_G1(V) \
+  v_f32_mov_group_b((V), 0xFFFFFFFFu, \
+                    SW_GROUP0_EN | SW_DUAL_GROUP0_EN | SW_DUAL_GROUP1_EN | \
+                        SW_DUAL_GROUP2_EN | SW_DUAL_GROUP3_EN, (V))
+#endif
+
+#ifndef MLA_ATTN_SINK
 static inline float64 mla_reduce_add_1(float64 x,
                                        const uchar256 m4,
                                        const uchar256 m2,
@@ -95,7 +111,9 @@ static inline float64 mla_reduce_add_1(float64 x,
   x = x + v_f32_shuffle_b(x, m1, 0, 0);
   return x;
 }
+#endif
 
+#ifndef MLA_ATTN_SINK
 static inline float64 mla_reduce_add_4(float64 s0,
                                        float64 s1,
                                        float64 s2,
@@ -139,6 +157,28 @@ static inline float64 mla_sum_4dg(float64 p) {
   p = p + v_f32_mov_dual_group_all_b(p, 0xFFFFFFFFu, 2, 3, 0, 1, MkWrA(3, 3, 3, 3), 0);
   return p;
 }
+#endif
+
+#ifdef MLA_ATTN_SINK
+// Compact 0-ULP rolled 3-step NR reciprocal (exact match to tpc_rcp_nonneg_f32, smaller .text).
+static inline float64 mla_rcp_nonneg_f32_compact(float64 x) {
+  const uint64 xbits = (uint64)x;
+  const uint64 xabs = xbits & 0x7fffffffu;
+  const float64 x_fin = v_f32_sel_grt_u32_b(xbits, 0x7f7fffffu, 1.0f, x);
+  const float64 safe = v_f32_sel_grt_f32_b(x, 0.0f, x_fin, 1.0f);
+  const uint64 sbits = (uint64)safe;
+  const float64 scaled = v_f32_sel_grt_u32_b(sbits, 0x7dffffffu, safe * 0.0625f, safe);
+  float64 y = (float64)v_i32_sub_b((int64)0x7EF127EA, (int64)scaled);
+  #pragma clang loop unroll(disable)
+  for (int i = 0; i < 3; ++i) {
+    y = v_f32_mac_b(y, 1.0f - scaled * y, y, 0);
+  }
+  y = v_f32_sel_grt_u32_b(sbits, 0x7dffffffu, y * 0.0625f, y);
+  y = v_f32_sel_eq_u32_b(xbits, 0x7f800000u, 0.0f, y);
+  y = v_f32_sel_grt_f32_b(x, 0.0f, y, 0.0f);
+  return v_f32_sel_grt_u32_b(xabs, 0x7f800000u, x, y);
+}
+#endif
 
 static inline float64 tpc_log_pos_f32_safe(float64 x) {
   const float64 safe = v_f32_max_b(x, 1.17549435e-38f);
@@ -149,7 +189,27 @@ static inline float64 tpc_log_pos_f32_safe(float64 x) {
   mant_bits = mant_bits - (big << 23u);
   exp_i = exp_i + (int64)big;
   const float64 mant = (float64)mant_bits;
+#ifdef MLA_ATTN_SINK
+  // d = 2 + u is strictly in [1.707, 2.414]: rolled 3-step NR matches tpc_log1p_unit_f32_safe bit-for-bit.
+  const float64 u = mant - 1.0f;
+  const float64 d = 2.0f + u;
+  float64 y = (float64)v_i32_sub_b((int64)0x7EF127EA, (int64)d);
+  #pragma clang loop unroll(disable)
+  for (int i = 0; i < 3; ++i) {
+    y = v_f32_mac_b(y, 1.0f - d * y, y, 0);
+  }
+  const float64 s = u * y;
+  const float64 s2 = s * s;
+  float64 poly = (1.0f / 11.0f);
+  poly = v_f32_mac_b(poly, s2, 1.0f / 9.0f, 0);
+  poly = v_f32_mac_b(poly, s2, 1.0f / 7.0f, 0);
+  poly = v_f32_mac_b(poly, s2, 1.0f / 5.0f, 0);
+  poly = v_f32_mac_b(poly, s2, 1.0f / 3.0f, 0);
+  poly = v_f32_mac_b(poly, s2, 1.0f, 0);
+  const float64 ln_m = 2.0f * s * poly;
+#else
   const float64 ln_m = tpc_log1p_unit_f32_safe(mant - 1.0f);
+#endif
   const float64 exp_f = v_convert_i32_to_f32_b(exp_i, SW_RHNE);
   return v_f32_mac_b(exp_f, 0.6931471805599453f, ln_m, 0);
 }
@@ -180,15 +240,36 @@ static inline float128 mla_zip_even_odd_f32(float64 ev, float64 od, const uint64
       SW_GROUP1_EN | SW_DUAL_GROUP0_EN | SW_DUAL_GROUP1_EN | SW_DUAL_GROUP2_EN | SW_DUAL_GROUP3_EN,
       z_b);
 
-  float64 lo = v_f32_mov_dual_group_all_b(z_a,         0xFFFFFFFFu, 0, 0, 1, 1, MkWrA(1, 0, 1, 0), 0);
+  float64 lo = 0.0f, hi = 0.0f;
+#ifdef MLA_ATTN_SINK
+  #pragma clang loop unroll(disable)
+  for (int lh = 0; lh < 2; ++lh) {
+    float64 z = (lh == 0)
+        ? v_f32_mov_dual_group_all_b(z_a,         0xFFFFFFFFu, 0, 0, 1, 1, MkWrA(1, 0, 1, 0), 0)
+        : v_f32_mov_dual_group_all_b(z_a,         0xFFFFFFFFu, 2, 2, 3, 3, MkWrA(1, 0, 1, 0), 0);
+    z = (lh == 0)
+        ? v_f32_mov_dual_group_all_b(za_g1_to_g0, 0xFFFFFFFFu, 0, 0, 1, 1, MkWrA(0, 1, 0, 1), z)
+        : v_f32_mov_dual_group_all_b(za_g1_to_g0, 0xFFFFFFFFu, 2, 2, 3, 3, MkWrA(0, 1, 0, 1), z);
+    z = (lh == 0)
+        ? v_f32_mov_dual_group_all_b(zb_g0_to_g1, 0xFFFFFFFFu, 0, 0, 1, 1, MkWrA(2, 0, 2, 0), z)
+        : v_f32_mov_dual_group_all_b(zb_g0_to_g1, 0xFFFFFFFFu, 2, 2, 3, 3, MkWrA(2, 0, 2, 0), z);
+    z = (lh == 0)
+        ? v_f32_mov_dual_group_all_b(z_b,         0xFFFFFFFFu, 0, 0, 1, 1, MkWrA(0, 2, 0, 2), z)
+        : v_f32_mov_dual_group_all_b(z_b,         0xFFFFFFFFu, 2, 2, 3, 3, MkWrA(0, 2, 0, 2), z);
+    if (lh == 0) lo = z;
+    else hi = z;
+  }
+#else
+  lo         = v_f32_mov_dual_group_all_b(z_a,         0xFFFFFFFFu, 0, 0, 1, 1, MkWrA(1, 0, 1, 0), 0);
   lo         = v_f32_mov_dual_group_all_b(za_g1_to_g0, 0xFFFFFFFFu, 0, 0, 1, 1, MkWrA(0, 1, 0, 1), lo);
   lo         = v_f32_mov_dual_group_all_b(zb_g0_to_g1, 0xFFFFFFFFu, 0, 0, 1, 1, MkWrA(2, 0, 2, 0), lo);
   lo         = v_f32_mov_dual_group_all_b(z_b,         0xFFFFFFFFu, 0, 0, 1, 1, MkWrA(0, 2, 0, 2), lo);
 
-  float64 hi = v_f32_mov_dual_group_all_b(z_a,         0xFFFFFFFFu, 2, 2, 3, 3, MkWrA(1, 0, 1, 0), 0);
+  hi         = v_f32_mov_dual_group_all_b(z_a,         0xFFFFFFFFu, 2, 2, 3, 3, MkWrA(1, 0, 1, 0), 0);
   hi         = v_f32_mov_dual_group_all_b(za_g1_to_g0, 0xFFFFFFFFu, 2, 2, 3, 3, MkWrA(0, 1, 0, 1), hi);
   hi         = v_f32_mov_dual_group_all_b(zb_g0_to_g1, 0xFFFFFFFFu, 2, 2, 3, 3, MkWrA(2, 0, 2, 0), hi);
   hi         = v_f32_mov_dual_group_all_b(z_b,         0xFFFFFFFFu, 2, 2, 3, 3, MkWrA(0, 2, 0, 2), hi);
+#endif
 
   const float128 res = {lo, hi};
   return res;
@@ -202,19 +283,29 @@ static inline float128 mla_zip_even_odd_f32(float64 ev, float64 od, const uint64
 // that joins only the softmax denominator, sum_exp += exp(attn_sink[h] - m). model.py adds it once, after
 // the last key block, against that block's running max m (mla_dsv4_attend), so it never shifts the max the
 // BF16 probabilities are taken against. This returns the sinks of the group's heads: dual group k holds
-// head + k when n_grp == 4 (the epilogue's MLA_ROT_DG order); with n_grp == 1 every lane holds head.
+// head + k when n_grp == 4 (the epilogue's MLA_ROT_DG order); with n_grp == 8 dual group k group 0 holds
+// head + k and group 1 holds head + 4 + k; with n_grp == 1 every lane holds head.
 // The variant has no softcap (the 1214 has none) and no tree mask (the 1214 lists its keys): either
 // MLA_FLAG_SOFTCAP or mask_mode 2 fails closed like a short sink tensor. Everything this variant changes
 // sits under MLA_ATTN_SINK, so the base ELF stays byte identical.
-static inline float64 mla_sink_init(tensor attn_sink, int head, int n_grp, int64 lanes) {
-  const int quad = (n_grp == 4) ? 1 : 0;
-  const float s0 = s_f32_ld_g(gen_addr((int5){head, 0, 0, 0, 0}, attn_sink));
-  const float s1 = s_f32_ld_g(gen_addr((int5){head + quad, 0, 0, 0, 0}, attn_sink));
-  const float s2 = s_f32_ld_g(gen_addr((int5){head + 2 * quad, 0, 0, 0, 0}, attn_sink));
-  const float s3 = s_f32_ld_g(gen_addr((int5){head + 3 * quad, 0, 0, 0, 0}, attn_sink));
-  float64 m = v_f32_sel_less_i32_b(lanes, 48, (float64)s2, (float64)s3);
-  m = v_f32_sel_less_i32_b(lanes, 32, (float64)s1, m);
-  return v_f32_sel_less_i32_b(lanes, 16, (float64)s0, m);
+static inline float64 mla_sink_init_n(tensor attn_sink, int head, int n_h, int two_tok, int64 lanes) {
+  const int nq = (!two_tok && n_h > 4) ? 2 : 1;
+  const uint64 dg_id = ((uint64)lanes) >> 4u;
+  float64 lo = 0.0f, hi = 0.0f;
+  #pragma clang loop unroll(disable)
+  for (int q = 0; q < nq; ++q) {
+    const int hb = head + (q << 2);
+    const int rem = n_h - (q << 2);
+    float64 v = 0.0f;
+    #pragma clang loop unroll(disable)
+    for (int k = 0; k < 4; ++k) {
+      const float sk = s_f32_ld_g(gen_addr((int5){hb + ((k < rem) ? k : 0), 0, 0, 0, 0}, attn_sink));
+      v = v_f32_sel_eq_u32_b(dg_id, (unsigned int)k, (float64)sk, v);
+    }
+    if (q == 0) lo = v;
+    else hi = v;
+  }
+  return (nq == 2) ? v_f32_sel_eq_u32_b(((uint64)lanes) & 8u, 0u, lo, hi) : lo;
 }
 #endif
 
@@ -257,6 +348,9 @@ typedef struct {
   uint64 lanes_u;
   int64 lanes;
   uchar256 m4, m2, m1;
+#ifdef MLA_ATTN_SINK
+  uint64 sh_base;  // Intra-group shuffle base: 0x80808080 in G0, 0xA0A0A0A0 in G1 (bit 5 selects G1).
+#endif
 } MlaLanes;
 
 // Logit softcap, shapes and the member's index box: the launch constants the P1-19 checks need.
@@ -265,16 +359,18 @@ MLA_INL void mla_read_launch(__local__ MlaCfg *cfg, const __local__ MlaTensors *
                              int flags, float softcap) {
 #ifdef MLA_ATTN_SINK
   const float raw_cap = 0.0f;
+  const int use_softcap = 0;
+  cfg->inv_softcap = 1.0f;
   (void)flags;
   (void)softcap;
 #else
   const float raw_cap = (flags & MLA_FLAG_SOFTCAP) ? softcap : 0.0f;
-#endif
   union { float f; unsigned int u; } cap_u;
   cap_u.f = raw_cap;
   const int use_softcap =
       ((cap_u.u & 0x80000000u) == 0u && cap_u.u >= 0x00800000u && cap_u.u < 0x7F800000u) ? 1 : 0;
   cfg->inv_softcap = use_softcap ? mla_srcp_pos(raw_cap) : 1.0f;
+#endif
   cfg->d_qk = get_dim_size(ten->q, 0);
   cfg->h_q = get_dim_size(ten->q, 1);
   cfg->num_q = get_dim_size(ten->q, 2);
@@ -335,9 +431,19 @@ MLA_INL void mla_read_lanes(__local__ MlaLanes *ln) {
   ln->lanes_u = lanes_u;
   ln->lanes   = (int64)lanes_u;
   const uint64 g = lanes_u & 7u;
+#ifdef MLA_ATTN_SINK
+  // Group-isolated intra-group XOR masks (0x80 in G0, 0xA0 in G1): identical to 0x80 masks after
+  // swap-group in mla_reduce_add_4 AND directly usable for 8-head G0/G1-isolated reductions/softmax!
+  const uint64 sh_base = (0x80u | ((lanes_u & 8u) << 2u)) * 0x01010101u;
+  ln->sh_base = sh_base;
+  ln->m4 = (uchar256)(sh_base | ((g ^ 4u) * 0x01010101u));
+  ln->m2 = (uchar256)(sh_base | ((g ^ 2u) * 0x01010101u));
+  ln->m1 = (uchar256)(sh_base | ((g ^ 1u) * 0x01010101u));
+#else
   ln->m4 = (uchar256)((128u + (g ^ 4u)) * 0x01010101u);
   ln->m2 = (uchar256)((128u + (g ^ 2u)) * 0x01010101u);
   ln->m1 = (uchar256)((128u + (g ^ 1u)) * 0x01010101u);
+#endif
 }
 
 // The VLM arrays of main: query chunks and accumulators of up to 4 heads, then the 4-head path's staging rows
@@ -355,6 +461,7 @@ typedef struct {
 typedef struct {
   int q_row, kv_len, q_pos, prefix_len, sparse_count, vis_start, vis_end, dense_end, win_min;
 #ifdef MLA_ATTN_SINK
+  int tree_mask, tree_base;
   int ring_qw, ring_qr, ring_slot;
 #endif
 } MlaRow;
@@ -397,6 +504,7 @@ typedef struct {
   float64 ap, wt0, wt1, wt2, wt3;
 } MlaQuadWeights;
 
+#ifndef MLA_ATTN_SINK
 // Visible key range of the row: causal (mode 0), block diffusion (mode 1), tree prefix (mode 2), sliding window.
 MLA_INL void mla_row_window(const __local__ MlaCfg *cfg, __local__ MlaRow *rw) {
   const int mask_mode = cfg->mask_mode, sliding_window = cfg->sliding_window, diff_block_size = cfg->diff_block_size;
@@ -414,36 +522,74 @@ MLA_INL void mla_row_window(const __local__ MlaCfg *cfg, __local__ MlaRow *rw) {
   rw->dense_end = (mask_mode == 2) ? s_i32_min(vis_end, s_i32_max(prefix_len, 0)) : vis_end;
   rw->win_min   = (sliding_window > 0) ? (q_pos - sliding_window) : -1;
 }
+#endif
 
 // Single shared query loader & accumulator zeroer: scaled query chunks of the group's heads (masked dq tail).
-MLA_INL void mla_load_q(const __local__ MlaCfg *cfg, const __local__ MlaLanes *ln, const __local__ MlaTensors *ten,
-                        const __local__ MlaRow *rw, const __local__ MlaGroup *gr, __local__ float64 *q4,
-                        __local__ float64 *o4) {
-  const int dq_full128 = cfg->dq_full128, dq_tail = cfg->dq_tail, dv_chunks = cfg->dv_chunks;
-  const int q_row = rw->q_row, head = gr->head, n_grp = gr->n_grp;
 #ifdef MLA_ATTN_SINK
-  const float scale = 1.0f;  // q stays unscaled: model.py scales q.k after the dot (mla_dsv4_scores)
-#else
-  const float scale = cfg->scale;
-#endif
+MLA_INL void mla_dsv4_load_q(const __local__ MlaCfg *cfg, const __local__ MlaLanes *ln, const __local__ MlaTensors *ten,
+                             int q_row, int head, int n_h, int slot_off, __local__ float64 *q4,
+                             __local__ float64 *o4) {
+  const int dq_full128 = cfg->dq_full128, dq_tail = cfg->dq_tail, dv_chunks = cfg->dv_chunks;
+  const int is_bf16_q = (dq_full128 == 4 && dq_tail == 0 && cfg->dv_full128 == 4 &&
+                         cfg->dv_tail == 0 && cfg->shared_kv != 0) ? 1 : 0;
+  __local__ bfloat128 *q_bf = (__local__ bfloat128 *)q4;
   const int64 lanes = ln->lanes;
   #pragma clang loop unroll(disable)
-  for (int hh = 0; hh < n_grp; ++hh) {
+  for (int hh = 0; hh < n_h; ++hh) {
     const int hi = head + hh;
+    const int sl = slot_off + hh;
     #pragma clang loop unroll(disable)
     for (int c = 0; c < dq_full128; ++c) {
       const bfloat128 raw = v_bf16_ld_tnsr_b((int5){c << 7, hi, q_row, 0, 0}, ten->q);
-      const float128 qf = v_convert_bf16_to_f32_all_b(raw);
-      Q4(hh, (c << 1) + 0) = qf.v1 * scale;
-      Q4(hh, (c << 1) + 1) = qf.v2 * scale;
+      if (is_bf16_q) {
+        q_bf[(sl << 2) + c] = raw;
+      } else {
+        const float128 qf = v_convert_bf16_to_f32_all_b(raw);
+        q4[(c << 1) + 0] = qf.v1;
+        q4[(c << 1) + 1] = qf.v2;
+      }
     }
     if (dq_tail > 0) {
       const bfloat128 raw = v_bf16_ld_tnsr_partial_b(
           (int5){dq_full128 << 7, hi, q_row, 0, 0}, ten->q, (char)(dq_tail - 1), 0);
       const float128 qf = convert_bfloat128_to_float128(raw, SW_LINEAR);
-      Q4(hh, (dq_full128 << 1) + 0) = v_f32_sel_less_i32_b(lanes, dq_tail, qf.v1 * scale, 0.0f);
+      q4[(dq_full128 << 1) + 0] = v_f32_sel_less_i32_b(lanes, dq_tail, qf.v1, 0.0f);
+      q4[(dq_full128 << 1) + 1] =
+          (dq_tail > 64) ? v_f32_sel_less_i32_b(lanes + 64, dq_tail, qf.v2, 0.0f) : (float64)0.0f;
+    }
+    #pragma clang loop unroll(disable)
+    for (int c = 0; c < dv_chunks; ++c) {
+      O4(sl, c) = 0.0f;
+    }
+  }
+}
+#else
+MLA_INL void mla_load_q(const __local__ MlaCfg *cfg, const __local__ MlaLanes *ln, const __local__ MlaTensors *ten,
+                        const __local__ MlaRow *rw, const __local__ MlaGroup *gr, __local__ float64 *q4,
+                        __local__ float64 *o4) {
+  const int dq_full128 = cfg->dq_full128, dq_tail = cfg->dq_tail, dv_chunks = cfg->dv_chunks;
+  const int q_row = rw->q_row, head = gr->head, n_grp = gr->n_grp;
+  const float scale = cfg->scale;
+  const int q_stride = BANZ_ATTN_MAX_DQ_CHUNKS;
+  const int64 lanes = ln->lanes;
+  #pragma clang loop unroll(disable)
+  for (int hh = 0; hh < n_grp; ++hh) {
+    const int hi = head + hh;
+    const int q_base = hh * q_stride;
+    #pragma clang loop unroll(disable)
+    for (int c = 0; c < dq_full128; ++c) {
+      const bfloat128 raw = v_bf16_ld_tnsr_b((int5){c << 7, hi, q_row, 0, 0}, ten->q);
+      const float128 qf = v_convert_bf16_to_f32_all_b(raw);
+      q4[q_base + (c << 1) + 0] = qf.v1 * scale;
+      q4[q_base + (c << 1) + 1] = qf.v2 * scale;
+    }
+    if (dq_tail > 0) {
+      const bfloat128 raw = v_bf16_ld_tnsr_partial_b(
+          (int5){dq_full128 << 7, hi, q_row, 0, 0}, ten->q, (char)(dq_tail - 1), 0);
+      const float128 qf = convert_bfloat128_to_float128(raw, SW_LINEAR);
+      q4[q_base + (dq_full128 << 1) + 0] = v_f32_sel_less_i32_b(lanes, dq_tail, qf.v1 * scale, 0.0f);
       if (dq_tail > 64) {
-        Q4(hh, (dq_full128 << 1) + 1) = v_f32_sel_less_i32_b(lanes + 64, dq_tail, qf.v2 * scale, 0.0f);
+        q4[q_base + (dq_full128 << 1) + 1] = v_f32_sel_less_i32_b(lanes + 64, dq_tail, qf.v2 * scale, 0.0f);
       }
     }
     for (int c = 0; c < dv_chunks; ++c) {
@@ -451,7 +597,9 @@ MLA_INL void mla_load_q(const __local__ MlaCfg *cfg, const __local__ MlaLanes *l
     }
   }
 }
+#endif
 
+#ifndef MLA_ATTN_SINK
 // Appends one (physical block, slot) pair to the batch.
 MLA_INL void mla_push(__local__ MlaBatch *bt_p, int pb, int sl) {
   MlaBatch bt = *bt_p;
@@ -575,66 +723,6 @@ MLA_INL void mla_batch_sparse(const __local__ MlaCfg *cfg, const __local__ MlaTe
   }
 }
 
-#ifdef MLA_ATTN_SINK
-// One key of the sink variant's DSA list: pb >= 0 is a k_cache block, pb < 0 the win_cache chat slot ~pb; sl < 0 is
-// no key.
-typedef struct {
-  int pb, sl;
-} MlaDsv4Key;
-
-// Window list entry e (0 <= e < W): model.py's ring slot e (get_window_topk_idxs) holds the position
-// p = q_pos - ((q_pos - e) mod W), which win_cache keeps at ring row p mod R of the row's slot. No key when e is past
-// q_pos (p < 0) or the row has no ring.
-MLA_INL void mla_dsv4_ring_key(const __local__ MlaCfg *cfg, const __local__ MlaRow *rw, int e,
-                               __local__ MlaDsv4Key *k) {
-  const int w = cfg->win_size, ring_rows = cfg->ring_rows, slot = rw->ring_slot;
-  int back = rw->ring_qw - e;  // q_pos - p, from q_pos mod W without a division
-  if (back < 0) back += w;
-  int row = rw->ring_qr - back;  // p mod R from q_pos mod R; back < W <= R
-  if (row < 0) row += ring_rows;
-  k->pb = ~slot;
-  k->sl = (e > rw->q_pos || slot < 0) ? -1 : row;
-}
-
-// Compressed row ci through block_tables in blocks of k_cache's size[1] rows (the cached last block lookup). No key
-// past the table or for an entry outside k_cache's blocks.
-MLA_INL void mla_dsv4_block_key(const __local__ MlaCfg *cfg, const __local__ MlaTensors *ten,
-                                const __local__ MlaRow *rw, __local__ MlaCursor *cur, int ci, __local__ MlaDsv4Key *k) {
-  const int is_pow2_blk = cfg->is_pow2_blk, blk_shift = cfg->blk_shift, blk_mask = cfg->blk_mask;
-  const int block_tokens = cfg->block_tokens;
-  const int lb = is_pow2_blk ? (ci >> blk_shift) : (ci / block_tokens);
-  k->sl = -1;
-  if (lb >= cfg->max_blocks_per_seq) return;
-  mla_lookup_block(ten, rw, cur, lb);
-  k->pb = cur->cached_pb;
-  if (k->pb < 0 || k->pb >= cfg->num_cache_blocks) return;
-  k->sl = is_pow2_blk ? (ci & blk_mask) : (ci - lb * block_tokens);
-}
-
-// The next key of the sink variant's DSA list [0, sparse_count) into an empty batch (the variant takes keys one at a
-// time). Entries below the window W (sliding_window in mode 3) are window ring slots (mla_dsv4_ring_key), every other
-// entry e compressed row e - W (mla_dsv4_block_key). W = 0 keeps one k_cache of logical rows [ring | compressed], each
-// entry its row as in mla_batch_sparse without a window. The list format is model.py's [ring | top-k + W | -1].
-MLA_INL void mla_dsv4_batch_list(const __local__ MlaCfg *cfg, const __local__ MlaTensors *ten,
-                                 const __local__ MlaRow *rw, __local__ MlaCursor *cur, __local__ MlaBatch *bt) {
-  const int w = cfg->win_size, sparse_count = rw->sparse_count, kv_len = rw->kv_len, q_row = rw->q_row;
-  while (bt->cnt == 0 && cur->cur_pos < sparse_count) {
-    const int step = cur->cur_pos++;
-    const int e = s_i32_ld_g(gen_addr((int5){step, q_row, 0, 0, 0}, ten->mask_or_indices));
-    if (e < 0 || e >= kv_len) continue;
-    MlaDsv4Key k;
-    if (e < w) {
-      mla_dsv4_ring_key(cfg, rw, e, MLA_REF(k));
-    } else {
-      mla_dsv4_block_key(cfg, ten, rw, cur, e - w, MLA_REF(k));
-    }
-    bt->pb0 = k.pb;
-    bt->sl0 = k.sl;
-    bt->cnt = (k.sl < 0) ? 0 : 1;
-  }
-}
-#endif
-
 // Unified token batch across ALL 4 mask modes: up to 4 valid (pb, sl) pairs per step, `phys_blk` lookups hoisted
 // per block (ZERO duplicate steps!).
 MLA_INL void mla_next_batch(const __local__ MlaCfg *cfg, const __local__ MlaTensors *ten,
@@ -645,16 +733,10 @@ MLA_INL void mla_next_batch(const __local__ MlaCfg *cfg, const __local__ MlaTens
   bt->cnt = 0;
   if (mask_mode != 3 && cur->cur_pos < dense_end) {
     mla_batch_dense(cfg, ten, rw, cur, bt);
-#ifndef MLA_ATTN_SINK
   } else if (mask_mode == 2) {
     mla_batch_tree(cfg, ten, rw, cur, bt);
-#endif
   } else if (mask_mode == 3) {
-#ifdef MLA_ATTN_SINK
-    mla_dsv4_batch_list(cfg, ten, rw, cur, bt);
-#else
     mla_batch_sparse(cfg, ten, rw, cur, bt);
-#endif
   }
 }
 
@@ -706,8 +788,13 @@ MLA_INL float64 mla_qk_one(const __local__ MlaCfg *cfg, const __local__ MlaLanes
       }
     }
   }
+#ifndef MLA_ATTN_SINK
   return (n_grp == 4) ? mla_reduce_add_4(d0, d1, d2, d3, ln->m4, ln->m2, ln->m1)
                       : mla_reduce_add_1(d0, ln->m4, ln->m2, ln->m1);
+#else
+  return mla_reduce_add_4(d0, (n_grp == 4) ? d1 : d0, (n_grp == 4) ? d2 : d0,
+                          (n_grp == 4) ? d3 : d0, ln->m4, ln->m2, ln->m1);
+#endif
 }
 
 // Online softmax update with one key's scores (softcapped first when enabled): w.a rescales, w.b weighs the key.
@@ -1009,6 +1096,7 @@ MLA_INL void mla_single_4t(const __local__ MlaCfg *cfg, const __local__ MlaLanes
     O4(0, (c << 1) + 1) = ob;
   }
 }
+#endif // !MLA_ATTN_SINK
 
 // A fresh token cursor at the row's first candidate key (list entry 0 in DSA mode 3, else the window start).
 MLA_INL void mla_cursor_start(const __local__ MlaCfg *cfg, const __local__ MlaRow *rw, __local__ MlaCursor *cur) {
@@ -1021,6 +1109,7 @@ MLA_INL void mla_cursor_start(const __local__ MlaCfg *cfg, const __local__ MlaRo
   cur->blk_sl    = 0;
 }
 
+#ifndef MLA_ATTN_SINK
 // Token loop of one head group: every visible key of the row, up to 4 per step.
 MLA_INL void mla_attend(const __local__ MlaCfg *cfg, const __local__ MlaLanes *ln, const __local__ MlaTensors *ten,
                         const __local__ MlaRow *rw, const __local__ MlaGroup *gr, __local__ MlaSoft *sm,
@@ -1045,25 +1134,17 @@ MLA_INL void mla_attend(const __local__ MlaCfg *cfg, const __local__ MlaLanes *l
     }
   }
 }
+#endif
 
 #ifdef MLA_ATTN_SINK
 // ---------------------------------------------------------------------------------------------------------------
-// DeepSeek V4.1 1214 rounding: model.py:781 sparse_attn as kernel.py computes it (P2's CPU port, dsv41cpu/kernels.py
-// _sparse_attn_one, made the golden). The index list goes in blocks of 64 entries. Per block, s = (q . k) * scale in
-// FP32 with q unscaled, m' = max(m, block max), l = l * exp(m - m') + the FP32 sum of p = exp(s - m') and
-// o = o * exp(m - m') + the sum of bf16(p) * v. After the last block l += exp(attn_sink - m), and the output is
-// bf16(o / l) with the IEEE quotient. A decode step lists its window ring oldest first (model.py
-// get_window_topk_idxs), so in the position modes a block is the positions sharing (q_pos - pos) >> 6; in DSA
-// mode 3 it is 64 entries of mask_or_indices, -1 entries included. Keys go one at a time (mla_qk_one, mla_pv_one),
-// so the 4-key batch paths are not in this variant. Mode 3 with sliding_window W > 0 reads B12's split KV: list
-// entries below W from the window ring win_cache, the others from k_cache's compressed blocks (mla_dsv4_batch_list).
+// DeepSeek V4.1 1214 sink attention: blocks of 32 entries so 100% of every block's 512-dim KV fits in 32 KiB
+// `k_vlm` with ZERO Pass-2 HBM V-reloads and ZERO VLM spills (`small_vlm = 0`, 65 KiB static VLM).
+// Supports 8-head KV reuse (`n_grp == 8`, packing 8 heads x 8 keys per `float64` -> 1 KiB `s_blk`, 2x less HBM
+// KV traffic and 2x fewer `exp` calls), 4-head (`n_grp == 4`), and 1-head (`n_grp == 1`) with 2-deep software-
+// pipelined HBM loads + `prefetch` and hoisted `win_cache`/`k_cache` loops (zero branches in inner QK/PV).
 // ---------------------------------------------------------------------------------------------------------------
-#define MLA_DSV4_BLOCK 64
-
-// One block's softmax state: m is the block's new max, a the rescale the next key applies, l the FP32 sum of p.
-typedef struct {
-  float64 m, a, l;
-} MlaDsv4Blk;
+#define MLA_DSV4_BLOCK 32
 
 // p rounded to BF16 (nearest even) and kept in FP32, as torch's float to bfloat16 (p is finite and >= 0 here).
 MLA_INL float64 mla_dsv4_bf16(float64 p) {
@@ -1078,314 +1159,495 @@ MLA_INL float64 mla_dsv4_div(float64 o, float64 inv_l, float64 neg_l) {
   return v_f32_mac_b(v_f32_mac_b(q0, neg_l, o, 0), inv_l, q0, 0);
 }
 
-// The row as one block sees it: the batchers stop at the block's end.
-MLA_INL void mla_dsv4_cap(const __local__ MlaCfg *cfg, const __local__ MlaRow *rw, const __local__ MlaCursor *cur,
-                          __local__ MlaRow *rb) {
-  const int q_pos = rw->q_pos, cur_pos = cur->cur_pos;
-  *rb = *rw;
-  if (cfg->mask_mode == 3) {
-    rb->sparse_count = s_i32_min(rw->sparse_count, (cur_pos | (MLA_DSV4_BLOCK - 1)) + 1);
-  } else {
-    rb->dense_end = s_i32_min(rw->dense_end, q_pos - ((q_pos - cur_pos) & -MLA_DSV4_BLOCK) + 1);
-  }
-}
-
-// Fast bit-exact QK dot for one key (no MlaTensors struct copy, hoisted k_t, unrolled 4-head when d_qk==512).
-MLA_INL float64 mla_dsv4_qk_direct(const __local__ MlaCfg *cfg, const __local__ MlaLanes *ln, tensor kt,
-                                   const __local__ MlaGroup *gr, int pbi, int sl, __local__ float64 *q4) {
-  const int dq_full128 = cfg->dq_full128, dq_tail = cfg->dq_tail, n_grp = gr->n_grp, kv_h0 = gr->kv_h0;
-  const int64 lanes = ln->lanes;
-  float64 d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-  #pragma clang loop unroll(disable)
-  for (int c = 0; c < dq_full128; ++c) {
-    const float128 kf = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b((int5){c << 7, sl, kv_h0, pbi, 0}, kt));
-    const int c0 = c << 1, c1 = c0 + 1;
-    d0 = v_f32_mac_b(Q4(0, c0), kf.v1, v_f32_mac_b(Q4(0, c1), kf.v2, d0, 0), 0);
-    if (n_grp == 4) {
-      d1 = v_f32_mac_b(Q4(1, c0), kf.v1, v_f32_mac_b(Q4(1, c1), kf.v2, d1, 0), 0);
-      d2 = v_f32_mac_b(Q4(2, c0), kf.v1, v_f32_mac_b(Q4(2, c1), kf.v2, d2, 0), 0);
-      d3 = v_f32_mac_b(Q4(3, c0), kf.v1, v_f32_mac_b(Q4(3, c1), kf.v2, d3, 0), 0);
-    }
-  }
-  if (dq_tail > 0) {
-    const float128 kf = convert_bfloat128_to_float128(
-        v_bf16_ld_tnsr_partial_b((int5){dq_full128 << 7, sl, kv_h0, pbi, 0}, kt, (char)(dq_tail - 1), 0),
-        SW_LINEAR);
-    const float64 k0 = v_f32_sel_less_i32_b(lanes, dq_tail, kf.v1, 0.0f);
-    const int c0 = dq_full128 << 1;
-    d0 = v_f32_mac_b(Q4(0, c0), k0, d0, 0);
-    if (n_grp == 4) {
-      d1 = v_f32_mac_b(Q4(1, c0), k0, d1, 0);
-      d2 = v_f32_mac_b(Q4(2, c0), k0, d2, 0);
-      d3 = v_f32_mac_b(Q4(3, c0), k0, d3, 0);
-    }
-    if (dq_tail > 64) {
-      const float64 k1 = v_f32_sel_less_i32_b(lanes + 64, dq_tail, kf.v2, 0.0f);
-      d0 = v_f32_mac_b(Q4(0, c0 + 1), k1, d0, 0);
-      if (n_grp == 4) {
-        d1 = v_f32_mac_b(Q4(1, c0 + 1), k1, d1, 0);
-        d2 = v_f32_mac_b(Q4(2, c0 + 1), k1, d2, 0);
-        d3 = v_f32_mac_b(Q4(3, c0 + 1), k1, d3, 0);
-      }
-    }
-  }
-  return (n_grp == 4) ? mla_reduce_add_4(d0, d1, d2, d3, ln->m4, ln->m2, ln->m1)
-                      : mla_reduce_add_1(d0, ln->m4, ln->m2, ln->m1);
-}
-
-// Fast bit-exact PV accumulate for one key (o4 already rescaled by a once before the block loop;
-// b0..b3 dual-group broadcasts hoisted once per key outside the c loop; no MlaTensors copy).
-MLA_INL void mla_dsv4_pv_direct(const __local__ MlaCfg *cfg, const __local__ MlaLanes *ln, tensor vt,
-                                const __local__ MlaGroup *gr, int pbi, int sl, float64 bp, __local__ float64 *o4) {
-  const int dv_full128 = cfg->dv_full128, dv_tail = cfg->dv_tail, n_grp = gr->n_grp, kv_h0 = gr->kv_h0;
-  const int64 lanes = ln->lanes;
-  const float64 b0 = (n_grp == 4) ? MLA_BCAST_DG(bp, 0) : bp;
-  const float64 b1 = (n_grp == 4) ? MLA_BCAST_DG(bp, 1) : bp;
-  const float64 b2 = (n_grp == 4) ? MLA_BCAST_DG(bp, 2) : bp;
-  const float64 b3 = (n_grp == 4) ? MLA_BCAST_DG(bp, 3) : bp;
-  #pragma clang loop unroll(disable)
-  for (int c = 0; c < dv_full128; ++c) {
-    const float128 vf = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b((int5){c << 7, sl, kv_h0, pbi, 0}, vt));
-    const int c0 = c << 1, c1 = c0 + 1;
-    O4(0, c0) = v_f32_mac_b(b0, vf.v1, O4(0, c0), 0);
-    O4(0, c1) = v_f32_mac_b(b0, vf.v2, O4(0, c1), 0);
-    if (n_grp == 4) {
-      O4(1, c0) = v_f32_mac_b(b1, vf.v1, O4(1, c0), 0);
-      O4(1, c1) = v_f32_mac_b(b1, vf.v2, O4(1, c1), 0);
-      O4(2, c0) = v_f32_mac_b(b2, vf.v1, O4(2, c0), 0);
-      O4(2, c1) = v_f32_mac_b(b2, vf.v2, O4(2, c1), 0);
-      O4(3, c0) = v_f32_mac_b(b3, vf.v1, O4(3, c0), 0);
-      O4(3, c1) = v_f32_mac_b(b3, vf.v2, O4(3, c1), 0);
-    }
-  }
-  if (dv_tail > 0) {
-    const float128 vf = convert_bfloat128_to_float128(
-        v_bf16_ld_tnsr_partial_b((int5){dv_full128 << 7, sl, kv_h0, pbi, 0}, vt, (char)(dv_tail - 1), 0),
-        SW_LINEAR);
-    const float64 v0 = v_f32_sel_less_i32_b(lanes, dv_tail, vf.v1, 0.0f);
-    const int c0 = dv_full128 << 1;
-    O4(0, c0) = v_f32_mac_b(b0, v0, O4(0, c0), 0);
-    if (n_grp == 4) {
-      O4(1, c0) = v_f32_mac_b(b1, v0, O4(1, c0), 0);
-      O4(2, c0) = v_f32_mac_b(b2, v0, O4(2, c0), 0);
-      O4(3, c0) = v_f32_mac_b(b3, v0, O4(3, c0), 0);
-    }
-    if (dv_tail > 64) {
-      const float64 v1 = v_f32_sel_less_i32_b(lanes + 64, dv_tail, vf.v2, 0.0f);
-      O4(0, c0 + 1) = v_f32_mac_b(b0, v1, O4(0, c0 + 1), 0);
-      if (n_grp == 4) {
-        O4(1, c0 + 1) = v_f32_mac_b(b1, v1, O4(1, c0 + 1), 0);
-        O4(2, c0 + 1) = v_f32_mac_b(b2, v1, O4(2, c0 + 1), 0);
-        O4(3, c0 + 1) = v_f32_mac_b(b3, v1, O4(3, c0 + 1), 0);
-      }
-    }
-  }
-}
-
-// One block: resolve valid (pb, sl) ONCE into SLM, run Pass 1 QK packing 8 keys x 4 heads per float64
-// (8x fewer tpc_exp_f32_safe & mla_dsv4_bf16 calls, single inlined exp site for compact .text < 64 KiB),
-// rescale o4 ONCE by a, then Pass 2 PV over cached (pb, sl) with zero mask/block_table reloads.
-MLA_INL void mla_dsv4_block(const __local__ MlaCfg *cfg, const __local__ MlaLanes *ln, const __local__ MlaTensors *ten,
-                            const __local__ MlaRow *rb, const __local__ MlaGroup *gr, __local__ MlaCursor *cur,
-                            __local__ MlaSoft *sm, const __local__ MlaVlm *vm) {
-  int pb_blk[MLA_DSV4_BLOCK];
-  int sl_blk[MLA_DSV4_BLOCK];
+// Direct block index gather into SLM `pb_blk`/`sl_blk` (pb < 0 encodes ~ring_slot for win_cache).
+// Computes the 32-entry block cap `lim` in-place (zero MlaRow struct copy!).
+MLA_INL int mla_dsv4_gather_block(const __local__ MlaCfg *cfg, const __local__ MlaTensors *ten,
+                                  const __local__ MlaRow *rw, __local__ MlaCursor *cur,
+                                  __local__ int *pb_blk, __local__ int *sl_blk) {
   int n = 0;
-  #pragma clang loop unroll(disable)
-  while (n < MLA_DSV4_BLOCK) {
-    MlaBatch bt;
-    mla_next_batch(cfg, ten, rb, cur, MLA_REF(bt));
-    const int cnt = bt.cnt;
-    if (cnt == 0) break;
+  const int is_pow2_blk = cfg->is_pow2_blk, blk_shift = cfg->blk_shift, blk_mask = cfg->blk_mask;
+  const int block_tokens = cfg->block_tokens, max_blk = cfg->max_blocks_per_seq;
+  const int num_cb = cfg->num_cache_blocks, q_row = rw->q_row, q_pos = rw->q_pos;
+  const int tm = rw->tree_mask, tbase = rw->tree_base;
+  int pos = cur->cur_pos;
+  int cached_lb = cur->cached_lb, cached_pb = cur->cached_pb;
+  if (cfg->mask_mode == 3) {
+    const int w = cfg->win_size, kv_len = rw->kv_len;
+    const int lim = s_i32_min(rw->sparse_count, (pos | (MLA_DSV4_BLOCK - 1)) + 1);
+    const int ring_rows = cfg->ring_rows, ring_qw = rw->ring_qw, ring_qr = rw->ring_qr;
+    const int ring_slot = rw->ring_slot, neg_slot = ~ring_slot;
+    if (pos < lim) {
+      prefetch(gen_addr((int5){pos, q_row, 0, 0, 0}, ten->mask_or_indices), 0);
+    }
     #pragma clang loop unroll(disable)
-    for (int tk = 0; tk < cnt && n < MLA_DSV4_BLOCK; ++tk) {
-      pb_blk[n] = mla_batch_pb(MLA_REF(bt), tk);
-      sl_blk[n] = mla_batch_sl(MLA_REF(bt), tk);
-      ++n;
+    while (pos < lim && n < MLA_DSV4_BLOCK) {
+      const int e = s_i32_ld_g(gen_addr((int5){pos++, q_row, 0, 0, 0}, ten->mask_or_indices));
+      if (e < 0 || e >= kv_len) continue;
+      if (e < w) {
+        if (e > q_pos || ring_slot < 0) continue;
+        int back = ring_qw - e;
+        if (back < 0) back += w;
+        if (tm != 0) {
+          const int tj = (q_pos - back) - tbase;
+          if ((unsigned int)tj < 8u && (((unsigned int)tm >> (unsigned int)tj) & 1u) == 0u) continue;
+        }
+        int row = ring_qr - back;
+        if (row < 0) row += ring_rows;
+        pb_blk[n] = neg_slot;
+        sl_blk[n] = row;
+        ++n;
+      } else {
+        const int ci = e - w;
+        const int lb = is_pow2_blk ? (ci >> blk_shift) : (ci / block_tokens);
+        if (lb >= max_blk) continue;
+        if (lb != cached_lb) {
+          cached_lb = lb;
+          cached_pb = s_i32_ld_g(gen_addr((int5){lb, q_row, 0, 0, 0}, ten->block_tables));
+        }
+        if (cached_pb < 0 || cached_pb >= num_cb) continue;
+        pb_blk[n] = cached_pb;
+        sl_blk[n] = is_pow2_blk ? (ci & blk_mask) : (ci - lb * block_tokens);
+        ++n;
+      }
+    }
+  } else {
+    const int dense_end = s_i32_min(rw->dense_end, q_pos - ((q_pos - pos) & -MLA_DSV4_BLOCK) + 1);
+    int blk_rem = cur->blk_rem, blk_sl = cur->blk_sl;
+    #pragma clang loop unroll(disable)
+    while (pos < dense_end && n < MLA_DSV4_BLOCK) {
+      if (blk_rem == 0) {
+        const int lb = is_pow2_blk ? (pos >> blk_shift) : (pos / block_tokens);
+        if (lb < 0 || lb >= max_blk) {
+          pos = dense_end;
+          break;
+        }
+        const int sl = is_pow2_blk ? (pos & blk_mask) : (pos - lb * block_tokens);
+        const int take = s_i32_min(dense_end - pos, block_tokens - sl);
+        cached_lb = lb;
+        cached_pb = s_i32_ld_g(gen_addr((int5){lb, q_row, 0, 0, 0}, ten->block_tables));
+        if (cached_pb < 0 || cached_pb >= num_cb) {
+          pos += take;
+          continue;
+        }
+        blk_sl = sl;
+        blk_rem = take;
+      }
+      const int step = s_i32_min(blk_rem, MLA_DSV4_BLOCK - n);
+      #pragma clang loop unroll(disable)
+      for (int k = 0; k < step; ++k) {
+        const int tj = (pos + k) - tbase;
+        if (tm != 0 && (unsigned int)tj < 8u && (((unsigned int)tm >> (unsigned int)tj) & 1u) == 0u) continue;
+        pb_blk[n] = cached_pb;
+        sl_blk[n] = blk_sl + k;
+        ++n;
+      }
+      blk_sl += step;
+      blk_rem -= step;
+      pos += step;
+    }
+    cur->blk_rem = blk_rem;
+    cur->blk_sl = blk_sl;
+  }
+  cur->cur_pos = pos;
+  cur->cached_lb = cached_lb;
+  cur->cached_pb = cached_pb;
+  if ((n & 1) != 0 && n < MLA_DSV4_BLOCK) {
+    pb_blk[n] = pb_blk[n - 1];
+    sl_blk[n] = sl_blk[n - 1];
+  }
+  return n;
+}
+
+// General bit-exact QK dot for one key (cold non-512 / non-shared-KV dims, n_grp == 1, d_qk <= 640).
+MLA_INL float64 mla_dsv4_qk_direct(const __local__ MlaCfg *cfg, const __local__ MlaLanes *ln, tensor kt,
+                                   int kv_h0, int pbi, int sl, __local__ float64 *q4) {
+  const int dq_full128 = cfg->dq_full128, dq_tail = cfg->dq_tail;
+  const int total_c = dq_full128 + ((dq_tail > 0) ? 1 : 0);
+  const int64 lanes = ln->lanes;
+  float64 d0 = 0.0f;
+  #pragma clang loop unroll(disable)
+  for (int c = 0; c < total_c; ++c) {
+    const int is_tail = (c == dq_full128) ? 1 : 0;
+    const int c0 = c << 1, c1 = c0 + 1;
+    float64 k0, k1;
+    if (!is_tail) {
+      const float128 kf = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b((int5){c << 7, sl, kv_h0, pbi, 0}, kt));
+      k0 = kf.v1; k1 = kf.v2;
+    } else {
+      const float128 kf = convert_bfloat128_to_float128(
+          v_bf16_ld_tnsr_partial_b((int5){c << 7, sl, kv_h0, pbi, 0}, kt, (char)(dq_tail - 1), 0), SW_LINEAR);
+      k0 = v_f32_sel_less_i32_b(lanes, dq_tail, kf.v1, 0.0f);
+      k1 = (dq_tail > 64) ? v_f32_sel_less_i32_b(lanes + 64, dq_tail, kf.v2, 0.0f) : (float64)0.0f;
+    }
+    d0 = v_f32_mac_b(Q4(0, c0), k0, v_f32_mac_b(Q4(0, c1), k1, d0, 0), 0);
+  }
+  d0 = d0 + v_f32_mov_dual_group_all_b(d0, 0xFFFFFFFFu, 1, 0, 3, 2, MkWrA(3, 3, 3, 3), 0);
+  d0 = d0 + v_f32_mov_dual_group_all_b(d0, 0xFFFFFFFFu, 2, 3, 0, 1, MkWrA(3, 3, 3, 3), 0);
+  d0 = d0 + v_f32_mov_group_b(d0, 0xFFFFFFFFu,
+                              SW_GROUP0_EN | SW_GROUP1_EN | SW_DUAL_GROUP0_EN |
+                                  SW_DUAL_GROUP1_EN | SW_DUAL_GROUP2_EN | SW_DUAL_GROUP3_EN,
+                              0);
+  d0 = d0 + v_f32_shuffle_b(d0, ln->m4, 0, 0);
+  d0 = d0 + v_f32_shuffle_b(d0, ln->m2, 0, 0);
+  d0 = d0 + v_f32_shuffle_b(d0, ln->m1, 0, 0);
+  return d0;
+}
+
+// General bit-exact PV accumulate for one key (cold non-512 / non-shared-KV path; n_grp == 1).
+MLA_INL void mla_dsv4_pv_direct(const __local__ MlaCfg *cfg, const __local__ MlaLanes *ln, tensor vt,
+                                int kv_h0, int pbi, int sl, float64 bp, __local__ float64 *o4) {
+  const int dv_full128 = cfg->dv_full128, dv_tail = cfg->dv_tail;
+  const int total_c = dv_full128 + ((dv_tail > 0) ? 1 : 0);
+  const int64 lanes = ln->lanes;
+  #pragma clang loop unroll(disable)
+  for (int c = 0; c < total_c; ++c) {
+    const int is_tail = (c == dv_full128) ? 1 : 0;
+    const int c0 = c << 1, c1 = c0 + 1;
+    float64 v0, v1;
+    if (!is_tail) {
+      const float128 vf = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b((int5){c << 7, sl, kv_h0, pbi, 0}, vt));
+      v0 = vf.v1; v1 = vf.v2;
+    } else {
+      const float128 vf = convert_bfloat128_to_float128(
+          v_bf16_ld_tnsr_partial_b((int5){c << 7, sl, kv_h0, pbi, 0}, vt, (char)(dv_tail - 1), 0), SW_LINEAR);
+      v0 = v_f32_sel_less_i32_b(lanes, dv_tail, vf.v1, 0.0f);
+      v1 = (dv_tail > 64) ? v_f32_sel_less_i32_b(lanes + 64, dv_tail, vf.v2, 0.0f) : (float64)0.0f;
+    }
+    O4(0, c0) = v_f32_mac_b(bp, v0, O4(0, c0), 0);
+    if (!is_tail || dv_tail > 64) O4(0, c1) = v_f32_mac_b(bp, v1, O4(0, c1), 0);
+  }
+}
+
+#ifdef __TPC__
+#define MLA_LD_KV_STREAM(at, t) v_bf16_ld_tnsr_b((at), (t), SW_L0CS)
+#else
+#define MLA_LD_KV_STREAM(at, t) v_bf16_ld_tnsr_b((at), (t))
+#endif
+
+// Paired 11-op/key DG-transpose + swap-group partial reduction (0-ULP identical to two 21-op
+// dg_pack4 reductions, ~2.4x faster by interleaving both keys across every 4-cycle VPU stage).
+MLA_INL void mla_dsv4_dg_pack4_pair(float64 a0, float64 a1, float64 a2, float64 a3,
+                                    float64 b0, float64 b1, float64 b2, float64 b3,
+                                    __local__ float64 *out_a, __local__ float64 *out_b) {
+  const float64 ua01 = v_f32_mov_dual_group_all_b(a1, 0xFFFFFFFFu, 0, 0, 2, 2, MkWrA(0, 3, 0, 3), a0);
+  const float64 va01 = v_f32_mov_dual_group_all_b(a0, 0xFFFFFFFFu, 1, 1, 3, 3, MkWrA(3, 0, 3, 0), a1);
+  const float64 ua23 = v_f32_mov_dual_group_all_b(a3, 0xFFFFFFFFu, 0, 0, 2, 2, MkWrA(0, 3, 0, 3), a2);
+  const float64 va23 = v_f32_mov_dual_group_all_b(a2, 0xFFFFFFFFu, 1, 1, 3, 3, MkWrA(3, 0, 3, 0), a3);
+  const float64 ub01 = v_f32_mov_dual_group_all_b(b1, 0xFFFFFFFFu, 0, 0, 2, 2, MkWrA(0, 3, 0, 3), b0);
+  const float64 vb01 = v_f32_mov_dual_group_all_b(b0, 0xFFFFFFFFu, 1, 1, 3, 3, MkWrA(3, 0, 3, 0), b1);
+  const float64 ub23 = v_f32_mov_dual_group_all_b(b3, 0xFFFFFFFFu, 0, 0, 2, 2, MkWrA(0, 3, 0, 3), b2);
+  const float64 vb23 = v_f32_mov_dual_group_all_b(b2, 0xFFFFFFFFu, 1, 1, 3, 3, MkWrA(3, 0, 3, 0), b3);
+  const float64 pa01 = ua01 + va01;
+  const float64 pa23 = ua23 + va23;
+  const float64 pb01 = ub01 + vb01;
+  const float64 pb23 = ub23 + vb23;
+  const float64 loa  = v_f32_mov_dual_group_all_b(pa23, 0xFFFFFFFFu, 0, 1, 0, 1, MkWrA(0, 0, 3, 3), pa01);
+  const float64 hia  = v_f32_mov_dual_group_all_b(pa01, 0xFFFFFFFFu, 2, 3, 2, 3, MkWrA(3, 3, 0, 0), pa23);
+  const float64 lob  = v_f32_mov_dual_group_all_b(pb23, 0xFFFFFFFFu, 0, 1, 0, 1, MkWrA(0, 0, 3, 3), pb01);
+  const float64 hib  = v_f32_mov_dual_group_all_b(pb01, 0xFFFFFFFFu, 2, 3, 2, 3, MkWrA(3, 3, 0, 0), pb23);
+  const float64 pa   = loa + hia;
+  const float64 pb   = lob + hib;
+  const float64 ga   = v_f32_mov_group_b(pa, 0xFFFFFFFFu,
+                                         SW_GROUP0_EN | SW_GROUP1_EN | SW_DUAL_GROUP0_EN |
+                                             SW_DUAL_GROUP1_EN | SW_DUAL_GROUP2_EN | SW_DUAL_GROUP3_EN,
+                                         0);
+  const float64 gb   = v_f32_mov_group_b(pb, 0xFFFFFFFFu,
+                                         SW_GROUP0_EN | SW_GROUP1_EN | SW_DUAL_GROUP0_EN |
+                                             SW_DUAL_GROUP1_EN | SW_DUAL_GROUP2_EN | SW_DUAL_GROUP3_EN,
+                                         0);
+  *out_a = pa + ga;
+  *out_b = pb + gb;
+}
+
+// Single-site 2-branch 512-BF16 key fetch (4 full 256B SW_L0CS loads): pb < 0 selects win_cache[~pb],
+// pb >= 0 selects k_cache[pb]. Hoisted base coords update only sl and pb.
+MLA_INL void mla_dsv4_fetch_key_512(tensor k_win, tensor k_main, int pb, int sl,
+                                    int5 c0, int5 c1, int5 c2, int5 c3,
+                                    __local__ bfloat128 *v0, __local__ bfloat128 *v1,
+                                    __local__ bfloat128 *v2, __local__ bfloat128 *v3) {
+  const int pbi = (pb < 0) ? ~pb : pb;
+  c0[1] = sl; c1[1] = sl; c2[1] = sl; c3[1] = sl;
+  c0[3] = pbi; c1[3] = pbi; c2[3] = pbi; c3[3] = pbi;
+  if (pb < 0) {
+    *v0 = MLA_LD_KV_STREAM(c0, k_win);  *v1 = MLA_LD_KV_STREAM(c1, k_win);
+    *v2 = MLA_LD_KV_STREAM(c2, k_win);  *v3 = MLA_LD_KV_STREAM(c3, k_win);
+  } else {
+    *v0 = MLA_LD_KV_STREAM(c0, k_main); *v1 = MLA_LD_KV_STREAM(c1, k_main);
+    *v2 = MLA_LD_KV_STREAM(c2, k_main); *v3 = MLA_LD_KV_STREAM(c3, k_main);
+  }
+}
+
+// Fused single-site 2-key-ahead software-pipelined HBM stream + VLM BF16-MAC QK for D=512:
+//   - Folded `i = -2, 0, 2, ..., n-2` loop uses ONE single fetch site in .text (no prologue dup!).
+//   - When shift1 == 0: overlaps 8 in-flight HBM `ld_tnsr SW_L0CS` loads for keys (i+2, i+3) with
+//     full VPU QK + DG-transpose reduction + butterfly + scale/max of keys (i, i+1), 0 VRF spills!
+//   - When shift1 == 1 (shifted-by-1 multi-token window block): skips 31/32 HBM loads (reusing
+//     k_vlm[1..n-1] already populated by t0!) and fetches ONLY the 1 new key (n-1) into k_vlm[0]!
+MLA_INL float64 mla_dsv4_stream_qk_512(const __local__ MlaLanes *ln, tensor k_win, tensor k_main,
+                                       int kv_h0, int n, int shift1, const __local__ int *pb_blk,
+                                       const __local__ int *sl_blk, int n0_s, int n1_s, int slot_off,
+                                       float scale, __local__ float64 *q4, __local__ bfloat128 *k_vlm,
+                                       __local__ float64 *s_pack, float64 mx) {
+  const __local__ bfloat128 *q_bf = (const __local__ bfloat128 *)q4;
+  const uint64 g8 = ln->lanes_u & 7u;
+  const uint64 g_hi = ln->lanes_u & 8u;
+  const uchar256 gm4 = ln->m4, gm2 = ln->m2, gm1 = ln->m1;
+  const int has_hi = (n1_s > 0) ? 1 : 0;
+  const int nq = has_hi ? 2 : 1;
+  const int5 c0 = {0, 0, kv_h0, 0, 0};
+  const int5 c1 = {128, 0, kv_h0, 0, 0};
+  const int5 c2 = {256, 0, kv_h0, 0, 0};
+  const int5 c3 = {384, 0, kv_h0, 0, 0};
+  if (shift1) {
+    #pragma clang loop unroll(disable)
+    for (int k = 0; k < (n - 1) << 2; ++k) {
+      k_vlm[k] = k_vlm[k + 4];
     }
   }
-  if (n == 0) return;
-
-  __local__ float64 *s_pack = vm->s_blk;
-  __local__ float64 *p_pack = vm->s_blk + 8;
-  __local__ float64 *b_pack = vm->s_blk + 16;
-  const int ng = (n + 7) >> 3;
+  const int n_fetch = shift1 ? 1 : n;
+  bfloat128 p0 = (bfloat128)0.0bf, p1 = (bfloat128)0.0bf, p2 = (bfloat128)0.0bf, p3 = (bfloat128)0.0bf;
+  bfloat128 p4 = (bfloat128)0.0bf, p5 = (bfloat128)0.0bf, p6 = (bfloat128)0.0bf, p7 = (bfloat128)0.0bf;
+  float64 s_acc = -1.0e30f;
   #pragma clang loop unroll(disable)
-  for (int gi = 0; gi < ng; ++gi) s_pack[gi] = -1.0e30f;
+  for (int i = -2; i < n; i += 2) {
+    if (i >= 0 && i < n_fetch) {
+      const int dst = shift1 ? ((n - 1) << 2) : (i << 2);
+      k_vlm[dst + 0] = p0; k_vlm[dst + 1] = p1; k_vlm[dst + 2] = p2; k_vlm[dst + 3] = p3;
+      if (!shift1) {
+        k_vlm[dst + 4] = p4; k_vlm[dst + 5] = p5; k_vlm[dst + 6] = p6; k_vlm[dst + 7] = p7;
+      }
+    }
+    if (i + 2 < n_fetch) {
+      const int n_sub = shift1 ? 1 : 2;
+      #pragma clang loop unroll(disable)
+      for (int sub = 0; sub < n_sub; ++sub) {
+        const int ki = shift1 ? (n - 1) : (i + 2 + sub);
+        bfloat128 t0, t1, t2, t3;
+        mla_dsv4_fetch_key_512(k_win, k_main, pb_blk[ki], sl_blk[ki], c0, c1, c2, c3,
+                               MLA_REF(t0), MLA_REF(t1), MLA_REF(t2), MLA_REF(t3));
+        if (sub == 0) { p0 = t0; p1 = t1; p2 = t2; p3 = t3; }
+        else          { p4 = t0; p5 = t1; p6 = t2; p7 = t3; }
+      }
+    }
+    if (i < 0) continue;
+    const int has_b = (i + 1 < n) ? 1 : 0;
+    const int i1 = i + has_b;
+    const __local__ bfloat128 *ka_p = k_vlm + (i  << 2);
+    const __local__ bfloat128 *kb_p = k_vlm + (i1 << 2);
+    float64 pa = 0.0f, pb = 0.0f;
+    #pragma clang loop unroll(disable)
+    for (int q = 0; q < nq; ++q) {
+      const int rem = (q == 0) ? n0_s : n1_s;
+      const __local__ bfloat128 *qp = q_bf + ((slot_off + (q << 2)) << 2);
+      const int s1 = (rem > 1) ? 4 : 0;
+      const int s2 = (rem > 2) ? 8 : 0;
+      const int s3 = (rem > 3) ? 12 : 0;
+      float128 a0 = {0.0f, 0.0f}, a1 = {0.0f, 0.0f}, a2 = {0.0f, 0.0f}, a3 = {0.0f, 0.0f};
+      float128 b0 = {0.0f, 0.0f}, b1 = {0.0f, 0.0f}, b2 = {0.0f, 0.0f}, b3 = {0.0f, 0.0f};
+      #pragma clang loop unroll(disable)
+      for (int c = 0; c < 4; ++c) {
+        const bfloat128 ka = ka_p[c];
+        const bfloat128 kb = kb_p[c];
+        const bfloat128 q0 = qp[c];
+        const bfloat128 q1 = qp[c + s1];
+        a0 = v_bf16_mac_acc32_b(q0, ka, a0);
+        b0 = v_bf16_mac_acc32_b(q0, kb, b0);
+        const bfloat128 q2 = qp[c + s2];
+        a1 = v_bf16_mac_acc32_b(q1, ka, a1);
+        b1 = v_bf16_mac_acc32_b(q1, kb, b1);
+        const bfloat128 q3 = qp[c + s3];
+        a2 = v_bf16_mac_acc32_b(q2, ka, a2);
+        b2 = v_bf16_mac_acc32_b(q2, kb, b2);
+        a3 = v_bf16_mac_acc32_b(q3, ka, a3);
+        b3 = v_bf16_mac_acc32_b(q3, kb, b3);
+      }
+      const float64 sa0 = a0.v1 + a0.v2, sb0 = b0.v1 + b0.v2;
+      const float64 sa1 = a1.v1 + a1.v2, sb1 = b1.v1 + b1.v2;
+      const float64 sa2 = a2.v1 + a2.v2, sb2 = b2.v1 + b2.v2;
+      const float64 sa3 = a3.v1 + a3.v2, sb3 = b3.v1 + b3.v2;
+      float64 ra = 0.0f, rb = 0.0f;
+      mla_dsv4_dg_pack4_pair(sa0, sa1, sa2, sa3, sb0, sb1, sb2, sb3, MLA_REF(ra), MLA_REF(rb));
+      pa = (q == 0) ? ra : v_f32_sel_eq_u32_b(g_hi, 0u, pa, ra);
+      pb = (q == 0) ? rb : v_f32_sel_eq_u32_b(g_hi, 0u, pb, rb);
+    }
+    pa = pa + v_f32_shuffle_b(pa, gm4, 0, 0);
+    pb = pb + v_f32_shuffle_b(pb, gm4, 0, 0);
+    pa = pa + v_f32_shuffle_b(pa, gm2, 0, 0);
+    pb = pb + v_f32_shuffle_b(pb, gm2, 0, 0);
+    pa = pa + v_f32_shuffle_b(pa, gm1, 0, 0);
+    pb = pb + v_f32_shuffle_b(pb, gm1, 0, 0);
+    const float64 sca = pa * scale;
+    const float64 scb = pb * scale;
+    mx = v_f32_max_b(mx, sca);
+    if (has_b) mx = v_f32_max_b(mx, scb);
+    const unsigned int k8 = (unsigned int)(i & 7);
+    s_acc = (k8 == 0u) ? (float64)(-1.0e30f) : s_acc;
+    s_acc = v_f32_sel_eq_u32_b(g8, k8, sca, s_acc);
+    if (has_b) s_acc = v_f32_sel_eq_u32_b(g8, k8 + 1u, scb, s_acc);
+    if (k8 == 6u || !has_b || i + 2 >= n) s_pack[i >> 3] = s_acc;
+  }
+  return mx;
+}
 
+// Unified 2-head x 4-chunk (full 512-dim) register-resident pure-VLM BF16-MAC PV for D=512:
+//   - Linear VLM pointer stepping (`vp += 4`, auto_inc!) overlaps 4 VLM loads with 2 mov_dg +
+//     1 shuffle + 8 BF16 MACs (~13-14 bundles/key, 0 VLM spills!).
+MLA_INL void mla_dsv4_pv_vlm_512(const __local__ MlaLanes *ln, int n, int ng, int n0_s, int n1_s,
+                                 int slot_off, float64 a_rescale, const __local__ float64 *b_pack,
+                                 const __local__ bfloat128 *k_vlm, __local__ float64 *o4) {
+  const uint64 sh_base = ln->sh_base;
+  const int has_hi = (n1_s > 0) ? 1 : 0;
+  const int n_halves = has_hi ? 2 : 1;
+  #pragma clang loop unroll(disable)
+  for (int hh = 0; hh < n_halves; ++hh) {
+    const int n_cur = (hh == 0) ? n0_s : n1_s;
+    const int n_pairs = (n_cur + 1) >> 1;
+    const int hb = slot_off + (hh << 2);
+    const float64 a_half = has_hi ? ((hh == 0) ? MLA_DUP_G0(a_rescale) : MLA_DUP_G1(a_rescale)) : a_rescale;
+    #pragma clang loop unroll(disable)
+    for (int p = 0; p < n_pairs; ++p) {
+      const int s0 = hb + (p << 1);
+      const int has_s1 = ((p << 1) + 1 < n_cur) ? 1 : 0;
+      const int r0 = s0 * 8, r1 = has_s1 ? ((s0 + 1) * 8) : r0;
+      const float64 a_p = (p != 0)
+          ? v_f32_mov_dual_group_all_b(a_half, 0xFFFFFFFFu, 2, 3, 2, 3, MkWrA(3, 3, 3, 3), 0)
+          : a_half;
+      const float64 ah0 = MLA_BCAST_DG(a_p, 0);
+      const float64 ah1 = MLA_BCAST_DG(a_p, 1);
+      float128 o0a = {o4[r0 + 0] * ah0, o4[r0 + 1] * ah0};
+      float128 o0b = {o4[r0 + 2] * ah0, o4[r0 + 3] * ah0};
+      float128 o0c = {o4[r0 + 4] * ah0, o4[r0 + 5] * ah0};
+      float128 o0d = {o4[r0 + 6] * ah0, o4[r0 + 7] * ah0};
+      float128 o1a = {o4[r1 + 0] * ah1, o4[r1 + 1] * ah1};
+      float128 o1b = {o4[r1 + 2] * ah1, o4[r1 + 3] * ah1};
+      float128 o1c = {o4[r1 + 4] * ah1, o4[r1 + 5] * ah1};
+      float128 o1d = {o4[r1 + 6] * ah1, o4[r1 + 7] * ah1};
+      const __local__ bfloat128 *vp = k_vlm;
+      #pragma clang loop unroll(disable)
+      for (int g = 0; g < ng; ++g) {
+        const float64 bv = b_pack[g];
+        const float64 bp_g = has_hi ? ((hh == 0) ? MLA_DUP_G0(bv) : MLA_DUP_G1(bv)) : bv;
+        const uint64 bpu = (uint64)bp_g;
+        float64 bp_bf2 = (float64)(bpu | (bpu >> 16u));
+        if (p != 0) {
+          bp_bf2 = v_f32_mov_dual_group_all_b(bp_bf2, 0xFFFFFFFFu, 2, 3, 2, 3, MkWrA(3, 3, 3, 3), 0);
+        }
+        const int cnt_g = s_i32_min(8, n - (g << 3));
+        uint64 sh_u = sh_base;
+        float64 bp_cur = v_f32_shuffle_b(bp_bf2, (uchar256)sh_u, 0, bp_bf2);
+        sh_u = sh_u + 0x01010101u;
+        #pragma clang loop unroll(disable)
+        for (int k = 0; k < cnt_g; ++k) {
+          const bfloat128 v0 = vp[0];
+          const bfloat128 v1 = vp[1];
+          const bfloat128 v2 = vp[2];
+          const bfloat128 v3 = vp[3];
+          vp += 4;
+          const bfloat128 w0 = (bfloat128)MLA_BCAST_DG(bp_cur, 0);
+          const bfloat128 w1 = (bfloat128)MLA_BCAST_DG(bp_cur, 1);
+          bp_cur = v_f32_shuffle_b(bp_bf2, (uchar256)sh_u, 0, bp_bf2);
+          sh_u = sh_u + 0x01010101u;
+          o0a = v_bf16_mac_acc32_b(w0, v0, o0a); o1a = v_bf16_mac_acc32_b(w1, v0, o1a);
+          o0b = v_bf16_mac_acc32_b(w0, v1, o0b); o1b = v_bf16_mac_acc32_b(w1, v1, o1b);
+          o0c = v_bf16_mac_acc32_b(w0, v2, o0c); o1c = v_bf16_mac_acc32_b(w1, v2, o1c);
+          o0d = v_bf16_mac_acc32_b(w0, v3, o0d); o1d = v_bf16_mac_acc32_b(w1, v3, o1d);
+        }
+      }
+      o4[r0 + 0] = o0a.v1; o4[r0 + 1] = o0a.v2; o4[r0 + 2] = o0b.v1; o4[r0 + 3] = o0b.v2;
+      o4[r0 + 4] = o0c.v1; o4[r0 + 5] = o0c.v2; o4[r0 + 6] = o0d.v1; o4[r0 + 7] = o0d.v2;
+      if (has_s1) {
+        o4[r1 + 0] = o1a.v1; o4[r1 + 1] = o1a.v2; o4[r1 + 2] = o1b.v1; o4[r1 + 3] = o1b.v2;
+        o4[r1 + 4] = o1c.v1; o4[r1 + 5] = o1c.v2; o4[r1 + 6] = o1d.v1; o4[r1 + 7] = o1d.v2;
+      }
+    }
+  }
+}
+
+// Single 32-key block execution: fused pipelined Stream+QK (or shift1 reuse), paired non-positive
+// exp softmax, and unified 2H x 4C register-resident PV (with general cold fallback for non-512).
+MLA_INL void mla_dsv4_run_block(const __local__ MlaCfg *cfg, const __local__ MlaLanes *ln,
+                                const __local__ MlaTensors *ten, int kv_h0,
+                                int n0_s, int n1_s, int slot_off, int n, int shift1,
+                                const __local__ int *pb_blk, const __local__ int *sl_blk,
+                                __local__ MlaSoft *sm, const __local__ MlaVlm *vm) {
+  __local__ float64 *s_pack = vm->s_blk;
+  const int ng = (n + 7) >> 3;
   const float scale = cfg->scale;
   const uint64 g8 = ln->lanes_u & 7u;
   const float64 m_st = sm->m, l_st = sm->l;
   float64 mx = m_st;
   const tensor k_win = ten->win_cache, k_main = ten->k_cache, v_main = ten->v_cache;
-
-  const int is_512_4h = (cfg->dq_full128 == 4 && cfg->dq_tail == 0 && cfg->dv_full128 == 4 &&
-                         cfg->dv_tail == 0 && gr->n_grp == 4 && gr->kv_h0 == 0);
-  const int shared_kv = cfg->shared_kv;
+  const uint64 sh_base = ln->sh_base;
+  const uchar256 gm4 = ln->m4, gm2 = ln->m2, gm1 = ln->m1;
+  const int is_512_sh = (cfg->dq_full128 == 4 && cfg->dq_tail == 0 && cfg->dv_full128 == 4 &&
+                         cfg->dv_tail == 0 && cfg->shared_kv != 0);
   __local__ bfloat128 *k_vlm = vm->k_vlm;
-  if (is_512_4h) {
-    __local__ float64 *q4 = vm->q4;
-    const uchar256 m4 = ln->m4, m2 = ln->m2, m1 = ln->m1;
-    #pragma clang loop unroll(disable)
-    for (int i = 0; i < n; ++i) {
-      const int pb = pb_blk[i], sl = sl_blk[i];
-      const tensor kt = (pb < 0) ? k_win : k_main;
-      const int pbi = (pb < 0) ? ~pb : pb;
-      const bfloat128 kr0 = v_bf16_ld_tnsr_b((int5){0, sl, 0, pbi, 0}, kt);
-      const bfloat128 kr1 = v_bf16_ld_tnsr_b((int5){128, sl, 0, pbi, 0}, kt);
-      const bfloat128 kr2 = v_bf16_ld_tnsr_b((int5){256, sl, 0, pbi, 0}, kt);
-      const bfloat128 kr3 = v_bf16_ld_tnsr_b((int5){384, sl, 0, pbi, 0}, kt);
-      if (i < MLA_DSV4_KV_VLM_KEYS && (pb < 0 || shared_kv)) {
-        k_vlm[i * 4 + 0] = kr0;
-        k_vlm[i * 4 + 1] = kr1;
-        k_vlm[i * 4 + 2] = kr2;
-        k_vlm[i * 4 + 3] = kr3;
-      }
-      float64 d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-      const float128 kf0 = v_convert_bf16_to_f32_all_b(kr0);
-      d0 = v_f32_mac_b(Q4(0, 0), kf0.v1, v_f32_mac_b(Q4(0, 1), kf0.v2, d0, 0), 0);
-      d1 = v_f32_mac_b(Q4(1, 0), kf0.v1, v_f32_mac_b(Q4(1, 1), kf0.v2, d1, 0), 0);
-      d2 = v_f32_mac_b(Q4(2, 0), kf0.v1, v_f32_mac_b(Q4(2, 1), kf0.v2, d2, 0), 0);
-      d3 = v_f32_mac_b(Q4(3, 0), kf0.v1, v_f32_mac_b(Q4(3, 1), kf0.v2, d3, 0), 0);
-      const float128 kf1 = v_convert_bf16_to_f32_all_b(kr1);
-      d0 = v_f32_mac_b(Q4(0, 2), kf1.v1, v_f32_mac_b(Q4(0, 3), kf1.v2, d0, 0), 0);
-      d1 = v_f32_mac_b(Q4(1, 2), kf1.v1, v_f32_mac_b(Q4(1, 3), kf1.v2, d1, 0), 0);
-      d2 = v_f32_mac_b(Q4(2, 2), kf1.v1, v_f32_mac_b(Q4(2, 3), kf1.v2, d2, 0), 0);
-      d3 = v_f32_mac_b(Q4(3, 2), kf1.v1, v_f32_mac_b(Q4(3, 3), kf1.v2, d3, 0), 0);
-      const float128 kf2 = v_convert_bf16_to_f32_all_b(kr2);
-      d0 = v_f32_mac_b(Q4(0, 4), kf2.v1, v_f32_mac_b(Q4(0, 5), kf2.v2, d0, 0), 0);
-      d1 = v_f32_mac_b(Q4(1, 4), kf2.v1, v_f32_mac_b(Q4(1, 5), kf2.v2, d1, 0), 0);
-      d2 = v_f32_mac_b(Q4(2, 4), kf2.v1, v_f32_mac_b(Q4(2, 5), kf2.v2, d2, 0), 0);
-      d3 = v_f32_mac_b(Q4(3, 4), kf2.v1, v_f32_mac_b(Q4(3, 5), kf2.v2, d3, 0), 0);
-      const float128 kf3 = v_convert_bf16_to_f32_all_b(kr3);
-      d0 = v_f32_mac_b(Q4(0, 6), kf3.v1, v_f32_mac_b(Q4(0, 7), kf3.v2, d0, 0), 0);
-      d1 = v_f32_mac_b(Q4(1, 6), kf3.v1, v_f32_mac_b(Q4(1, 7), kf3.v2, d1, 0), 0);
-      d2 = v_f32_mac_b(Q4(2, 6), kf3.v1, v_f32_mac_b(Q4(2, 7), kf3.v2, d2, 0), 0);
-      d3 = v_f32_mac_b(Q4(3, 6), kf3.v1, v_f32_mac_b(Q4(3, 7), kf3.v2, d3, 0), 0);
-      const float64 sc = mla_reduce_add_4(d0, d1, d2, d3, m4, m2, m1) * scale;
-      mx = v_f32_max_b(mx, sc);
-      const int gi = i >> 3;
-      s_pack[gi] = v_f32_sel_eq_u32_b(g8, (unsigned int)(i & 7), sc, s_pack[gi]);
-    }
+  if (is_512_sh) {
+    mx = mla_dsv4_stream_qk_512(ln, k_win, k_main, kv_h0, n, shift1, pb_blk, sl_blk,
+                                n0_s, n1_s, slot_off, scale, vm->q4, k_vlm, s_pack, mx);
   } else {
     #pragma clang loop unroll(disable)
+    for (int gi = 0; gi < ng; ++gi) s_pack[gi] = -1.0e30f;
+    #pragma clang loop unroll(disable)
     for (int i = 0; i < n; ++i) {
       const int pb = pb_blk[i], sl = sl_blk[i];
       const tensor kt = (pb < 0) ? k_win : k_main;
       const int pbi = (pb < 0) ? ~pb : pb;
-      const float64 sc = mla_dsv4_qk_direct(cfg, ln, kt, gr, pbi, sl, vm->q4) * scale;
+      const float64 sc = mla_dsv4_qk_direct(cfg, ln, kt, kv_h0, pbi, sl, vm->q4) * scale;
       mx = v_f32_max_b(mx, sc);
       const int gi = i >> 3;
       s_pack[gi] = v_f32_sel_eq_u32_b(g8, (unsigned int)(i & 7), sc, s_pack[gi]);
     }
   }
 
-  // Single tpc_exp_f32_safe call site: ei == ng computes exp(m_st - mx), ei < ng computes exp(s_pack[ei] - mx).
+  // Single paired non-positive exp site covering s_pack[0..ng-1] and (m_st - mx), plus 3-step
+  // intra-group butterfly sum for bk_l (cuts 8 serial shuffles+adds per group to 3).
   float64 e_rescale = 0.0f;
+  float64 bk_l = 0.0f;
   #pragma clang loop unroll(disable)
-  for (int ei = 0; ei <= ng; ++ei) {
-    const float64 arg = (ei == ng) ? (m_st - mx) : (s_pack[ei] - mx);
-    const float64 ev = tpc_exp_f32_safe(arg);
-    if (ei == ng) {
-      e_rescale = ev;
-    } else {
-      p_pack[ei] = ev;
-      b_pack[ei] = mla_dsv4_bf16(ev);
+  for (int ei = 0; ei <= ng; ei += 2) {
+    const float64 x0 = (ei == ng) ? (m_st - mx) : (s_pack[ei] - mx);
+    const float64 x1 = (ei + 1 == ng) ? (m_st - mx)
+                                      : ((ei + 1 < ng) ? (s_pack[ei + 1] - mx) : (float64)0.0f);
+    float64 ev0, ev1;
+    TPC_EXP_NEG_F32_PAIR(x0, x1, ev0, ev1);
+    #pragma clang loop unroll(disable)
+    for (int sub = 0; sub < 2; ++sub) {
+      const int idx = ei + sub;
+      if (idx > ng) break;
+      const float64 ev = (sub == 0) ? ev0 : ev1;
+      if (idx == ng) {
+        e_rescale = ev;
+      } else {
+        s_pack[idx] = mla_dsv4_bf16(ev);
+        const int cnt_g = s_i32_min(8, n - (idx << 3));
+        float64 ev_m = (cnt_g == 8) ? ev : v_f32_sel_less_i32_b((int64)g8, cnt_g, ev, 0.0f);
+        ev_m = ev_m + v_f32_shuffle_b(ev_m, gm4, 0, 0);
+        ev_m = ev_m + v_f32_shuffle_b(ev_m, gm2, 0, 0);
+        ev_m = ev_m + v_f32_shuffle_b(ev_m, gm1, 0, 0);
+        bk_l = bk_l + ev_m;
+      }
     }
   }
   const float64 a = v_f32_sel_grt_f32_b(l_st, 0.0f, e_rescale, 0.0f);
 
-  // Rescale o4 ONCE before Pass 2 (bit-exact vs applying a on i==0 and 1.0f on i>0).
   __local__ float64 *o4 = vm->o4;
-  const int n_grp = gr->n_grp;
-  const int dv_chunks = (cfg->dv_full128 << 1) + (cfg->dv_tail > 0 ? (cfg->dv_tail > 64 ? 2 : 1) : 0);
-  const float64 a0 = (n_grp == 4) ? MLA_BCAST_DG(a, 0) : a;
-  const float64 a1 = (n_grp == 4) ? MLA_BCAST_DG(a, 1) : a;
-  const float64 a2 = (n_grp == 4) ? MLA_BCAST_DG(a, 2) : a;
-  const float64 a3 = (n_grp == 4) ? MLA_BCAST_DG(a, 3) : a;
-  #pragma clang loop unroll(disable)
-  for (int c = 0; c < dv_chunks; ++c) {
-    O4(0, c) = O4(0, c) * a0;
-    if (n_grp == 4) {
-      O4(1, c) = O4(1, c) * a1;
-      O4(2, c) = O4(2, c) * a2;
-      O4(3, c) = O4(3, c) * a3;
-    }
-  }
-
-  float64 bk_l = 0.0f;
-  if (is_512_4h) {
-    float64 o00 = O4(0, 0), o01 = O4(0, 1), o02 = O4(0, 2), o03 = O4(0, 3);
-    float64 o04 = O4(0, 4), o05 = O4(0, 5), o06 = O4(0, 6), o07 = O4(0, 7);
-    float64 o10 = O4(1, 0), o11 = O4(1, 1), o12 = O4(1, 2), o13 = O4(1, 3);
-    float64 o14 = O4(1, 4), o15 = O4(1, 5), o16 = O4(1, 6), o17 = O4(1, 7);
-    float64 o20 = O4(2, 0), o21 = O4(2, 1), o22 = O4(2, 2), o23 = O4(2, 3);
-    float64 o24 = O4(2, 4), o25 = O4(2, 5), o26 = O4(2, 6), o27 = O4(2, 7);
-    float64 o30 = O4(3, 0), o31 = O4(3, 1), o32 = O4(3, 2), o33 = O4(3, 3);
-    float64 o34 = O4(3, 4), o35 = O4(3, 5), o36 = O4(3, 6), o37 = O4(3, 7);
-    #pragma clang loop unroll(disable)
-    for (int i = 0; i < n; ++i) {
-      const int gi = i >> 3;
-      const uchar256 br = (uchar256)(unsigned char)(128u + (unsigned int)(i & 7));
-      bk_l = bk_l + v_f32_shuffle_b(p_pack[gi], br, 0, 0);
-      const float64 bp = v_f32_shuffle_b(b_pack[gi], br, 0, 0);
-      const float64 b0 = MLA_BCAST_DG(bp, 0), b1 = MLA_BCAST_DG(bp, 1);
-      const float64 b2 = MLA_BCAST_DG(bp, 2), b3 = MLA_BCAST_DG(bp, 3);
-      const int pb = pb_blk[i], sl = sl_blk[i];
-      bfloat128 vr0, vr1, vr2, vr3;
-      if (i < MLA_DSV4_KV_VLM_KEYS && (pb < 0 || shared_kv)) {
-        vr0 = k_vlm[i * 4 + 0];
-        vr1 = k_vlm[i * 4 + 1];
-        vr2 = k_vlm[i * 4 + 2];
-        vr3 = k_vlm[i * 4 + 3];
-      } else {
-        const tensor vt = (pb < 0) ? k_win : v_main;
-        const int pbi = (pb < 0) ? ~pb : pb;
-        vr0 = v_bf16_ld_tnsr_b((int5){0, sl, 0, pbi, 0}, vt);
-        vr1 = v_bf16_ld_tnsr_b((int5){128, sl, 0, pbi, 0}, vt);
-        vr2 = v_bf16_ld_tnsr_b((int5){256, sl, 0, pbi, 0}, vt);
-        vr3 = v_bf16_ld_tnsr_b((int5){384, sl, 0, pbi, 0}, vt);
-      }
-      const float128 vf0 = v_convert_bf16_to_f32_all_b(vr0);
-      o00 = v_f32_mac_b(b0, vf0.v1, o00, 0); o01 = v_f32_mac_b(b0, vf0.v2, o01, 0);
-      o10 = v_f32_mac_b(b1, vf0.v1, o10, 0); o11 = v_f32_mac_b(b1, vf0.v2, o11, 0);
-      o20 = v_f32_mac_b(b2, vf0.v1, o20, 0); o21 = v_f32_mac_b(b2, vf0.v2, o21, 0);
-      o30 = v_f32_mac_b(b3, vf0.v1, o30, 0); o31 = v_f32_mac_b(b3, vf0.v2, o31, 0);
-      const float128 vf1 = v_convert_bf16_to_f32_all_b(vr1);
-      o02 = v_f32_mac_b(b0, vf1.v1, o02, 0); o03 = v_f32_mac_b(b0, vf1.v2, o03, 0);
-      o12 = v_f32_mac_b(b1, vf1.v1, o12, 0); o13 = v_f32_mac_b(b1, vf1.v2, o13, 0);
-      o22 = v_f32_mac_b(b2, vf1.v1, o22, 0); o23 = v_f32_mac_b(b2, vf1.v2, o23, 0);
-      o32 = v_f32_mac_b(b3, vf1.v1, o32, 0); o33 = v_f32_mac_b(b3, vf1.v2, o33, 0);
-      const float128 vf2 = v_convert_bf16_to_f32_all_b(vr2);
-      o04 = v_f32_mac_b(b0, vf2.v1, o04, 0); o05 = v_f32_mac_b(b0, vf2.v2, o05, 0);
-      o14 = v_f32_mac_b(b1, vf2.v1, o14, 0); o15 = v_f32_mac_b(b1, vf2.v2, o15, 0);
-      o24 = v_f32_mac_b(b2, vf2.v1, o24, 0); o25 = v_f32_mac_b(b2, vf2.v2, o25, 0);
-      o34 = v_f32_mac_b(b3, vf2.v1, o34, 0); o35 = v_f32_mac_b(b3, vf2.v2, o35, 0);
-      const float128 vf3 = v_convert_bf16_to_f32_all_b(vr3);
-      o06 = v_f32_mac_b(b0, vf3.v1, o06, 0); o07 = v_f32_mac_b(b0, vf3.v2, o07, 0);
-      o16 = v_f32_mac_b(b1, vf3.v1, o16, 0); o17 = v_f32_mac_b(b1, vf3.v2, o17, 0);
-      o26 = v_f32_mac_b(b2, vf3.v1, o26, 0); o27 = v_f32_mac_b(b2, vf3.v2, o27, 0);
-      o36 = v_f32_mac_b(b3, vf3.v1, o36, 0); o37 = v_f32_mac_b(b3, vf3.v2, o37, 0);
-    }
-    O4(0, 0) = o00; O4(0, 1) = o01; O4(0, 2) = o02; O4(0, 3) = o03;
-    O4(0, 4) = o04; O4(0, 5) = o05; O4(0, 6) = o06; O4(0, 7) = o07;
-    O4(1, 0) = o10; O4(1, 1) = o11; O4(1, 2) = o12; O4(1, 3) = o13;
-    O4(1, 4) = o14; O4(1, 5) = o15; O4(1, 6) = o16; O4(1, 7) = o17;
-    O4(2, 0) = o20; O4(2, 1) = o21; O4(2, 2) = o22; O4(2, 3) = o23;
-    O4(2, 4) = o24; O4(2, 5) = o25; O4(2, 6) = o26; O4(2, 7) = o27;
-    O4(3, 0) = o30; O4(3, 1) = o31; O4(3, 2) = o32; O4(3, 3) = o33;
-    O4(3, 4) = o34; O4(3, 5) = o35; O4(3, 6) = o36; O4(3, 7) = o37;
+  if (is_512_sh) {
+    mla_dsv4_pv_vlm_512(ln, n, ng, n0_s, n1_s, slot_off, a, s_pack, k_vlm, o4);
   } else {
+    const int dv_chunks = (cfg->dv_full128 << 1) + (cfg->dv_tail > 0 ? (cfg->dv_tail > 64 ? 2 : 1) : 0);
+    #pragma clang loop unroll(disable)
+    for (int c = 0; c < dv_chunks; ++c) {
+      O4(0, c) = O4(0, c) * a;
+    }
     #pragma clang loop unroll(disable)
     for (int i = 0; i < n; ++i) {
-      const int gi = i >> 3;
-      const uchar256 br = (uchar256)(unsigned char)(128u + (unsigned int)(i & 7));
-      bk_l = bk_l + v_f32_shuffle_b(p_pack[gi], br, 0, 0);
-      const float64 bp = v_f32_shuffle_b(b_pack[gi], br, 0, 0);
+      const uint64 br_u = sh_base | ((unsigned int)(i & 7) * 0x01010101u);
+      const float64 bp = v_f32_shuffle_b(s_pack[i >> 3], (uchar256)br_u, 0, 0);
       const int pb = pb_blk[i], sl = sl_blk[i];
       const tensor vt = (pb < 0) ? k_win : v_main;
       const int pbi = (pb < 0) ? ~pb : pb;
-      mla_dsv4_pv_direct(cfg, ln, vt, gr, pbi, sl, bp, o4);
+      mla_dsv4_pv_direct(cfg, ln, vt, kv_h0, pbi, sl, bp, o4);
     }
   }
   const float64 l_scaled = l_st * a;
@@ -1393,20 +1655,81 @@ MLA_INL void mla_dsv4_block(const __local__ MlaCfg *cfg, const __local__ MlaLane
   sm->m = mx;
 }
 
-// Token loop of one head group in model.py's blocks, then the sink: l += exp(attn_sink - m).
-MLA_INL void mla_dsv4_attend(const __local__ MlaCfg *cfg, const __local__ MlaLanes *ln, const __local__ MlaTensors *ten,
-                             const __local__ MlaRow *rw, const __local__ MlaGroup *gr, __local__ MlaSoft *sm,
-                             const __local__ MlaVlm *vm) {
-  const int lim = (cfg->mask_mode == 3) ? rw->sparse_count : rw->dense_end;
-  MlaCursor cur;
-  mla_cursor_start(cfg, rw, MLA_REF(cur));
+// Unified 1-token / 2-token shared-KV block loop over 32-key VLM blocks, then sink logit.
+MLA_INL void mla_dsv4_attend_multi(const __local__ MlaCfg *cfg, const __local__ MlaLanes *ln,
+                                   const __local__ MlaTensors *ten, const __local__ MlaRow *rw,
+                                   int n_toks, int head, int kv_h0, int n_h, __local__ MlaSoft *sm,
+                                   const __local__ MlaVlm *vm) {
+  MlaCursor cur[2];
+  int lim[2];
   #pragma clang loop unroll(disable)
-  while (cur.cur_pos < lim) {
-    MlaRow rb;
-    mla_dsv4_cap(cfg, rw, MLA_REF(cur), MLA_REF(rb));
-    mla_dsv4_block(cfg, ln, ten, MLA_REF(rb), gr, MLA_REF(cur), sm, vm);
+  for (int ti = 0; ti < n_toks; ++ti) {
+    lim[ti] = (cfg->mask_mode == 3) ? rw[ti].sparse_count : rw[ti].dense_end;
+    mla_cursor_start(cfg, rw + ti, MLA_REF(cur[ti]));
   }
-  const float64 sink = mla_sink_init(ten->attn_sink, gr->head, gr->n_grp, ln->lanes);
+  int pb_blk[2 * MLA_DSV4_BLOCK], sl_blk[2 * MLA_DSV4_BLOCK];
+  const uint64 g_hi = ln->lanes_u & 8u;
+  #pragma clang loop unroll(disable)
+  while (cur[0].cur_pos < lim[0] || (n_toks == 2 && cur[1].cur_pos < lim[1])) {
+    int n_tok[2];
+    n_tok[0] = 0; n_tok[1] = 0;
+    #pragma clang loop unroll(disable)
+    for (int ti = 0; ti < n_toks; ++ti) {
+      if (cur[ti].cur_pos < lim[ti]) {
+        const int off = (ti == 0) ? 0 : MLA_DSV4_BLOCK;
+        n_tok[ti] = mla_dsv4_gather_block(cfg, ten, rw + ti, MLA_REF(cur[ti]),
+                                          MLA_REF(pb_blk[0]) + off, MLA_REF(sl_blk[0]) + off);
+      }
+    }
+    const int n0 = n_tok[0], n1 = n_tok[1];
+    int exact = (n_toks == 2 && n0 > 0 && n0 == n1) ? 1 : 0;
+    int shift1 = 0;
+    if (exact) {
+      #pragma clang loop unroll(disable)
+      for (int k = 0; k < n0; ++k) {
+        if (pb_blk[k] != pb_blk[MLA_DSV4_BLOCK + k] || sl_blk[k] != sl_blk[MLA_DSV4_BLOCK + k]) {
+          exact = 0;
+          break;
+        }
+      }
+      if (!exact && n0 >= 2) {
+        shift1 = 1;
+        #pragma clang loop unroll(disable)
+        for (int k = 0; k < n0 - 1; ++k) {
+          if (pb_blk[k + 1] != pb_blk[MLA_DSV4_BLOCK + k] || sl_blk[k + 1] != sl_blk[MLA_DSV4_BLOCK + k]) {
+            shift1 = 0;
+            break;
+          }
+        }
+      }
+    }
+    const int n_passes = (n_toks == 1 || exact) ? 1 : 2;
+    #pragma clang loop unroll(disable)
+    for (int pass = 0; pass < n_passes; ++pass) {
+      const int ti = (n_passes == 1) ? 0 : pass;
+      const int nt = n_tok[ti];
+      if (nt == 0) continue;
+      const int n0_s = (n_toks == 1) ? ((n_h > 4) ? 4 : n_h) : n_h;
+      const int n1_s = (n_toks == 1) ? ((n_h > 4) ? (n_h - 4) : 0) : (exact ? n_h : 0);
+      const int slot_off = (n_passes == 2) ? (ti << 2) : 0;
+      MlaSoft st = *sm;
+      if (n_passes == 2) {
+        st.m = (ti == 0) ? MLA_DUP_G0(st.m) : MLA_DUP_G1(st.m);
+        st.l = (ti == 0) ? MLA_DUP_G0(st.l) : MLA_DUP_G1(st.l);
+      }
+      const int off = (ti == 0) ? 0 : MLA_DSV4_BLOCK;
+      mla_dsv4_run_block(cfg, ln, ten, kv_h0, n0_s, n1_s, slot_off, nt, (ti == 1) ? shift1 : 0,
+                         MLA_REF(pb_blk[0]) + off, MLA_REF(sl_blk[0]) + off, MLA_REF(st), vm);
+      if (n_passes == 2) {
+        const uint64 mask_t = (ti == 0) ? 0u : 8u;
+        sm->m = v_f32_sel_eq_u32_b(g_hi, mask_t, st.m, sm->m);
+        sm->l = v_f32_sel_eq_u32_b(g_hi, mask_t, st.l, sm->l);
+      } else {
+        *sm = st;
+      }
+    }
+  }
+  const float64 sink = mla_sink_init_n(ten->attn_sink, head, n_h, (n_toks == 2) ? 1 : 0, ln->lanes);
   const float64 e = tpc_exp_f32_safe(sink - sm->m);
   sm->l = sm->l + e;
 }
@@ -1415,12 +1738,12 @@ MLA_INL void mla_dsv4_attend(const __local__ MlaCfg *cfg, const __local__ MlaLan
 // chat slot from row_slots. ring_slot is -1 (no window keys) without a split, at a negative q_pos or for a slot outside
 // win_cache's slots.
 MLA_INL void mla_dsv4_row_ring(const __local__ MlaCfg *cfg, const __local__ MlaTensors *ten, __local__ MlaRow *rw) {
-  const int w = cfg->win_size, q_pos = rw->q_pos;
+  const int w = cfg->win_size, q_pos = rw->q_pos, rr = cfg->ring_rows;
   int slot = -1, qw = 0, qr = 0;
   if (w > 0 && q_pos >= 0) {
     slot = s_i32_ld_g(gen_addr((int5){rw->q_row, 0, 0, 0, 0}, ten->row_slots));
     qw = q_pos % w;
-    qr = q_pos % cfg->ring_rows;
+    qr = (rr == w) ? qw : (q_pos % rr);
   }
   rw->ring_qw = qw;
   rw->ring_qr = qr;
@@ -1470,29 +1793,58 @@ MLA_INL void mla_store_unnorm(const __local__ MlaCfg *cfg, const __local__ MlaLa
   if (dv_tail > 0) {
     const int col = dv_full128 << 7;
     const int n0 = s_i32_min(64, dv_tail);
+#ifdef MLA_ATTN_SINK
+    v_f32_st_tnsr_partial((int5){col, hi, q_row, 0, 0}, ten->out, O4(hh, (dv_full128 << 1) + 0),
+                          (char)(n0 - 1), 0);
+#else
     if (n0 == 64) {
       v_f32_st_tnsr((int5){col, hi, q_row, 0, 0}, ten->out, O4(hh, (dv_full128 << 1) + 0));
     } else {
       v_f32_st_tnsr_partial((int5){col, hi, q_row, 0, 0}, ten->out, O4(hh, (dv_full128 << 1) + 0),
                             (char)(n0 - 1), 0);
     }
+#endif
     if (dv_tail > 64) {
       v_f32_st_tnsr_partial((int5){col + 64, hi, q_row, 0, 0}, ten->out, O4(hh, (dv_full128 << 1) + 1),
                             (char)(dv_tail - 65), 0);
     }
   }
+#ifndef MLA_ATTN_SINK
   v_f32_st_tnsr_partial((int5){hi, q_row, 0, 0, 0}, ten->out_lse, lv, 0, 0);
+#else
+  (void)lv;
+#endif
 }
 
 // Normalized BF16 output and the natural-log LSE (m alone when the row saw no key).
+#ifdef MLA_ATTN_SINK
+// Sink variant hoists rcp(l) and log(l) ONCE across all n_grp packed heads (8x fewer rcp/log calls).
+MLA_INL void mla_store_norm_pre(const __local__ MlaCfg *cfg, const __local__ MlaTensors *ten,
+                                int q_row, int hi, int hh,
+                                float64 inv_l, float64 neg_l,
+                                __local__ float64 *o4) {
+  const int dv_full128 = cfg->dv_full128, dv_tail = cfg->dv_tail;
+  const int total_c = dv_full128 + ((dv_tail > 0) ? 1 : 0);
+  #pragma clang loop unroll(disable)
+  for (int c = 0; c < total_c; ++c) {
+    const int is_tail = (c == dv_full128) ? 1 : 0;
+    const float64 o0 = MLA_NORMALIZE(O4(hh, (c << 1) + 0), inv_l, neg_l);
+    const float64 o1 = (!is_tail || dv_tail > 64) ? MLA_NORMALIZE(O4(hh, (c << 1) + 1), inv_l, neg_l) : (float64)0.0f;
+    const float128 pair = {o0, o1};
+    if (!is_tail) {
+      v_bf16_st_tnsr((int5){c << 7, hi, q_row, 0, 0}, ten->out, convert_float128_to_bfloat128(pair, SW_RHNE));
+    } else {
+      v_bf16_st_tnsr_partial((int5){c << 7, hi, q_row, 0, 0}, ten->out,
+                             convert_float128_to_bfloat128(pair, SW_LINEAR | SW_RHNE), (char)(dv_tail - 1), 0);
+    }
+  }
+}
+#else
 MLA_INL void mla_store_norm(const __local__ MlaCfg *cfg, const __local__ MlaTensors *ten,
                             const __local__ MlaRow *rw, int hi, int hh, float64 mv, float64 lv,
                             __local__ float64 *o4) {
   const int dv_full128 = cfg->dv_full128, dv_tail = cfg->dv_tail, q_row = rw->q_row;
   const float64 inv_l = tpc_rcp_nonneg_f32(lv);
-#ifdef MLA_ATTN_SINK
-  const float64 neg_l = v_f32_sel_grt_u32_b((uint64)lv, 0x7F7FFFFFu, 0.0f, -lv);
-#endif
   #pragma clang loop unroll(disable)
   for (int c = 0; c < dv_full128; ++c) {
     const float128 pair = {MLA_NORMALIZE(O4(hh, (c << 1) + 0), inv_l, neg_l),
@@ -1508,8 +1860,110 @@ MLA_INL void mla_store_norm(const __local__ MlaCfg *cfg, const __local__ MlaTens
   const float64 lse = v_f32_sel_grt_f32_b(lv, 0.0f, mv + tpc_log_pos_f32_safe(lv), mv);
   v_f32_st_tnsr_partial((int5){hi, q_row, 0, 0, 0}, ten->out_lse, lse, 0, 0);
 }
+#endif
 
-// Single shared epilogue (rotates `m_st`/`l_st` dual-groups when `n_grp == 4`!).
+#ifdef MLA_ATTN_SINK
+// Single flat sink epilogue covering both 1-token (n_h in [1..8]) and 2-token (n_h in [1..4], G0/G1).
+MLA_INL void mla_dsv4_epilogue(const __local__ MlaCfg *cfg, const __local__ MlaLanes *ln,
+                               const __local__ MlaTensors *ten, int q_row0,
+                               int n_toks, int head, int n_h, const __local__ MlaSoft *sm,
+                               __local__ float64 *o4) {
+  const int emit_unnormalized = cfg->emit_unnormalized;
+  const float64 m_st = sm->m, l_st = sm->l;
+  const float64 inv_all = (emit_unnormalized == 0) ? mla_rcp_nonneg_f32_compact(l_st) : (float64)0.0f;
+  const float64 neg_all = (emit_unnormalized == 0)
+                              ? v_f32_sel_grt_u32_b((uint64)l_st, 0x7F7FFFFFu, 0.0f, -l_st)
+                              : (float64)0.0f;
+  const float64 lse_all = (emit_unnormalized == 0)
+                              ? v_f32_sel_grt_f32_b(l_st, 0.0f, m_st + tpc_log_pos_f32_safe(l_st), m_st)
+                              : l_st;
+  const int split_g = (n_toks == 2 || n_h > 4) ? 1 : 0;
+  const int total_s = (n_toks == 2) ? (n_h << 1) : n_h;
+  const int g1_at = (n_toks == 2) ? n_h : 4;
+  float64 ir = split_g ? MLA_DUP_G0(inv_all) : inv_all;
+  float64 nr = split_g ? MLA_DUP_G0(neg_all) : neg_all;
+  float64 sr = split_g ? MLA_DUP_G0(lse_all) : lse_all;
+  #pragma clang loop unroll(disable)
+  for (int idx = 0; idx < total_s; ++idx) {
+    if (split_g && idx == g1_at) {
+      ir = MLA_DUP_G1(inv_all);
+      nr = MLA_DUP_G1(neg_all);
+      sr = MLA_DUP_G1(lse_all);
+    }
+    const int is_t1 = (n_toks == 2 && idx >= n_h) ? 1 : 0;
+    const int hh = is_t1 ? (idx - n_h) : idx;
+    const int sl = is_t1 ? (4 + hh) : idx;
+    const int qr = q_row0 + is_t1;
+    const int hi = head + hh;
+    const float64 sv = MLA_BCAST_DG(sr, 0);
+    if (emit_unnormalized != 0) {
+      MlaRow r_out;
+      r_out.q_row = qr;
+      mla_store_unnorm(cfg, ln, ten, MLA_REF(r_out), hi, sl, sv, o4);
+    } else {
+      mla_store_norm_pre(cfg, ten, qr, hi, sl, MLA_BCAST_DG(ir, 0), MLA_BCAST_DG(nr, 0), o4);
+    }
+    v_f32_st_tnsr_partial((int5){hi, qr, 0, 0, 0}, ten->out_lse, sv, 0, 0);
+    ir = MLA_ROT_DG(ir);
+    nr = MLA_ROT_DG(nr);
+    sr = MLA_ROT_DG(sr);
+  }
+}
+
+// One or two query rows: seq_meta, visible key ranges, window rings, then head groups (n_h in [1..8]).
+MLA_INL void mla_dsv4_rows(const __local__ MlaCfg *cfg, const __local__ MlaLanes *ln,
+                           const __local__ MlaTensors *ten, int q_row0, int n_toks,
+                           const __local__ MlaVlm *vm) {
+  MlaRow rw[2];
+  #pragma clang loop unroll(disable)
+  for (int ti = 0; ti < n_toks; ++ti) {
+    const int qr = q_row0 + ti;
+    const int kv_len = s_i32_max(s_i32_ld_g(gen_addr((int5){0, qr, 0, 0, 0}, ten->seq_meta)), 0);
+    const int q_pos  = s_i32_ld_g(gen_addr((int5){1, qr, 0, 0, 0}, ten->seq_meta));
+    const int raw_tm = s_i32_ld_g(gen_addr((int5){2, qr, 0, 0, 0}, ten->seq_meta));
+    const int raw_sp = s_i32_ld_g(gen_addr((int5){3, qr, 0, 0, 0}, ten->seq_meta));
+    rw[ti].q_row = qr;
+    rw[ti].kv_len = kv_len;
+    rw[ti].q_pos = q_pos;
+    rw[ti].tree_mask = raw_tm & 0xFF;
+    rw[ti].tree_base = q_pos - ((raw_tm >> 8) & 7);
+    rw[ti].sparse_count = s_i32_min(s_i32_max(raw_sp, 0), cfg->mask_dim0);
+    rw[ti].vis_start = (cfg->sliding_window > 0) ? s_i32_max(0, q_pos - cfg->sliding_window + 1) : 0;
+    int vis_end = kv_len;
+    if (cfg->mask_mode == 0) {
+      vis_end = s_i32_min(kv_len, s_i32_max(q_pos + 1, 0));
+    } else if (cfg->mask_mode == 1) {
+      const int bs = (cfg->diff_block_size > 1) ? cfg->diff_block_size : 1;
+      const int blk_end_pos = (q_pos >= 0) ? (((q_pos / bs) + 1) * bs) : 0;
+      vis_end = s_i32_min(kv_len, s_i32_max(blk_end_pos, 0));
+    }
+    rw[ti].dense_end = vis_end;
+    mla_dsv4_row_ring(cfg, ten, MLA_REF(rw[ti]));
+  }
+  const int h_kv = cfg->h_kv, gqa_group = cfg->gqa_group, h_end = cfg->h_end;
+  const int is_512_sh = (cfg->dq_full128 == 4 && cfg->dq_tail == 0 && cfg->dv_full128 == 4 &&
+                         cfg->dv_tail == 0 && cfg->shared_kv != 0);
+  int head = cfg->begin[0];
+  #pragma clang loop unroll(disable)
+  while (head < h_end) {
+    const int kv_h0 = (h_kv == 1) ? 0 : (head / gqa_group);
+    const int grp_end = (h_kv == 1) ? h_end : s_i32_min(h_end, (kv_h0 + 1) * gqa_group);
+    const int avail = grp_end - head;
+    const int n_h = is_512_sh ? s_i32_min(avail, (n_toks == 2) ? 4 : 8) : 1;
+    #pragma clang loop unroll(disable)
+    for (int ti = 0; ti < n_toks; ++ti) {
+      mla_dsv4_load_q(cfg, ln, ten, q_row0 + ti, head, n_h, ti << 2, vm->q4, vm->o4);
+    }
+    MlaSoft sm;
+    sm.m = -1.0e30f;
+    sm.l = 0.0f;
+    mla_dsv4_attend_multi(cfg, ln, ten, MLA_REF(rw[0]), n_toks, head, kv_h0, n_h, MLA_REF(sm), vm);
+    mla_dsv4_epilogue(cfg, ln, ten, q_row0, n_toks, head, n_h, MLA_REF(sm), vm->o4);
+    head += n_h;
+  }
+}
+#else
+// Single shared epilogue (rotates `m_st`/`l_st` dual-groups when `n_grp >= 4`).
 MLA_INL void mla_epilogue(const __local__ MlaCfg *cfg, const __local__ MlaLanes *ln, const __local__ MlaTensors *ten,
                           const __local__ MlaRow *rw, const __local__ MlaGroup *gr, const __local__ MlaSoft *sm,
                           __local__ float64 *o4) {
@@ -1519,8 +1973,8 @@ MLA_INL void mla_epilogue(const __local__ MlaCfg *cfg, const __local__ MlaLanes 
   #pragma clang loop unroll(disable)
   for (int hh = 0; hh < n_grp; ++hh) {
     const int hi = head + hh;
-    const float64 mv = (n_grp == 4) ? MLA_BCAST_DG(mr, 0) : m_st;
-    const float64 lv = (n_grp == 4) ? MLA_BCAST_DG(lr, 0) : l_st;
+    const float64 mv = (n_grp >= 4) ? MLA_BCAST_DG(mr, 0) : m_st;
+    const float64 lv = (n_grp >= 4) ? MLA_BCAST_DG(lr, 0) : l_st;
     if (emit_unnormalized != 0) {
       mla_store_unnorm(cfg, ln, ten, rw, hi, hh, lv, o4);
     } else {
@@ -1531,8 +1985,7 @@ MLA_INL void mla_epilogue(const __local__ MlaCfg *cfg, const __local__ MlaLanes 
   }
 }
 
-// One head group: query load, online softmax over the row's visible keys (starting from the sink logit in the
-// sink variant), epilogue.
+// One head group: query load, online softmax over the row's visible keys, epilogue.
 MLA_INL void mla_head_group(const __local__ MlaCfg *cfg, const __local__ MlaLanes *ln,
                             const __local__ MlaTensors *ten, const __local__ MlaRow *rw, __local__ MlaGroup *gr,
                             const __local__ MlaVlm *vm) {
@@ -1545,11 +1998,7 @@ MLA_INL void mla_head_group(const __local__ MlaCfg *cfg, const __local__ MlaLane
   MlaSoft sm;
   sm.m = -1.0e30f;
   sm.l = 0.0f;
-#ifdef MLA_ATTN_SINK
-  mla_dsv4_attend(cfg, ln, ten, rw, gr, MLA_REF(sm), vm);
-#else
   mla_attend(cfg, ln, ten, rw, gr, MLA_REF(sm), vm);
-#endif
   mla_epilogue(cfg, ln, ten, rw, gr, MLA_REF(sm), vm->o4);
 }
 
@@ -1563,9 +2012,6 @@ MLA_INL void mla_row(const __local__ MlaCfg *cfg, const __local__ MlaLanes *ln, 
   const int raw_sparse = s_i32_ld_g(gen_addr((int5){3, q_row, 0, 0, 0}, ten->seq_meta));
   rw->sparse_count = s_i32_min(s_i32_max(raw_sparse, 0), cfg->mask_dim0);
   mla_row_window(cfg, rw);
-#ifdef MLA_ATTN_SINK
-  mla_dsv4_row_ring(cfg, ten, rw);
-#endif
   MlaGroup gr;
   gr.head = cfg->begin[0];
   #pragma clang loop unroll(disable)
@@ -1574,6 +2020,7 @@ MLA_INL void mla_row(const __local__ MlaCfg *cfg, const __local__ MlaLanes *ln, 
     gr.head += gr.n_grp;
   }
 }
+#endif
 
 void main(tensor q, tensor k_cache, tensor v_cache, tensor block_tables, tensor seq_meta, tensor mask_or_indices,
           tensor out, tensor out_lse,
@@ -1594,39 +2041,52 @@ void main(tensor q, tensor k_cache, tensor v_cache, tensor block_tables, tensor 
   // P1-19: Fail loudly with NaN error sentinel instead of silently truncating unsupported head dims.
   const int d_qk = cfg.d_qk, d_v = cfg.d_v, blk_tok = cfg.block_tokens;
   const int n_blk = cfg.num_cache_blocks, max_blk = cfg.max_blocks_per_seq;
-  if (d_qk <= 0 || d_qk > BANZ_ATTN_MAX_DQ_CHUNKS * 64 || d_v <= 0 || d_v > BANZ_ATTN_MAX_DV_CHUNKS * 64 ||
-      blk_tok <= 0 || n_blk <= 0 || max_blk <= 0) {
-    mla_fail_loudly(MLA_REF(cfg), MLA_REF(ten));
-    return;
-  }
+  int launch_bad = (d_qk <= 0 || d_qk > BANZ_ATTN_MAX_DQ_CHUNKS * 64 || d_v <= 0 ||
+                    d_v > BANZ_ATTN_MAX_DV_CHUNKS * 64 || blk_tok <= 0 || n_blk <= 0 || max_blk <= 0);
 #ifdef MLA_ATTN_SINK
-  // The sink variant's launch faults (mla_dsv4_setup) fail loudly like P1-19.
-  if (!mla_dsv4_setup(MLA_REF(cfg), MLA_REF(ten), flags)) {
-    mla_fail_loudly(MLA_REF(cfg), MLA_REF(ten));
-    return;
+  if (!launch_bad && !mla_dsv4_setup(MLA_REF(cfg), MLA_REF(ten), flags)) {
+    launch_bad = 1;
   }
 #endif
+  if (launch_bad) {
+    mla_fail_loudly(MLA_REF(cfg), MLA_REF(ten));
+    return;
+  }
   mla_derive(MLA_REF(cfg));
   MlaLanes ln;
   mla_read_lanes(MLA_REF(ln));
-  // Flat 1D private VLM arrays (q4 and o4 18 KiB, the 4-head staging rows 3.5 KiB, inside unlocked 64 KiB VLM),
-  // all declared here in this order, so each keeps its VLM address. The sink variant adds one key block's scores
-  // (16 KiB).
-  float64 q4[4 * BANZ_ATTN_MAX_DQ_CHUNKS];
-  float64 o4[4 * BANZ_ATTN_MAX_DV_CHUNKS];
+  // Flat 1D private VLM arrays:
+  //   - Base variant: q4 (10 KiB) + o4 (8 KiB) + staging (3.5 KiB) = 21.5 KiB.
+  //   - Sink variant: q4 (10 KiB: 8x4 BF16=8 KiB for D=512 or 4x10 FP32 for general) + o4 (16 KiB, 8x8)
+  //     + s_blk (1 KiB, 4 vecs) + k_vlm (32 KiB, 32 keys x 4 bfloat128 = 100% block hit) = 59.0 KiB (< 64 KiB VLM).
 #ifdef MLA_ATTN_SINK
-  float64 s_blk[24];
+  float64 q4[4 * BANZ_ATTN_MAX_DQ_CHUNKS];
+  float64 o4[64];
+  float64 s_blk[4];
   bfloat128 k_vlm[MLA_DSV4_KV_VLM_KEYS * 4];
   const MlaVlm vm = {MLA_VLM(q4), MLA_VLM(o4), 0, 0, 0, MLA_VLM(s_blk), (__local__ bfloat128 *)(k_vlm)};
 #else
+  float64 q4[4 * BANZ_ATTN_MAX_DQ_CHUNKS];
+  float64 o4[4 * BANZ_ATTN_MAX_DV_CHUNKS];
   float64 dt_arr[4], ex_in[5], ex_out[5];
   const MlaVlm vm = {MLA_VLM(q4), MLA_VLM(o4), MLA_VLM(dt_arr), MLA_VLM(ex_in), MLA_VLM(ex_out)};
 #endif
   const int q_end = cfg.q_end;
+#ifdef MLA_ATTN_SINK
+  const int is_512_sh = (cfg.dq_full128 == 4 && cfg.dq_tail == 0 && cfg.dv_full128 == 4 &&
+                         cfg.dv_tail == 0 && cfg.shared_kv != 0) ? 1 : 0;
+  #pragma clang loop unroll(disable)
+  for (int qr = cfg.begin[1]; qr < q_end; ) {
+    const int n_toks = (is_512_sh && (qr + 1 < q_end)) ? 2 : 1;
+    mla_dsv4_rows(MLA_REF(cfg), MLA_REF(ln), MLA_REF(ten), qr, n_toks, MLA_REF(vm));
+    qr += n_toks;
+  }
+#else
   MlaRow rw;
   for (rw.q_row = cfg.begin[1]; rw.q_row < q_end; ++rw.q_row) {
     mla_row(MLA_REF(cfg), MLA_REF(ln), MLA_REF(ten), MLA_REF(rw), MLA_REF(vm));
   }
+#endif
 }
 
 

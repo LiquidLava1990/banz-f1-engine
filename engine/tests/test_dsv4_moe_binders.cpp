@@ -173,7 +173,8 @@ void test_dispatch() {
     check(!bind_p1(k3, 16u, owner8, p, &err, &tp4), "dispatch: an owner view not covering all 384 experts is refused");
     check(!bind_p1(k3, 16u, dispatch_vas(), p, &err), "dispatch: no MoE payload is refused");
     ge::OpMoeDispatchPayload wide = moe_payload(1u, 0u);
-    check(!bind_p1(k3, 16u, dispatch_vas(), p, &err, &wide), "dispatch: 384 local experts (above 128) is refused");
+    check(!bind_p1(k3, 16u, dispatch_vas(), p, &err, &wide) && err.find("unpack_sram") != std::string::npos,
+          "dispatch: 384 local experts (a TP-sharded pack) is refused, naming the kernel mode that runs it: " + err);
 }
 
 // The pack's expert window spacing (rank 0 TOC: one local expert every 18,800,640 bytes, w3 12,533,760 after w1).

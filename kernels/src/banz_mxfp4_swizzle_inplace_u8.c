@@ -16,13 +16,14 @@ static inline ushort128 swz_tile(tensor w, int5 cp) {
 void main(tensor w) {
   const int bytes_k = get_dim_size(w, 0);
   const int rows = get_dim_size(w, 1);
-  if (bytes_k <= 0 || (bytes_k & 127) != 0 || rows <= 0) return;
+  if (bytes_k <= 0 || (bytes_k & 31) != 0 || rows <= 0) return;
+  const int swz_bytes = bytes_k & ~127;  // Full 128B (256-weight) tiles; any <128B tail (e.g. 32B for K=576) stays linear.
   const int5 beg = get_index_space_offset();
   const int5 end = beg + get_index_space_size();
   const int r_end = s_i32_min(end[1], rows);
   for (int row = beg[1]; row < r_end; ++row) {
     int col = 0;
-    for (; col + 256 <= bytes_k; col += 256) {
+    for (; col + 256 <= swz_bytes; col += 256) {
       const int5 c0 = {col, row, 0, 0, 0};
       const int5 c1 = {col + 128, row, 0, 0, 0};
       ushort256 pair;
@@ -30,7 +31,7 @@ void main(tensor w) {
       pair.v2 = swz_tile(w, c1);
       v_u8_st_tnsr(c0, w, convert_ushort256_to_uchar256(pair, SW_LINEAR));
     }
-    if (col < bytes_k) {
+    if (col < swz_bytes) {
       const int5 c0 = {col, row, 0, 0, 0};
       ushort256 pair;
       pair.v1 = swz_tile(w, c0);

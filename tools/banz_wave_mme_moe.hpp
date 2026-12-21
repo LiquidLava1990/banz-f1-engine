@@ -950,7 +950,7 @@ enum class WaveMmeDispatchBarrier : uint8_t {
         }
         return false;
     }
-    // [internal W16 P2-2] Reject BOTH kNoneUnsafe AND kSchedArcAllocBarrierV2 (non-blocking on Scheduler ARC).
+    // [Opus W16 P2-2] Reject BOTH kNoneUnsafe AND kSchedArcAllocBarrierV2 (non-blocking on Scheduler ARC).
     if (barrier_before_mme_dispatch != WaveMmeDispatchBarrier::kSeparateCcbDispatch &&
         barrier_before_mme_dispatch != WaveMmeDispatchBarrier::kSingleCcbSchedFence) {
         if (err) {
@@ -1272,12 +1272,12 @@ inline constexpr uint64_t kSmMonPayAddrHOff           = 0x0A000ULL;
 inline constexpr uint64_t kSmMonPayDataOff            = 0x0C000ULL;
 inline constexpr uint64_t kSmMonArmOff                = 0x0E000ULL;
 inline constexpr uint64_t kSmMonConfigOff             = 0x10000ULL;
-// [internal W16 P1-2] Disjoint from `CrossStreamSobHandle` (`kChainFenceId = 63`) so dual-stream
+// [Opus W16 P1-2] Disjoint from `CrossStreamSobHandle` (`kChainFenceId = 63`) so dual-stream
 // SOB probes and Path A Wave MME can NEVER cross-credit each other on a shared Scheduler ARC!
 inline constexpr uint8_t  kDefaultWaveFenceId         = 62u;
 static_assert(kDefaultWaveFenceId != static_cast<uint8_t>(::ge::kChainFenceId),
               "Wave MME fence_id must be disjoint from CrossStreamSobHandle kChainFenceId (63)");
-// [internal W17 P2-1] Dedicated `compute1` embedded Path A fence_id=61, strictly disjoint from BOTH
+// [Opus W17 P2-1] Dedicated `compute1` embedded Path A fence_id=61, strictly disjoint from BOTH
 // `compute0` standalone Path A (`kDefaultWaveFenceId = 62`) AND `CrossStreamSobHandle` (`kChainFenceId = 63`).
 inline constexpr uint8_t  kEmbeddedCompute1WaveFenceId = 61u;
 static_assert(kEmbeddedCompute1WaveFenceId != kDefaultWaveFenceId &&
@@ -1369,7 +1369,7 @@ struct WaveSchedFenceHandle {
     uint16_t mon_id           = 0u;
     uint64_t sched_dccm_mq    = 0ULL;
     uint8_t  fence_id         = kDefaultWaveFenceId; // 62 (disjoint from kChainFenceId=63)
-    void*    scheduler_handle = nullptr;             // [internal W16 P1-2] Bound stream scheduler identity
+    void*    scheduler_handle = nullptr;             // [Opus W16 P1-2] Bound stream scheduler identity
 
     // Zero-overhead converter from `banz::spec::CrossStreamSobHandle` (or any structurally identical handle).
     template <typename CrossHandleT>
@@ -1440,7 +1440,7 @@ struct WaveSchedFenceHandle {
     }
 };
 
-// [internal W16 P1-2] Allocates a disjoint `sm=1` SOB+monitor handle targeting the EXACT submitting
+// [Opus W16 P1-2] Allocates a disjoint `sm=1` SOB+monitor handle targeting the EXACT submitting
 // SCAL stream (`stream_name`, e.g. `"compute0"` for Qwen4 or `"compute1"` for GLM-5.3).
 // When `expected_sched_handle != nullptr`, asserts `si.scheduler_handle == expected_sched_handle`
 // and fails closed (falling back to `kSeparateCcbDispatch`) on any mismatch.
@@ -3107,8 +3107,8 @@ struct BanzMoeCtrlBlockV2 {
 static_assert(sizeof(BanzMoeCtrlBlockV2) == 0x40u, "BanzMoeCtrlBlockV2 must be exactly 64 bytes (0x40)");
 
 // Exact 80-byte (`0x50` B) ABI v3 control block matching hardened `fw_v1.1/eng_mme_cmpt.bin`.
-// Strictly extends V2 (+0x00..+0x3F identical) with internal P2-10 `[b_min_va, b_max_va]` VA bounds
-// and internal P2-1 8-bit `wave_epoch` (`wave_nonce & 0xFFu` matched against `op9 word0[31:24]`).
+// Strictly extends V2 (+0x00..+0x3F identical) with Opus P2-10 `[b_min_va, b_max_va]` VA bounds
+// and Opus P2-1 8-bit `wave_epoch` (`wave_nonce & 0xFFu` matched against `op9 word0[31:24]`).
 struct BanzMoeCtrlBlockV3 {
     uint32_t abi_version          = kBanzArcAbiVersionV3; // +0x00: MUST equal 3
     uint32_t struct_size          = 0x50u;                // +0x04: MUST equal 80
@@ -3126,8 +3126,8 @@ struct BanzMoeCtrlBlockV3 {
     uint32_t wave_nonce           = 0u;                   // +0x28: wave nonce (low 8b == op9 word0[31:24] wave_epoch)
     uint32_t reserved0            = 0u;                   // +0x2C: MUST be 0
     int64_t  delta_b[2]           = {0, 0};               // +0x30..0x3F: signed per-engine delta_b
-    uint64_t b_min_va             = 0ULL;                 // +0x40: inclusive min allowed eff_b VA (internal P2-10)
-    uint64_t b_max_va             = 0ULL;                 // +0x48: inclusive max allowed eff_b VA (internal P2-10)
+    uint64_t b_min_va             = 0ULL;                 // +0x40: inclusive min allowed eff_b VA (Opus P2-10)
+    uint64_t b_max_va             = 0ULL;                 // +0x48: inclusive max allowed eff_b VA (Opus P2-10)
 };
 static_assert(sizeof(BanzMoeCtrlBlockV3) == 0x50u, "BanzMoeCtrlBlockV3 must be exactly 80 bytes (0x50)");
 
@@ -3150,8 +3150,8 @@ struct BanzMoeCtrlBlockV4 {
     uint32_t wave_nonce           = 0u;                   // +0x28: wave nonce (low 8b == op9 word0[31:24] wave_epoch)
     uint32_t reserved0            = 0u;                   // +0x2C: MUST be 0
     int64_t  delta_b[2]           = {0, 0};               // +0x30..0x3F: signed per-engine delta_b
-    uint64_t b_min_va             = 0ULL;                 // +0x40: inclusive min allowed eff_b VA (internal P2-10)
-    uint64_t b_max_va             = 0ULL;                 // +0x48: inclusive max allowed eff_b VA (internal P2-10)
+    uint64_t b_min_va             = 0ULL;                 // +0x40: inclusive min allowed eff_b VA (Opus P2-10)
+    uint64_t b_max_va             = 0ULL;                 // +0x48: inclusive max allowed eff_b VA (Opus P2-10)
     uint64_t b_base_va            = 0ULL;                 // +0x50: base HBM VA of contiguous expert weight tensor (required when expert_stride!=0)
     uint64_t expert_stride        = 0ULL;                 // +0x58: byte stride between experts (0 = legacy table DMA; !=0 = zero-DMA stride math)
 };
@@ -3320,7 +3320,7 @@ template <typename CtrlT>
         return false;
     }
     if (c.b_min_va == 0ULL || c.b_max_va < c.b_min_va) {
-        if (err) *err = "BanzMoeCtrlBlockV3 requires non-zero b_min_va <= b_max_va (internal P2-10)";
+        if (err) *err = "BanzMoeCtrlBlockV3 requires non-zero b_min_va <= b_max_va (Opus P2-10)";
         return false;
     }
     return true;
@@ -3342,7 +3342,7 @@ template <typename CtrlT>
         return false;
     }
     if (c.b_min_va == 0ULL || c.b_max_va < c.b_min_va) {
-        if (err) *err = "BanzMoeCtrlBlockV4 requires non-zero b_min_va <= b_max_va (internal P2-10)";
+        if (err) *err = "BanzMoeCtrlBlockV4 requires non-zero b_min_va <= b_max_va (Opus P2-10)";
         return false;
     }
     if (c.expert_stride != 0ULL) {

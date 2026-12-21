@@ -6,7 +6,7 @@
 // VPU registers and updates exact FP32 online softmax `(m_b, l_b, O_b)` across ALL B
 // concurrent sequences sharing that prefix (e.g. 80K-200K repository prompt).
 //
-// UNGATED INT4 & Suffix-Merge Contracts (closes internal T2 P1-2, P1-3, P1-4):
+// UNGATED INT4 & Suffix-Merge Contracts:
 //   - `small_vlm = 0` REQUIRED on the Direct-SCAL descriptor (32 KiB static VLM exceeds the
 //     16 KiB small-VLM cap; legal because ZERO SFU/LUT instructions are emitted).
 //   - `kv_is_int4` modes (strict 4D bounds validated on k_cache, v_cache, and kv_scales):
@@ -31,8 +31,17 @@
 //            merged `out_o`, updated `out_ml`, and true merged `out_lse`.
 //       * 3: Same in-place exact online-softmax MERGE with pre-existing unnormalized suffix,
 //            storing NORMALIZED merged `out_o / l_merged`, updated `out_ml`, and `out_lse`.
-//     (Modes 2 and 3 require `out_ml` dims >= `[2, H_q, B]` and handle empty prefix `l_pre=0`
-//     or empty suffix `l_suf=0` with zero `(-inf) - (-inf)` NaN.)
+//       * 4: Standalone exact LSE merge of precomputed BF16 `(O_prefix, lse_prefix)` +
+//            BF16 `(O_suffix, lse_suffix)` into BF16 `out_o` (FP32 accumulators, arbitrary D,
+//            arbitrary N, optional FP32 `attn_sink[H_q]` via T4 when `prefix_len == 1`).
+//            Bindings: T0=O_prefix[D,H_q,N] BF16, T1=O_suffix[D,H_q,N] BF16,
+//            T2=lse_prefix[H_q,N] FP32, T3=lse_suffix[H_q,N] FP32, T4=attn_sink[H_q] FP32 (opt),
+//            T5=out_o[D,H_q,N] BF16, T6=out_lse[H_q,N] FP32 (opt), T7=unused;
+//            SRF0=N, SRF1=use_sink (0/1), SRF2=lse_scale (<=0 or 1.0=ln, ln(2)=log2), SRF4=4.
+//            Index space: dim 0 = flat row*H_q + h in [0, H_q * N).
+//       * 5: Same standalone exact LSE merge with FP32 `(O_prefix, O_suffix)` inputs written
+//            as BF16 `out_o` (FP32 accumulators).
+//     (Modes 2..5 handle empty prefix or empty suffix cleanly with zero `(-inf) - (-inf)` NaN.)
 //   - Host precondition asserts in `tools/banz_mme_attn_dispatch.hpp` validate nibble layout
 //     (`kv_is_int4=1` linear vs `kv_is_int4=2` split-halves), 4D `kv_scales`, and `small_vlm=0`.
 //   - For ultra-fast >1 TB/s shared-prefix attention on long prefixes (32K-256K), use the
@@ -54,10 +63,13 @@
 // SRF 1 (prefix_len):     int    number of shared prefix tokens L_shared >= 0
 // SRF 2 (scale):          float  softmax scale (e.g. 1.0f / sqrt(D_qk))
 // SRF 3 (kv_is_int4):     int    0=BF16, 1=INT4 linear interleaved, 2=INT4 split-halves (D==256)
-// SRF 4 (normalize_o):    int    0=unnorm, 1=norm, 2=merge suffix unnorm, 3=merge suffix norm
+// SRF 4 (normalize_o):    int    0=unnorm, 1=norm, 2=merge suffix unnorm, 3=merge suffix norm,
+//                                4=standalone BF16+BF16 LSE merge -> BF16,
+//                                5=standalone FP32+FP32 LSE merge -> BF16
 //
 // Index space:
-//   dim 0 = query head h in [0, H_q), distributed across TPCs.
+//   Modes 0..3: dim 0 = query head h in [0, H_q), distributed across TPCs.
+//   Modes 4..5: dim 0 = flat (b * H_q + h) in [0, H_q * N), distributed across TPCs.
 
 #include "../common/tpc_math_safe.h"
 
@@ -246,6 +258,179 @@ static inline void cascade_merge_store_chunk(tensor out_o,
   v_f32_st_tnsr_partial((int5){col, h, b, 0, 0}, out_o, v, (char)(n_valid - 1), 0, 0);
 }
 
+// Standalone exact LSE merge of precomputed (O_prefix, lse_prefix) + (O_suffix, lse_suffix):
+//   O = w_p * O_p + w_s * O_s  (computed in FP32 accumulators, written as BF16).
+// Zero static VLM, zero SFU LUTs, zero .rodata, supports arbitrary D and N (e.g. D=512).
+static __attribute__((noinline)) void cascade_lse_merge_bf16(tensor o_pre,
+                                                             tensor o_suf,
+                                                             tensor lse_pre,
+                                                             tensor lse_suf,
+                                                             tensor attn_sink,
+                                                             tensor out_o,
+                                                             tensor out_lse,
+                                                             int num_seqs,
+                                                             int use_sink,
+                                                             float lse_scale_in,
+                                                             int inputs_are_f32) {
+  const int d_v    = (int)get_dim_size(out_o, 0);
+  const int num_hq = (int)get_dim_size(o_pre, 1);
+  const int q_b    = (int)get_dim_size(o_pre, 2);
+  const int N      = (num_seqs > 0) ? num_seqs : q_b;
+
+  if (d_v < 1 || num_hq < 1 || N < 1 || N > q_b) {
+    return;
+  }
+  if ((int)get_dim_size(o_pre, 0) < d_v ||
+      (int)get_dim_size(o_suf, 0) < d_v ||
+      (int)get_dim_size(o_suf, 1) < num_hq ||
+      (int)get_dim_size(o_suf, 2) < N ||
+      (int)get_dim_size(lse_pre, 0) < num_hq ||
+      (int)get_dim_size(lse_pre, 1) < N ||
+      (int)get_dim_size(lse_suf, 0) < num_hq ||
+      (int)get_dim_size(lse_suf, 1) < N ||
+      (int)get_dim_size(out_o, 1) < num_hq ||
+      (int)get_dim_size(out_o, 2) < N) {
+    return;
+  }
+  if (use_sink != 0 && (int)get_dim_size(attn_sink, 0) < num_hq) {
+    return;
+  }
+
+  const int has_out_lse = ((int)get_dim_size(out_lse, 0) >= num_hq &&
+                           (int)get_dim_size(out_lse, 1) >= N)
+                              ? 1
+                              : 0;
+  const int5 begin      = get_index_space_offset();
+  const int5 end        = begin + get_index_space_size();
+  const int total_rows  = num_hq * N;
+  const int r_begin     = s_i32_max(begin[0], 0);
+  const int r_end       = s_i32_min(end[0], total_rows);
+  if (r_begin >= r_end) {
+    return;
+  }
+
+  const float64 zero_f      = (float64)0.0f;
+  const float64 one_f       = (float64)1.0f;
+  const float64 neg_inf_f   = (float64)CASCADE_NEG_INF;
+  const float64 valid_thr   = (float64)(-1.0e20f);
+  const float lse_scale     = (lse_scale_in > 0.0f) ? lse_scale_in : 1.0f;
+  const float64 lse_scale_v = (float64)lse_scale;
+  const float64 inv_scale_v = (lse_scale_in > 0.0f && lse_scale_in != 1.0f)
+                                  ? tpc_rcp_nonneg_f32(lse_scale_v)
+                                  : one_f;
+
+  int b = (int)((unsigned int)r_begin / (unsigned int)num_hq);
+  int h = r_begin - b * num_hq;
+
+  #pragma clang loop unroll(disable)
+  for (int idx = r_begin; idx < r_end; ++idx) {
+    const float lp_s   = s_f32_ld_g(gen_addr((int5){h, b, 0, 0, 0}, lse_pre));
+    const float ls_s   = s_f32_ld_g(gen_addr((int5){h, b, 0, 0, 0}, lse_suf));
+    const float64 lp_v = (float64)lp_s;
+    const float64 ls_v = (float64)ls_s;
+    const uint64 vp    = v_u32_sel_grt_f32_b(lp_v, valid_thr, 1u, 0u);
+    const uint64 vs    = v_u32_sel_grt_f32_b(ls_v, valid_thr, 1u, 0u);
+    const uint64 any_v = vp | vs;
+
+    const float64 lp_e = lp_v * lse_scale_v;
+    const float64 ls_e = ls_v * lse_scale_v;
+    float64 mx         = v_f32_sel_eq_u32_b(vp, 1u, lp_e, neg_inf_f);
+    mx                 = v_f32_sel_eq_u32_b(vs, 1u, v_f32_max_b(mx, ls_e), mx);
+
+    float64 sk_v = neg_inf_f;
+    if (use_sink != 0) {
+      const float sk_s = s_f32_ld_g(gen_addr((int5){h, 0, 0, 0, 0}, attn_sink));
+      sk_v             = (float64)sk_s;
+      mx               = v_f32_sel_eq_u32_b(any_v, 1u, v_f32_max_b(mx, sk_v), mx);
+    }
+
+    const float64 dp = v_f32_sel_eq_u32_b(vp, 1u, lp_e - mx, zero_f);
+    const float64 ds = v_f32_sel_eq_u32_b(vs, 1u, ls_e - mx, zero_f);
+    const float64 dk = (use_sink != 0) ? v_f32_sel_eq_u32_b(any_v, 1u, sk_v - mx, zero_f) : zero_f;
+
+    float64 exp_in = v_f32_mov_dual_group_all_b(ds, 0xFFFFFFFFu, 0, 0, 0, 0, MkWrA(0, 3, 0, 0), dp);
+    exp_in         = v_f32_mov_dual_group_all_b(dk, 0xFFFFFFFFu, 0, 0, 0, 0, MkWrA(0, 0, 3, 0), exp_in);
+    const float64 exp_out = tpc_exp_f32_safe(exp_in);
+
+    const float64 ep_raw =
+        v_f32_mov_dual_group_all_b(exp_out, 0xFFFFFFFFu, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), zero_f);
+    const float64 es_raw =
+        v_f32_mov_dual_group_all_b(exp_out, 0xFFFFFFFFu, 1, 1, 1, 1, MkWrA(3, 3, 3, 3), zero_f);
+    const float64 ek_raw =
+        v_f32_mov_dual_group_all_b(exp_out, 0xFFFFFFFFu, 2, 2, 2, 2, MkWrA(3, 3, 3, 3), zero_f);
+
+    const float64 ep    = v_f32_sel_eq_u32_b(vp, 1u, ep_raw, zero_f);
+    const float64 es    = v_f32_sel_eq_u32_b(vs, 1u, es_raw, zero_f);
+    const float64 ek    = (use_sink != 0) ? v_f32_sel_eq_u32_b(any_v, 1u, ek_raw, zero_f) : zero_f;
+    const float64 denom = ep + es + ek;
+    const float64 inv_d = v_f32_sel_grt_f32_b(denom, zero_f, tpc_rcp_nonneg_f32(denom), zero_f);
+    const float64 wp_v  = ep * inv_d;
+    const float64 ws_v  = es * inv_d;
+
+    #pragma clang loop unroll(disable)
+    for (int col = 0; col < d_v; col += 128) {
+      const int rem = s_i32_min(128, d_v - col);
+      bfloat128 out_bf;
+      if (inputs_are_f32 == 0) {
+        const bfloat128 op_bf =
+            (rem == 128)
+                ? v_bf16_ld_tnsr_b((int5){col, h, b, 0, 0}, o_pre)
+                : v_bf16_ld_tnsr_partial_b((int5){col, h, b, 0, 0}, o_pre, (char)(rem - 1), 0, 0);
+        const bfloat128 os_bf =
+            (rem == 128)
+                ? v_bf16_ld_tnsr_b((int5){col, h, b, 0, 0}, o_suf)
+                : v_bf16_ld_tnsr_partial_b((int5){col, h, b, 0, 0}, o_suf, (char)(rem - 1), 0, 0);
+        const float128 op    = v_convert_bf16_to_f32_all_b(op_bf);
+        const float128 os    = v_convert_bf16_to_f32_all_b(os_bf);
+        const float64 res_ev = v_f32_mac_b(ws_v, os.v1, op.v1 * wp_v, 0);
+        const float64 res_od = v_f32_mac_b(ws_v, os.v2, op.v2 * wp_v, 0);
+        out_bf               = convert_float128_to_bfloat128((float128){res_ev, res_od}, SW_RHNE);
+      } else {
+        const int n0 = s_i32_min(64, rem);
+        const int n1 = rem - n0;
+        const float64 op_lo =
+            (n0 == 64)
+                ? v_f32_ld_tnsr_b((int5){col, h, b, 0, 0}, o_pre)
+                : v_f32_ld_tnsr_partial_b((int5){col, h, b, 0, 0}, o_pre, (char)(n0 - 1), 0, 0);
+        const float64 os_lo =
+            (n0 == 64)
+                ? v_f32_ld_tnsr_b((int5){col, h, b, 0, 0}, o_suf)
+                : v_f32_ld_tnsr_partial_b((int5){col, h, b, 0, 0}, o_suf, (char)(n0 - 1), 0, 0);
+        const float64 res_lo = v_f32_mac_b(ws_v, os_lo, op_lo * wp_v, 0);
+        float64 res_hi       = zero_f;
+        if (n1 > 0) {
+          const float64 op_hi =
+              (n1 == 64)
+                  ? v_f32_ld_tnsr_b((int5){col + 64, h, b, 0, 0}, o_pre)
+                  : v_f32_ld_tnsr_partial_b((int5){col + 64, h, b, 0, 0}, o_pre, (char)(n1 - 1), 0, 0);
+          const float64 os_hi =
+              (n1 == 64)
+                  ? v_f32_ld_tnsr_b((int5){col + 64, h, b, 0, 0}, o_suf)
+                  : v_f32_ld_tnsr_partial_b((int5){col + 64, h, b, 0, 0}, o_suf, (char)(n1 - 1), 0, 0);
+          res_hi = v_f32_mac_b(ws_v, os_hi, op_hi * wp_v, 0);
+        }
+        out_bf = convert_float128_to_bfloat128((float128){res_lo, res_hi}, SW_LINEAR | SW_RHNE);
+      }
+      if (rem == 128) {
+        v_bf16_st_tnsr((int5){col, h, b, 0, 0}, out_o, out_bf);
+      } else {
+        v_bf16_st_tnsr_partial((int5){col, h, b, 0, 0}, out_o, out_bf, (char)(rem - 1), 0, 0);
+      }
+    }
+
+    if (has_out_lse != 0) {
+      const float64 lse_e   = v_f32_sel_grt_f32_b(denom, zero_f, mx + cascade_log_pos_f32(denom), neg_inf_f);
+      const float64 lse_out = v_f32_sel_grt_f32_b(denom, zero_f, lse_e * inv_scale_v, neg_inf_f);
+      v_f32_st_tnsr_partial((int5){h, b, 0, 0, 0}, out_lse, lse_out, (char)0, 0, 0);
+    }
+
+    if (++h == num_hq) {
+      h = 0;
+      ++b;
+    }
+  }
+}
+
 void main(tensor q,
           tensor k_cache,
           tensor v_cache,
@@ -259,6 +444,11 @@ void main(tensor q,
           float scale,
           int kv_is_int4,
           int normalize_o) {
+  if (normalize_o == 4 || normalize_o == 5) {
+    cascade_lse_merge_bf16(q, k_cache, v_cache, kv_scales, block_table, out_o, out_lse,
+                           num_seqs, prefix_len, scale, (normalize_o == 5) ? 1 : 0);
+    return;
+  }
   const int d_qk     = (int)get_dim_size(q, 0);
   const int num_hq   = (int)get_dim_size(q, 1);
   const int q_b      = (int)get_dim_size(q, 2);

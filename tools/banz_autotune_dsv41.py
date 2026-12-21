@@ -4,7 +4,7 @@
 
 Runs a SCAL hbm_shared binary/linear search followed by coordinate descent over
 runtime toggles. Evaluates candidates via either a --serve-stdio JSONL subprocess
-or an internal-compatible HTTP endpoint + /metrics, enforcing strict parity and
+or an OpenAI-compatible HTTP endpoint + /metrics, enforcing strict parity and
 zero-fallback/eviction/OOM gates.
 """
 
@@ -637,7 +637,7 @@ def wait_http_ready(base_url: str, timeout_s: float) -> bool:
 
 
 def extract_http_tokens(data: dict[str, Any]) -> tuple[list[int], int]:
-    """Extract emitted token IDs and output token count from an internal response."""
+    """Extract emitted token IDs and output token count from an OpenAI response."""
     top_ids = data.get("token_ids")
     if isinstance(top_ids, list):
         return [int(t) for t in top_ids], len(top_ids)
@@ -659,7 +659,7 @@ def extract_http_tokens(data: dict[str, Any]) -> tuple[list[int], int]:
 def send_http_request(
     cfg: TuneConfig, cand: Candidate
 ) -> tuple[int, list[int], int, float, str]:
-    """Send one greedy completion request to the internal-compatible endpoint."""
+    """Send one greedy completion request to the OpenAI-compatible endpoint."""
     root = cfg.url.rstrip("/")
     if cfg.http_endpoint == "completions":
         endpoint = f"{root}/v1/completions"

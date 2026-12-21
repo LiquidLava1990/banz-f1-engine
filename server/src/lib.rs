@@ -37,6 +37,8 @@ pub mod radix_prefix;
 #[forbid(unsafe_code)]
 pub mod runner_bridge;
 #[forbid(unsafe_code)]
+pub mod short_tail_batch;
+#[forbid(unsafe_code)]
 pub mod speed_levers;
 pub mod stop_holdback;
 pub mod supervisor;
@@ -58,7 +60,9 @@ pub use engram_prefetch::{
 pub use host_kv_offload::{
     AllocatedSeqKv, CompressedKvBlock, HostKvCacheKey, HostKvOffloadCache, HostKvOffloadError,
     HostKvOffloadMetrics, HostKvOffloadSnapshot, HostOffloadPayload, KvAllocError,
-    PagedKvBlockAllocator, RecurrentStateKind, RecurrentStateSnapshot,
+    NVME_PREFIX_HEADER_BYTES, NVME_PREFIX_MAGIC, NvmePrefixError, NvmePrefixL2Metrics,
+    NvmePrefixL2Snapshot, NvmePrefixL2Store, NvmeStoreOutcome, PagedKvBlockAllocator,
+    RecurrentStateKind, RecurrentStateSnapshot, compute_model_topology_fingerprint, ieee_crc32,
 };
 pub use model_registry::{
     AttentionKind, DecodeLoopMode, DiffusionConfig, EngramConfig, FfnKind, ModelRegistry,
@@ -79,6 +83,14 @@ pub use runner_bridge::{
     ToolCallFormat, compute_prefill_budget_tokens, compute_wire_prefill_budget_override,
     default_admit_coalesce_us, is_valid_tool_call_id, next_unique_tool_call_id,
     resolve_prefill_budget_tokens,
+};
+pub use short_tail_batch::{
+    CoalesceDecision, DEFAULT_SHORT_TAIL_COALESCE_US, DEFAULT_SHORT_TAIL_MAX_BATCH_TOKENS,
+    DEFAULT_SHORT_TAIL_MAX_SLOTS, DEFAULT_SHORT_TAIL_MAX_TOKENS, ENV_SHORT_TAIL_BATCH_PREFILL,
+    ENV_SHORT_TAIL_COALESCE_US, ENV_SHORT_TAIL_MAX_TOKENS, MAX_SHORT_TAIL_COALESCE_US,
+    MAX_SHORT_TAIL_MAX_TOKENS, MIN_SHORT_TAIL_COALESCE_US, MIN_SHORT_TAIL_MAX_TOKENS,
+    ShortTailBatchPolicy, ShortTailClass, ShortTailCoalescer, ShortTailCoalescerStats,
+    ShortTailPushOutcome, ShortTailQueuedItem, ShortTailRequestMeta, StdinCoalescedBatch,
 };
 pub use speed_levers::{
     ApplyOptions, Fp6WeightUnpack, LeverError, LeverSafety, LeverSource, SpeedLevers,

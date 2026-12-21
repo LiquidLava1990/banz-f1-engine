@@ -69,10 +69,16 @@ def majority_answer(answers: list[str]) -> str | None:
     return text if count >= 2 else None
 
 
+def normalize_answer(text: str) -> str:
+    """Collapse whitespace so minor newline/spacing drift never splits consensus."""
+    return " ".join(text.split())
+
+
 def apply_answer_results(cards: list[Any], results: dict[int, str | None], strikes: int) -> None:
-    """Score one round: '' is an error or a hang, None is a skipped (busy or unreachable) card."""
-    majority = majority_answer([a for a in results.values() if a])
-    for idx, answer in results.items():
+    """Score one round: '' is an error or a hang, None is a skipped or inconclusive card."""
+    normalized = {idx: (None if ans is None else normalize_answer(ans)) for idx, ans in results.items()}
+    majority = majority_answer([a for a in normalized.values() if a])
+    for idx, answer in normalized.items():
         if answer is None:
             continue
         card = cards[idx]
@@ -133,12 +139,34 @@ async def http_json(host: str, port: int, method: str, path: str, payload: Any, 
                 await asyncio.wait_for(writer.wait_closed(), timeout=0.25)
 
 
-def reply_text(reply: Any) -> str:
-    """Text and thinking of an Anthropic style reply joined; '' when the reply carries none."""
+def reply_text(reply: Any) -> str | None:
+    """Normalized final answer text of an Anthropic-style reply.
+
+    Excludes reasoning/thinking prefixes. Returns None (inconclusive) when a
+    short max_tokens probe truncates inside a thinking-only reply, and '' when
+    the reply carries no content at all (treated as a real failure).
+    """
     blocks = reply.get("content") if isinstance(reply, dict) else None
     if not isinstance(blocks, list):
         return ""
-    return "".join(str(b.get("text") or b.get("thinking") or "") for b in blocks if isinstance(b, dict))
+    text_parts: list[str] = []
+    has_thinking = False
+    for b in blocks:
+        if not isinstance(b, dict):
+            continue
+        btype = str(b.get("type") or "")
+        if btype == "thinking":
+            if str(b.get("thinking") or "").strip():
+                has_thinking = True
+            continue
+        txt = str(b.get("text") or "")
+        if txt.strip():
+            text_parts.append(txt)
+        elif str(b.get("thinking") or "").strip():
+            has_thinking = True
+    if text_parts:
+        return normalize_answer(" ".join(text_parts))
+    return None if has_thinking else ""
 
 
 async def model_id_of(card: Any) -> str:

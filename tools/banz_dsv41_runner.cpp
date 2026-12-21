@@ -8,13 +8,18 @@
 // BANZ_DSV41_NEXTN (unset or 0: off, every step as before) drafts greedy requests with the on-card DSpark stages
 // (CardDrafter) and verifies them on the backbone (SpecDecoder); [STATS] mtp lines report accepted and drafted.
 
+#include "banz/decode_trace.hpp"
+#include "banz_dsv41_guided_mask.hpp"
 #include "banz_dsv41_serve.hpp"
 #include "banz_dsv41_session.hpp"
+#include "banz_dsv41_vision.hpp"
+#include "banz_engram_residency.hpp"
 
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <concepts>
@@ -31,11 +36,13 @@
 #include <span>
 #include <string>
 #include <thread>
+#include <unordered_set>
 #include <vector>
 
 namespace {
 
 namespace dw = banz::dsv41;
+namespace gm = banz::dsv41::guided;
 namespace sc = banz::dsv41::sched;
 namespace ss = banz::dsv41::session;
 namespace sv = banz::dsv41::serve;
@@ -128,9 +135,33 @@ bool has_indexer_elfs(const std::string& elf_dir) {
 
 static_assert(sv::kTailTokens == dw::kEngramMaxNgram - 1u, "a fed tail holds the n-gram look back");
 
+bool device_probe_enabled() noexcept {
+    static const bool on = []() noexcept {
+        const char* v = std::getenv("BANZ_DSV41_DEVICE_PROBE");
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    }();
+    return on;
+}
+
+#if defined(BANZ_DEVICE_TIMELINE)
+void dump_device_symbols(ss::Rank& r) {
+    if (!device_probe_enabled()) return;
+    std::unordered_set<std::string> seen;
+    for (const banz::OpDispatchRecord& op : r.driver.trace().ops) {
+        if (op.op_kind != banz::StepOpKind::TPC || op.tpc_kernel_name.empty()) continue;
+        if (!seen.insert(op.tpc_kernel_name).second) continue;
+        const ge::TpcKernelSlot* slot = r.driver.registry().find(op.tpc_kernel_name);
+        if (slot == nullptr || !slot->loaded || slot->hbm_va == 0ull) continue;
+        std::fprintf(stderr, "DEVICE_SYMBOL,%u,TPC_%llx,%s\n", r.card.dev().module_id(),
+                     static_cast<unsigned long long>(slot->hbm_va), slot->name.c_str());
+    }
+}
+#endif
+
 struct Work {
     enum class Order : uint8_t {
-        Step, StepBatch, Reset, Rollback, MtpCommit, MtpCommitBatch, MtpDraft, MtpDraftTopK, MtpDraftBatchTopK, Quit
+        Step, StepBatch, Reset, Rollback, RollbackBatch, CompactTreeKv, MtpCommit, MtpCommitBatch, MtpDraft,
+        MtpDraftTopK, MtpDraftBatchTopK, Quit
     };
 
     Order                            order              = Order::Step;
@@ -145,12 +176,15 @@ struct Work {
     bool                             zero_overhead_sync = false;
     std::span<const int32_t>         tail{};         // Rollback: the slot's last kept tokens
     uint64_t                         committed = 0u; // Rollback: the slot's kept positions
+    std::span<const sv::RollbackReq> rollback_reqs{}; // RollbackBatch: multi-slot rollbacks in 1 barrier
+    std::span<const sv::mtp::KvCompactMove> compact_moves{}; // CompactTreeKv: Branch-B KV row compaction moves
     uint32_t                         count     = 0u;       // MtpCommit: tap rows; MtpDraftTopK: k
     const uint16_t*                  tap       = nullptr;  // MtpCommit: {count, taps x hidden} BF16
     const std::vector<int32_t>*      meta      = nullptr;  // MtpDraft: every draft row's seq_meta
     const std::vector<int32_t>*      list      = nullptr;  // MtpDraft: every draft row's list
     const std::vector<ss::MtpCommitRow>* commit_rows = nullptr; // MtpCommitBatch: mixed-slot commit rows
     const std::vector<ss::MtpDraftItem>* draft_items = nullptr; // MtpDraftBatchTopK: mixed-slot draft items
+    const std::vector<sv::BatchRow>*     next_pf_rows = nullptr; // StepBatch: optional cross-tick prefill hint
 };
 
 // A chat slot's DSpark state on the host: the hidden tap rows its backbone steps fed (rank 0 logs them) and its rings'
@@ -163,6 +197,11 @@ struct MtpSlot {
         taps.reset();
         ring.reset();
     }
+
+    void truncate_from(int32_t pos) {
+        taps.truncate_from(pos);
+        ring.truncate_from(pos);
+    }
 };
 
 template <typename RankT>
@@ -172,6 +211,50 @@ constexpr bool kHasSessionStepBatch = requires(
     { step_batch(r, rows, padded_bucket, zero_overhead_sync, logits_shards, err) } -> std::convertible_to<bool>;
 };
 
+template <typename SessionRowT>
+void assign_session_tree_fields(SessionRowT& dst, const sv::BatchRow& src) noexcept {
+    if constexpr (requires(SessionRowT& b) { b.rope_position; b.tree_meta; }) {
+        dst.rope_position = src.rope_position;
+        dst.tree_meta     = src.tree_meta;
+    }
+}
+
+template <typename RankT>
+constexpr bool kHasSessionPackedMtpDraft = requires(
+    RankT& r, const std::vector<ss::MtpDraftItem>& items, const std::vector<int32_t>& meta,
+    const std::vector<int32_t>& list, uint32_t k, ss::RankMtpTopK& out, std::string& err) {
+    { mtp_draft_batch_topk_packed(r, items, meta, list, k, out, err) } -> std::convertible_to<bool>;
+};
+
+template <typename RankT>
+bool dispatch_mtp_draft_batch_topk(RankT& r, const std::vector<ss::MtpDraftItem>& items,
+                                   const std::vector<int32_t>& meta, const std::vector<int32_t>& list,
+                                   uint32_t k, ss::RankMtpTopK& out, std::string& err) {
+    if constexpr (kHasSessionPackedMtpDraft<RankT>) {
+        return mtp_draft_batch_topk_packed(r, items, meta, list, k, out, err);
+    } else {
+        return ss::mtp_draft_batch_topk(r, items, meta, list, k, out, err);
+    }
+}
+
+template <typename RankT>
+bool dispatch_compact_tree_kv(RankT& r, uint32_t slot, int32_t root_pos,
+                              std::span<const sv::mtp::KvCompactMove> moves, std::string& err) {
+    if constexpr (requires(RankT& rk, uint32_t s, int32_t p, std::span<const sv::mtp::KvCompactMove> m,
+                           std::string& e) {
+                      { compact_tree_kv(rk, s, p, m, e) } -> std::convertible_to<bool>;
+                  }) {
+        return compact_tree_kv(r, slot, root_pos, moves, err);
+    } else {
+        (void)r;
+        (void)slot;
+        (void)root_pos;
+        (void)moves;
+        (void)err;
+        return true;
+    }
+}
+
 // Expected session::step_batch signature in banz::dsv41::session (swap call below if parameter types differ):
 // bool step_batch(Rank&, const std::vector<serve::BatchRow>&, uint32_t, bool,
 //                 std::vector<std::vector<float>>&, std::string&);
@@ -180,17 +263,32 @@ bool dispatch_session_batch(RankT& r, const std::vector<sv::BatchRow>& rows, uin
                             bool zero_overhead_sync, std::vector<std::vector<float>>& rank_shards,
                             std::vector<ss::RankArgmax>* rank_argmax,
                             std::vector<ss::RankTopkRow>* rank_topk,
-                            FallbackFn&& run_serial_row, std::string& err) {
+                            FallbackFn&& run_serial_row, std::string& err,
+                            const std::vector<sv::BatchRow>* next_pf_rows = nullptr) {
     (void)run_serial_row;
     rank_shards.resize(rows.size());
     std::vector<ss::BatchRow> srows;
     srows.reserve(rows.size());
     for (const sv::BatchRow& row : rows) {
-        srows.push_back(ss::BatchRow{row.slot_id, row.position, row.token, row.want_logits, row.want_greedy,
-                                     row.want_topk, row.want_tap});
+        ss::BatchRow sr{row.slot_id, row.position, row.token, row.want_logits, row.want_greedy,
+                        row.want_topk, row.want_tap};
+        sr.embed = row.embed;
+        assign_session_tree_fields(sr, row);
+        srows.push_back(sr);
+    }
+    std::vector<ss::BatchRow> next_srows;
+    if (next_pf_rows != nullptr && !next_pf_rows->empty()) {
+        next_srows.reserve(next_pf_rows->size());
+        for (const sv::BatchRow& row : *next_pf_rows) {
+            ss::BatchRow nsr{row.slot_id, row.position, row.token, row.want_logits, row.want_greedy,
+                             row.want_topk, row.want_tap};
+            nsr.embed = row.embed;
+            next_srows.push_back(nsr);
+        }
     }
     return ss::step_batch(r, srows.data(), srows.size(), padded_bucket, zero_overhead_sync,
-                          rank_shards, err, rank_argmax, rank_topk);
+                          rank_shards, err, rank_argmax, rank_topk,
+                          next_srows.empty() ? nullptr : next_srows.data(), next_srows.size());
 }
 
 // The ranks on their cards: a thread a rank opens its card, sets up, then serves the request loop's orders (the
@@ -203,7 +301,8 @@ public:
           batch_shards_(cfg.world), argmax_1_(cfg.world), batch_argmax_(cfg.world), topk_1_(cfg.world),
           batch_topk_(cfg.world), mtp_shards_(cfg.world),
           mtp_topk_(cfg.world),
-          mtp_slots_(cfg.mtp ? std::max(1u, cfg.max_slots) : 0u) {}
+          mtp_slots_(cfg.mtp ? std::max(1u, cfg.max_slots) : 0u),
+          slot_masks_(std::max(1u, cfg.max_slots)), gate_(cfg.world, dw::fanout_spin_us()) {}
     ~Crew() override { stop(); }
     Crew(const Crew&)            = delete;
     Crew& operator=(const Crew&) = delete;
@@ -217,7 +316,7 @@ public:
         }
         for (uint32_t i = 0; i < cfg_.world; ++i) threads_.emplace_back(&Crew::rank_loop, this, i);
         std::unique_lock<std::mutex> lock(mu_);
-        done_cv_.wait(lock, [this] { return done_ == cfg_.world; });
+        gate_.wait_all_done(lock);
         return !failed_ || (err = err_, false);
     }
 
@@ -297,6 +396,20 @@ public:
 
     size_t vocab() const noexcept { return vocab_; }
 
+    // Per-slot guided vocabulary bitmask hooks (zero overhead when no slot has an active mask).
+    void set_slot_vocab_bitmask(uint32_t slot_id, gm::VocabBitmask mask) {
+        slot_masks_.set(slot_id, std::move(mask));
+    }
+    void set_slot_thinking(uint32_t slot_id, bool in_thinking) noexcept {
+        slot_masks_.set_thinking(slot_id, in_thinking);
+    }
+    void clear_slot_vocab_bitmask(uint32_t slot_id) noexcept {
+        slot_masks_.clear(slot_id);
+    }
+    bool slot_has_active_bitmask(uint32_t slot_id) const noexcept {
+        return slot_masks_.active_for(slot_id, vocab_) != nullptr;
+    }
+
     bool step(int32_t p, int32_t token, bool want, std::vector<float>& logits, std::string& err) override {
         return step_slot(0u, p, token, want, logits, err);
     }
@@ -307,9 +420,14 @@ public:
         if (!want) return true;
         logits.clear();
         for (const std::vector<float>& s : shards_) logits.insert(logits.end(), s.begin(), s.end());
-        return logits.size() == vocab_ ||
-               (err = "gathered " + std::to_string(logits.size()) + " logits, not the vocab " + std::to_string(vocab_),
-                false);
+        if (logits.size() != vocab_) {
+            err = "gathered " + std::to_string(logits.size()) + " logits, not the vocab " + std::to_string(vocab_);
+            return false;
+        }
+        if (const gm::VocabBitmask* bm = slot_masks_.active_for(slot_id, vocab_)) {
+            gm::apply_vocab_bitmask_inplace(logits, bm, slot_masks_.in_thinking(slot_id));
+        }
+        return true;
     }
 
     bool step_batch(const std::vector<sv::BatchRow>& rows, uint32_t padded_bucket, bool zero_overhead_sync,
@@ -318,15 +436,33 @@ public:
             sv::SerialBatchStepper serial(*this);
             return serial.step_batch(rows, padded_bucket, zero_overhead_sync, logits_out, err);
         }
-        const Work w{Work::Order::StepBatch, 0u, 0, 0, false, false, false, &rows, padded_bucket, zero_overhead_sync};
-        if (!run(w, err)) return false;
-        return gather_batch_logits(rows, logits_out, err);
+        Work w{Work::Order::StepBatch, 0u, 0, 0, false, false, false, &rows, padded_bucket, zero_overhead_sync};
+        w.next_pf_rows = next_pf_hint_rows_.empty() ? nullptr : &next_pf_hint_rows_;
+        const bool ok = run(w, err);
+        next_pf_hint_rows_.clear();
+        if (!ok) return false;
+        if (!gather_batch_logits(rows, logits_out, err)) return false;
+        if (slot_masks_.any_active()) apply_batch_logit_masks(rows, logits_out);
+        return true;
+    }
+
+    void set_next_prefill_hint(std::span<const sv::BatchRow> next_rows, uint32_t next_bucket) override {
+        (void)next_bucket;
+        next_pf_hint_rows_.assign(next_rows.begin(), next_rows.end());
     }
 
     bool step_batch_greedy(const std::vector<sv::BatchRow>& rows, uint32_t padded_bucket, bool zero_overhead_sync,
                            std::vector<std::vector<float>>& logits_out, std::vector<int32_t>& greedy_out,
                            std::string& err) override {
         if (rows.size() == 1u && rows[0].want_greedy && !rows[0].want_logits && !rows[0].want_topk) {
+            if (const gm::VocabBitmask* bm = slot_masks_.active_for(rows[0].slot_id, vocab_)) {
+                const Work w{Work::Order::Step, rows[0].slot_id, rows[0].position, rows[0].token, true, false, false};
+                if (!run(w, err)) return false;
+                logits_out.assign(1u, {});
+                greedy_out.assign(1u, -1);
+                return gm::masked_argmax_shards(shards_, bm, greedy_out[0], vocab_, err,
+                                                slot_masks_.in_thinking(rows[0].slot_id));
+            }
             Work w{Work::Order::Step, rows[0].slot_id, rows[0].position, rows[0].token, false, true, false};
             if (!run(w, err)) return false;
             logits_out.assign(1u, {});
@@ -337,16 +473,44 @@ public:
             return sv::BatchStepper::step_batch_greedy(rows, padded_bucket, zero_overhead_sync,
                                                        logits_out, greedy_out, err);
         }
-        const Work w{Work::Order::StepBatch, 0u, 0, 0, false, false, false, &rows, padded_bucket, zero_overhead_sync};
-        if (!run(w, err)) return false;
+        if (!any_row_masked(rows)) {
+            Work w{Work::Order::StepBatch, 0u, 0, 0, false, false, false, &rows, padded_bucket, zero_overhead_sync};
+            w.next_pf_rows = next_pf_hint_rows_.empty() ? nullptr : &next_pf_hint_rows_;
+            const bool ok = run(w, err);
+            next_pf_hint_rows_.clear();
+            if (!ok) return false;
+            if (!gather_batch_logits(rows, logits_out, err)) return false;
+            return reduce_batch_argmax(rows, greedy_out, err);
+        }
+        std::vector<sv::BatchRow> eff_rows = build_masked_eff_rows(rows);
+        Work w{Work::Order::StepBatch, 0u, 0, 0, false, false, false, &eff_rows, padded_bucket, zero_overhead_sync};
+        w.next_pf_rows = next_pf_hint_rows_.empty() ? nullptr : &next_pf_hint_rows_;
+        const bool ok = run(w, err);
+        next_pf_hint_rows_.clear();
+        if (!ok) return false;
         if (!gather_batch_logits(rows, logits_out, err)) return false;
-        return reduce_batch_argmax(rows, greedy_out, err);
+        apply_batch_logit_masks(rows, logits_out);
+        return reduce_batch_argmax_masked(rows, greedy_out, err);
     }
 
     bool step_batch_reduced(const std::vector<sv::BatchRow>& rows, uint32_t padded_bucket, bool zero_overhead_sync,
                             std::vector<std::vector<float>>& logits_out, std::vector<int32_t>& greedy_out,
                             std::vector<sv::TopkRow>& topk_out, std::string& err) override {
         if (rows.size() == 1u && !rows[0].want_logits && (rows[0].want_greedy || rows[0].want_topk)) {
+            next_pf_hint_rows_.clear();
+            if (const gm::VocabBitmask* bm = slot_masks_.active_for(rows[0].slot_id, vocab_)) {
+                const Work w{Work::Order::Step, rows[0].slot_id, rows[0].position, rows[0].token, true, false, false};
+                if (!run(w, err)) return false;
+                logits_out.assign(1u, {});
+                greedy_out.assign(1u, -1);
+                topk_out.assign(1u, sv::TopkRow{});
+                const bool in_think = slot_masks_.in_thinking(rows[0].slot_id);
+                if (rows[0].want_greedy && !gm::masked_argmax_shards(shards_, bm, greedy_out[0], vocab_, err, in_think)) {
+                    return false;
+                }
+                if (rows[0].want_topk && !fill_masked_topk_row_shards(bm, in_think, topk_out[0], err)) return false;
+                return true;
+            }
             Work w{Work::Order::Step, rows[0].slot_id, rows[0].position, rows[0].token, false,
                    rows[0].want_greedy, rows[0].want_topk};
             if (!run(w, err)) return false;
@@ -358,17 +522,34 @@ public:
             return true;
         }
         if (!batch_step_ || rows.size() <= 1u) {
+            next_pf_hint_rows_.clear();
             return sv::BatchStepper::step_batch_reduced(rows, padded_bucket, zero_overhead_sync,
                                                         logits_out, greedy_out, topk_out, err);
         }
-        const Work w{Work::Order::StepBatch, 0u, 0, 0, false, false, false, &rows, padded_bucket, zero_overhead_sync};
-        if (!run(w, err)) return false;
+        if (!any_row_masked(rows)) {
+            Work w{Work::Order::StepBatch, 0u, 0, 0, false, false, false, &rows, padded_bucket, zero_overhead_sync};
+            w.next_pf_rows = next_pf_hint_rows_.empty() ? nullptr : &next_pf_hint_rows_;
+            const bool ok = run(w, err);
+            next_pf_hint_rows_.clear();
+            if (!ok) return false;
+            if (!gather_batch_logits(rows, logits_out, err)) return false;
+            if (!reduce_batch_argmax(rows, greedy_out, err)) return false;
+            return reduce_batch_topk(rows, topk_out, err);
+        }
+        std::vector<sv::BatchRow> eff_rows = build_masked_eff_rows(rows);
+        Work w{Work::Order::StepBatch, 0u, 0, 0, false, false, false, &eff_rows, padded_bucket, zero_overhead_sync};
+        w.next_pf_rows = next_pf_hint_rows_.empty() ? nullptr : &next_pf_hint_rows_;
+        const bool ok = run(w, err);
+        next_pf_hint_rows_.clear();
+        if (!ok) return false;
         if (!gather_batch_logits(rows, logits_out, err)) return false;
-        if (!reduce_batch_argmax(rows, greedy_out, err)) return false;
-        return reduce_batch_topk(rows, topk_out, err);
+        apply_batch_logit_masks(rows, logits_out);
+        if (!reduce_batch_argmax_masked(rows, greedy_out, err)) return false;
+        return reduce_batch_topk_masked(rows, topk_out, err);
     }
 
     bool batch_step_enabled() const noexcept { return batch_step_; }
+    void mark_warm() noexcept { warm_.store(true, std::memory_order_relaxed); }
 
     uint64_t free_hbm_bytes() const override { return free_hbm_; }
 
@@ -385,6 +566,22 @@ public:
         return run(w, err);
     }
 
+    bool rollback_slots_batch(std::span<const sv::RollbackReq> reqs, std::string& err) override {
+        if (reqs.empty()) return true;
+        if (reqs.size() == 1u) return rollback_slot(reqs[0].slot_id, reqs[0].tail, reqs[0].committed, err);
+        Work w{Work::Order::RollbackBatch, 0u, 0, 0, false};
+        w.rollback_reqs = reqs;
+        return run(w, err);
+    }
+
+    bool compact_tree_kv(uint32_t slot_id, int32_t root_pos,
+                         std::span<const sv::mtp::KvCompactMove> moves, std::string& err) override {
+        if (moves.empty()) return true;
+        Work w{Work::Order::CompactTreeKv, slot_id, root_pos, 0, false};
+        w.compact_moves = moves;
+        return run(w, err);
+    }
+
     uint32_t max_prefix_truncate_room() const override {
         return prefix_truncate_room_ == std::numeric_limits<uint32_t>::max() ? 0u : prefix_truncate_room_;
     }
@@ -393,7 +590,12 @@ public:
                      bool clear_mtp, std::string& err) override {
         (void)clear_mtp;
         if (!rollback_slot(slot_id, tail, committed, err)) return false;
-        if (slot_id < mtp_slots_.size()) mtp_slots_[slot_id].reset();
+        if (slot_id < mtp_slots_.size()) {
+            const int32_t cut = committed > static_cast<uint64_t>(std::numeric_limits<int32_t>::max())
+                                    ? std::numeric_limits<int32_t>::max()
+                                    : static_cast<int32_t>(committed);
+            mtp_slots_[slot_id].truncate_from(cut);
+        }
         return true;
     }
 
@@ -402,9 +604,7 @@ public:
             const std::lock_guard<std::mutex> lock(mu_);
             if (stopped_) return;
             stopped_ = true;
-            work_    = Work{Work::Order::Quit, 0u, 0, 0, false};
-            ++serial_;
-            work_cv_.notify_all();
+            gate_.post(Work{Work::Order::Quit, 0u, 0, 0, false}, /*reset_done=*/false);
         }
         for (std::thread& t : threads_) t.join();
     }
@@ -459,12 +659,29 @@ private:
              r.driver.enable_fast_path(dw::fast_path_from_env(banz::dsv41::cardtool::host_copy(r.card)), &err) &&
              (!batch_step_ || cfg_.max_slots <= 1u || ss::plan_buckets(r, cfg_.max_slots, err));
         if (ok && i == 0u && cfg_.mtp) r.tap_sink = tap_logger(r);
+#if defined(BANZ_DEVICE_TIMELINE)
+        if (ok && device_probe_enabled()) dump_device_symbols(r);
+#endif
         note_free(r);
         if (ok) note_verify_depth(r);
         report(i, ok, err);
         uint64_t seen = 0u;
         Work     w;
         while (ok && wait_work(seen, w)) {
+#if defined(BANZ_DECODE_TRACE)
+            const bool     is_step_order = (w.order == Work::Order::Step || w.order == Work::Order::StepBatch);
+            const bool     probe_on      = is_step_order && device_probe_enabled();
+            const uint32_t trace_batch   = (w.order == Work::Order::StepBatch && w.rows != nullptr)
+                                               ? static_cast<uint32_t>(std::min<size_t>(w.rows->size(), 64u))
+                                               : 1u;
+            BANZ_TRACE_STEP(1u, trace_batch, r.rank, probe_on && warm_.load(std::memory_order_relaxed));
+#if defined(BANZ_DEVICE_TIMELINE)
+            trace_step.module = r.card.dev().module_id();
+            banz_trace::ProbeScope device_probe_scope(probe_on);
+#endif
+            BANZ_TRACE_SPAN(w.order == Work::Order::StepBatch ? "dsv41_step_batch" : "dsv41_step",
+                            trace_batch, w.padded_bucket);
+#endif
             ok = apply(r, w, shards_[i], batch_shards_[i], argmax_1_[i], batch_argmax_[i], topk_1_[i], batch_topk_[i],
                        mtp_shards_[i], mtp_topk_[i], err);
             report(i, ok, err);
@@ -476,7 +693,7 @@ private:
     // contiguous row runs so mixed decode+prefill launches do not D2H unused middle prefill rows).
     ss::TapSink tap_logger(ss::Rank& r) {
         auto rows_buf = std::make_shared<std::vector<uint16_t>>();
-        return [this, &card = r.card, rows_buf](
+        return [this, &card = r.card, &tap_wb = r.tap_wb, rows_buf](
                    const dw::RankDriver& d, uint64_t arena, const std::vector<ss::TapRow>& fed, std::string& err) {
             if (fed.empty()) return true;
             std::vector<uint16_t>& rows = *rows_buf;
@@ -487,7 +704,7 @@ private:
                 const uint32_t        last  = fed[j - 1u].row;
                 if (last < first) return false;
                 const uint32_t        n = last + 1u - first;
-                if (!ss::read_hidden_tap_card(card, d, arena, first, n, rows, err)) return false;
+                if (!ss::read_hidden_tap_card(card, d, arena, first, n, rows, err, &tap_wb)) return false;
                 const size_t width = rows.size() / n;
                 for (size_t k = i; k < j; ++k) {
                     const ss::TapRow& t = fed[k];
@@ -518,7 +735,7 @@ private:
         if (w.meta == nullptr || w.list == nullptr) return (err = "DSpark draft work missing its lists", false);
         if (w.order == Work::Order::MtpDraftBatchTopK) {
             if (w.draft_items == nullptr) return (err = "DSpark batch draft missing items", false);
-            return ss::mtp_draft_batch_topk(r, *w.draft_items, *w.meta, *w.list, w.count, topk_out, err);
+            return dispatch_mtp_draft_batch_topk(r, *w.draft_items, *w.meta, *w.list, w.count, topk_out, err);
         }
         if (w.order == Work::Order::MtpDraftTopK) {
             return ss::mtp_draft_topk(r, w.slot, w.position, w.token, *w.meta, *w.list, w.count, topk_out, err);
@@ -533,6 +750,15 @@ private:
                       ss::RankMtpTopK& mtp_topk, std::string& err) {
         if (w.order == Work::Order::Reset) return ss::reset_slot(r, w.slot, err);
         if (w.order == Work::Order::Rollback) return ss::rollback_slot(r, w.slot, w.tail, w.committed, err);
+        if (w.order == Work::Order::RollbackBatch) {
+            for (const sv::RollbackReq& req : w.rollback_reqs) {
+                if (!ss::rollback_slot(r, req.slot_id, req.tail, req.committed, err)) return false;
+            }
+            return true;
+        }
+        if (w.order == Work::Order::CompactTreeKv) {
+            return dispatch_compact_tree_kv(r, w.slot, w.position, w.compact_moves, err);
+        }
         if (w.order == Work::Order::MtpCommit || w.order == Work::Order::MtpCommitBatch ||
             w.order == Work::Order::MtpDraft || w.order == Work::Order::MtpDraftTopK ||
             w.order == Work::Order::MtpDraftBatchTopK) {
@@ -546,7 +772,7 @@ private:
                     return apply_one(r, row.slot_id, row.position, row.token, row.want_logits, false, false, out,
                                      nullptr, nullptr, row_err);
                 },
-                err);
+                err, w.next_pf_rows);
         }
         return apply_one(r, w.slot, w.position, w.token, w.logits, w.greedy_only, w.topk_only, shard,
                          w.greedy_only ? &argmax_1 : nullptr, w.topk_only ? &topk_1 : nullptr, err);
@@ -673,6 +899,117 @@ private:
         return true;
     }
 
+    bool any_row_masked(const std::vector<sv::BatchRow>& rows) const noexcept {
+        if (!slot_masks_.any_active()) return false;
+        for (const sv::BatchRow& r : rows) {
+            if ((r.want_logits || r.want_greedy || r.want_topk) &&
+                slot_masks_.active_for(r.slot_id, vocab_) != nullptr) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    std::vector<sv::BatchRow> build_masked_eff_rows(const std::vector<sv::BatchRow>& rows) const {
+        std::vector<sv::BatchRow> eff = rows;
+        for (sv::BatchRow& r : eff) {
+            if ((r.want_greedy || r.want_topk) && slot_masks_.active_for(r.slot_id, vocab_) != nullptr) {
+                r.want_logits = true;
+                r.want_greedy = false;
+                r.want_topk   = false;
+            }
+        }
+        return eff;
+    }
+
+    void apply_batch_logit_masks(const std::vector<sv::BatchRow>& rows,
+                                 std::vector<std::vector<float>>& logits_out) const noexcept {
+        for (size_t row = 0u; row < rows.size() && row < logits_out.size(); ++row) {
+            if (!rows[row].want_logits || logits_out[row].empty()) continue;
+            if (const gm::VocabBitmask* bm = slot_masks_.active_for(rows[row].slot_id, vocab_)) {
+                gm::apply_vocab_bitmask_inplace(logits_out[row], bm, slot_masks_.in_thinking(rows[row].slot_id));
+            }
+        }
+    }
+
+    static void pack_masked_topk_row(const std::array<gm::MaskedCand, gm::kTopkMax>& cands,
+                                     uint32_t count,
+                                     sv::TopkRow& out) noexcept {
+        out = sv::TopkRow{};
+        const uint32_t keep = std::min<uint32_t>(count, sv::kSampleTopK);
+        out.count = keep;
+        for (uint32_t j = 0u; j < keep; ++j) {
+            out.cands[j] = {banz_topk::f32_to_bf16_rne(cands[j].val), cands[j].id};
+        }
+        out.valid = (keep > 0u);
+    }
+
+    bool fill_masked_topk_row_shards(const gm::VocabBitmask* bm, bool in_think, sv::TopkRow& out,
+                                     std::string& err) const {
+        std::array<gm::MaskedCand, gm::kTopkMax> cands{};
+        uint32_t count = 0u;
+        if (!gm::masked_topk64_shards(shards_, bm, cands, count, vocab_, err, in_think)) return false;
+        pack_masked_topk_row(cands, count, out);
+        return true;
+    }
+
+    bool reduce_batch_argmax_masked(const std::vector<sv::BatchRow>& rows, std::vector<int32_t>& greedy_out,
+                                    std::string& err) const {
+        greedy_out.assign(rows.size(), -1);
+        std::vector<ss::RankArgmax> parts(cfg_.world);
+        for (size_t row = 0u; row < rows.size(); ++row) {
+            if (!rows[row].want_greedy) continue;
+            if (const gm::VocabBitmask* bm = slot_masks_.active_for(rows[row].slot_id, vocab_)) {
+                if (!gm::masked_argmax_batch_row(batch_shards_, row, bm, greedy_out[row], vocab_, err,
+                                                 slot_masks_.in_thinking(rows[row].slot_id))) {
+                    return false;
+                }
+                continue;
+            }
+            for (uint32_t rank = 0u; rank < cfg_.world; ++rank) {
+                if (row >= batch_argmax_[rank].size()) {
+                    err = "rank " + std::to_string(rank) + " returned " +
+                          std::to_string(batch_argmax_[rank].size()) + " batch argmax rows, expected " +
+                          std::to_string(rows.size());
+                    return false;
+                }
+                parts[rank] = batch_argmax_[rank][row];
+            }
+            if (!reduce_row_argmax(parts, greedy_out[row], err)) return false;
+        }
+        return true;
+    }
+
+    bool reduce_batch_topk_masked(const std::vector<sv::BatchRow>& rows, std::vector<sv::TopkRow>& topk_out,
+                                  std::string& err) const {
+        topk_out.assign(rows.size(), sv::TopkRow{});
+        std::vector<ss::RankTopkRow> parts(cfg_.world);
+        for (size_t row = 0u; row < rows.size(); ++row) {
+            if (!rows[row].want_topk) continue;
+            if (const gm::VocabBitmask* bm = slot_masks_.active_for(rows[row].slot_id, vocab_)) {
+                std::array<gm::MaskedCand, gm::kTopkMax> cands{};
+                uint32_t count = 0u;
+                if (!gm::masked_topk64_batch_row(batch_shards_, row, bm, cands, count, vocab_, err,
+                                                 slot_masks_.in_thinking(rows[row].slot_id))) {
+                    return false;
+                }
+                pack_masked_topk_row(cands, count, topk_out[row]);
+                continue;
+            }
+            for (uint32_t rank = 0u; rank < cfg_.world; ++rank) {
+                if (row >= batch_topk_[rank].size()) {
+                    err = "rank " + std::to_string(rank) + " returned " +
+                          std::to_string(batch_topk_[rank].size()) + " batch topk rows, expected " +
+                          std::to_string(rows.size());
+                    return false;
+                }
+                parts[rank] = batch_topk_[rank][row];
+            }
+            if (!reduce_row_topk(parts, topk_out[row], err)) return false;
+        }
+        return true;
+    }
+
     void note_verify_depth(const ss::Rank& r) {
         const uint32_t depth = cfg_.mtp ? ss::max_verify_depth(r) : 0u;
         const ss::ChunkLimits lim = ss::chunk_limits(r.views, r.chunk, r.max_bucket);
@@ -692,11 +1029,11 @@ private:
         free_hbm_ = std::min(free_hbm_, free);
     }
 
+    // The fan-out barrier (dw::FanoutBarrier): a rank spins BANZ_DSV41_FANOUT_SPIN_US for the next order before it
+    // parks, and the leader does the same for the reports, so back-to-back orders skip the cold condvar wake.
     bool wait_work(uint64_t& seen, Work& w) {
         std::unique_lock<std::mutex> lock(mu_);
-        work_cv_.wait(lock, [&] { return serial_ != seen; });
-        seen = serial_;
-        w    = work_;
+        gate_.wait_work(lock, seen, w);
         return w.order != Work::Order::Quit;
     }
 
@@ -707,18 +1044,14 @@ private:
             err_    = "rank " + std::to_string(i) + ": " + err;
             reduce_.abort();
         }
-        ++done_;
-        done_cv_.notify_all();
+        gate_.report_done();
     }
 
     bool run(const Work& w, std::string& err) {
         std::unique_lock<std::mutex> lock(mu_);
         if (failed_ || stopped_) return (err = failed_ ? err_ : std::string("the crew stopped"), false);
-        work_ = w;
-        done_ = 0u;
-        ++serial_;
-        work_cv_.notify_all();
-        done_cv_.wait(lock, [this] { return done_ == cfg_.world; });
+        gate_.post(w);
+        gate_.wait_all_done(lock);
         return !failed_ || (err = err_, false);
     }
 
@@ -735,6 +1068,7 @@ private:
     std::vector<std::vector<float>>                     mtp_shards_;  // DSpark: each rank's draft logits shard
     std::vector<ss::RankMtpTopK>                        mtp_topk_;    // DSpark: each rank's parallel top-k draft cands
     std::vector<MtpSlot>                                mtp_slots_;   // DSpark: a chat slot's tap rows and rings
+    gm::SlotMaskTable                                   slot_masks_;  // Per-slot guided JSON vocab bitmasks
     std::vector<std::unique_ptr<ss::Rank>> ranks_;
     std::vector<std::thread>               threads_;
     std::mutex                             open_mu_;
@@ -743,15 +1077,14 @@ private:
     bool                                   open_failed_ = false;
     std::string                            open_err_;
     std::mutex                             mu_;
-    std::condition_variable                work_cv_, done_cv_;
-    Work                                   work_{};
-    uint64_t                               serial_   = 0u;
-    uint32_t                               done_     = 0u;
+    dw::FanoutBarrier<Work>                gate_;  // orders out, reports back; guarded by mu_
     bool                                   failed_   = false;
     bool                                   stopped_  = false;
+    std::atomic<bool>                      warm_{false};
     uint64_t                               free_hbm_ = ge::kGaudi2UsableHbmBytes;
     uint32_t                               verify_depth_         = std::numeric_limits<uint32_t>::max();
     uint32_t                               prefix_truncate_room_ = std::numeric_limits<uint32_t>::max();
+    std::vector<sv::BatchRow>              next_pf_hint_rows_;
     std::string                            err_;
 };
 
@@ -770,7 +1103,28 @@ int refuse(sv::Wire& wire, const std::string& err) {
     return 2;
 }
 
-bool prepare(const Flags& f, dw::EngramHost& engram, ss::Config& cfg, size_t& vocab, std::string& err) {
+struct EngramResidencyRuntime {
+    std::unique_ptr<banz::engram::HostTableResidency> residency;
+    std::unique_ptr<banz::engram::ResidencyWatchdog>  watchdog;
+
+    ~EngramResidencyRuntime() { reset(); }
+
+    void reset() noexcept {
+        if (watchdog) {
+            watchdog->stop();
+            watchdog.reset();
+        }
+        if (residency) {
+            residency->close();
+            residency.reset();
+        }
+    }
+};
+
+banz::dsv41::vision_cpu::Dsv41VisionTower g_vision_tower;
+
+bool prepare(const Flags& f, dw::EngramHost& engram, EngramResidencyRuntime& engram_res, ss::Config& cfg,
+             size_t& vocab, std::string& err) {
     ge::ModelGraphSpec spec{};
     if (!ge::ModelGraphSpec::load_file(f.spec, spec, &err)) return false;
     vocab                 = spec.vocab_size;
@@ -778,11 +1132,69 @@ bool prepare(const Flags& f, dw::EngramHost& engram, ss::Config& cfg, size_t& vo
     const uint32_t pos    = sc::resolve_max_positions(f.kv_tokens, indexer_on, f.max_positions);
     if (pos < 2u) return (err = "--kv-tokens " + std::to_string(f.kv_tokens) + " leaves no room", false);
     if (!engram.open(f.tables, &err, f.table)) return (err = "engram host table: " + err, false);
-    std::fprintf(stderr, "[INFO] engram warm start (%s)\n", f.table.c_str());
-    if (!engram.warm(8u, &err)) return (err = "engram warm: " + err, false);
-    std::fprintf(stderr, "[INFO] engram warm done\n");
+
+    bool skip_cold_warm = false;
+    std::string res_warn;
+    const banz::engram::ResidencyConfig res_cfg = banz::engram::config_from_env(nullptr, &res_warn);
+    if (!res_warn.empty()) {
+        std::fprintf(stderr, "[WARN] engram residency: %s\n", res_warn.c_str());
+    }
+    if (res_cfg.mode != banz::engram::ResidencyMode::Off) {
+        std::vector<std::string> res_paths;
+        if (!f.table.empty()) res_paths.push_back(f.table);
+        if (!f.tables.empty() && f.tables != f.table) res_paths.push_back(f.tables);
+        engram_res.reset();
+        engram_res.residency = std::make_unique<banz::engram::HostTableResidency>(res_cfg);
+        banz::engram::AttachReport rep{};
+        std::string res_err;
+        if (!res_paths.empty() && engram_res.residency->open_files(res_paths, &res_err) &&
+            engram_res.residency->apply_policy(rep, &res_err)) {
+            if (rep.keeper_attached) {
+                skip_cold_warm = true;
+                std::fprintf(stderr,
+                             "[INFO] engram residency: attached to running keeper pid=%lld (resident=%.1f%%, "
+                             "total=%.2f GiB); skipping cold engram.warm\n",
+                             static_cast<long long>(rep.keeper_pid), rep.resident_pct,
+                             double(rep.total_bytes) / double(banz::engram::kGiB));
+            } else {
+                const bool fully_resident =
+                    (rep.total_bytes > 0ull) &&
+                    ((rep.prewarmed_bytes >= rep.total_bytes) ||
+                     (rep.locked_bytes >= rep.total_bytes && !rep.budget_capped));
+                skip_cold_warm = fully_resident;
+                std::fprintf(stderr,
+                             "[INFO] engram residency: mode=%s locked=%.2f GiB prewarmed=%.2f GiB "
+                             "resident=%.1f%% capped=%d%s%s\n",
+                             banz::engram::mode_name(rep.effective_mode),
+                             double(rep.locked_bytes) / double(banz::engram::kGiB),
+                             double(rep.prewarmed_bytes) / double(banz::engram::kGiB), rep.resident_pct,
+                             rep.budget_capped ? 1 : 0, rep.note.empty() ? "" : " - ", rep.note.c_str());
+            }
+            if (res_cfg.watchdog_secs > 0u) {
+                engram_res.watchdog =
+                    std::make_unique<banz::engram::ResidencyWatchdog>(*engram_res.residency, rep.keeper_attached);
+                (void)engram_res.watchdog->start_seconds(res_cfg.watchdog_secs);
+            }
+        } else {
+            std::fprintf(stderr, "[WARN] engram residency: %s; falling back to engram.warm\n",
+                         res_err.empty() ? "init failed" : res_err.c_str());
+            engram_res.reset();
+        }
+    }
+    if (!skip_cold_warm) {
+        std::fprintf(stderr, "[INFO] engram warm start (%s)\n", f.table.c_str());
+        if (!engram.warm(8u, &err)) return (err = "engram warm: " + err, false);
+        std::fprintf(stderr, "[INFO] engram warm done\n");
+    }
     if (!f.vision.empty()) {
-        std::fprintf(stderr, "[INFO] --vision-dir %s read; vision is not served yet (P4)\n", f.vision.c_str());
+        namespace vc = banz::dsv41::vision_cpu;
+        if (vc::enabled()) {
+            if (!g_vision_tower.init(f.vision, &err)) return (err = "vision: " + err, false);
+            std::fprintf(stderr, "[INFO] dsv41 vision_cpu: ready (%s, 0 MiB HBM)\n", f.vision.c_str());
+        } else {
+            std::fprintf(stderr, "[INFO] --vision-dir %s read; set BANZ_DSV41_VISION=1 to enable CPU vision tower\n",
+                         f.vision.c_str());
+        }
     }
     cfg = ss::Config{f.spec, f.pack, f.elfs, f.tp, spec.num_hidden_layers, 0u, pos, true, &engram, indexer_on,
                      sc::clamp_slots(f.max_seqs)};
@@ -809,8 +1221,11 @@ bool parse_nextn(const Flags& f, ss::Config& cfg, sv::mtp::MtpConfig& out, std::
     if (out.mode == sv::mtp::MtpMode::Off) return true;
     size_t matched = 0u;
     if (!dw::validate_mtp_pack(f.pack, f.tp, matched, &err)) return (err = "BANZ_DSV41_NEXTN: " + err, false);
-    std::fprintf(stderr, "[INFO] BANZ_DSV41_NEXTN: DSpark plan of 3 stages matches %zu tensors over %u rank files\n",
-                 matched, f.tp);
+    std::fprintf(stderr,
+                 "[INFO] BANZ_DSV41_NEXTN: DSpark plan of 3 stages matches %zu tensors over %u rank files"
+                 " (tree=%d split_p=%.2f tree_max_rows=%u conf_gate=%d conf_min_p=%.2f)\n",
+                 matched, f.tp, out.tree_enabled ? 1 : 0, out.tree_split_p, out.tree_max_rows,
+                 out.conf_gate ? 1 : 0, out.conf_min_p);
     cfg.mtp = true;
     return true;
 }
@@ -840,7 +1255,23 @@ public:
     static constexpr uint32_t kWalkCandidates = 64u;
 
     CardDrafter(Crew& crew, sv::mtp::MtpConfig cfg, dw::MarkovTables tables, uint32_t positions)
-        : crew_(crew), cfg_(cfg), tables_(std::move(tables)), positions_(positions) {}
+        : crew_(crew), cfg_(cfg), tables_(std::move(tables)), positions_(positions),
+          prof_mtp_(parse_prof_mtp()), max_slots_per_launch_(resolve_max_slots_per_launch()) {}
+
+    ~CardDrafter() override {
+        if (prof_mtp_ && (prof_draft_calls_ > 0u || prof_commit_calls_ > 0u)) {
+            std::fprintf(stderr,
+                         "[PROF_MTP] summary draft_calls=%llu draft_launches=%llu draft_ms=%.3f "
+                         "(flush_ms=%.3f walk_ms=%.3f) commit_calls=%llu commit_launches=%llu "
+                         "commit_rows=%llu commit_ms=%.3f\n",
+                         static_cast<unsigned long long>(prof_draft_calls_),
+                         static_cast<unsigned long long>(prof_draft_launches_), prof_draft_ms_,
+                         prof_draft_flush_ms_, prof_draft_walk_ms_,
+                         static_cast<unsigned long long>(prof_commit_calls_),
+                         static_cast<unsigned long long>(prof_commit_launches_),
+                         static_cast<unsigned long long>(prof_commit_rows_), prof_commit_ms_);
+        }
+    }
 
     // Host refusals (a slot without DSpark state, a list or logits off shape) draft nothing and warn once: the verify
     // runs the anchor alone, exact as ever. A failed launch returns false: the crew then refuses every later step, as
@@ -851,163 +1282,379 @@ public:
         MtpSlot* s = crew_.mtp_slot(slot);
         if (s == nullptr) return skip("slot " + std::to_string(slot) + " has no DSpark state");
         if (p < 0 || uint64_t(p) + ss::kMtpDraftRows > positions_) return true;
-        std::vector<int32_t> meta, list;
-        std::string          why;
-        if (!flush(slot, *s, p, err)) return false;
-        if (!s->ring.draft_lists(p, ss::kMtpDraftRows, ss::kMtpListWidth, meta, list, &why)) return skip(why);
-        if (!crew_.mtp_draft_topk_inplace(slot, p, anchor, meta, list, kWalkCandidates, err)) return false;
+        const auto  t0 = prof_mtp_ ? Clock::now() : Clock::time_point{};
+        std::string why;
+        size_t      flush_rows = 0u, flush_launches = 0u;
+        if (!flush(slot, *s, p, err, &flush_rows, &flush_launches)) return false;
+        const auto t_after_flush = prof_mtp_ ? Clock::now() : Clock::time_point{};
+        if (!s->ring.draft_lists(p, ss::kMtpDraftRows, ss::kMtpListWidth, draft_meta_buf_, draft_list_buf_, &why)) {
+            return skip(why);
+        }
+        if (!crew_.mtp_draft_topk_inplace(slot, p, anchor, draft_meta_buf_, draft_list_buf_, kWalkCandidates, err)) {
+            return false;
+        }
+        const auto t_after_draft = prof_mtp_ ? Clock::now() : Clock::time_point{};
         s->ring.drafted(p, ss::kMtpDraftRows);
         if (!ss::mtp_walk_topk(cfg_, tables_.pairs(), crew_.mtp_topk_ref(), crew_.vocab(), anchor, depth,
                                kWalkCandidates, out, why)) {
             return skip(why);
         }
+        trim_after_eos(out);
+        if (prof_mtp_) {
+            const auto   t_end    = Clock::now();
+            const double flush_ms = elapsed_ms(t0, t_after_flush);
+            const double draft_ms = elapsed_ms(t_after_flush, t_after_draft);
+            const double walk_ms  = elapsed_ms(t_after_draft, t_end);
+            const double total_ms = elapsed_ms(t0, t_end);
+            prof_draft_calls_ += 1u;
+            prof_draft_launches_ += 1u;
+            prof_draft_ms_ += draft_ms;
+            prof_draft_flush_ms_ += flush_ms;
+            prof_draft_walk_ms_ += walk_ms;
+            std::fprintf(stderr,
+                         "[PROF_MTP] draft slots=1 rows=%u flush_rows=%zu flush_ms=%.3f draft_ms=%.3f "
+                         "walk_ms=%.3f total_ms=%.3f\n",
+                         ss::kMtpDraftRows, flush_rows, flush_ms, draft_ms, walk_ms, total_ms);
+        }
         return true;
     }
 
-    // The verify kept `kept` rows from p: the plan's cut of the rejected draft rows on the host ring (drafted already
-    // left them out of every list; the cut names them by mtp::compute_kv_rollback_plan, no card write), then the kept
-    // rows' tap committed.
+    // Lazy/coalesced commit: cuts rejected draft rows on the host ring and truncates rejected tap rows;
+    // defers the actual on-card MtpCommit launch to the next neural draft()'s flush() so suffix hits,
+    // depth=0 steps, prefill-gated steps, and finishing slots incur zero wasted MtpCommit launches.
     bool commit(uint32_t slot, int32_t p, uint32_t kept, std::string& err) override {
+        (void)err;
         MtpSlot* s = crew_.mtp_slot(slot);
         if (s == nullptr || kept == 0u || p < 0) return skip("a commit of " + std::to_string(kept) + " rows");
+        const auto t0 = prof_mtp_ ? Clock::now() : Clock::time_point{};
         const dw::mtp::KvRollbackPlan cut = dw::mtp::compute_kv_rollback_plan(
             uint32_t(p), std::min(kept, ss::kMtpDraftRows), ss::kMtpDraftRows, s->ring.window(), s->ring.ring());
         if (!cut.valid) return skip(cut.error);
         s->ring.taken_back(cut);
-        return flush(slot, *s, p + int32_t(kept), err);
+        s->taps.truncate_from(p + int32_t(kept));
+        if (prof_mtp_) {
+            const double ms = elapsed_ms(t0, Clock::now());
+            prof_commit_calls_ += 1u;
+            prof_commit_ms_ += ms;
+            std::fprintf(stderr, "[PROF_MTP] commit slots=1 kept=%u deferred=1 commit_ms=%.3f\n", kept, ms);
+        }
+        return true;
     }
 
     // Batched multi-slot draft: flushes uncommitted tap rows across all slots in ONE commit batch, then runs
-    // up to 8 slots (40 rows) per single batched draft launch and extracts greedy or sampled Markov walks.
+    // up to `max_slots_per_launch_` slots per batched draft launch and extracts greedy or sampled Markov walks.
     bool draft_batch(const std::vector<sv::DraftReq>& reqs, std::vector<sv::DraftOut>& outs,
                      std::string& err) override {
         outs.assign(reqs.size(), sv::DraftOut{});
         if (reqs.empty()) return true;
-        std::vector<std::pair<uint32_t, int32_t>> to_flush;
-        to_flush.reserve(reqs.size());
-        std::vector<size_t> ready;
-        ready.reserve(reqs.size());
+        const auto t0 = prof_mtp_ ? Clock::now() : Clock::time_point{};
+        batch_to_flush_.clear();
+        batch_ready_.clear();
+        batch_to_flush_.reserve(reqs.size());
+        batch_ready_.reserve(reqs.size());
         for (size_t i = 0u; i < reqs.size(); ++i) {
             const sv::DraftReq& r = reqs[i];
             if (r.depth == 0u) continue;
             MtpSlot* s = crew_.mtp_slot(r.slot);
             if (s == nullptr) { skip("slot " + std::to_string(r.slot) + " has no DSpark state"); continue; }
             if (r.p < 0 || uint64_t(r.p) + ss::kMtpDraftRows > positions_) continue;
-            to_flush.push_back({r.slot, r.p});
-            ready.push_back(i);
+            batch_to_flush_.push_back({r.slot, r.p});
+            batch_ready_.push_back(i);
         }
-        if (ready.empty()) return true;
-        if (!flush_batch(to_flush, err)) return false;
+        if (batch_ready_.empty()) return true;
+        size_t flush_rows = 0u, flush_launches = 0u;
+        if (!flush_batch(batch_to_flush_, err, &flush_rows, &flush_launches)) return false;
+        const auto t_after_flush = prof_mtp_ ? Clock::now() : Clock::time_point{};
 
         // Fast single-slot path: reuse the 5-row draft plan directly with zero padding.
-        if (ready.size() == 1u) {
-            const size_t        idx = ready[0];
+        if (batch_ready_.size() == 1u) {
+            const size_t        idx = batch_ready_[0];
             const sv::DraftReq& r   = reqs[idx];
             MtpSlot*            s   = crew_.mtp_slot(r.slot);
-            std::vector<int32_t> meta, list;
-            std::string          why;
-            if (!s->ring.draft_lists(r.p, ss::kMtpDraftRows, ss::kMtpListWidth, meta, list, &why)) return skip(why);
-            if (!crew_.mtp_draft_topk_inplace(r.slot, r.p, r.anchor, meta, list, kWalkCandidates, err)) return false;
-            s->ring.drafted(r.p, ss::kMtpDraftRows);
-            sv::mtp::MarkovWalkResult wres;
-            if (!ss::mtp_walk_topk_slice(cfg_, tables_.pairs(), crew_.mtp_topk_ref(), 0u, crew_.vocab(), r.anchor,
-                                         r.depth, kWalkCandidates, r.shape, r.key, r.base_pos, wres, why)) {
+            std::string         why;
+            if (!s->ring.draft_lists(r.p, ss::kMtpDraftRows, ss::kMtpListWidth, draft_meta_buf_, draft_list_buf_,
+                                     &why)) {
                 return skip(why);
             }
-            outs[idx].tokens = std::move(wres.tokens);
-            outs[idx].q_rows = std::move(wres.q_rows);
+            if (!crew_.mtp_draft_topk_inplace(r.slot, r.p, r.anchor, draft_meta_buf_, draft_list_buf_, kWalkCandidates,
+                                              err)) {
+                return false;
+            }
+            const auto t_after_draft = prof_mtp_ ? Clock::now() : Clock::time_point{};
+            s->ring.drafted(r.p, ss::kMtpDraftRows);
+            set_slot_last_draft_rows(r.slot, ss::kMtpDraftRows);
+            if (r.allow_tree && cfg_.tree_enabled && r.max_tree_drafts >= 2u) {
+                const uint32_t steps = std::min(r.max_depth > 0u ? r.max_depth : r.depth, ss::kMtpDraftRows);
+                thread_local std::vector<int32_t> t_ids;
+                thread_local std::vector<float>   t_unary;
+                if (!merge_mtp_topk_rows(crew_.mtp_topk_ref(), 0u, steps, crew_.vocab(), kWalkCandidates,
+                                         t_ids, t_unary, why)) {
+                    return skip(why);
+                }
+                sv::mtp::DraftTree tree = sv::mtp::build_draft_tree_candidates(
+                    cfg_, tables_.pairs(), t_ids.data(), t_unary.data(), kWalkCandidates, steps, r.anchor,
+                    r.max_tree_drafts, r.max_depth > 0u ? r.max_depth : r.depth, r.shape, r.key, r.base_pos,
+                    sv::kEosId);
+                if (tree.branched()) {
+                    const uint32_t nn = tree.num_nodes();
+                    outs[idx].tokens.reserve(nn > 0u ? nn - 1u : 0u);
+                    for (uint32_t j = 1u; j < nn; ++j) outs[idx].tokens.push_back(tree.nodes[j].token);
+                    outs[idx].tree = std::move(tree);
+                } else {
+                    const uint32_t nn = tree.num_nodes();
+                    for (uint32_t j = 1u; j < nn; ++j) {
+                        outs[idx].tokens.push_back(tree.nodes[j].token);
+                        if (j < tree.q_rows.size()) outs[idx].q_rows.push_back(std::move(tree.q_rows[j]));
+                    }
+                    trim_after_eos(outs[idx].tokens, &outs[idx].q_rows);
+                }
+            } else {
+                sv::mtp::MtpConfig walk_cfg = cfg_;
+                walk_cfg.conf_gate          = false;
+                sv::mtp::MarkovWalkResult wres;
+                if (!walk_topk_slice_flex(walk_cfg, crew_.mtp_topk_ref(), 0u, r.depth, r.anchor, r.shape, r.key,
+                                          r.base_pos, wres, why)) {
+                    return skip(why);
+                }
+                trim_after_eos(wres.tokens, &wres.q_rows, &wres.cum_probs);
+                outs[idx].tokens    = std::move(wres.tokens);
+                outs[idx].q_rows    = std::move(wres.q_rows);
+                outs[idx].cum_probs = std::move(wres.cum_probs);
+            }
+            if (prof_mtp_) {
+                const auto   t_end    = Clock::now();
+                const double flush_ms = elapsed_ms(t0, t_after_flush);
+                const double draft_ms = elapsed_ms(t_after_flush, t_after_draft);
+                const double walk_ms  = elapsed_ms(t_after_draft, t_end);
+                const double total_ms = elapsed_ms(t0, t_end);
+                prof_draft_calls_ += 1u;
+                prof_draft_launches_ += 1u;
+                prof_draft_ms_ += draft_ms;
+                prof_draft_flush_ms_ += flush_ms;
+                prof_draft_walk_ms_ += walk_ms;
+                std::fprintf(stderr,
+                             "[PROF_MTP] draft_batch slots=1 rows=%u launches=1 flush_rows=%zu "
+                             "flush_ms=%.3f draft_ms=%.3f walk_ms=%.3f total_ms=%.3f\n",
+                             ss::kMtpDraftRows, flush_rows, flush_ms, draft_ms, walk_ms, total_ms);
+            }
             return true;
         }
 
-        const size_t max_slots_per_launch = std::max<size_t>(1u, ss::kMtpDraftBatchRows.back() / ss::kMtpDraftRows);
-        std::vector<ss::MtpDraftItem> items;
-        std::vector<size_t>           chunk_req_idx;
-        std::vector<int32_t>          meta_all, list_all, meta_one, list_one;
-        for (size_t off = 0u; off < ready.size(); off += max_slots_per_launch) {
-            const size_t end = std::min(ready.size(), off + max_slots_per_launch);
-            items.clear();
-            chunk_req_idx.clear();
-            meta_all.clear();
-            list_all.clear();
-            for (size_t j = off; j < end; ++j) {
-                const size_t        idx = ready[j];
-                const sv::DraftReq& r   = reqs[idx];
-                MtpSlot*            s   = crew_.mtp_slot(r.slot);
-                std::string         why;
-                meta_one.clear();
-                list_one.clear();
-                if (!s->ring.draft_lists(r.p, ss::kMtpDraftRows, ss::kMtpListWidth, meta_one, list_one, &why)) {
+        constexpr bool kPackedBatch = kHasSessionPackedMtpDraft<ss::Rank>;
+        const size_t max_slots_per_launch = max_slots_per_launch_;
+        const size_t max_rows_per_launch  = ss::kMtpDraftBatchRows.back();
+        size_t       launches             = 0u;
+        size_t       total_rows           = 0u;
+        double       draft_exec_ms        = 0.0;
+        double       walk_exec_ms         = 0.0;
+        for (size_t off = 0u; off < batch_ready_.size();) {
+            batch_items_.clear();
+            batch_chunk_idx_.clear();
+            batch_row_offs_.clear();
+            batch_item_rows_.clear();
+            batch_meta_all_.clear();
+            batch_list_all_.clear();
+            size_t chunk_rows = 0u;
+            size_t j          = off;
+            for (; j < batch_ready_.size() && batch_items_.size() < max_slots_per_launch; ++j) {
+                const size_t        idx       = batch_ready_[j];
+                const sv::DraftReq& r         = reqs[idx];
+                const uint32_t      cap_d     = std::clamp(r.draft_cap > 0u ? r.draft_cap : r.depth, 1u, ss::kMtpDraftRows);
+                const uint32_t      item_rows = kPackedBatch ? cap_d : ss::kMtpDraftRows;
+                if (!batch_items_.empty() && chunk_rows + item_rows > max_rows_per_launch) break;
+                MtpSlot*    s = crew_.mtp_slot(r.slot);
+                std::string why;
+                batch_meta_one_.clear();
+                batch_list_one_.clear();
+                if (!s->ring.draft_lists(r.p, item_rows, ss::kMtpListWidth, batch_meta_one_, batch_list_one_, &why)) {
                     skip(why);
                     continue;
                 }
-                items.push_back(ss::MtpDraftItem{r.slot, r.p, r.anchor, r.depth});
-                chunk_req_idx.push_back(idx);
-                meta_all.insert(meta_all.end(), meta_one.begin(), meta_one.end());
-                list_all.insert(list_all.end(), list_one.begin(), list_one.end());
+                batch_items_.push_back(ss::MtpDraftItem{r.slot, r.p, r.anchor, cap_d});
+                batch_chunk_idx_.push_back(idx);
+                batch_row_offs_.push_back(static_cast<uint32_t>(chunk_rows));
+                batch_item_rows_.push_back(item_rows);
+                chunk_rows += item_rows;
+                batch_meta_all_.insert(batch_meta_all_.end(), batch_meta_one_.begin(), batch_meta_one_.end());
+                batch_list_all_.insert(batch_list_all_.end(), batch_list_one_.begin(), batch_list_one_.end());
             }
-            if (items.empty()) continue;
-            if (items.size() == 1u) {
-                const size_t        idx = chunk_req_idx[0];
+            off = (j > off) ? j : (off + 1u);
+            if (batch_items_.empty()) continue;
+            sv::mtp::MtpConfig walk_cfg = cfg_;
+            walk_cfg.conf_gate          = false; // SpecDecoder::propose_batch applies cross-slot redistribution
+            if (batch_items_.size() == 1u && !kPackedBatch) {
+                const size_t        idx = batch_chunk_idx_[0];
                 const sv::DraftReq& r   = reqs[idx];
                 MtpSlot*            s   = crew_.mtp_slot(r.slot);
-                if (!crew_.mtp_draft_topk_inplace(r.slot, r.p, r.anchor, meta_all, list_all, kWalkCandidates, err)) {
+                const auto          td0 = prof_mtp_ ? Clock::now() : Clock::time_point{};
+                if (!crew_.mtp_draft_topk_inplace(r.slot, r.p, r.anchor, batch_meta_all_, batch_list_all_,
+                                                  kWalkCandidates, err)) {
                     return false;
                 }
+                const auto td1 = prof_mtp_ ? Clock::now() : Clock::time_point{};
+                ++launches;
+                total_rows += ss::kMtpDraftRows;
                 s->ring.drafted(r.p, ss::kMtpDraftRows);
+                set_slot_last_draft_rows(r.slot, ss::kMtpDraftRows);
                 sv::mtp::MarkovWalkResult wres;
-                std::string why;
-                if (!ss::mtp_walk_topk_slice(cfg_, tables_.pairs(), crew_.mtp_topk_ref(), 0u, crew_.vocab(), r.anchor,
-                                             r.depth, kWalkCandidates, r.shape, r.key, r.base_pos, wres, why)) {
+                std::string               why;
+                if (!walk_topk_slice_flex(walk_cfg, crew_.mtp_topk_ref(), 0u, batch_items_[0].depth, r.anchor,
+                                          r.shape, r.key, r.base_pos, wres, why)) {
                     skip(why);
+                    if (prof_mtp_) {
+                        draft_exec_ms += elapsed_ms(td0, td1);
+                        walk_exec_ms  += elapsed_ms(td1, Clock::now());
+                    }
                     continue;
                 }
-                outs[idx].tokens = std::move(wres.tokens);
-                outs[idx].q_rows = std::move(wres.q_rows);
+                trim_after_eos(wres.tokens, &wres.q_rows, &wres.cum_probs);
+                outs[idx].tokens    = std::move(wres.tokens);
+                outs[idx].q_rows    = std::move(wres.q_rows);
+                outs[idx].cum_probs = std::move(wres.cum_probs);
+                if (prof_mtp_) {
+                    draft_exec_ms += elapsed_ms(td0, td1);
+                    walk_exec_ms  += elapsed_ms(td1, Clock::now());
+                }
                 continue;
             }
-            if (!crew_.mtp_draft_batch_topk_inplace(items, meta_all, list_all, kWalkCandidates, err)) return false;
-            for (size_t k = 0u; k < items.size(); ++k) {
-                const size_t        idx = chunk_req_idx[k];
-                const sv::DraftReq& r   = reqs[idx];
-                MtpSlot*            s   = crew_.mtp_slot(r.slot);
-                s->ring.drafted(r.p, ss::kMtpDraftRows);
-                sv::mtp::MarkovWalkResult wres;
-                std::string why;
-                if (!ss::mtp_walk_topk_slice(cfg_, tables_.pairs(), crew_.mtp_topk_ref(),
-                                             uint32_t(k) * ss::kMtpDraftRows, crew_.vocab(), r.anchor, r.depth,
-                                             kWalkCandidates, r.shape, r.key, r.base_pos, wres, why)) {
-                    skip(why);
-                    continue;
-                }
-                outs[idx].tokens = std::move(wres.tokens);
-                outs[idx].q_rows = std::move(wres.q_rows);
+            const auto td0 = prof_mtp_ ? Clock::now() : Clock::time_point{};
+            if (!crew_.mtp_draft_batch_topk_inplace(batch_items_, batch_meta_all_, batch_list_all_, kWalkCandidates,
+                                                    err)) {
+                return false;
             }
+            const auto td1 = prof_mtp_ ? Clock::now() : Clock::time_point{};
+            ++launches;
+            total_rows += chunk_rows;
+            for (size_t k = 0u; k < batch_items_.size(); ++k) {
+                const sv::DraftReq& r = reqs[batch_chunk_idx_[k]];
+                MtpSlot*            s = crew_.mtp_slot(r.slot);
+                s->ring.drafted(r.p, batch_item_rows_[k]);
+                set_slot_last_draft_rows(r.slot, batch_item_rows_[k]);
+            }
+            if (batch_items_.size() >= 4u) {
+                if (!walk_pool_) walk_pool_ = std::make_unique<WalkPool>(8u);
+                std::vector<std::string> whys(batch_items_.size());
+                std::vector<uint8_t>     ok_flags(batch_items_.size(), 1u);
+                const auto&              topk_ref = crew_.mtp_topk_ref();
+                walk_pool_->run(batch_items_.size(), [&](size_t k) {
+                    const size_t              idx = batch_chunk_idx_[k];
+                    const sv::DraftReq&       r   = reqs[idx];
+                    sv::mtp::MarkovWalkResult wres;
+                    if (!walk_topk_slice_flex(walk_cfg, topk_ref, batch_row_offs_[k], batch_items_[k].depth,
+                                              r.anchor, r.shape, r.key, r.base_pos, wres, whys[k])) {
+                        ok_flags[k] = 0u;
+                        return;
+                    }
+                    trim_after_eos(wres.tokens, &wres.q_rows, &wres.cum_probs);
+                    outs[idx].tokens    = std::move(wres.tokens);
+                    outs[idx].q_rows    = std::move(wres.q_rows);
+                    outs[idx].cum_probs = std::move(wres.cum_probs);
+                });
+                for (size_t k = 0u; k < batch_items_.size(); ++k) {
+                    if (!ok_flags[k]) skip(whys[k]);
+                }
+            } else {
+                for (size_t k = 0u; k < batch_items_.size(); ++k) {
+                    const size_t              idx = batch_chunk_idx_[k];
+                    const sv::DraftReq&       r   = reqs[idx];
+                    sv::mtp::MarkovWalkResult wres;
+                    std::string               why;
+                    if (!walk_topk_slice_flex(walk_cfg, crew_.mtp_topk_ref(), batch_row_offs_[k],
+                                              batch_items_[k].depth, r.anchor, r.shape, r.key, r.base_pos, wres, why)) {
+                        skip(why);
+                        continue;
+                    }
+                    trim_after_eos(wres.tokens, &wres.q_rows, &wres.cum_probs);
+                    outs[idx].tokens    = std::move(wres.tokens);
+                    outs[idx].q_rows    = std::move(wres.q_rows);
+                    outs[idx].cum_probs = std::move(wres.cum_probs);
+                }
+            }
+            if (prof_mtp_) {
+                draft_exec_ms += elapsed_ms(td0, td1);
+                walk_exec_ms  += elapsed_ms(td1, Clock::now());
+            }
+        }
+        if (prof_mtp_) {
+            const double flush_ms = elapsed_ms(t0, t_after_flush);
+            const double total_ms = elapsed_ms(t0, Clock::now());
+            prof_draft_calls_ += 1u;
+            prof_draft_launches_ += launches;
+            prof_draft_ms_ += draft_exec_ms;
+            prof_draft_flush_ms_ += flush_ms;
+            prof_draft_walk_ms_ += walk_exec_ms;
+            std::fprintf(stderr,
+                         "[PROF_MTP] draft_batch slots=%zu rows=%zu launches=%zu max_slots=%zu "
+                         "flush_rows=%zu flush_ms=%.3f draft_ms=%.3f walk_ms=%.3f total_ms=%.3f\n",
+                         batch_ready_.size(), total_rows, launches, max_slots_per_launch, flush_rows,
+                         flush_ms, draft_exec_ms, walk_exec_ms, total_ms);
         }
         return true;
     }
 
-    // Batched multi-slot commit: applies ring rollback cuts per slot and flushes all kept tap rows in <=64-row launches.
+    // Batched multi-slot lazy/coalesced commit: applies host ring rollback cuts and truncates rejected tap rows,
+    // deferring on-card MtpCommit execution to the next neural draft_batch()'s flush_batch().
     bool commit_batch(const std::vector<sv::CommitReq>& reqs, std::string& err) override {
+        (void)err;
         if (reqs.empty()) return true;
-        std::vector<std::pair<uint32_t, int32_t>> to_flush;
-        to_flush.reserve(reqs.size());
+        const auto t0 = prof_mtp_ ? Clock::now() : Clock::time_point{};
         for (const sv::CommitReq& r : reqs) {
             MtpSlot* s = crew_.mtp_slot(r.slot);
             if (s == nullptr || r.kept == 0u || r.p < 0) {
                 skip("a commit of " + std::to_string(r.kept) + " rows");
                 continue;
             }
-            const dw::mtp::KvRollbackPlan cut = dw::mtp::compute_kv_rollback_plan(
-                uint32_t(r.p), std::min(r.kept, ss::kMtpDraftRows), ss::kMtpDraftRows, s->ring.window(),
-                s->ring.ring());
-            if (!cut.valid) { skip(cut.error); continue; }
-            s->ring.taken_back(cut);
-            to_flush.push_back({r.slot, r.p + int32_t(r.kept)});
+            if (!r.kv_copies.empty()) {
+                thread_local std::vector<uint16_t> tap_tmp;
+                const size_t                       w = s->taps.width();
+                for (const sv::mtp::KvCompactMove& mv : r.kv_copies) {
+                    if (const uint16_t* src_ptr = s->taps.row(r.p + int32_t(mv.src_node))) {
+                        tap_tmp.assign(src_ptr, src_ptr + w);
+                        s->taps.put(r.p + int32_t(mv.dst_slot), std::span<const uint16_t>(tap_tmp));
+                    }
+                }
+            }
+            if (!r.from_suffix) {
+                const uint32_t drafted_rows = slot_last_draft_rows(r.slot);
+                const dw::mtp::KvRollbackPlan cut = dw::mtp::compute_kv_rollback_plan(
+                    uint32_t(r.p), std::min(r.kept, drafted_rows), drafted_rows, s->ring.window(),
+                    s->ring.ring());
+                if (!cut.valid) { skip(cut.error); continue; }
+                s->ring.taken_back(cut);
+            }
+            s->taps.truncate_from(r.p + int32_t(r.kept));
         }
-        return flush_batch(to_flush, err);
+        if (prof_mtp_) {
+            const double ms = elapsed_ms(t0, Clock::now());
+            prof_commit_calls_ += 1u;
+            prof_commit_ms_ += ms;
+            std::fprintf(stderr, "[PROF_MTP] commit_batch slots=%zu deferred=1 commit_ms=%.3f\n", reqs.size(), ms);
+        }
+        return true;
     }
 
 private:
+    using Clock = std::chrono::steady_clock;
+
+    static double elapsed_ms(Clock::time_point a, Clock::time_point b) noexcept {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    }
+
+    static bool parse_prof_mtp() noexcept {
+        const char* v = std::getenv("BANZ_DSV41_PROF_MTP");
+        return v != nullptr && std::strcmp(v, "1") == 0;
+    }
+
+    static size_t resolve_max_slots_per_launch() noexcept {
+        const size_t cap = std::max<size_t>(1u, ss::kMtpDraftBatchRows.back() / ss::kMtpDraftRows);
+        const char*  v   = std::getenv("BANZ_DSV41_MTP_DRAFT_MAX_SLOTS");
+        if (v == nullptr || v[0] < '0' || v[0] > '9') return cap;
+        char* end = nullptr;
+        const unsigned long parsed = std::strtoul(v, &end, 10);
+        if (end == v || *end != '\0' || parsed == 0ul) return cap;
+        return std::min<size_t>(cap, static_cast<size_t>(parsed));
+    }
+
     bool skip(const std::string& why) {
         if (!warned_) {
             std::fprintf(stderr, "[WARN] DSpark: no drafts (%s); later refusals are not logged\n", why.c_str());
@@ -1016,15 +1663,103 @@ private:
         return true;
     }
 
-    // Gathers uncommitted tap rows across all requested `{slot, end}` pairs and commits in <= 64-row batched launches.
-    bool flush_batch(const std::vector<std::pair<uint32_t, int32_t>>& reqs, std::string& err) {
+    static void trim_after_eos(std::vector<int32_t>& toks,
+                               std::vector<banz::spec::SparseDist>* q_rows = nullptr,
+                               std::vector<float>* cum_probs = nullptr) noexcept {
+        for (size_t i = 0u; i < toks.size(); ++i) {
+            if (toks[i] == sv::kEosId) {
+                const size_t keep = i + 1u;
+                toks.resize(keep);
+                if (q_rows != nullptr && q_rows->size() > keep) q_rows->resize(keep);
+                if (cum_probs != nullptr && cum_probs->size() > keep) cum_probs->resize(keep);
+                return;
+            }
+        }
+    }
+
+    void set_slot_last_draft_rows(uint32_t slot, uint32_t rows) {
+        if (slot >= slot_last_draft_rows_.size()) slot_last_draft_rows_.resize(size_t(slot) + 1u, ss::kMtpDraftRows);
+        slot_last_draft_rows_[slot] = rows;
+    }
+
+    uint32_t slot_last_draft_rows(uint32_t slot) const noexcept {
+        return slot < slot_last_draft_rows_.size() ? slot_last_draft_rows_[slot] : ss::kMtpDraftRows;
+    }
+
+    static bool merge_mtp_topk_rows(const std::vector<ss::RankMtpTopK>& parts, uint32_t row_offset,
+                                    uint32_t steps, size_t vocab, uint32_t k, std::vector<int32_t>& ids,
+                                    std::vector<float>& unary, std::string& err) {
+        if (parts.empty()) return (err = "no draft topk parts", false);
+        size_t total_vocab = 0u;
+        for (size_t rank = 0u; rank < parts.size(); ++rank) {
+            if (parts[rank].shard_elems == 0u || parts[rank].k != k ||
+                row_offset + steps > parts[rank].num_rows ||
+                parts[rank].rows.size() != size_t(parts[rank].num_rows) * k) {
+                return (err = "rank " + std::to_string(rank) + " returned malformed draft topk", false);
+            }
+            total_vocab += parts[rank].shard_elems;
+        }
+        if (total_vocab != vocab) {
+            return (err = "draft topk covered " + std::to_string(total_vocab) + " logits, not the vocab " +
+                          std::to_string(vocab),
+                    false);
+        }
+        const size_t total_slots = size_t(steps) * k;
+        ids.assign(total_slots, -1);
+        unary.assign(total_slots, -std::numeric_limits<float>::infinity());
+        if (steps == 0u || k == 0u) return true;
+        const auto better = [](const ss::MtpCand& a, const ss::MtpCand& b) noexcept {
+            return a.val > b.val || (a.val == b.val && a.id < b.id);
+        };
+        thread_local std::vector<ss::MtpCand> merged;
+        if (merged.capacity() < parts.size() * k) merged.reserve(parts.size() * k);
+        for (uint32_t s = 0u; s < steps; ++s) {
+            merged.clear();
+            size_t base_id = 0u;
+            for (size_t rank = 0u; rank < parts.size(); ++rank) {
+                const ss::MtpCand* src = parts[rank].rows.data() + size_t(row_offset + s) * k;
+                for (uint32_t j = 0u; j < k; ++j) {
+                    if (src[j].id < 0) continue;
+                    merged.push_back(ss::MtpCand{src[j].val, static_cast<int32_t>(base_id) + src[j].id});
+                }
+                base_id += parts[rank].shard_elems;
+            }
+            const size_t take = std::min<size_t>(k, merged.size());
+            std::partial_sort(merged.begin(), merged.begin() + std::ptrdiff_t(take), merged.end(), better);
+            const size_t row_off = size_t(s) * k;
+            for (size_t i = 0u; i < take; ++i) {
+                ids[row_off + i]   = merged[i].id;
+                unary[row_off + i] = merged[i].val;
+            }
+        }
+        return true;
+    }
+
+    bool walk_topk_slice_flex(const sv::mtp::MtpConfig& walk_cfg, const std::vector<ss::RankMtpTopK>& parts,
+                              uint32_t row_offset, uint32_t depth, int32_t anchor,
+                              const banz::spec::SampleShape& shape, banz::spec::DrawKey key, uint64_t base_pos,
+                              sv::mtp::MarkovWalkResult& out, std::string& err) const {
+        const uint32_t steps = std::min(depth, ss::kMtpDraftRows);
+        thread_local std::vector<int32_t> ids;
+        thread_local std::vector<float>   unary;
+        if (!merge_mtp_topk_rows(parts, row_offset, steps, crew_.vocab(), kWalkCandidates, ids, unary, err)) {
+            return false;
+        }
+        out = sv::mtp::sample_markov_walk_candidates(walk_cfg, tables_.pairs(), ids.data(), unary.data(),
+                                                     kWalkCandidates, steps, anchor, shape, key, base_pos);
+        return true;
+    }
+
+    // Gathers uncommitted tap rows across all requested `{slot, end}` pairs and commits in <= max_rows batched launches.
+    bool flush_batch(const std::vector<std::pair<uint32_t, int32_t>>& reqs, std::string& err,
+                     size_t* out_rows = nullptr, size_t* out_launches = nullptr) {
         if (reqs.empty()) return true;
         if (reqs.size() == 1u) {
             MtpSlot* s = crew_.mtp_slot(reqs[0].first);
-            return s == nullptr ? true : flush(reqs[0].first, *s, reqs[0].second, err);
+            return s == nullptr ? true : flush(reqs[0].first, *s, reqs[0].second, err, out_rows, out_launches);
         }
         const uint32_t max_rows = ss::kMtpCommitRows.back();
-        std::vector<ss::MtpCommitRow> all;
+        flush_all_.clear();
         for (const auto& [slot, end] : reqs) {
             MtpSlot* s = crew_.mtp_slot(slot);
             if (s == nullptr) continue;
@@ -1037,17 +1772,18 @@ private:
                                       std::to_string(pos),
                                 false);
                     }
-                    all.push_back(ss::MtpCommitRow{slot, pos, ptr});
+                    flush_all_.push_back(ss::MtpCommitRow{slot, pos, ptr});
                 }
             }
         }
-        if (all.empty()) return true;
-        std::vector<ss::MtpCommitRow> chunk;
-        for (size_t off = 0u; off < all.size(); off += max_rows) {
-            const size_t end = std::min(all.size(), off + max_rows);
-            chunk.assign(all.begin() + std::ptrdiff_t(off), all.begin() + std::ptrdiff_t(end));
-            if (!crew_.mtp_commit_batch(chunk, err)) return false;
-            for (const ss::MtpCommitRow& item : chunk) {
+        if (flush_all_.empty()) return true;
+        for (size_t off = 0u; off < flush_all_.size(); off += max_rows) {
+            const size_t end = std::min(flush_all_.size(), off + max_rows);
+            flush_chunk_.assign(flush_all_.begin() + std::ptrdiff_t(off), flush_all_.begin() + std::ptrdiff_t(end));
+            if (!crew_.mtp_commit_batch(flush_chunk_, err)) return false;
+            if (out_rows != nullptr) *out_rows += flush_chunk_.size();
+            if (out_launches != nullptr) *out_launches += 1u;
+            for (const ss::MtpCommitRow& item : flush_chunk_) {
                 if (MtpSlot* s = crew_.mtp_slot(item.slot)) s->ring.committed(item.position, 1u);
             }
         }
@@ -1056,24 +1792,141 @@ private:
 
     // Every logged tap row of [end - window, end) the rings do not hold yet committed (dw::mtp_commit_runs: runs of
     // consecutive positions, each one launch of at most the largest commit plan).
-    bool flush(uint32_t slot, MtpSlot& s, int32_t end, std::string& err) {
-        std::vector<uint16_t> run;
+    bool flush(uint32_t slot, MtpSlot& s, int32_t end, std::string& err,
+               size_t* out_rows = nullptr, size_t* out_launches = nullptr) {
         for (const auto& [first, n] : dw::mtp_commit_runs(s.ring, s.taps, end, ss::kMtpCommitRows.back())) {
-            if (!s.taps.gather(first, n, run) || !crew_.mtp_commit(slot, first, n, run.data(), err)) {
+            if (!s.taps.gather(first, n, flush_run_buf_) ||
+                !crew_.mtp_commit(slot, first, n, flush_run_buf_.data(), err)) {
                 return (err = "DSpark commit of slot " + std::to_string(slot) + " at " + std::to_string(first) +
                               ": " + err,
                         false);
             }
+            if (out_rows != nullptr) *out_rows += n;
+            if (out_launches != nullptr) *out_launches += 1u;
             s.ring.committed(first, n);
         }
         return true;
     }
 
-    Crew&              crew_;
-    sv::mtp::MtpConfig cfg_;
-    dw::MarkovTables   tables_;
-    uint32_t           positions_ = 0u;
-    bool               warned_    = false;
+    class WalkPool {
+    public:
+        explicit WalkPool(uint32_t max_workers) : max_workers_(std::max<uint32_t>(1u, max_workers)) {
+            threads_.reserve(max_workers_ - 1u);
+            for (uint32_t w = 1u; w < max_workers_; ++w) {
+                threads_.emplace_back([this, w] { worker_loop(w); });
+            }
+        }
+        ~WalkPool() {
+            {
+                const std::lock_guard<std::mutex> lk(mu_);
+                stop_ = true;
+            }
+            start_cv_.notify_all();
+            for (auto& th : threads_) {
+                if (th.joinable()) th.join();
+            }
+        }
+        WalkPool(const WalkPool&)            = delete;
+        WalkPool& operator=(const WalkPool&) = delete;
+
+        template <typename Fn>
+        void run(size_t count, Fn&& fn) {
+            const uint32_t active = static_cast<uint32_t>(std::min<size_t>(max_workers_, count));
+            if (active <= 1u) {
+                for (size_t k = 0u; k < count; ++k) fn(k);
+                return;
+            }
+            std::function<void(size_t)> job = [&](size_t k) { fn(k); };
+            {
+                const std::lock_guard<std::mutex> lk(mu_);
+                job_     = &job;
+                count_   = count;
+                active_  = active;
+                pending_ = active - 1u;
+                ++gen_;
+            }
+            start_cv_.notify_all();
+            run_slice(0u, count, active, job);
+            std::unique_lock<std::mutex> lk(mu_);
+            done_cv_.wait(lk, [this] { return pending_ == 0u; });
+            job_ = nullptr;
+        }
+
+    private:
+        static void run_slice(uint32_t w, size_t count, uint32_t active, const std::function<void(size_t)>& fn) {
+            const size_t b = count * w / active;
+            const size_t e = count * (w + 1u) / active;
+            for (size_t k = b; k < e; ++k) fn(k);
+        }
+
+        void worker_loop(uint32_t w) {
+            uint64_t seen = 0u;
+            for (;;) {
+                const std::function<void(size_t)>* job = nullptr;
+                size_t count = 0u;
+                uint32_t active = 0u;
+                {
+                    std::unique_lock<std::mutex> lk(mu_);
+                    start_cv_.wait(lk, [&] { return stop_ || gen_ != seen; });
+                    if (stop_) return;
+                    seen = gen_;
+                    if (w >= active_) continue;
+                    job    = job_;
+                    count  = count_;
+                    active = active_;
+                }
+                run_slice(w, count, active, *job);
+                const std::lock_guard<std::mutex> lk(mu_);
+                if (--pending_ == 0u) done_cv_.notify_one();
+            }
+        }
+
+        uint32_t                           max_workers_ = 1u;
+        std::vector<std::thread>           threads_;
+        std::mutex                         mu_;
+        std::condition_variable            start_cv_;
+        std::condition_variable            done_cv_;
+        const std::function<void(size_t)>* job_     = nullptr;
+        size_t                             count_   = 0u;
+        uint32_t                           active_  = 0u;
+        uint64_t                           gen_     = 0u;
+        uint32_t                           pending_ = 0u;
+        bool                               stop_    = false;
+    };
+
+    Crew&                                      crew_;
+    sv::mtp::MtpConfig                         cfg_;
+    dw::MarkovTables                           tables_;
+    std::unique_ptr<WalkPool>                  walk_pool_;
+    std::vector<uint16_t>                      flush_run_buf_;
+    std::vector<int32_t>                       draft_meta_buf_;
+    std::vector<int32_t>                       draft_list_buf_;
+    std::vector<std::pair<uint32_t, int32_t>>  batch_to_flush_;
+    std::vector<size_t>                        batch_ready_;
+    std::vector<ss::MtpDraftItem>              batch_items_;
+    std::vector<size_t>                        batch_chunk_idx_;
+    std::vector<uint32_t>                      batch_row_offs_;
+    std::vector<uint32_t>                      batch_item_rows_;
+    std::vector<uint32_t>                      slot_last_draft_rows_;
+    std::vector<int32_t>                       batch_meta_all_;
+    std::vector<int32_t>                       batch_list_all_;
+    std::vector<int32_t>                       batch_meta_one_;
+    std::vector<int32_t>                       batch_list_one_;
+    std::vector<ss::MtpCommitRow>              flush_all_;
+    std::vector<ss::MtpCommitRow>              flush_chunk_;
+    uint32_t                                   positions_            = 0u;
+    bool               warned_               = false;
+    bool               prof_mtp_             = false;
+    size_t             max_slots_per_launch_ = 1u;
+    uint64_t           prof_draft_calls_     = 0u;
+    uint64_t           prof_draft_launches_  = 0u;
+    double             prof_draft_ms_        = 0.0;
+    double             prof_draft_flush_ms_  = 0.0;
+    double             prof_draft_walk_ms_   = 0.0;
+    uint64_t           prof_commit_calls_    = 0u;
+    uint64_t           prof_commit_launches_ = 0u;
+    uint64_t           prof_commit_rows_     = 0u;
+    double             prof_commit_ms_       = 0.0;
 };
 
 void print_timing(const sv::RequestTiming& t) {
@@ -1087,7 +1940,32 @@ bool env_eq(const char* name, const char* expected) {
     return v != nullptr && std::strcmp(v, expected) == 0;
 }
 
-bool prewarm(Crew& crew, size_t vocab, std::string& err) {
+std::vector<uint32_t> parse_prewarm_buckets() {
+    const char* raw = std::getenv("BANZ_DSV41_PREWARM_BUCKETS");
+    if (raw == nullptr) raw = "6,8,24,48,64,96";
+    if (raw[0] == '\0' || std::strcmp(raw, "0") == 0) return {};
+    std::vector<uint32_t> out;
+    const char*           cur = raw;
+    while (*cur != '\0') {
+        while (*cur == ' ' || *cur == '\t' || *cur == ',') ++cur;
+        if (*cur == '\0') break;
+        char*               end = nullptr;
+        const unsigned long v   = std::strtoul(cur, &end, 10);
+        if (end == cur) {
+            ++cur;
+            continue;
+        }
+        if (v > 1ul && v <= 96ul) {
+            out.push_back(static_cast<uint32_t>(v));
+        }
+        cur = end;
+    }
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+
+bool prewarm(Crew& crew, const ss::Config& cfg, size_t vocab, std::string& err) {
     if (env_eq("BANZ_DSV41_PREWARM", "0")) return true;
     if (vocab == 0u) return (err = "the spec has no vocab to warm with", false);
     const auto         t0 = std::chrono::steady_clock::now();
@@ -1097,6 +1975,68 @@ bool prewarm(Crew& crew, size_t vocab, std::string& err) {
     if (bad > 0) return (err = std::to_string(bad) + " warm logits are not finite", false);
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
     std::fprintf(stderr, "[INFO] prewarm: the one row bucket warmed in %.1f ms, KV reset\n", ms);
+
+    if (!crew.batch_step_enabled() || cfg.max_slots <= 1u) return true;
+    const std::vector<uint32_t> req_buckets = parse_prewarm_buckets();
+    if (req_buckets.empty()) return true;
+
+    ss::Kernels kmode  = ss::Kernels::UnpackSram;
+    uint32_t    max_b  = 0u;
+    uint32_t    pchunk = ss::kPrefillChunk;
+    std::string cfg_err;
+    if (!ss::kernels_from_env(kmode, cfg_err) || !ss::max_batch_bucket(kmode, max_b, cfg_err) || max_b <= 1u) {
+        return true;
+    }
+    if (!ss::prefill_chunk(pchunk, cfg_err) || pchunk == 0u) pchunk = ss::kPrefillChunk;
+    pchunk = std::min(pchunk, max_b);
+
+    const auto& allowed = ss::allowed_buckets();
+    uint32_t    top     = ss::top_bucket(cfg.max_slots, pchunk, max_b);
+    if (!allowed.empty()) {
+        for (const uint32_t ab : allowed) {
+            if (ab <= max_b && ab > top) top = ab;
+        }
+    }
+
+    std::vector<uint32_t> active_buckets;
+    for (const uint32_t b : req_buckets) {
+        if (b <= 1u || b > 96u || b > top || b > cfg.positions) continue;
+        if (ss::bucket_for(b, b, max_b) != b) continue;
+        if (b > pchunk && b > cfg.max_slots) continue;
+        active_buckets.push_back(b);
+    }
+    if (active_buckets.empty()) return true;
+
+    const auto                    tb0 = std::chrono::steady_clock::now();
+    std::vector<std::vector<float>> dummy_logits;
+    std::vector<int32_t>            dummy_greedy;
+    std::vector<sv::TopkRow>        dummy_topk;
+    for (const uint32_t b : active_buckets) {
+        const auto              tbi = std::chrono::steady_clock::now();
+        std::vector<sv::BatchRow> dummy_rows(b);
+        const bool                single_slot = (b <= pchunk);
+        for (uint32_t k = 0u; k < b; ++k) {
+            sv::BatchRow& r = dummy_rows[k];
+            r.slot_id       = single_slot ? 0u : k;
+            r.position      = single_slot ? static_cast<int32_t>(k) : 0;
+            r.token         = 0;
+            r.want_logits   = false;
+            r.want_greedy   = true;
+            r.want_topk     = false;
+            r.want_tap      = false;
+        }
+        if (!crew.step_batch_reduced(dummy_rows, b, /*zero_overhead_sync=*/true,
+                                     dummy_logits, dummy_greedy, dummy_topk, err)) {
+            err = "bucket=" + std::to_string(b) + ": " + err;
+            return false;
+        }
+        const double b_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tbi).count();
+        std::fprintf(stderr, "[INFO] prewarm: bucket=%u warmed in %.1f ms\n", b, b_ms);
+    }
+    if (!crew.reset(err)) return false;
+    const double tot_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tb0).count();
+    std::fprintf(stderr, "[INFO] prewarm: bucket=%u..%u (%zu buckets) warmed in %.1f ms, KV reset\n",
+                 active_buckets.front(), active_buckets.back(), active_buckets.size(), tot_ms);
     return true;
 }
 
@@ -1131,15 +2071,35 @@ bool serve_v2(Crew& crew, sv::Wire& wire, sv::Inbox& inbox, const Flags& f, cons
     scfg.indexer_active = cfg.indexer;
     if (f.prefill_budget > 0u) {
         scfg.solo_prefill_budget       = f.prefill_budget;
-        scfg.concurrent_prefill_budget = f.prefill_budget;
+        scfg.concurrent_prefill_budget = std::min<uint32_t>(f.prefill_budget, 512u);
+    }
+    if (const char* cb = std::getenv("BANZ_DSV41_CONC_PREFILL_BUDGET"); cb != nullptr && cb[0] != '\0') {
+        char*               end = nullptr;
+        const unsigned long val = std::strtoul(cb, &end, 10);
+        if (end != cb && *end == '\0' && val <= 0xFFFFFFFFul) {
+            scfg.concurrent_prefill_budget =
+                (val == 0ul) ? scfg.solo_prefill_budget : static_cast<uint32_t>(val);
+        }
     }
     scfg.shortest_remaining_prefill_first = !env_eq("BANZ_DSV41_SRPF", "0");
+    const bool cp4_active = banz::dsv41::cp4_prefill_on() && cfg.world == banz::dsv41::kCp4WorldSize;
+    if (cp4_active) {
+        const uint32_t cp4_round_cap = banz::dsv41::kCp4WorldSize * banz::dsv41::kCp4DefaultMaxTp;
+        if (scfg.solo_prefill_budget < cp4_round_cap) {
+            scfg.solo_prefill_budget = cp4_round_cap;
+        }
+    }
     {
         uint32_t pc = 0u;
         std::string pc_err;
-        if (ss::prefill_chunk(pc, pc_err) && pc > 0u &&
-            (scfg.solo_prefill_budget > pc || scfg.concurrent_prefill_budget > pc)) {
-            scfg.max_slot_prefill_chunk = pc;
+        if (ss::prefill_chunk(pc, pc_err) && pc > 0u) {
+            const uint32_t eff_pc =
+                cp4_active ? std::max<uint32_t>(pc, banz::dsv41::kCp4WorldSize *
+                                                        std::min<uint32_t>(pc, banz::dsv41::kCp4DefaultMaxTp))
+                           : pc;
+            if (scfg.solo_prefill_budget > eff_pc || scfg.concurrent_prefill_budget > eff_pc) {
+                scfg.max_slot_prefill_chunk = eff_pc;
+            }
         }
     }
     // Crew handles multi-row batches directly when BANZ_DSV41_BATCH_STEP=1 (and rows.size() > 1).
@@ -1152,13 +2112,18 @@ bool serve_v2(Crew& crew, sv::Wire& wire, sv::Inbox& inbox, const Flags& f, cons
         uint32_t max_b = 0u;
         std::string mb_err;
         if (ss::max_batch_bucket(ss::Kernels::UnpackSram, max_b, mb_err) && max_b > 0u) {
-            loop.set_max_batch_rows(max_b);
+            const uint32_t eff_max_b =
+                cp4_active ? std::max<uint32_t>(max_b, banz::dsv41::kCp4WorldSize *
+                                                           std::min<uint32_t>(max_b, banz::dsv41::kCp4DefaultMaxTp))
+                           : max_b;
+            loop.set_max_batch_rows(eff_max_b);
         }
     }
     if (env_eq("BANZ_RUNNER_TIMING", "1")) {
         loop.set_on_timing([](const sv::RequestTiming& t) { print_timing(t); });
     }
     loop.set_speculation(spec);
+    loop.set_vision(g_vision_tower.ready() ? &g_vision_tower : nullptr);
     loop.set_on_complete([spec] { print_stats("request", spec); });
     return loop.run();
 }
@@ -1173,22 +2138,36 @@ int main(int argc, char** argv) {
         std::fputc('\n', proto);
         std::fflush(proto);
     });
-    Flags          f;
-    std::string    err;
-    dw::EngramHost engram;
-    ss::Config     cfg;
-    size_t         vocab = 0u;
-    sv::mtp::MtpConfig nextn;
-    dw::MarkovTables   markov;
-    if (!parse_flags(argc, argv, f, err) || !prepare(f, engram, cfg, vocab, err) || !parse_nextn(f, cfg, nextn, err) ||
-        !load_drafter(f, cfg, markov, err)) {
+    Flags                   f;
+    std::string             err;
+    dw::EngramHost          engram;
+    EngramResidencyRuntime  engram_res;
+    ss::Config              cfg;
+    size_t                  vocab = 0u;
+    sv::mtp::MtpConfig      nextn;
+    dw::MarkovTables        markov;
+    if (!parse_flags(argc, argv, f, err) || !prepare(f, engram, engram_res, cfg, vocab, err) ||
+        !parse_nextn(f, cfg, nextn, err) || !load_drafter(f, cfg, markov, err)) {
         return refuse(wire, err);
+    }
+    if (device_probe_enabled()) {
+        if (std::getenv("BANZ_DEVICE_PROBE") == nullptr) {
+            ::setenv("BANZ_DEVICE_PROBE", "all", 0);
+        }
+#if defined(BANZ_DECODE_TRACE) && defined(BANZ_DEVICE_TIMELINE)
+        std::fprintf(stderr, "[INFO] BANZ_DSV41_DEVICE_PROBE=1: 50 MHz DEVICE_TICK probe active (BANZ_DEVICE_PROBE=%s)\n",
+                     std::getenv("BANZ_DEVICE_PROBE") ? std::getenv("BANZ_DEVICE_PROBE") : "unset");
+#else
+        std::fprintf(stderr,
+                     "[WARN] BANZ_DSV41_DEVICE_PROBE=1 set, but binary built without -DBANZ_DECODE_TRACE -DBANZ_DEVICE_TIMELINE\n");
+#endif
     }
     wire.put("{\"event\":\"loading\"}");
     const bool batch_step = env_eq("BANZ_DSV41_BATCH_STEP", "1");
     Crew       crew(cfg, vocab, batch_step);
     if (!crew.start(err)) return refuse(wire, "setup: " + err);
-    if (!prewarm(crew, vocab, err)) return refuse(wire, "prewarm: " + err);
+    if (!prewarm(crew, cfg, vocab, err)) return refuse(wire, "prewarm: " + err);
+    crew.mark_warm();
     std::unique_ptr<CardDrafter> drafter;
     if (cfg.mtp) drafter = std::make_unique<CardDrafter>(crew, nextn, std::move(markov), cfg.positions);
     std::optional<sv::SpecDecoder> spec;
@@ -1197,7 +2176,11 @@ int main(int argc, char** argv) {
     print_stats("ready");
     const uint32_t max_slots = sc::clamp_slots(f.max_seqs);
     const bool     proto_v2  = max_slots > 1u || env_eq("BANZ_DSV41_PROTO_V2", "1");
-    wire.put(sv::format_ready(f.tp, max_slots, proto_v2));
+    std::string ready_line = sv::format_ready(f.tp, max_slots, proto_v2);
+    if (env_eq("BANZ_DSV41_PER_STEP_BITMASK", "1")) {
+        ready_line = gm::inject_per_step_vocab_bitmask_cap(std::move(ready_line), true);
+    }
+    wire.put(ready_line);
     std::fprintf(stderr, "[INFO] ready: %u ranks, %u positions, protocol v%u, max_slots=%u, indexer=%s\n",
                  f.tp, cfg.positions, proto_v2 ? 2u : 1u, max_slots, cfg.indexer ? "on" : "off");
     if (proto_v2 && batch_step) {

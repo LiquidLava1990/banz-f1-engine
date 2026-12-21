@@ -57,11 +57,11 @@ namespace banz_mme_flash {
 
 inline constexpr float kLog2E = 1.4426950408889634f;
 // Strict upper bound (< INT32_MAX / 2) for uint32 -> int32 TPC scalar args and
-// wrap-free `q_offset + t_q` / `q_offset + q_last + 1` arithmetic (internal #31 P2-4).
+// wrap-free `q_offset + t_q` / `q_offset + q_last + 1` arithmetic (Opus #31 P2-4).
 inline constexpr uint32_t kMaxFlashIndex = (1u << 30);
 
 // Typed build status stored on OwnedFlashPlan so callers (e.g. chunk auto-halving)
-// do not rely on raw error-message substring matching (internal #31 P2-8).
+// do not rely on raw error-message substring matching (Opus #31 P2-8).
 enum class FlashBuildError : uint8_t {
     kNone                  = 0,
     kInvalidConfig         = 1,
@@ -502,7 +502,7 @@ struct OwnedFlashPlan {
     void free(ge::DirectScalCard& card) noexcept {
         // After a submit/wait failure, deliberately quarantine (do not reclaim)
         // SCAL hbm_shared chain memory so the device cannot fetch reallocated ECBs
-        // while earlier packets may still be running (internal #31 P2-7).
+        // while earlier packets may still be running (Opus #31 P2-7).
         if (!quarantined) {
             for (auto& ch : chains) card.free_prepared_chain(ch);
         }
@@ -570,7 +570,7 @@ struct OwnedFlashPlan {
 namespace detail {
 
 // O(n_bq) tile counter with O(1) closed-form unmasked K-tile math per Q-block.
-// Saturates outputs at UINT32_MAX so tiny tile sizes on huge sequences cannot wrap (internal P2-4).
+// Saturates outputs at UINT32_MAX so tiny tile sizes on huge sequences cannot wrap (Opus 5.5 P2-4).
 inline void count_active_tiles(uint32_t t_q, uint32_t t_kv, uint32_t q_offset,
                                uint32_t window_size, bool causal,
                                uint32_t bq, uint32_t bk,
@@ -1179,7 +1179,6 @@ inline void emit_flash_kv_loop_ops(std::vector<ge::ChainOpSpec>& ops,
         }
     };
 
-    static const bool fa_n1_ovl = (std::getenv("BANZ_PF_FA_N1_OVL") && std::getenv("BANZ_PF_FA_N1_OVL")[0] == '1');
     if (n == 1u) {
         if (include_stage_q) {
             emit_flash_stage_q_op(ops, tpc_meta_out, d, cfg, kh, q_start, w_pro);
@@ -1187,15 +1186,9 @@ inline void emit_flash_kv_loop_ops(std::vector<ge::ChainOpSpec>& ops,
         } else {
             emit_stage_k(0u, w_pro);
         }
-        if (fa_n1_ovl && !sh) {
-            emit_qk(0u, ge::ChainBarrierMode::kWaitTpc);
-            emit_stage_v(0u, ge::ChainBarrierMode::kWaitTpc);
-            emit_sm(0u, ge::ChainBarrierMode::kWaitAll);
-        } else {
-            if (!sh) emit_stage_v(0u, ge::ChainBarrierMode::kNone);
-            emit_qk(0u, ge::ChainBarrierMode::kWaitTpc);
-            emit_sm(0u, ge::ChainBarrierMode::kWaitMme);
-        }
+        if (!sh) emit_stage_v(0u, ge::ChainBarrierMode::kNone);
+        emit_qk(0u, ge::ChainBarrierMode::kWaitTpc);
+        emit_sm(0u, ge::ChainBarrierMode::kWaitMme);
         emit_pv(0u, ge::ChainBarrierMode::kWaitTpc);
         emit_merge(0u, reset_acc_first, finalize_last, ge::ChainBarrierMode::kWaitMme);
     } else if (n == 2u) {
@@ -1234,32 +1227,12 @@ inline void emit_flash_kv_loop_ops(std::vector<ge::ChainOpSpec>& ops,
         emit_stage_k(1u, ge::ChainBarrierMode::kWaitTpc);
         if (!sh) emit_stage_v(0u, ge::ChainBarrierMode::kNone);
 
-        static const int fa_wave_ovl = []() {
-            const char* s = std::getenv("BANZ_PF_FA_WAVE_OVL");
-            return (s && s[0]) ? std::atoi(s) : 0;
-        }();
-        static const bool fa_w12_ovl = (std::getenv("BANZ_PF_FA_W12_OVL") && std::getenv("BANZ_PF_FA_W12_OVL")[0] == '1');
-
         // Sync + Wave 1
         if (!sh) {
-            if (fa_wave_ovl >= 3) {
-                emit_qk(1u, ge::ChainBarrierMode::kWaitAll);
-                emit_sm(0u, ge::ChainBarrierMode::kWaitAll);
-                ops.back().flags |= ge::kChainOpSameGroupAsPrev;
-                emit_stage_k(2u, ge::ChainBarrierMode::kNone);
-                emit_stage_v(1u, ge::ChainBarrierMode::kNone);
-            } else if (fa_w12_ovl) {
-                emit_qk(1u, ge::ChainBarrierMode::kWaitAll);
-                emit_stage_v(1u, ge::ChainBarrierMode::kWaitAll);
-                ops.back().flags |= ge::kChainOpSameGroupAsPrev;
-                emit_sm(0u, ge::ChainBarrierMode::kWaitTpc);
-                emit_stage_k(2u, ge::ChainBarrierMode::kNone);
-            } else {
-                emit_stage_v(1u, ge::ChainBarrierMode::kWaitAll);
-                emit_qk(1u, ge::ChainBarrierMode::kWaitTpc);
-                emit_sm(0u, ge::ChainBarrierMode::kWaitTpc);
-                emit_stage_k(2u, ge::ChainBarrierMode::kNone);
-            }
+            emit_stage_v(1u, ge::ChainBarrierMode::kWaitAll);
+            emit_qk(1u, ge::ChainBarrierMode::kWaitTpc);
+            emit_sm(0u, ge::ChainBarrierMode::kWaitTpc);
+            emit_stage_k(2u, ge::ChainBarrierMode::kNone);
         } else {
             emit_stage_k(2u, ge::ChainBarrierMode::kWaitAll);
             emit_qk(1u, ge::ChainBarrierMode::kWaitTpc);
@@ -1268,27 +1241,11 @@ inline void emit_flash_kv_loop_ops(std::vector<ge::ChainOpSpec>& ops,
 
         // Sync + Wave 2
         if (!sh) {
-            if (fa_wave_ovl >= 3) {
-                emit_qk(2u, ge::ChainBarrierMode::kWaitAll);
-                emit_pv(0u, ge::ChainBarrierMode::kNone);
-                emit_sm(1u, ge::ChainBarrierMode::kWaitAll);
-                ops.back().flags |= ge::kChainOpSameGroupAsPrev;
-                if (n > 3u) emit_stage_k(3u, ge::ChainBarrierMode::kNone);
-                emit_stage_v(2u, ge::ChainBarrierMode::kNone);
-            } else if (fa_w12_ovl) {
-                emit_qk(2u, ge::ChainBarrierMode::kWaitAll);
-                emit_pv(0u, ge::ChainBarrierMode::kNone);
-                emit_stage_v(2u, ge::ChainBarrierMode::kWaitAll);
-                ops.back().flags |= ge::kChainOpSameGroupAsPrev;
-                emit_sm(1u, ge::ChainBarrierMode::kWaitTpc);
-                if (n > 3u) emit_stage_k(3u, ge::ChainBarrierMode::kNone);
-            } else {
-                emit_stage_v(2u, ge::ChainBarrierMode::kWaitAll);
-                emit_qk(2u, ge::ChainBarrierMode::kWaitTpc);
-                emit_pv(0u, ge::ChainBarrierMode::kNone);
-                emit_sm(1u, ge::ChainBarrierMode::kWaitTpc);
-                if (n > 3u) emit_stage_k(3u, ge::ChainBarrierMode::kNone);
-            }
+            emit_stage_v(2u, ge::ChainBarrierMode::kWaitAll);
+            emit_qk(2u, ge::ChainBarrierMode::kWaitTpc);
+            emit_pv(0u, ge::ChainBarrierMode::kNone);
+            emit_sm(1u, ge::ChainBarrierMode::kWaitTpc);
+            if (n > 3u) emit_stage_k(3u, ge::ChainBarrierMode::kNone);
         } else if (n > 3u) {
             emit_stage_k(3u, ge::ChainBarrierMode::kWaitAll);
             emit_qk(2u, ge::ChainBarrierMode::kWaitTpc);
@@ -1299,54 +1256,26 @@ inline void emit_flash_kv_loop_ops(std::vector<ge::ChainOpSpec>& ops,
             emit_qk(2u, ge::ChainBarrierMode::kWaitTpc);
             emit_pv(0u, ge::ChainBarrierMode::kNone);
         }
+
         // Steady state i = 3 .. n - 1
         for (uint32_t i = 3u; i < n; ++i) {
-            if (fa_wave_ovl >= 1) {
-                emit_qk(i, ge::ChainBarrierMode::kWaitAll);
-                emit_pv(i - 2u, ge::ChainBarrierMode::kNone);
-                emit_merge(i - 3u, reset_acc_first && (i == 3u), false,
-                           ge::ChainBarrierMode::kWaitAll);
-                ops.back().flags |= ge::kChainOpSameGroupAsPrev;
-                emit_sm(i - 1u, (fa_wave_ovl >= 2) ? ge::ChainBarrierMode::kNone
-                                                   : ge::ChainBarrierMode::kWaitTpc);
-                if (i + 1u < n) emit_stage_k(i + 1u, ge::ChainBarrierMode::kNone);
-                if (!sh)        emit_stage_v(i, ge::ChainBarrierMode::kNone);
-            } else {
-                emit_merge(i - 3u, reset_acc_first && (i == 3u), false,
-                           ge::ChainBarrierMode::kWaitAll);
-                emit_qk(i, ge::ChainBarrierMode::kWaitTpc);
-                emit_pv(i - 2u, ge::ChainBarrierMode::kNone);
-                emit_sm(i - 1u, ge::ChainBarrierMode::kWaitTpc);
-                if (i + 1u < n) emit_stage_k(i + 1u, ge::ChainBarrierMode::kNone);
-                if (!sh)        emit_stage_v(i, ge::ChainBarrierMode::kNone);
-            }
+            emit_merge(i - 3u, reset_acc_first && (i == 3u), false,
+                       ge::ChainBarrierMode::kWaitAll);
+            emit_qk(i, ge::ChainBarrierMode::kWaitTpc);
+            emit_pv(i - 2u, ge::ChainBarrierMode::kNone);
+            emit_sm(i - 1u, ge::ChainBarrierMode::kWaitTpc);
+            if (i + 1u < n) emit_stage_k(i + 1u, ge::ChainBarrierMode::kNone);
+            if (!sh)        emit_stage_v(i, ge::ChainBarrierMode::kNone);
         }
 
         // Epilogue
-        if (fa_wave_ovl >= 1) {
-            emit_pv(n - 2u, ge::ChainBarrierMode::kWaitAll);
-            emit_merge(n - 3u, reset_acc_first && (n == 3u), false,
-                       ge::ChainBarrierMode::kWaitAll);
-            ops.back().flags |= ge::kChainOpSameGroupAsPrev;
-            emit_sm(n - 1u, (fa_wave_ovl >= 2) ? ge::ChainBarrierMode::kNone
-                                               : ge::ChainBarrierMode::kWaitTpc);
-        } else {
-            emit_merge(n - 3u, reset_acc_first && (n == 3u), false,
-                       ge::ChainBarrierMode::kWaitAll);
-            emit_pv(n - 2u, ge::ChainBarrierMode::kWaitTpc);
-            emit_sm(n - 1u, ge::ChainBarrierMode::kWaitTpc);
-        }
-        static const bool fa_epi_ovl = (std::getenv("BANZ_PF_FA_EPI_OVL") && std::getenv("BANZ_PF_FA_EPI_OVL")[0] == '1');
-        if (fa_wave_ovl >= 3 || fa_epi_ovl) {
-            emit_pv(n - 1u, ge::ChainBarrierMode::kWaitAll);
-            emit_merge(n - 2u, false, false, ge::ChainBarrierMode::kWaitAll);
-            ops.back().flags |= ge::kChainOpSameGroupAsPrev;
-            emit_merge(n - 1u, false, finalize_last, ge::ChainBarrierMode::kWaitAll);
-        } else {
-            emit_merge(n - 2u, false, false, ge::ChainBarrierMode::kWaitAll);
-            emit_pv(n - 1u, ge::ChainBarrierMode::kWaitTpc);
-            emit_merge(n - 1u, false, finalize_last, ge::ChainBarrierMode::kWaitMme);
-        }
+        emit_merge(n - 3u, reset_acc_first && (n == 3u), false,
+                   ge::ChainBarrierMode::kWaitAll);
+        emit_pv(n - 2u, ge::ChainBarrierMode::kWaitTpc);
+        emit_sm(n - 1u, ge::ChainBarrierMode::kWaitTpc);
+        emit_merge(n - 2u, false, false, ge::ChainBarrierMode::kWaitAll);
+        emit_pv(n - 1u, ge::ChainBarrierMode::kWaitTpc);
+        emit_merge(n - 1u, false, finalize_last, ge::ChainBarrierMode::kWaitMme);
     }
 }
 
@@ -1624,7 +1553,7 @@ inline bool validate_index_bounds(const PrefillFlashConfig& cfg,
     return true;
 }
 
-// Wave 7 (internal Vet W6 R2 [P2]): Extract sparse KV-tile lookup & Q-tile segment emission
+// Wave 7 (Opus Vet W6 R2 [P2]): Extract sparse KV-tile lookup & Q-tile segment emission
 // helpers so `build_prefill_flash_plan` stays flat (max nesting <= 2).
 inline uint32_t collect_sparse_kv_tiles(const uint64_t* qt_tile_masks,
                                         uint32_t mask_words,
@@ -2713,7 +2642,7 @@ private:
 };
 
 // Guard preventing stale `unmap_host` / `free_prepared_chain` after card close/reopen
-// (internal P1-1 + R2). Matches `DirectScalCard::free_prepared_chain` ownership semantics:
+// (Opus 5.5 P1-1 + R2). Matches `DirectScalCard::free_prepared_chain` ownership semantics:
 // even if `malloc` reuses the same SCAL handle address on reopen, `open()` assigns a fresh
 // non-zero `scal_instance_id_` while `invalidate_tpc_icache()` (ELF reload) keeps the same
 // `scal_instance_id_` so `clear()` properly unmaps host shadows and frees SCAL HBM.
@@ -2739,7 +2668,7 @@ inline void fnv1a_update_val(uint64_t& h, const T& v) noexcept {
     fnv1a_update_bytes(h, &v, sizeof(T));
 }
 
-// Deterministic 64-bit FNV-1a content hash of an `MmeDescriptorTemplate` (internal P1-2).
+// Deterministic 64-bit FNV-1a content hash of an `MmeDescriptorTemplate` (Opus 5.5 P1-2).
 // Hashes explicit scalar fields (no struct padding) plus primary and per-engine descriptor
 // dword arrays so in-place retunes or binary reloads never alias cached templates.
 inline uint64_t hash_mme_descriptor_template(const ge::MmeDescriptorTemplate& t) noexcept {
@@ -2777,10 +2706,9 @@ inline uint64_t hash_mme_descriptor_template(const ge::MmeDescriptorTemplate& t)
 }
 
 enum class ResidentTemplateKind : uint8_t {
-    kStageQ      = 0u,
-    kEmptyTile   = 1u,
-    kKvLoop      = 2u,
-    kKvLoopWithQ = 3u,
+    kStageQ    = 0u,
+    kEmptyTile = 1u,
+    kKvLoop    = 2u,
 };
 
 struct ResidentTemplateKey {
@@ -2947,7 +2875,7 @@ inline bool copy_h2d_shadow_slice(ge::DirectScalCard& card,
 
 // Resident reusable FlashAttention template cache with optional 2-slot ping-pong double buffering
 // overlapping `pdma_tx` H2D descriptor patching against `compute0` execution (Fable Wave 2 #14).
-// Lifetime requirement (internal P2-1): the bound `DirectScalCard` must outlive this cache, or the
+// Lifetime requirement (Opus 5.5 P2-1): the bound `DirectScalCard` must outlive this cache, or the
 // caller must invoke `clear(card)` before destroying or replacing that `DirectScalCard` instance.
 class PrefillFlashTemplateCache {
 public:
@@ -3009,7 +2937,7 @@ public:
     }
 
     // Call if an `MmeDescriptorCache` is mutated in-place or reloaded: drops memoized
-    // MME lookups AND evicts all idle cached templates (internal P1-2). Inflight or
+    // MME lookups AND evicts all idle cached templates (Opus 5.5 P1-2). Inflight or
     // quarantined slots stay protected until drained or cleared.
     void invalidate_mme_memo(ge::DirectScalCard* card = nullptr) noexcept {
         mme_memo_.clear();
@@ -3072,7 +3000,7 @@ public:
     }
 
     // Clears cached templates. When `free_quarantined == false` (e.g. `reload_tpc_elfs` mid-run,
-    // internal P2-d), idle slots are freed while active quarantined or inflight slots after a timeout
+    // Opus P2-d), idle slots are freed while active quarantined or inflight slots after a timeout
     // remain retained and accounted for until teardown (`free_quarantined == true`).
     void clear(ge::DirectScalCard& card, bool free_quarantined = true) noexcept {
         if (free_quarantined) {
@@ -3144,7 +3072,7 @@ public:
 
         // Invalidate cache cleanly if bound card, SCAL instance, or kernel ELF epoch changed.
         // Preserve active quarantined/inflight slots when only `kernel_epoch_` bumped on the
-        // same open card/SCAL instance (internal P2-d).
+        // same open card/SCAL instance (Opus P2-d).
         if (owner_card_ != nullptr &&
             (owner_card_ != &card || owner_scal_ != card.scal_handle() ||
              kernel_epoch_ != card.kernel_epoch())) {
@@ -3209,14 +3137,14 @@ public:
         const ge::MmeDType mme_dt = cfg.use_fp8_mme ? ge::MmeDType::FP8_143 : ge::MmeDType::BF16;
         // Validate the single chosen `(m_tile, d_head, bk, mme_dt)` pair directly against
         // `mme_cache` once per layer call so in-place descriptor overwrites (same pointer and
-        // same `size()`) never silently alias a stale cached template (internal P1-2).
+        // same `size()`) never silently alias a stale cached template (Opus 5.5 P1-2).
         const auto& mme_pair = refresh_mme_pair(mme_cache, m_tile, cfg.d_head, bk, mme_dt);
         if (!mme_pair.present) {
             return finish_fail(FlashBuildError::kMissingMmeTemplate,
                                "Missing MME template for resident FlashAttn tile");
         }
 
-        // Initialize PreparedChain sync state BEFORE reading `chain_num_tpc()` (internal P1-1).
+        // Initialize PreparedChain sync state BEFORE reading `chain_num_tpc()` (Opus 5.5 P1-1).
         {
             std::string serr;
             if (!card.init_chain_sync(&serr)) {
@@ -3235,13 +3163,7 @@ public:
         const uint32_t max_tmpl = std::max(
             1u, std::min({cfg.resident_max_template_tiles > 0u ? cfg.resident_max_template_tiles : 32u,
                           seg_cap, detail::kFlashMaxResidentTile}));
-        static const uint32_t fa_sync_env = []() -> uint32_t {
-            const char* s = std::getenv("BANZ_PF_FA_SYNC_N");
-            const int v = (s && s[0]) ? std::atoi(s) : 0;
-            return (v >= 1 && v <= 128) ? uint32_t(v) : 0u;
-        }();
-        const uint32_t flush_n = (fa_sync_env > 0u) ? fa_sync_env
-                                                    : ((cfg.sync_every_n_segs > 0u) ? cfg.sync_every_n_segs : 16u);
+        const uint32_t flush_n = (cfg.sync_every_n_segs > 0u) ? cfg.sync_every_n_segs : 16u;
 
         detail::ResidentTemplateKey base_key{};
         base_key.flash_kernel_va     = flash_kernel_va;
@@ -3529,9 +3451,8 @@ public:
                     continue;
                 }
 
-                static const bool fa_inline_q = (std::getenv("BANZ_PF_FA_INLINE_Q") && std::getenv("BANZ_PF_FA_INLINE_Q")[0] == '1');
-                if (!fa_inline_q) {
-                    // Launch compact 1-op StageQ once per (kh, qb) Q-tile into SRAM `sp.q_buf`.
+                // Launch compact 1-op StageQ once per (kh, qb) Q-tile into SRAM `sp.q_buf`.
+                {
                     detail::FlashPatchCallParams pp{&desc, &cfg, kh, q_start, q_last, full_q, 0u, false, false};
                     if (!dispatch_template(detail::ResidentTemplateKind::kStageQ, 0u,
                                            pp, nullptr, nullptr, ecode, emsg)) {
@@ -3547,13 +3468,10 @@ public:
                     const uint32_t n = parts[pi];
                     const bool is_first_sub = (pi == 0u);
                     const bool is_last_sub  = (pi + 1u == parts.size());
-                    const auto tkind = (fa_inline_q && is_first_sub)
-                                           ? detail::ResidentTemplateKind::kKvLoopWithQ
-                                           : detail::ResidentTemplateKind::kKvLoop;
                     detail::FlashPatchCallParams pp{
                         &desc, &cfg, kh, q_start, q_last, full_q,
                         sub_lo, is_first_sub, is_last_sub};
-                    if (!dispatch_template(tkind, n,
+                    if (!dispatch_template(detail::ResidentTemplateKind::kKvLoop, n,
                                            pp, &unm_u32, &sp_u32, ecode, emsg)) {
                         drain_on_error();
                         return finish_fail(ecode, emsg);
@@ -3657,8 +3575,8 @@ private:
             card.free_prepared_chain(sl.ch);
             sl.shadow.reset();
         } else {
-            // Quarantine (internal #31 P2-7) OR stale SCAL instance after close/reopen
-            // (internal P1-1): detach cleanly without calling `unmap_host` or
+            // Quarantine (Opus #31 P2-7) OR stale SCAL instance after close/reopen
+            // (Opus 5.5 P1-1): detach cleanly without calling `unmap_host` or
             // `free_prepared_chain` against a different driver context.
             if (sl.quarantined || sl.inflight || sl.shadow_dev_va != 0ULL) {
                 sl.shadow.detach_leaked();
@@ -3695,10 +3613,8 @@ private:
                              std::string& err_msg) {
         std::vector<ge::ChainOpSpec> ops;
         std::vector<detail::FlashTpcOpMeta> metas;
-        const bool is_kv_loop = (key.kind == detail::ResidentTemplateKind::kKvLoop ||
-                                 key.kind == detail::ResidentTemplateKind::kKvLoopWithQ);
-        const size_t est = is_kv_loop
-                               ? (size_t(key.n_tiles) * (cfg.shared_kv ? 5u : 6u) + 5u)
+        const size_t est = (key.kind == detail::ResidentTemplateKind::kKvLoop)
+                               ? (size_t(key.n_tiles) * (cfg.shared_kv ? 5u : 6u) + 4u)
                                : 4u;
         ops.reserve(est);
         metas.reserve(est);
@@ -3714,7 +3630,7 @@ private:
                 ops, &metas, live_desc, cfg, &mme_pair.qk_tmpl, &mme_pair.pv_tmpl,
                 /*kh=*/0u, /*q_start=*/0u, /*q_last=*/0u, /*full_q=*/false,
                 /*sub_lo=*/0u, key.n_tiles,
-                /*include_stage_q=*/(key.kind == detail::ResidentTemplateKind::kKvLoopWithQ),
+                /*include_stage_q=*/false,
                 /*reset_acc_first=*/true,
                 /*finalize_last=*/true,
                 ge::ChainBarrierMode::kNone, nullptr, nullptr);
@@ -4015,7 +3931,7 @@ inline bool run_prefill_flash_chunked_sync(ge::DirectScalCard& card,
                 built = true;
                 break;
             }
-            // Auto-halve chunk size if SCAL `hbm_shared` descriptor pool is full (internal #31 P2-8).
+            // Auto-halve chunk size if SCAL `hbm_shared` descriptor pool is full (Opus #31 P2-8).
             if (plan.last_error == FlashBuildError::kDescriptorAllocFailed && cur_q > 256u) {
                 cur_q = std::max(256u, (cur_q / 2u) & ~127u);
                 cq = cur_q;

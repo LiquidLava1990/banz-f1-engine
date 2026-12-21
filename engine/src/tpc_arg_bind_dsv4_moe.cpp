@@ -87,6 +87,36 @@ bool planned(Rule& r, const char* name, TensorArg canon, TensorArg& out) {
     return true;
 }
 
+// Same as owned(), enforcing l0cd=0 (bypass_l0=false) so sub-256B unpack and scale loads coalesce in L0.
+bool owned_cached(Rule& r, const char* name, ge::TpcTensorDataType dt, const Size5& size, TensorArg& out) {
+    const TensorArg* v = r.peek(name);
+    if (v == nullptr) {
+        r.fail(std::string("'") + name + "' needs a view: the executor owns its layout");
+        return false;
+    }
+    if (!shape_ok(r, name, *v, dt, size)) return false;
+    out           = *v;
+    out.bypass_l0 = false;
+    r.t_fixed(name, out);
+    return true;
+}
+
+// Same as planned(), enforcing l0cd=0 (bypass_l0=false) on cached inputs and active-plan metadata.
+bool planned_cached(Rule& r, const char* name, TensorArg canon, TensorArg& out) {
+    const TensorArg* v = r.peek(name);
+    if (v != nullptr && !shape_ok(r, name, *v, canon.dtype, canon.size)) return false;
+    const uint64_t* va = r.in.tensors->find_va(name);
+    if (v == nullptr && va == nullptr) {
+        r.fail(std::string("tensor '") + name + "' needs a VA or a view in the tensor table");
+        return false;
+    }
+    out = v ? *v : canon;
+    if (v == nullptr) out.va = *va;
+    out.bypass_l0 = false;
+    r.t_fixed(name, out);
+    return true;
+}
+
 // Outputs (indices from `first_out`) may not overlap any other tensor of the launch.
 std::string alias_of(const std::vector<TensorArg>& b, const std::vector<const char*>& names, std::size_t first_out) {
     for (std::size_t o = first_out; o < b.size(); ++o) {
@@ -130,6 +160,12 @@ void rule_dsv4_moe_dispatch(Rule& r) {
     const uint32_t experts = moe ? moe->n_routed_experts : 0u;
     const TensorArg* rt = r.peek("row_tok");
     const uint32_t   cap = rt ? rt->size[0] : k * t;
+    if (local > 128u && local == experts) {
+        return r.fail("moe dispatch: this rank holds all " + std::to_string(local) + " routed experts (a TP-sharded "
+                      "MoE pack); banz_dsv4_moe_dispatch_i32 takes at most 128 local experts a launch and "
+                      "banz_dsv4_fp4_rgemv_bf16 needs K on the 256 grid (a rank's slice is 576 wide), so the rgemv "
+                      "kernel mode cannot run this pack: boot it with BANZ_DSV41_KERNEL_MODE=unpack_sram");
+    }
     if (k == 0u || k > 16u || local == 0u || local > 128u || experts < local || experts > 512u || t == 0u) {
         return r.fail("moe dispatch needs a MoE payload with top_k 1..16, 1..128 local experts, at most 512 experts "
                       "and at least one row");
@@ -207,13 +243,142 @@ void rule_dsv4_fp4b32_expand(Rule& r) {
     r.space2(k / 256u, n / 32u);
 }
 
+// banz_dsv4_moe_active_plan_i32.c: zero-host-sync on-device active-expert compactor for decode (T in 1..32).
+// topk_ids I32 and topk_w F32 {K, T}; active_e and active_cnt I32 {L}; active_tok I32 and active_w F32
+// {max_slots >= T, L}; meta_out I32 {meta_d0 >= 64}. Strided ownership: e % world == rank, e_local = e / world.
+void rule_dsv4_moe_active_plan(Rule& r) {
+    const auto*    moe     = r.payload<ge::OpMoeDispatchPayload>();
+    const uint32_t k       = moe ? moe->top_k : 0u;
+    const uint32_t local   = moe ? moe->n_local_experts : 0u;
+    const uint32_t experts = moe ? moe->n_routed_experts : 0u;
+    const uint32_t t       = r.in.rows;
+    if (moe == nullptr || k == 0u || k > 16u || local == 0u || local > 128u || experts < local ||
+        (experts % local) != 0u || t == 0u || t > 32u) {
+        return r.fail("moe active plan needs a MoE payload with top_k 1..16, 1..128 local experts dividing "
+                      "n_routed_experts, and rows 1..32");
+    }
+    const uint32_t world = experts / local;
+    const uint32_t rank  = moe->ep_rank;
+    if (world == 0u || rank >= world) {
+        return r.fail("moe active plan: ep_rank " + std::to_string(rank) + " out of range for world " +
+                      std::to_string(world));
+    }
+    const TensorArg* atv       = r.peek("active_tok");
+    const TensorArg* mv        = r.peek("meta_out");
+    const uint32_t   max_slots = atv ? atv->size[0] : t;
+    const uint32_t   meta_d0   = mv ? mv->size[0] : 64u;
+    if (max_slots < t) {
+        return r.fail("moe active plan 'active_tok' holds " + std::to_string(max_slots) + " slots, below rows " +
+                      std::to_string(t));
+    }
+    if (meta_d0 < 64u) {
+        return r.fail("moe active plan 'meta_out' holds " + std::to_string(meta_d0) + " ints, below 64");
+    }
+    std::vector<TensorArg> b(7);
+    const bool ok = planned_cached(r, "topk_ids", tensor_2d(0, kI32, k, t), b[0]) &&
+                    planned_cached(r, "topk_w", tensor_2d(0, kF32, k, t), b[1]) &&
+                    planned_cached(r, "active_e", tensor_1d(0, kI32, local), b[2]) &&
+                    planned_cached(r, "active_cnt", tensor_1d(0, kI32, local), b[3]) &&
+                    planned_cached(r, "active_tok", tensor_2d(0, kI32, max_slots, local), b[4]) &&
+                    planned_cached(r, "active_w", tensor_2d(0, kF32, max_slots, local), b[5]) &&
+                    planned_cached(r, "meta_out", tensor_1d(0, kI32, meta_d0), b[6]);
+    if (!ok) return;
+    const std::string alias =
+        alias_of(b, {"topk_ids", "topk_w", "active_e", "active_cnt", "active_tok", "active_w", "meta_out"}, 2u);
+    if (!alias.empty()) return r.fail("moe active plan: " + alias);
+    r.i32_fixed("num_tokens", static_cast<int32_t>(t));
+    r.i32_fixed("top_k", static_cast<int32_t>(k));
+    r.i32_fixed("n_local", static_cast<int32_t>(local));
+    r.i32_fixed("rank", static_cast<int32_t>(rank));
+    r.i32_fixed("world", static_cast<int32_t>(world));
+    r.space({1u, 1u, 1u});
+}
+
+// banz_dsv4_mxfp4_vmoe_bf16.c: 24-TPC low-batch decode SWZ-0x100 MXFP4 Vector-MoE over the 4D expert_window views.
+// mode 0 (Gate+Up+SwiGLU, P=2): x BF16 {K, T}, w U8 {K/2, N, 2, L}, scale U8 {K/32, N, 2, L}, out BF16 {N, S, AE}.
+// mode 1 (Down+Accum, P=1):     x BF16 {K, S, AE}, w U8 {K/2, N, 1, L}, scale U8 {K/32, N, 1, L}, out F32 {N, T}.
+// Enforces l0cd=0 (bypass_l0=false) on w, scale, x, active_*, and meta_out for 256B HBM cache-line coalescing.
+void rule_dsv4_mxfp4_vmoe(Rule& r) {
+    const auto*      moe   = r.payload<ge::OpMoeDispatchPayload>();
+    const TensorArg* wv    = r.peek("w");
+    const uint32_t   kb    = wv ? wv->size[0] : 0u;
+    const uint32_t   n_dim = wv ? wv->size[1] : 0u;
+    const uint32_t   parts = wv ? wv->size[2] : 0u;
+    const uint32_t   slots = wv ? wv->size[3] : 0u;
+    const uint32_t   k     = 2u * kb;
+    const uint32_t   t     = r.in.rows;
+    const uint32_t   mode  = r.fact_u32("mode", parts == 2u ? 0u : 1u);
+    const uint32_t   flags = r.fact_u32("flags", 0u);
+    if (moe == nullptr || t == 0u || t > 32u || mode > 1u || k == 0u || (k % 256u) != 0u || n_dim == 0u ||
+        slots == 0u || slots > 128u || slots != moe->n_local_experts) {
+        return r.fail("mxfp4 vmoe needs a MoE payload, rows 1..32, mode 0 or 1, and a 'w' view U8 {K/2, N, P, L} "
+                      "with K on the 256 grid and L matching n_local_experts");
+    }
+    if ((flags & ~0xFu) != 0u) {
+        return r.fail("mxfp4 vmoe: unknown flag bits in flags=" + std::to_string(flags));
+    }
+    if (mode == 0u && (parts != 2u || (n_dim % 32u) != 0u)) {
+        return r.fail("mxfp4 vmoe mode 0 needs P=2 (w1,w3) and N a multiple of 32, got P=" + std::to_string(parts) +
+                      ", N=" + std::to_string(n_dim));
+    }
+    if (mode == 1u && (parts != 1u || (n_dim % 64u) != 0u)) {
+        return r.fail("mxfp4 vmoe mode 1 needs P=1 (w2) and N a multiple of 64, got P=" + std::to_string(parts) +
+                      ", N=" + std::to_string(n_dim));
+    }
+    const TensorArg* atv       = r.peek("active_tok");
+    const TensorArg* mv        = r.peek("meta_out");
+    const TensorArg* mid_v     = mode == 0u ? r.peek("out") : r.peek("x");
+    const uint32_t   max_slots = atv ? atv->size[0] : t;
+    const uint32_t   def_ae    = std::min(slots, std::max(1u, moe->top_k * t));
+    const uint32_t   max_ae    = mid_v ? mid_v->size[2] : def_ae;
+    const uint32_t   meta_d0   = mv ? mv->size[0] : 64u;
+    if (max_slots < t) {
+        return r.fail("mxfp4 vmoe 'active_tok' holds " + std::to_string(max_slots) + " slots, below rows " +
+                      std::to_string(t));
+    }
+    if (max_ae == 0u || max_ae > slots) {
+        return r.fail("mxfp4 vmoe max_ae=" + std::to_string(max_ae) + " must be in 1.." + std::to_string(slots));
+    }
+    if (meta_d0 < 64u) {
+        return r.fail("mxfp4 vmoe 'meta_out' holds " + std::to_string(meta_d0) + " ints, below 64");
+    }
+    const TensorArg x_canon   = mode == 0u ? tensor_2d(0, kBf16, k, t) : tensor_3d(0, kBf16, k, max_slots, max_ae);
+    const TensorArg out_canon = mode == 0u ? tensor_3d(0, kBf16, n_dim, max_slots, max_ae) : tensor_2d(0, kF32, n_dim, t);
+    std::vector<TensorArg> b(9);
+    const bool ok = planned_cached(r, "x", x_canon, b[0]) &&
+                    owned_cached(r, "w", kU8, {kb, n_dim, parts, slots, 1u}, b[1]) &&
+                    owned_cached(r, "scale", kU8, {k / 32u, n_dim, parts, slots, 1u}, b[2]) &&
+                    planned_cached(r, "active_e", tensor_1d(0, kI32, slots), b[3]) &&
+                    planned_cached(r, "active_cnt", tensor_1d(0, kI32, slots), b[4]) &&
+                    planned_cached(r, "active_tok", tensor_2d(0, kI32, max_slots, slots), b[5]) &&
+                    planned_cached(r, "active_w", tensor_2d(0, kF32, max_slots, slots), b[6]) &&
+                    planned_cached(r, "meta_out", tensor_1d(0, kI32, meta_d0), b[7]) &&
+                    planned(r, "out", out_canon, b[8]);
+    if (!ok) return;
+    const std::string alias = alias_of(
+        b, {"x", "w", "scale", "active_e", "active_cnt", "active_tok", "active_w", "meta_out", "out"}, 8u);
+    if (!alias.empty()) return r.fail("mxfp4 vmoe: " + alias);
+    r.i32_fixed("mode", static_cast<int32_t>(mode));
+    r.i32_fixed("num_tokens", static_cast<int32_t>(t));
+    r.i32_fixed("flags", static_cast<int32_t>(flags));
+    r.f32("swiglu_limit", 10.0f);
+    if (mode == 0u) {
+        r.space({n_dim / 32u, max_ae, 1u}, {1u, 1u, 1u});
+    } else {
+        r.space({n_dim / 64u, 1u, 1u}, {1u, 1u, 1u});
+    }
+}
+
 } // namespace
 
 void register_dsv4_moe_rules(std::map<std::string, RuleFn, std::less<>>& t) {
-    t["banz_dsv4_fp8b32_expand_bf16"] = rule_dsv4_fp8b32_expand;
-    t["banz_dsv4_moe_dispatch_i32"]   = rule_dsv4_moe_dispatch;
-    t["banz_dsv4_fp4_rgemv_bf16"]     = rule_dsv4_fp4_rgemv;
-    t["banz_dsv4_fp4b32_expand_bf16"] = rule_dsv4_fp4b32_expand;
+    t["banz_dsv4_fp8b32_expand_bf16"]  = rule_dsv4_fp8b32_expand;
+    t["banz_dsv4_moe_dispatch_i32"]    = rule_dsv4_moe_dispatch;
+    t["banz_dsv4_fp4_rgemv_bf16"]      = rule_dsv4_fp4_rgemv;
+    t["banz_dsv4_fp4b32_expand_bf16"]  = rule_dsv4_fp4b32_expand;
+    t["banz_dsv4_moe_active_plan_i32"] = rule_dsv4_moe_active_plan;
+    t["banz_dsv4_mxfp4_vmoe_bf16"]     = rule_dsv4_mxfp4_vmoe;
+    t["banz_dsv4_mxfp4_vmoe_f8"]       = rule_dsv4_mxfp4_vmoe;
 }
 
 } // namespace banz::binders::detail

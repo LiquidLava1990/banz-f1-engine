@@ -355,11 +355,18 @@ void check_dense_parity_flag(const std::string& repo) {
 // ---- Padded row buckets, the reused plan and prepared launches ----
 
 void check_buckets() {
-    const std::vector<std::pair<uint32_t, uint32_t>> cases = {{0u, 0u},   {1u, 1u},   {2u, 4u},   {4u, 4u},  {5u, 8u},  {8u, 8u},
-                                                              {9u, 16u},  {17u, 24u}, {25u, 32u}, {32u, 32u}, {40u, 48u}, {48u, 48u}, {50u, 64u}, {64u, 64u}, {65u, 128u}, {128u, 128u}, {200u, 256u}, {256u, 256u}, {300u, 512u}, {512u, 512u}, {600u, 1024u}, {1024u, 1024u}, {1500u, 2048u}, {2048u, 2048u}, {3000u, 4096u}, {4096u, 4096u}, {5000u, 5000u}};
+    const std::vector<std::pair<uint32_t, uint32_t>> cases = {{0u, 0u},    {1u, 1u},     {2u, 4u},     {4u, 4u},
+                                                              {5u, 5u},    {6u, 6u},     {7u, 8u},     {8u, 8u},
+                                                              {9u, 16u},   {17u, 24u},
+                                                              {25u, 32u},  {32u, 32u},   {40u, 48u},   {48u, 48u},
+                                                              {50u, 64u},  {64u, 64u},   {65u, 72u},   {72u, 72u},   {73u, 96u},   {96u, 96u},
+                                                              {97u, 128u}, {128u, 128u}, {200u, 256u}, {256u, 256u},
+                                                              {300u, 512u},{512u, 512u}, {600u, 1024u},{1024u, 1024u},
+                                                              {1500u, 2048u},{2048u, 2048u},{3000u, 4096u},{4096u, 4096u},
+                                                              {5000u, 5000u}};
     bool ok = true;
     for (const auto& c : cases) ok = ok && banz::padded_row_bucket(c.first) == c.second;
-    check(ok, "rows pad to {1, 4, 8, 16, 24, 32, 64, 128}; 0 stays 0 and past 128 stays exact");
+    check(ok, "rows pad to {1, 4, 5, 6, 8, 16, 24, 32, 48, 64, 96, 128, ..., 4096}; 0 stays 0 and past 4096 stays exact");
 }
 
 void check_reused_plan(const std::string& repo) {
@@ -1481,7 +1488,8 @@ ss::ChunkLimits serving_limits() {
 
 void check_batch_buckets() {
     check(ss::bucket_for(4u, 4u) == 4u && ss::bucket_for(2u, 4u) == 4u && ss::bucket_for(2u, 0u) == 4u &&
-              ss::bucket_for(5u, 4u) == 8u && ss::bucket_for(1u, 0u) == 1u && ss::bucket_for(17u, 0u) == 24u,
+              ss::bucket_for(5u, 4u) == 5u && ss::bucket_for(6u, 4u) == 6u && ss::bucket_for(7u, 4u) == 8u &&
+              ss::bucket_for(1u, 0u) == 1u && ss::bucket_for(17u, 0u) == 24u,
           "a launch pads to the scheduler's bucket when it holds its rows, else to the smallest bucket that does");
     check(ss::bucket_for(4097u, 0u) == 0u && ss::bucket_for(3u, 5000u) == 0u, "no bucket past 4096 rows");
     std::vector<ss::BatchRow> rows;
@@ -3856,6 +3864,158 @@ void check_mtp_v2_parity() {
     }
 }
 
+class CountingWrongDrafts final : public sv::DraftSource {
+public:
+    uint64_t draft_calls = 0u;
+    uint64_t commit_calls = 0u;
+
+    bool draft(uint32_t, int32_t, int32_t anchor, uint32_t depth, std::vector<int32_t>& out, std::string&) override {
+        ++draft_calls;
+        out.assign(depth, anchor == 2 ? 3 : 2);
+        return true;
+    }
+    bool commit(uint32_t, int32_t, uint32_t, std::string&) override {
+        ++commit_calls;
+        return true;
+    }
+};
+
+void check_suffix_drafter_integration() {
+    SpecModel plain_model;
+    sv::SpecStats none;
+    const std::vector<int32_t> plain = run_v2(plain_model, nullptr, none)[0];
+
+    // 1. Default ON (BANZ_DSV41_SUFFIX_DRAFT unset): second chat matching first chat hits suffix trie and skips neural draft.
+    set_env("BANZ_DSV41_SUFFIX_DRAFT", nullptr);
+    {
+        std::vector<std::string> frames;
+        sv::Wire                 wire([&frames](const std::string& l) { frames.push_back(l); });
+        sv::Inbox                inbox(wire, true);
+        SpecModel                model;
+        CountingWrongDrafts      drafts;
+        banz::dsv41::sched::SchedConfig cfg{};
+        cfg.max_slots     = 4u;
+        cfg.max_positions = 512u;
+        sv::BatchLoop   loop(model, wire, inbox, kSpecVocab, cfg);
+        sv::SpecDecoder spec(model, drafts, mt::parse_mtp_config("5"));
+        loop.set_speculation(&spec);
+
+        inbox.line(spec_request(11u, 19u, true));
+        for (int i = 0; i < 100 && (i == 0 || !loop.scheduler().empty()); ++i) {
+            if (!loop.tick()) break;
+        }
+        const uint64_t calls_after_r1 = drafts.draft_calls;
+        inbox.line(spec_request(12u, 19u, true));
+        for (int i = 0; i < 100 && (i == 0 || !loop.scheduler().empty()); ++i) {
+            if (!loop.tick()) break;
+        }
+        const std::vector<int32_t> r1 = frame_tokens(frames, 11u);
+        const std::vector<int32_t> r2 = frame_tokens(frames, 12u);
+        const sv::SpecStats        st = spec.stats();
+        const std::string          sl = sv::format_mtp_stats(st);
+        check(spec.suffix_enabled() && r1 == plain && r2 == plain && st.suffix_hits > 0u &&
+                  st.suffix_accepted > 0u && st.suffix_drafted >= st.suffix_accepted &&
+                  drafts.draft_calls < calls_after_r1 + 4u &&
+                  sl.find("suffix_hits=") != std::string::npos && sl.find("suffix_accepted=") != std::string::npos,
+              "suffix drafter: cross-chat repeat hits trie, skips neural draft, preserves greedy parity");
+    }
+
+    // 2. Sampled suffix propose_batch returns exact q_rows and skips DraftSource::draft_batch.
+    {
+        SpecModel           model;
+        CountingWrongDrafts drafts;
+        sv::SpecDecoder     spec(model, drafts, mt::parse_mtp_config("5"));
+        const std::vector<int32_t> hist{10, 11, 12, 13, 14};
+        spec.observe_chat(100u, hist);
+        spec.forget_chat(100u);
+        const std::vector<int32_t> tail{10, 11};
+        spec.observe_chat(101u, tail);
+        std::vector<sv::SpecLane> lanes{sv::SpecLane{0u, 2, 11, {}, 0u, 0u, {}, {}, 101u, false}};
+        banz::spec::SampleShape   sampled{};
+        sampled.temperature = 0.8f;
+        const std::vector<sv::DraftReq> reqs{
+            sv::DraftReq{0u, 2, 11, 3u, sampled, banz::spec::DrawKey{42u, 101u}, 0u, 101u}};
+        std::vector<sv::BatchRow> brows;
+        std::string               err;
+        const bool                ok = spec.propose_batch(lanes, {0u}, reqs, brows, err);
+        check(ok && lanes[0].from_suffix && lanes[0].drafts == std::vector<int32_t>({12, 13, 14}) &&
+                  lanes[0].q_rows.size() == 3u && drafts.draft_calls == 0u,
+              "suffix drafter: sampled propose_batch emits lossless q_rows with 0 neural draft calls: " + err);
+    }
+
+    // 3. BANZ_DSV41_SUFFIX_DRAFT=0 disables suffix drafting cleanly.
+    set_env("BANZ_DSV41_SUFFIX_DRAFT", "0");
+    {
+        SpecModel           model;
+        CountingWrongDrafts drafts;
+        sv::SpecDecoder     spec(model, drafts, mt::parse_mtp_config("5"));
+        const std::vector<int32_t> hist{10, 11, 12, 13, 14};
+        spec.observe_chat(200u, hist);
+        spec.forget_chat(200u);
+        const std::vector<int32_t> tail{10, 11};
+        spec.observe_chat(201u, tail);
+        sv::SpecLane              lane{0u, 2, 11, {}, 0u, 0u, {}, {}, 201u, false};
+        std::vector<sv::BatchRow> brows;
+        std::string               err;
+        const bool                ok = spec.propose(lane, 3u, brows, err);
+        check(!spec.suffix_enabled() && ok && !lane.from_suffix && spec.stats().suffix_hits == 0u &&
+                  drafts.draft_calls == 1u,
+              "BANZ_DSV41_SUFFIX_DRAFT=0 disables suffix trie and routes to neural draft");
+    }
+    set_env("BANZ_DSV41_SUFFIX_DRAFT", nullptr);
+}
+
+void check_goodput_k_integration() {
+    SpecModel     plain_model;
+    sv::SpecStats none;
+    const std::vector<int32_t> plain = run_v2(plain_model, nullptr, none)[0];
+
+    set_env("BANZ_DSV41_SUFFIX_DRAFT", "0");
+    set_env("BANZ_DSV41_GOODPUT_K", "1");
+    set_env("BANZ_SPEC_STEP_CURVE", "1:10.0:3.0,2:12.0:3.0");
+    {
+        std::vector<std::string> frames;
+        sv::Wire                 wire([&frames](const std::string& l) { frames.push_back(l); });
+        sv::Inbox                inbox(wire, true);
+        SpecModel                model;
+        CountingWrongDrafts      drafts;
+        banz::dsv41::sched::SchedConfig cfg{};
+        cfg.max_slots     = 4u;
+        cfg.max_positions = 512u;
+        sv::BatchLoop   loop(model, wire, inbox, kSpecVocab, cfg);
+        sv::SpecDecoder spec(model, drafts, mt::parse_mtp_config("5"));
+        loop.set_speculation(&spec);
+
+        inbox.line(spec_request(31u, 19u, true));
+        for (int i = 0; i < 100 && (i == 0 || !loop.scheduler().empty()); ++i) {
+            if (!loop.tick()) break;
+        }
+        const std::vector<int32_t> got = frame_tokens(frames, 31u);
+        check(spec.goodput_enabled() && got == plain && spec.stats().verifies < 12u,
+              "BANZ_DSV41_GOODPUT_K=1 shrinks K on 0%-accept high-entropy slot while keeping exact tokens (" +
+                  std::to_string(spec.stats().verifies) + " verifies)");
+
+        // Per-slot differentiation: high-accept chat keeps drafts while low-accept chat shrinks K.
+        sv::SpecDecoder spec2(model, drafts, mt::parse_mtp_config("5"));
+        sv::SpecLane hi{0u, 1, 5, {6, 7, 8, 9, 10}, 0u, 0u, {}, {}, 501u, false};
+        sv::SpecLane lo{1u, 1, 5, {6, 7, 8, 9, 10}, 0u, 0u, {}, {}, 502u, false};
+        const std::vector<int32_t> hi_toks{6, 7, 8, 9, 10, 11};
+        const std::vector<int32_t> lo_toks{2, 2, 2, 2, 2, 2};
+        std::string                err;
+        for (int k = 0; k < 4; ++k) {
+            check(spec2.accept_greedy(hi, hi_toks, err), "goodput hi accept");
+            check(spec2.accept_greedy(lo, lo_toks, err), "goodput lo accept");
+        }
+        const std::vector<uint32_t> ks = spec2.plan_depths({501u, 502u}, {0u, 1u}, {5u, 5u});
+        check(ks.size() == 2u && ks[0] > ks[1] && ks[1] == 0u,
+              "BANZ_DSV41_GOODPUT_K=1 keeps K=" + std::to_string(ks[0]) + " on high-accept lane and shrinks K=" +
+                  std::to_string(ks[1]) + " on low-accept lane");
+    }
+    set_env("BANZ_DSV41_GOODPUT_K", nullptr);
+    set_env("BANZ_SPEC_STEP_CURVE", nullptr);
+    set_env("BANZ_DSV41_SUFFIX_DRAFT", nullptr);
+}
+
 } // namespace
 
 // ---- The DSpark graphs (Wave 13): commit and draft plans, rings, tap rows, the Markov head, fail closed ----
@@ -4335,6 +4495,8 @@ int main(int argc, char** argv) {
     check_mtp_verify_room();
     check_mtp_v1_parity();
     check_mtp_v2_parity();
+    check_suffix_drafter_integration();
+    check_goodput_k_integration();
     check_mtp_plans(repo);
     check_mtp_graph_shape(repo);
     check_mtp_real_toc(repo);

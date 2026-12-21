@@ -4,6 +4,7 @@
 
 #include "banz/layer_graph.hpp"
 
+#include "banz/dsv41_moe_layout.hpp"
 #include "banz/dsv41_mtp_graph.hpp"
 
 #include <algorithm>
@@ -2071,6 +2072,7 @@ private:
     MoeCost   moe_cost(const MoeDims& d, uint32_t top_k, MmeDType moe_mme_dt) const;
     void      add_moe_shared_experts(LayerPlan& plan, SramSpan scratch);
     uint32_t  add_dsv41_moe(LayerPlan& plan);
+    bool      dsv41_tp_sharded_moe() const;
     LayerOpNode dsv41_moe_node(int32_t L, const char* name, const char* kernel, const MoeDims& d);
     LayerOpNode dsv41_rgemv_node(int32_t L, const char* name, const MoeDims& d, uint32_t k, uint32_t n);
     bool        dsv41_compact_experts();
@@ -3339,11 +3341,15 @@ void LayerGraph::Compiler::add_moe_shared_experts(LayerPlan& plan, SramSpan scra
 // Under BANZ_DSV41_KERNEL_MODE=rgemv the routed experts run compact instead: K3's sparse dispatch packs this rank's
 // picks into rows grouped by local expert, then K2b's FP4 routed GEMV runs up and down over the stored expert window
 // (no BF16 expand, idle experts cost nothing); the router, SwiGLU and combine stay as they are.
+// Under sharding.ep_mode kTpShardedExperts (a TP-sharded MoE pack) the rank holds every routed expert at its
+// 1 / world slice of the intermediate: the routed GEMMs take all experts at that width (384 x 576 at TP4, the same B
+// rows as 96 x 2304 on the up projection), and the FFN all-reduce sums the ranks' slices of each expert.
 uint32_t LayerGraph::Compiler::add_dsv41_moe(LayerPlan& plan) {
     const auto     L       = static_cast<int32_t>(plan.logical_layer_id);
     const MoeDims  d       = moe_dims(spec, opts, rows, tp);
-    const uint32_t inter   = spec.ffn.moe.moe_intermediate_size;
-    const uint32_t sh_i    = (spec.ffn.moe.shared_intermediate_size > 0u ? spec.ffn.moe.shared_intermediate_size : inter) *
+    const uint32_t whole   = spec.ffn.moe.moe_intermediate_size;
+    const uint32_t inter   = dsv41_tp_sharded_moe() ? d.moe_inter_local : whole;
+    const uint32_t sh_i    = (spec.ffn.moe.shared_intermediate_size > 0u ? spec.ffn.moe.shared_intermediate_size : whole) *
                           std::max(1u, spec.ffn.moe.n_shared_experts);
     const bool     compact = dsv41_compact_experts();
     const auto gemm = [&](const char* role, uint32_t k, uint32_t n, MmeDType out, uint32_t batch) {
@@ -3369,7 +3375,12 @@ uint32_t LayerGraph::Compiler::add_dsv41_moe(LayerPlan& plan) {
     gemm("dsv4_shared_up", H, sh_i * 2u, MmeDType::BF16, 1u);
     plan.ops.push_back(dsv41_moe_node(L, "moe_shared_act", "banz_dsv4_swiglu_q32_bf16", d));
     gemm("dsv4_shared_down", sh_i, H, MmeDType::BF16, 1u);
-    return inter;
+    return whole;
+}
+
+// The layers' routed experts are TP-sharded (banz/dsv41_moe_layout.hpp): every rank holds a slice of every expert.
+bool LayerGraph::Compiler::dsv41_tp_sharded_moe() const {
+    return tp > 1u && spec.sharding.ep_mode == banz::dsv41::kTpShardedExperts;
 }
 
 // One TPC launch of the 1214 MoE (router, slots, SwiGLU, combine). Its MoE payload carries what the binder rules
@@ -3378,11 +3389,11 @@ LayerOpNode LayerGraph::Compiler::dsv41_moe_node(int32_t L, const char* name, co
     OpMoeDispatchPayload mp = moe_dispatch_payload(d);
     mp.router_kernel                  = kernel;
     mp.act_kernel                     = "";
-    mp.moe_inter_local                = spec.ffn.moe.moe_intermediate_size;
+    mp.moe_inter_local                = dsv41_tp_sharded_moe() ? d.moe_inter_local : spec.ffn.moe.moe_intermediate_size;
     mp.use_arc_conditional_activation = false;
     mp.use_mme_rmw_accum              = false;
     mp.rmw_user_data                  = 0u;
-    mp.ep_rank                        = opts.rank;
+    mp.ep_rank                        = dsv41_tp_sharded_moe() ? 0u : opts.rank; // TP-sharded: one owner world
     mp.dense_local_rows               = true;
     const uint64_t bytes = static_cast<uint64_t>(rows) * H * sizeof(float);
     return tpc_op(L, LayerOpKind::OpMoeDispatch, name, SramSpan{},

@@ -274,6 +274,19 @@ void test_step4_rules() {
               !bind_dsv4("banz_dsv4_moe_slots_f32", 5u, vas({"topk_ids", "topk_w", "route_w", "slot_row"}), p, &err,
                          0u, 0u, &odd),
           "moe slots: a rank outside the world and experts that do not split evenly are refused");
+    // A TP-sharded rank holds all 384 experts under their own ids: one owner world, shift 0, rank 0.
+    const ge::OpMoeDispatchPayload all = dense_moe(384u, 0u);
+    check(bind_dsv4("banz_dsv4_moe_slots_f32", 5u, vas({"topk_ids", "topk_w", "route_w", "slot_row"}), p, &err, 0u,
+                    0u, &all) &&
+              p.tensors[2].dim_0_size == 384u && p.tensors[2].dim_1_size == 5u &&
+              p.srfs == (std::vector<uint32_t>{6u, 0u, 0u}),
+          "moe slots: route_w [384, 5] for a rank that holds every expert (top_k 6, rank 0, shift 0): " + err);
+    ge::OpMoeDispatchPayload over = dense_moe(385u, 0u);
+    over.n_routed_experts         = 385u;
+    check(!bind_dsv4("banz_dsv4_moe_slots_f32", 5u, vas({"topk_ids", "topk_w", "route_w", "slot_row"}), p, &err,
+                     0u, 0u, &over) &&
+              err.find("at most 384 local experts") != std::string::npos,
+          "moe slots: more local experts than the kernel's 384 are refused naming the bound: " + err);
     check(bind_dsv4("banz_dsv4_swiglu_q32_bf16", 5u, vas({"gate_up", "route_w", "out"}), p, &err, 0u, 0u, &rank3) &&
               p.tensors[0].dim_0_size == 4608u && p.tensors[0].dim_1_size == 480u && p.tensors[1].dim_0_size == 480u,
           "routed SwiGLU: 96 dense local rows a token, [4608, 480]: " + err);

@@ -5,6 +5,7 @@
 #include "banz/dsv41_weights.hpp"
 
 #include <algorithm>
+#include <exception>
 #include <filesystem>
 
 #ifdef __linux__
@@ -166,8 +167,43 @@ weights::PlanRequest request_for(const CardUpload& up, uint32_t rank, std::vecto
     req.sharding.rank             = rank;
     req.sharding.ep_mode          = up.ep_mode;
     req.sharding.n_routed_experts = up.n_routed_experts;
+    req.sharding.tp_sharded_moe   = up.tp_sharded_moe;
     req.budget                    = up.budget;
     return req;
+}
+
+// Expert 0's `w1.weight` of the first layer the TOC lists; nullptr when it lists none.
+const ge::BnzwTensorEntry* first_expert0_w1(const ge::BnzwManifest& toc) {
+    const std::string tail = ".ffn.experts.0.w1.weight";
+    for (const ge::BnzwTensorEntry& e : toc.tensors) {
+        const bool layer = e.name.rfind("layers.", 0) == 0;
+        if (layer && e.name.size() > tail.size() && e.name.compare(e.name.size() - tail.size(), tail.size(), tail) == 0) {
+            return &e;
+        }
+    }
+    return nullptr;
+}
+
+// Rank `rank`'s layout from its file's TOC; false with the cause when the file does not open or read.
+bool rank_file_layout(const weights::PackManifest& man, uint32_t rank, const MoeModelDims& m, MoePackLayout& out,
+                      std::string* err) {
+    const weights::PackRankFile* file = man.rank_entry(rank);
+    if (file == nullptr) return fail(err, "manifest.json has no entry for rank " + std::to_string(rank));
+    ge::BnzwLoader loader;
+    std::string    why;
+    try {
+        if (!loader.open((std::filesystem::path(man.dir) / file->file).string(), false, &why)) {
+            return fail(err, file->file + " does not open: " + why);
+        }
+    } catch (const std::exception& e) {
+        return fail(err, file->file + " does not read: " + e.what());
+    }
+    return moe_layout_of_toc(loader.manifest(), m, out, &why) || fail(err, file->file + ": " + why);
+}
+
+bool same_layout(const MoePackLayout& a, const MoePackLayout& b) {
+    return a.tp_sharded_moe == b.tp_sharded_moe && a.moe_local_inter == b.moe_local_inter &&
+           a.moe_local_experts == b.moe_local_experts;
 }
 
 // A piece report's tensors as piece_name(name, rank); refuses one outside the shared prefixes.
@@ -237,6 +273,45 @@ std::vector<weights::PlanRequest> card_requests(const CardUpload& up) {
 }
 
 std::string piece_name(const std::string& name, uint32_t rank) { return name + "@r" + std::to_string(rank); }
+
+bool moe_layout_of_toc(const ge::BnzwManifest& toc, const MoeModelDims& m, MoePackLayout& out, std::string* err) {
+    if (!toc.moe_layout.empty()) return parse_moe_layout(toc.moe_layout, m, out, err);
+    const ge::BnzwTensorEntry* w1 = first_expert0_w1(toc);
+    if (w1 == nullptr) return parse_moe_layout({}, m, out, err);
+    return moe_layout_from_w1_shape(w1->shape, m, out, err);
+}
+
+bool read_moe_pack_layout(const std::string& pack, const MoeModelDims& m, MoePackLayout& out, std::string* err,
+                          int32_t only_rank) {
+    out = MoePackLayout{};
+    weights::PackManifest man;
+    std::string           why;
+    if (!weights::read_pack_manifest(pack, man, &why)) return fail(err, why);
+    if (man.world_size != static_cast<uint32_t>(m.world)) {
+        return fail(err, pack + " was packed for TP" + std::to_string(man.world_size) + ", the plan runs TP" +
+                             std::to_string(m.world));
+    }
+    if (!man.moe_layout.empty()) return parse_moe_layout(man.moe_layout, m, out, &why) || fail(err, why);
+    if (only_rank >= 0) return rank_file_layout(man, static_cast<uint32_t>(only_rank), m, out, err);
+    for (uint32_t rank = 0; rank < man.world_size; ++rank) {
+        MoePackLayout one;
+        if (!rank_file_layout(man, rank, m, one, err)) return false;
+        if (rank > 0u && !same_layout(one, out)) {
+            return fail(err, "rank " + std::to_string(rank) + " stores its routed experts " +
+                                 (one.tp_sharded_moe ? "TP-sharded" : "whole (EP)") + ", rank 0 does not: " + pack +
+                                 " mixes two pack builds");
+        }
+        if (rank == 0u) out = one;
+    }
+    return true;
+}
+
+CardUpload with_moe_layout(CardUpload up, const MoePackLayout& layout) {
+    up.tp_sharded_moe    = layout.tp_sharded_moe;
+    up.moe_local_inter   = layout.moe_local_inter;
+    up.moe_local_experts = layout.moe_local_experts;
+    return up;
+}
 
 bool merge_card_weights(const CardUpload& up, const std::vector<weights::UploadReport>& reports,
                         ge::BnzwWeightMap& out, std::string* err) {

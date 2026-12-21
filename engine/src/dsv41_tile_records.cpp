@@ -528,22 +528,25 @@ const ge::OpMoeDispatchPayload* compact_payload(const ge::LayerOpNode& node, con
 }
 
 // One compact GEMM's window: K inputs, Nh outputs a part, its parts (w1 and w3 for up, w2 for down), and whose
-// experts: local expert l is global expert world * l + rank.
+// experts: local expert l is global expert MoeRankShard::expert_id(l) (world * l + rank on an EP pack, l itself on a
+// TP-sharded one, where the intermediate side of K or Nh is this rank's slice).
 struct WindowGeom {
     int32_t                  layer = 0;
-    uint32_t                 k = 0u, nh = 0u, world = 1u, rank = 0u, local = 0u;
+    uint32_t                 k = 0u, nh = 0u, local = 0u;
+    MoeRankShard             shard;
     std::vector<const char*> parts;
+
+    uint32_t expert_id(uint32_t l) const noexcept { return static_cast<uint32_t>(shard.expert_id(l)); }
 };
 
 WindowGeom window_geom(const ge::LayerGraph& graph, const ge::LayerOpNode& node, const ge::OpMoeDispatchPayload& mp) {
-    const ge::ModelGraphSpec& s  = graph.spec();
-    const bool                up = node.name == kMoeUpOp;
-    WindowGeom                g;
+    const bool up = node.name == kMoeUpOp;
+    WindowGeom g;
+    g.shard = moe_rank_shard(graph);
+    const auto hidden = graph.spec().hidden_size, inter = static_cast<uint32_t>(g.shard.moe_local_inter);
     g.layer = node.layer_id;
-    g.k     = up ? s.hidden_size : s.ffn.moe.moe_intermediate_size;
-    g.nh    = up ? s.ffn.moe.moe_intermediate_size : s.hidden_size;
-    g.world = std::max(1u, graph.world_size());
-    g.rank  = graph.options().rank;
+    g.k     = up ? hidden : inter;
+    g.nh    = up ? inter : hidden;
     g.local = mp.n_local_experts;
     g.parts = up ? std::vector<const char*>{"w1", "w3"} : std::vector<const char*>{"w2"};
     return g;
@@ -555,7 +558,7 @@ std::string expert_tensor(int32_t layer, uint32_t expert, const char* part, cons
 
 // Where local expert l's part p `what` ("weight" or "scale") was uploaded; 0 when it was not.
 uint64_t part_va(const Sources& s, const WindowGeom& g, uint32_t l, size_t p, const char* what) {
-    const auto it = s.find(expert_tensor(g.layer, g.world * l + g.rank, g.parts[p], what));
+    const auto it = s.find(expert_tensor(g.layer, g.expert_id(l), g.parts[p], what));
     return it == s.end() ? 0u : it->second;
 }
 
@@ -592,7 +595,7 @@ std::string grid_check(const Sources& s, const WindowGeom& g, const char* what, 
         for (size_t p = 0; p < g.parts.size(); ++p) {
             const uint64_t want = w.base + p * w.s2 + uint64_t(l) * w.s3;
             if (part_va(s, g, l, p, what) == want) continue;
-            return grid_text(g, what) + ": " + expert_tensor(g.layer, g.world * l + g.rank, g.parts[p], what) +
+            return grid_text(g, what) + ": " + expert_tensor(g.layer, g.expert_id(l), g.parts[p], what) +
                    " is not on one spacing (the upload must keep every local expert's w1, w2, w3 tensors at one " +
                    "spacing as B4's pack orders them; K2b reads the window as one view)";
         }
@@ -615,7 +618,10 @@ ExpertWindow expert_window(const Sources& s, const WindowGeom& g) {
     if (x.error.empty()) x.error = grid_check(s, g, "weight", w);
     if (x.error.empty()) x.error = grid_steps(s, g, "scale", uint64_t(sb) * g.nh, c);
     if (x.error.empty()) x.error = grid_check(s, g, "scale", c);
-    if (x.error.empty() && ((c.base | c.s2 | c.s3 | sb) & 3u) != 0u) x.error = grid_text(g, "scale") + " is off 4 B";
+    if (x.error.empty() && ((c.base | c.s2 | c.s3 | sb) & 3u) != 0u) {
+        x.error = grid_text(g, "scale") + " is off 4 B (" + std::to_string(sb) + " scale bytes a row; " + kRgemvKernel +
+                  " loads scales by 4 B words, so K must be a multiple of 128)";
+    }
     if (!x.error.empty()) return x;
     const auto s2 = static_cast<uint32_t>(w.s2), s3 = static_cast<uint32_t>(w.s3);
     x.w        = binders::tensor_4d_strided(w.base, ge::kTpcDtUint8, wb, g.nh, parts, g.local, wb, s2, s3);
@@ -696,15 +702,15 @@ bool uses_rgemv(const ge::LayerGraph& graph) noexcept {
 }
 
 std::vector<WeightSlot> expert_window_slots(const ge::LayerGraph& graph) {
-    const ge::ModelGraphSpec& s     = graph.spec();
-    const int64_t             h     = s.hidden_size, inter = s.ffn.moe.moe_intermediate_size;
-    const uint32_t            world = std::max(1u, graph.world_size()), rank = graph.options().rank;
-    std::vector<WeightSlot>   out;
+    const MoeRankShard      shard = moe_rank_shard(graph);
+    const int64_t           h     = graph.spec().hidden_size, inter = shard.moe_local_inter;
+    std::vector<WeightSlot> out;
     for (const auto& [layer, local] : compact_layers(graph)) {
         for (uint32_t l = 0; l < local; ++l) {
-            add_part_slots(layer, world * l + rank, "w1", inter, h, out);
-            add_part_slots(layer, world * l + rank, "w2", h, inter, out);
-            add_part_slots(layer, world * l + rank, "w3", inter, h, out);
+            const auto expert = static_cast<uint32_t>(shard.expert_id(l));
+            add_part_slots(layer, expert, "w1", inter, h, out);
+            add_part_slots(layer, expert, "w2", h, inter, out);
+            add_part_slots(layer, expert, "w3", inter, h, out);
         }
     }
     return out;
@@ -713,11 +719,12 @@ std::vector<WeightSlot> expert_window_slots(const ge::LayerGraph& graph) {
 std::vector<int32_t> expert_owner_table(const ge::LayerGraph& graph) {
     const std::vector<std::pair<int32_t, uint32_t>> layers = compact_layers(graph);
     if (layers.empty()) return {};
-    const uint32_t       world = std::max(1u, graph.world_size()), rank = graph.options().rank;
-    const uint32_t       local = layers.front().second;
+    const MoeRankShard   shard = moe_rank_shard(graph);
+    const int64_t        local = layers.front().second;
     std::vector<int32_t> owner(graph.spec().ffn.moe.n_routed_experts, -1);
     for (uint32_t e = 0; e < owner.size(); ++e) {
-        if (e % world == rank && e / world < local) owner[e] = static_cast<int32_t>(e / world);
+        const int64_t l = shard.local_of(e);
+        if (l >= 0 && l < local) owner[e] = static_cast<int32_t>(l);
     }
     return owner;
 }

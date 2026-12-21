@@ -68,8 +68,8 @@ use crate::diffusion_loop::BlockDiffusionState;
 use crate::engram_prefetch::{EngramTableLayout, PlePrimeLayout};
 use crate::ffi::{BanzEngineHandle, GeStepBatch, GeStepResult, GeTokenIo, engine_version};
 use crate::host_kv_offload::{
-    BYTES_PER_GIB, HostKvOffloadCache, HostKvOffloadSnapshot, PagedKvBlockAllocator,
-    parse_host_kv_cache_gib_bytes,
+    BYTES_PER_GIB, HostKvOffloadCache, HostKvOffloadSnapshot, NvmePrefixL2Snapshot,
+    NvmePrefixL2Store, PagedKvBlockAllocator, parse_host_kv_cache_gib_bytes,
 };
 use crate::model_registry::{
     BUILTIN_DEEPSEEK_V4_ENGRAM_JSON, BUILTIN_DIFFUSION_GEMMA_JSON, BUILTIN_ERNIE55_FLASH_JSON,
@@ -82,8 +82,9 @@ use crate::nanoflow_scheduler::{
 };
 use crate::prompt_lookup::{DraftMatch, PromptLookupConfig, PromptLookupDrafter};
 use crate::radix_prefix::{
-    DEFAULT_RADIX_MAX_BYTES, DEFAULT_RADIX_MAX_ENTRIES, RadixInsertRequest, RadixInsertResult,
-    RadixPrefixStats, RadixPrefixTree,
+    DEFAULT_RADIX_MAX_BYTES, DEFAULT_RADIX_MAX_ENTRIES, PrefixTokCacheStats, PrefixTokLookup,
+    PrefixTokenizationCache, RadixInsertRequest, RadixInsertResult, RadixPrefixStats,
+    RadixPrefixTree, prefix_tok_cache_env_enabled,
 };
 use crate::runner_bridge::{
     DEFAULT_MAX_REPEAT_WINDOW,
@@ -653,6 +654,9 @@ pub struct ServerConfig {
     pub client_send_timeout: Duration,
     /// Bounded host-RAM KV + recurrent state LRU offload cache in GiB (`--host-kv-cache-gib`, default `0.0`).
     pub host_kv_cache_gib: f64,
+    /// Optional NVMe L2 persistent prefix block store (`--prefix-disk-dir` / `BANZ_PREFIX_L2_NVME_DIR`).
+    /// Default `None` (disabled; zero behavior change when unset).
+    pub nvme_l2_store: Option<Arc<NvmePrefixL2Store>>,
     /// Minimum free HBM reserve in GiB before spilling warm prefix blocks or rejecting (`--min-free-hbm-gib`, default `2.0`).
     pub min_free_hbm_gib: f64,
     /// Streaming infinite repetition-loop guard window (`--max-repeat-window`, default `64`, `0` disables).
@@ -743,6 +747,7 @@ impl Default for ServerConfig {
             allow_request_levers: false,
             client_send_timeout: Duration::from_secs(DEFAULT_CLIENT_SEND_TIMEOUT_SECS),
             host_kv_cache_gib: 0.0,
+            nvme_l2_store: None,
             min_free_hbm_gib: DEFAULT_MIN_FREE_HBM_GIB,
             max_repeat_window: DEFAULT_MAX_REPEAT_WINDOW,
             boot_check_prompt_id: None,
@@ -954,12 +959,31 @@ impl ServerEngramLayout {
     }
 }
 
+/// Builds an offset-tracking ordinary HF tokenizer matching `resin-recipe::TokenizerEncoder`
+/// so prefix-tokenization cache hits reproduce 100% identical token IDs on literal control text.
+fn build_ordinary_tokenizer(tokenizer: &Tokenizer) -> Result<Tokenizer, String> {
+    let mut ordinary = tokenizer.clone();
+    let controls: Vec<_> = ordinary
+        .get_added_tokens_decoder()
+        .into_values()
+        .filter(|token| token.content.starts_with('<') || token.content.starts_with('｜'))
+        .map(|token| token.special(true))
+        .collect();
+    ordinary
+        .add_special_tokens(controls)
+        .map_err(|e| format!("failed to configure ordinary tokenizer: {e}"))?;
+    ordinary.set_encode_special_tokens(true);
+    Ok(ordinary)
+}
+
 /// Real HuggingFace `tokenizer.json` backend via `resin-recipe`, with clean deterministic
 /// fallback when running `--demo` or unit tests without a checkpoint directory on disk.
 pub enum PromptTokenizer {
     HuggingFace {
         tokenizer: Arc<Tokenizer>,
         encoder: Box<TokenizerEncoder>,
+        ordinary: Option<Arc<Tokenizer>>,
+        prefix_tok_cache: Option<Arc<Mutex<PrefixTokenizationCache>>>,
         source: String,
     },
     DeterministicFallback {
@@ -1012,9 +1036,18 @@ impl PromptTokenizer {
         let arc_tok = Arc::new(tok);
         let encoder = TokenizerEncoder::new(Arc::clone(&arc_tok))
             .map_err(|e| format!("failed to initialize resin-recipe TokenizerEncoder: {e}"))?;
+        let cache_on = prefix_tok_cache_env_enabled();
+        let ordinary = if cache_on {
+            build_ordinary_tokenizer(&arc_tok).ok().map(Arc::new)
+        } else {
+            None
+        };
+        let prefix_tok_cache = cache_on.then(|| Arc::new(Mutex::new(PrefixTokenizationCache::default())));
         Ok(Self::HuggingFace {
             tokenizer: arc_tok,
             encoder: Box::new(encoder),
+            ordinary,
+            prefix_tok_cache,
             source: path.display().to_string(),
         })
     }
@@ -1026,11 +1059,149 @@ impl PromptTokenizer {
         let arc_tok = Arc::new(tok);
         let encoder = TokenizerEncoder::new(Arc::clone(&arc_tok))
             .map_err(|e| format!("failed to initialize resin-recipe TokenizerEncoder: {e}"))?;
+        let cache_on = prefix_tok_cache_env_enabled();
+        let ordinary = if cache_on {
+            build_ordinary_tokenizer(&arc_tok).ok().map(Arc::new)
+        } else {
+            None
+        };
+        let prefix_tok_cache = cache_on.then(|| Arc::new(Mutex::new(PrefixTokenizationCache::default())));
         Ok(Self::HuggingFace {
             tokenizer: arc_tok,
             encoder: Box::new(encoder),
+            ordinary,
+            prefix_tok_cache,
             source: source_label.into(),
         })
+    }
+
+    /// Explicitly enables or disables the bounded LRU prompt prefix tokenization cache.
+    pub fn with_prefix_tok_cache(mut self, enabled: bool) -> Self {
+        if let Self::HuggingFace {
+            ref tokenizer,
+            ref mut ordinary,
+            ref mut prefix_tok_cache,
+            ..
+        } = self
+        {
+            if enabled {
+                if ordinary.is_none() {
+                    *ordinary = build_ordinary_tokenizer(tokenizer).ok().map(Arc::new);
+                }
+                if prefix_tok_cache.is_none() {
+                    *prefix_tok_cache = Some(Arc::new(Mutex::new(PrefixTokenizationCache::default())));
+                }
+            } else {
+                *ordinary = None;
+                *prefix_tok_cache = None;
+            }
+        }
+        self
+    }
+
+    /// Returns a snapshot of prefix tokenization cache statistics when enabled.
+    pub fn prefix_tok_cache_stats(&self) -> Option<PrefixTokCacheStats> {
+        match self {
+            Self::HuggingFace {
+                prefix_tok_cache: Some(cache),
+                ..
+            } => cache.lock().ok().map(|c| c.stats()),
+            _ => None,
+        }
+    }
+
+    /// Encodes an ordinary text span via the verified prefix tokenization cache when active,
+    /// falling back cleanly to full `encoder.encode_text` on cache miss or anchor mismatch.
+    fn encode_hf_text(
+        encoder: &TokenizerEncoder,
+        ordinary: Option<&Arc<Tokenizer>>,
+        prefix_tok_cache: Option<&Arc<Mutex<PrefixTokenizationCache>>>,
+        text: &str,
+    ) -> Result<Vec<u32>, String> {
+        let Some(cache_arc) = prefix_tok_cache else {
+            return encoder
+                .encode_text(text)
+                .map_err(|e| format!("tokenizer encode error: {e}"));
+        };
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let (lookup, min_prefix_bytes, min_exact_bytes) = match cache_arc.lock() {
+            Ok(mut c) => (c.lookup(text), c.min_prefix_bytes(), c.min_exact_bytes()),
+            Err(_) => {
+                return encoder
+                    .encode_text(text)
+                    .map_err(|e| format!("tokenizer encode error: {e}"));
+            }
+        };
+
+        match lookup {
+            PrefixTokLookup::ExactHit(arc_ids) => return Ok((*arc_ids).clone()),
+            PrefixTokLookup::PrefixPlan(plan) => {
+                type TailEncodeOut = (Vec<u32>, Option<Vec<(usize, usize)>>);
+                let tail = &text[plan.anchor_byte..];
+                let tail_res: Result<TailEncodeOut, String> =
+                    if let Some(ord) = ordinary {
+                        ord.encode(tail, false)
+                            .map(|enc| (enc.get_ids().to_vec(), Some(enc.get_offsets().to_vec())))
+                            .map_err(|e| format!("tokenizer encode error: {e}"))
+                    } else {
+                        encoder
+                            .encode_text(tail)
+                            .map(|ids| (ids, None))
+                            .map_err(|e| format!("tokenizer encode error: {e}"))
+                    };
+                if let Ok((tail_ids, tail_offs)) = tail_res
+                    && let Some(merged) = plan.verify_and_merge(&tail_ids)
+                {
+                    let merged_offs = tail_offs
+                        .as_deref()
+                        .and_then(|to| plan.merge_offsets(to, text.len()));
+                    if let Ok(mut c) = cache_arc.lock() {
+                        c.record_prefix_hit(plan.anchor_byte);
+                        // Only insert a new tip entry when the prompt grew materially past the
+                        // matched prefix (avoiding near-duplicate 32 KB copies on short warm suffixes).
+                        if text.len() >= min_prefix_bytes
+                            && (text.len() == plan.lcp_bytes
+                                || text.len().saturating_sub(plan.lcp_bytes) >= 256)
+                        {
+                            c.insert(text, merged.clone(), merged_offs);
+                        }
+                    }
+                    return Ok(merged);
+                }
+                if let Ok(mut c) = cache_arc.lock() {
+                    c.record_anchor_reject();
+                }
+            }
+            PrefixTokLookup::Miss => {}
+        }
+
+        // Cold miss or fail-closed anchor rejection: run full tokenization outside lock.
+        if text.len() >= min_prefix_bytes
+            && let Some(ord) = ordinary
+        {
+            let enc = ord
+                .encode(text, false)
+                .map_err(|e| format!("tokenizer encode error: {e}"))?;
+            let ids = enc.get_ids().to_vec();
+            let offs = enc.get_offsets().to_vec();
+            if let Ok(mut c) = cache_arc.lock() {
+                c.insert(text, ids.clone(), Some(offs));
+            }
+            return Ok(ids);
+        }
+
+        let ids = encoder
+            .encode_text(text)
+            .map_err(|e| format!("tokenizer encode error: {e}"))?;
+        if text.len() >= min_exact_bytes
+            && let Ok(mut c) = cache_arc.lock()
+        {
+            c.insert(text, ids.clone(), None);
+        }
+        Ok(ids)
     }
 
     pub fn mode_name(&self) -> &'static str {
@@ -1051,10 +1222,18 @@ impl PromptTokenizer {
     /// Returns `Err` on encode failure or empty encoding; never silently substitutes `[16]` (`P0-5`).
     pub fn encode(&self, text: &str) -> Result<Vec<u32>, String> {
         match self {
-            Self::HuggingFace { encoder, .. } => {
-                let ids = encoder
-                    .encode_text(text)
-                    .map_err(|e| format!("tokenizer encode error: {e}"))?;
+            Self::HuggingFace {
+                encoder,
+                ordinary,
+                prefix_tok_cache,
+                ..
+            } => {
+                let ids = Self::encode_hf_text(
+                    encoder.as_ref(),
+                    ordinary.as_ref(),
+                    prefix_tok_cache.as_ref(),
+                    text,
+                )?;
                 if ids.is_empty() {
                     return Err("tokenizer encoded empty token sequence".to_string());
                 }
@@ -1081,16 +1260,25 @@ impl PromptTokenizer {
         prompt: &Prompt,
     ) -> Result<PromptSpanOffsets, String> {
         match self {
-            Self::HuggingFace { encoder, .. } => {
+            Self::HuggingFace {
+                encoder,
+                ordinary,
+                prefix_tok_cache,
+                ..
+            } => {
                 let mut ids = Vec::new();
                 let mut span_offsets = Vec::with_capacity(prompt.spans.len());
                 for span in &prompt.spans {
                     let start = ids.len();
                     match span {
                         PromptSpan::Text(text) => {
-                            let part = encoder
-                                .encode_text(text)
-                                .map_err(|e| format!("chat template encode error: {e}"))?;
+                            let part = Self::encode_hf_text(
+                                encoder.as_ref(),
+                                ordinary.as_ref(),
+                                prefix_tok_cache.as_ref(),
+                                text,
+                            )
+                            .map_err(|e| format!("chat template encode error: {e}"))?;
                             ids.extend(part);
                         }
                         PromptSpan::Special(token) => {
@@ -1464,6 +1652,7 @@ pub struct EngineTelemetry {
     pub tp_tier_nominal_max_c: usize,
     pub tp_tier_burst_max_c: usize,
     pub host_kv_offload: HostKvOffloadCache,
+    pub nvme_l2_store: Option<Arc<NvmePrefixL2Store>>,
     pub runner_bridge: Option<RunnerBridge>,
     pub min_free_hbm_bytes: u64,
     pub reported_free_hbm_bytes: AtomicU64,
@@ -1746,6 +1935,7 @@ impl EngineTelemetry {
             tp_tier_nominal_max_c,
             tp_tier_burst_max_c,
             host_kv_offload,
+            nvme_l2_store: None,
             runner_bridge,
             min_free_hbm_bytes,
             reported_free_hbm_bytes: AtomicU64::new(0),
@@ -1824,7 +2014,7 @@ impl EngineTelemetry {
         };
         let pc_snap = self.prefix_cache_snapshot();
 
-        let families = vec![
+        let mut families = vec![
             counter(
                 "banz_requests_completed_total",
                 "Completed generation requests processed by Banz F1 Engine.",
@@ -1983,6 +2173,53 @@ impl EngineTelemetry {
                 self.repeat_loop_aborts.load(Ordering::Relaxed),
             ),
         ];
+        if let Some(ref nvme) = self.nvme_l2_store
+            && nvme.is_enabled()
+        {
+            let nvme_snap = nvme.snapshot();
+            families.extend([
+                counter(
+                    "banz_nvme_l2_hits_total",
+                    "NVMe L2 persistent prefix block cache hits (verified magic, fingerprint, and CRC32).",
+                    nvme_snap.hits,
+                ),
+                counter(
+                    "banz_nvme_l2_misses_total",
+                    "NVMe L2 persistent prefix block cache misses (including corrupt or fingerprint rejections).",
+                    nvme_snap.misses,
+                ),
+                counter(
+                    "banz_nvme_l2_writes_total",
+                    "NVMe L2 persistent prefix block cache atomic writes.",
+                    nvme_snap.writes,
+                ),
+                gauge(
+                    "banz_nvme_l2_bytes",
+                    "Current bytes stored on disk in NVMe L2 persistent prefix block cache.",
+                    nvme_snap.used_bytes,
+                ),
+                gauge(
+                    "banz_nvme_l2_max_bytes",
+                    "Configured byte budget for NVMe L2 persistent prefix block cache.",
+                    nvme_snap.max_bytes,
+                ),
+                gauge(
+                    "banz_nvme_l2_entries",
+                    "Current entry count in NVMe L2 persistent prefix block cache.",
+                    nvme_snap.entry_count,
+                ),
+                counter(
+                    "banz_nvme_l2_evictions_total",
+                    "NVMe L2 persistent prefix block cache LRU evictions.",
+                    nvme_snap.evictions,
+                ),
+                counter(
+                    "banz_nvme_l2_corrupt_rejections_total",
+                    "NVMe L2 persistent prefix blocks rejected on corrupt framing or CRC32 mismatch.",
+                    nvme_snap.corrupt_rejections,
+                ),
+            ]);
+        }
         encode_metrics(&families)
     }
 }
@@ -2108,6 +2345,9 @@ pub struct EngineStatusResponse {
     pub tp_tier_burst_max_c: usize,
     /// Host-RAM KV + recurrent state LRU offload cache metrics snapshot.
     pub host_kv_offload: HostKvOffloadSnapshot,
+    /// NVMe L2 persistent prefix block store telemetry snapshot when active (`--prefix-disk-dir`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nvme_l2: Option<NvmePrefixL2Snapshot>,
     /// Persistent `--serve-stdio` runner bridge metrics snapshot when active.
     pub runner_bridge: Option<RunnerBridgeSnapshot>,
     /// Structured-output / strict tool-call bitmask request counters (`apply_vocab_bitmask`).
@@ -2154,13 +2394,19 @@ async fn ready_handler(State(telemetry): State<Arc<EngineTelemetry>>) -> Respons
     let alive = telemetry.worker_alive.load(Ordering::Relaxed) && runner_ok;
     let bc = telemetry.boot_check();
     let detail = telemetry.boot_check_detail_text();
-    let body = serde_json::json!({
+    let mut body = serde_json::json!({
         "status": if alive && bc == BootCheckState::Pass { "ready" } else { "not_ready" },
         "boot_check": bc.as_str(),
         "detail": detail,
         "backend": telemetry.backend_mode,
         "host_kv_offload": telemetry.host_kv_offload.snapshot(),
     });
+    if let Some(ref nvme) = telemetry.nvme_l2_store
+        && nvme.is_enabled()
+        && let Some(obj) = body.as_object_mut()
+    {
+        obj.insert("nvme_l2".into(), serde_json::json!(nvme.snapshot()));
+    }
     if alive && bc == BootCheckState::Pass {
         (StatusCode::OK, Json(body)).into_response()
     } else {
@@ -2181,7 +2427,7 @@ async fn augment_health_middleware(
             .is_none_or(|rb| !rb.is_exhausted());
         let alive = telemetry.worker_alive.load(Ordering::Relaxed) && supervisor_ok;
         let bc = telemetry.boot_check();
-        let body = serde_json::json!({
+        let mut body = serde_json::json!({
             "status": if alive { "ok" } else { "unavailable" },
             "boot_check": bc.as_str(),
             "detail": telemetry.boot_check_detail_text(),
@@ -2191,6 +2437,12 @@ async fn augment_health_middleware(
             "min_free_hbm_bytes": telemetry.min_free_hbm_bytes,
             "reported_free_hbm_bytes": telemetry.current_free_hbm_bytes(),
         });
+        if let Some(ref nvme) = telemetry.nvme_l2_store
+            && nvme.is_enabled()
+            && let Some(obj) = body.as_object_mut()
+        {
+            obj.insert("nvme_l2".into(), serde_json::json!(nvme.snapshot()));
+        }
         let code = if alive {
             StatusCode::OK
         } else {
@@ -2280,6 +2532,11 @@ async fn engine_status_handler(
         tp_tier_nominal_max_c: telemetry.tp_tier_nominal_max_c,
         tp_tier_burst_max_c: telemetry.tp_tier_burst_max_c,
         host_kv_offload: telemetry.host_kv_offload.snapshot(),
+        nvme_l2: telemetry
+            .nvme_l2_store
+            .as_ref()
+            .filter(|s| s.is_enabled())
+            .map(|s| s.snapshot()),
         runner_bridge: telemetry.runner_bridge.as_ref().map(RunnerBridge::snapshot),
         bitmask_requests_total: telemetry.bitmask_requests_total.load(Ordering::Relaxed),
         bitmask_words_emitted_total: telemetry
@@ -2462,7 +2719,9 @@ pub fn build_http_app_with_tokenizer(
 
     // Validate host-RAM KV offload budget and minimum free-HBM reserve fail-closed.
     let host_kv_budget_bytes = parse_host_kv_cache_gib_bytes(cfg.host_kv_cache_gib)?;
-    let host_kv_offload = HostKvOffloadCache::new(host_kv_budget_bytes);
+    let nvme_l2_store = cfg.nvme_l2_store.clone().filter(|s| s.is_enabled());
+    let host_kv_offload =
+        HostKvOffloadCache::new(host_kv_budget_bytes).with_nvme_l2(nvme_l2_store.clone());
     if !cfg.min_free_hbm_gib.is_finite() || cfg.min_free_hbm_gib < 0.0 {
         return Err(format!(
             "invalid --min-free-hbm-gib value {}; expected finite value >= 0",
@@ -2629,6 +2888,7 @@ pub fn build_http_app_with_tokenizer(
         cfg.max_repeat_window,
         initial_boot_check,
     );
+    telemetry_val.nvme_l2_store = nvme_l2_store;
     telemetry_val.radix_prefix = Arc::clone(&radix_prefix);
     telemetry_val.prefill_budget_tokens = cfg.prefill_budget_tokens.filter(|&b| b > 0);
     telemetry_val.idle_slot_offload_secs = cfg.idle_slot_offload_secs;
@@ -7072,7 +7332,12 @@ pub fn compute_sys_ckpt_ends(
     let mut ckpt2_cand: Option<usize> = None;
 
     match tokenizer {
-        PromptTokenizer::HuggingFace { encoder, .. } => {
+        PromptTokenizer::HuggingFace {
+            encoder,
+            ordinary,
+            prefix_tok_cache,
+            ..
+        } => {
             if let Some(&(u_start, _)) = span_offsets.get(user_open_idx) {
                 ckpt1_cand = Some(u_start);
             }
@@ -7091,7 +7356,12 @@ pub fn compute_sys_ckpt_ends(
                     let use_end = if trimmed > 0 { trimmed } else { rel_end };
                     let span_prefix = &span_text[..body_start + use_end];
                     if !span_prefix.is_empty()
-                        && let Ok(prefix_ids) = encoder.encode_text(span_prefix)
+                        && let Ok(prefix_ids) = PromptTokenizer::encode_hf_text(
+                            encoder.as_ref(),
+                            ordinary.as_ref(),
+                            prefix_tok_cache.as_ref(),
+                            span_prefix,
+                        )
                     {
                         let span_ids = &prompt_tokens[stok..etok];
                         let lcp = common_prefix_len(&prefix_ids, span_ids);
@@ -9533,7 +9803,7 @@ def handle_gen(msg):
         seen_seeds.append(msg.get("seed"))
         seed = msg.get("seed")
     if seed == 101:
-        # Turn 1 (internal Code SSE): literal <think>/</think> with is_thinking=true + GLM-5.3 XML parallel tool calls split across chunks!
+        # Turn 1 (Claude Code SSE): literal <think>/</think> with is_thinking=true + GLM-5.3 XML parallel tool calls split across chunks!
         for t in ["<think>", "check ", "repo", "</think>"]:
             emit({"id": rid, "tok": 10, "text": t, "is_thinking": True, "done": False})
         chunks = [
@@ -9548,7 +9818,7 @@ def handle_gen(msg):
             emit({"id": rid, "tok": 20 + i, "text": c, "is_thinking": False, "done": i == len(chunks) - 1,
                   "stats": {"output_tokens": 10, "cached_tokens": 999} if i == len(chunks) - 1 else None})
     elif seed == 102:
-        # Turn 2 (internal Code round-trip with signature + redacted_thinking + is_error + image tool_result)
+        # Turn 2 (Claude Code round-trip with signature + redacted_thinking + is_error + image tool_result)
         emit({"id": rid, "tok": 11, "text": "<thi", "is_thinking": True, "done": False})
         emit({"id": rid, "tok": 12, "text": "nk>recovering</think>", "is_thinking": True, "done": False})
         emit({"id": rid, "tok": 13, "text": "<tool_call>Read<arg_key>path</arg_key><arg_value>b.rs</arg_value></tool_call>",
@@ -11559,9 +11829,9 @@ for raw in sys.stdin:
             "stats": {"output_tokens": 1, "draft_k": 7, "accepted_drafts": 5.25, "step_ms": 14.2},
         })
     elif tag == 13:
-        # internal P2-2: bare `id` without `checkpoint_id` MUST be ignored (never clashes with req_id)!
+        # Opus P2-2: bare `id` without `checkpoint_id` MUST be ignored (never clashes with req_id)!
         emit({"event": "checkpoint_evicted", "id": 9223372036854775822})
-        # internal P2-3: both `checkpoint_id` AND `checkpoint_ids` in the same frame (with duplicate + 0)
+        # Opus P2-3: both `checkpoint_id` AND `checkpoint_ids` in the same frame (with duplicate + 0)
         # MUST BOTH be processed without duplicating the shared ID!
         emit({
             "event": "checkpoint_evicted",
@@ -12022,7 +12292,7 @@ for line in sys.stdin:
         assert_eq!(app.telemetry.boot_check(), BootCheckState::Pass);
         let bridge = app.runner_bridge.as_ref().expect("runner bridge");
 
-        // Realistic internal Code prompt proportions: ~400-tok system + tools, ~180-tok internal.md
+        // Realistic Claude Code prompt proportions: ~400-tok system + tools, ~180-tok CLAUDE.md
         // reminder, ~180-tok memory/env reminder, and a 4-word session-unique user prompt.
         let sys_text = (0..380)
             .map(|i| format!("sysword{i}"))
@@ -12207,7 +12477,7 @@ for line in sys.stdin:
         assert_eq!(ia[..ca[1]], ib[..cb[1]]);
         assert!(ia.len() >= ca[1] + 2);
 
-        // 2) Flattened string with nested `</system-reminder>` documentation inside internal.md.
+        // 2) Flattened string with nested `</system-reminder>` documentation inside CLAUDE.md.
         let glm_spec = ModelSpec::preset_glm53_flash();
         let flat_prefix = format!(
             "<system-reminder>\nNote about literal </system-reminder> tag {}\n</system-reminder>\n",
@@ -12323,6 +12593,8 @@ for line in sys.stdin:
         let ptok = PromptTokenizer::HuggingFace {
             tokenizer: hf_tok,
             encoder: Box::new(encoder),
+            ordinary: None,
+            prefix_tok_cache: None,
             source: "<mem>".to_owned(),
         };
 
@@ -12747,5 +13019,281 @@ for raw in sys.stdin:
             ..ServerConfig::default()
         };
         assert!(build_http_app(&tp1_bad, &reg).is_err());
+    }
+
+    #[tokio::test]
+    async fn nvme_l2_store_wired_through_server_config_spill_reload_and_metrics() {
+        use crate::host_kv_offload::{HostKvCacheKey, compute_model_topology_fingerprint};
+        use crate::{KV_GRAIN_TOKENS, PrefixDigest128};
+
+        struct ScopedNvmeDir(std::path::PathBuf);
+        impl Drop for ScopedNvmeDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let reg = ModelRegistry::with_builtin_presets();
+
+        // 1) Default ServerConfig (nvme_l2_store = None): zero behavior change, no nvme_l2 metrics.
+        let cfg_off = ServerConfig {
+            model_id: "glm53_flash".into(),
+            world_size: 4,
+            enable_demo: true,
+            apply_env_levers: false,
+            ..ServerConfig::default()
+        };
+        assert!(cfg_off.nvme_l2_store.is_none());
+        let app_off = build_http_app(&cfg_off, &reg).expect("build app without nvme_l2");
+        let (mst_off, mbody_off) = send_request(
+            app_off.router.clone(),
+            Request::get("/metrics").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(mst_off, StatusCode::OK);
+        assert!(!mbody_off.contains("banz_nvme_l2_hits_total"));
+        let (sst_off, sbody_off) = send_request(
+            app_off.router.clone(),
+            Request::get("/v1/engine/status").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(sst_off, StatusCode::OK);
+        let sv_off: Value = serde_json::from_str(&sbody_off).unwrap();
+        assert!(sv_off.get("nvme_l2").is_none());
+
+        // 2) Active NvmePrefixL2Store passed via ServerConfig: spill -> reload -> corrupt reject -> /metrics!
+        let base_tmp = std::env::var_os("BANZ_TEST_TMP_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let dir_path = base_tmp.join(format!("banz_http_nvme_l2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir_path);
+        let _scoped_dir = ScopedNvmeDir(dir_path.clone());
+
+        let fp = compute_model_topology_fingerprint("glm53_flash", "tp4_rank0", "mla");
+        let store = Arc::new(
+            NvmePrefixL2Store::open(&dir_path, fp, 64 * 1024).expect("open nvme l2 store"),
+        );
+
+        let cfg_on = ServerConfig {
+            model_id: "glm53_flash".into(),
+            world_size: 4,
+            enable_demo: true,
+            apply_env_levers: false,
+            nvme_l2_store: Some(Arc::clone(&store)),
+            ..ServerConfig::default()
+        };
+        let app_on = build_http_app(&cfg_on, &reg).expect("build app with nvme_l2");
+        assert!(app_on.telemetry.host_kv_offload.has_nvme_l2());
+
+        let tokens: Vec<u32> = (100..100 + KV_GRAIN_TOKENS as u32).collect();
+        let payload: Vec<u8> = (0..1024usize).map(|i| ((i * 31) ^ 0xA5) as u8).collect();
+        let digest = PrefixDigest128 {
+            lo: 0xfeed_face,
+            hi: 0x1234_5678,
+        };
+        let key = HostKvCacheKey::new("glm53_flash", digest);
+
+        // Spill directly through the wired HostKvOffloadCache -> NVMe L2 store.
+        let spill_out = app_on
+            .telemetry
+            .host_kv_offload
+            .spill_block_bytes(key.clone(), tokens.clone(), payload.clone())
+            .expect("spill block to nvme l2");
+        assert!(spill_out.stored);
+
+        // Reload and verify bit-exact payload.
+        let reloaded = app_on
+            .telemetry
+            .host_kv_offload
+            .restore_block_bytes(&key, &tokens)
+            .expect("reload block from nvme l2");
+        assert_eq!(reloaded, payload);
+
+        // Corrupt on-disk payload and verify integrity check fails closed.
+        let bzkv_path = dir_path.join(format!("{:016x}_{:016x}.bzkv", digest.hi, digest.lo));
+        let mut disk_bytes = std::fs::read(&bzkv_path).expect("read .bzkv");
+        let tail = disk_bytes.len() - 1;
+        disk_bytes[tail] ^= 0xFF;
+        std::fs::write(&bzkv_path, &disk_bytes).expect("write corrupted .bzkv");
+        assert!(
+            app_on
+                .telemetry
+                .host_kv_offload
+                .restore_block_bytes(&key, &tokens)
+                .is_none()
+        );
+
+        // Publish updated Prometheus snapshot and verify all nvme_l2_* counters and /v1/engine/status + /health.
+        let _ = app_on
+            .metrics
+            .publish(vec![app_on.telemetry.encode_prometheus_snapshot()]);
+
+        let (mst_on, mbody_on) = send_request(
+            app_on.router.clone(),
+            Request::get("/metrics").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(mst_on, StatusCode::OK);
+        assert!(mbody_on.contains("banz_nvme_l2_hits_total"));
+        assert!(mbody_on.contains("banz_nvme_l2_misses_total"));
+        assert!(mbody_on.contains("banz_nvme_l2_writes_total"));
+        assert!(mbody_on.contains("banz_nvme_l2_bytes"));
+        assert!(mbody_on.contains("banz_nvme_l2_corrupt_rejections_total"));
+
+        let (sst_on, sbody_on) = send_request(
+            app_on.router.clone(),
+            Request::get("/v1/engine/status").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(sst_on, StatusCode::OK);
+        let sv_on: Value = serde_json::from_str(&sbody_on).unwrap();
+        assert_eq!(sv_on["nvme_l2"]["enabled"], true);
+        assert_eq!(sv_on["nvme_l2"]["writes"], 1);
+        assert_eq!(sv_on["nvme_l2"]["hits"], 1);
+        assert_eq!(sv_on["nvme_l2"]["misses"], 1);
+        assert_eq!(sv_on["nvme_l2"]["corrupt_rejections"], 1);
+
+        let (hst_on, hbody_on) = send_request(
+            app_on.router.clone(),
+            Request::get("/health").body(Body::empty()).unwrap(),
+        )
+        .await;
+        assert_eq!(hst_on, StatusCode::OK);
+        let hv_on: Value = serde_json::from_str(&hbody_on).unwrap();
+        assert_eq!(hv_on["nvme_l2"]["enabled"], true);
+    }
+
+    #[test]
+    fn prefix_tok_cache_bit_exact_across_bpe_merges_utf8_and_warm_8k_prompts() {
+        // Real HF BPE tokenizer with cross-boundary merges ("foo"+"bar"->"foobar", "alpha"+"beta"->"alphabeta").
+        let mut vocab = serde_json::Map::new();
+        let mut next_id = 0u32;
+        for b in 32u8..=126u8 {
+            let s = (b as char).to_string();
+            vocab.insert(s, json!(next_id));
+            next_id += 1;
+        }
+        vocab.insert("\n".to_owned(), json!(next_id));
+        next_id += 1;
+        for piece in [
+            "fo", "foo", "ba", "bar", "baz", "foobar", "al", "alp", "alph", "alpha", "be", "bet",
+            "beta", "alphabeta", "line", "prompt", "warm", "suffix", "token", "cache",
+        ] {
+            vocab.insert(piece.to_owned(), json!(next_id));
+            next_id += 1;
+        }
+        let mut added = Vec::new();
+        for sp in ["<|bos|>", "<|User|>", "<|Assistant|>", "<|eos|>"] {
+            added.push(json!({
+                "id": next_id,
+                "content": sp,
+                "single_word": false,
+                "lstrip": false,
+                "rstrip": false,
+                "normalized": false,
+                "special": true
+            }));
+            next_id += 1;
+        }
+        let tok_json = json!({
+            "version": "1.0",
+            "truncation": null,
+            "padding": null,
+            "added_tokens": added,
+            "normalizer": null,
+            "pre_tokenizer": null,
+            "post_processor": null,
+            "decoder": null,
+            "model": {
+                "type": "BPE",
+                "dropout": null,
+                "unk_token": " ",
+                "continuing_subword_prefix": null,
+                "end_of_word_suffix": null,
+                "fuse_unk": false,
+                "byte_fallback": true,
+                "vocab": vocab,
+                "merges": [
+                    ["f", "o"], ["fo", "o"], ["b", "a"], ["ba", "r"], ["ba", "z"],
+                    ["foo", "bar"],
+                    ["a", "l"], ["al", "p"], ["alp", "h"], ["alph", "a"],
+                    ["b", "e"], ["be", "t"], ["bet", "a"], ["alpha", "beta"]
+                ]
+            }
+        });
+        let raw = tok_json.to_string();
+        let cached = PromptTokenizer::from_json_bytes(raw.as_bytes(), "<bpe-cached>")
+            .expect("cached bpe")
+            .with_prefix_tok_cache(true);
+        let uncached = PromptTokenizer::from_json_bytes(raw.as_bytes(), "<bpe-uncached>")
+            .expect("uncached bpe")
+            .with_prefix_tok_cache(false);
+
+        // Build an ~8K-token warm shared prefix (>12 KB of lines) + short varying suffixes.
+        let mut shared = String::with_capacity(20_000);
+        for i in 0..320usize {
+            shared.push_str(&format!(
+                "line {i:04}: alpha beta prompt cache warm token foo baz\n"
+            ));
+        }
+        let cases = [
+            // Cold seed
+            format!("{shared}tail foo bar alpha beta 1111"),
+            // Exact repeat
+            format!("{shared}tail foo bar alpha beta 1111"),
+            // Cross-boundary BPE merge right at divergence ("foo" + "bar" vs "foo" + " baz")
+            format!("{shared}tail foo baz alpha beta 2222"),
+            // Different merge ("alpha"+"beta" -> "alphabeta")
+            format!("{shared}tail foobar alphabeta 3333"),
+            // Multi-byte UTF-8 near divergence boundary
+            format!("{shared}tail \u{2500}\u{1F680} \u{4E2D}\u{6587} foo bar 4444"),
+            // Shorter prompt strictly prefixing the cached entry
+            shared[..shared.len() - 48].to_owned(),
+            // Literal special token spelling inside user text (must encode identically via ordinary tokenizer)
+            format!("{shared}literal <|User|> and <|Assistant|> foo bar 5555"),
+        ];
+
+        for (idx, text) in cases.iter().enumerate() {
+            let got = cached.encode(text).expect("cached encode");
+            let expected = uncached.encode(text).expect("uncached encode");
+            assert_eq!(
+                got, expected,
+                "case {idx}: prefix tokenization cache MUST be 100% bit-exact vs full encode"
+            );
+        }
+
+        // Verify multi-turn structured Prompt span offsets stay 100% identical across 5 turns.
+        let mut mt_prompt = Prompt::new();
+        mt_prompt.special("<|bos|>").text(&shared);
+        for turn in 0..5usize {
+            mt_prompt
+                .special("<|User|>")
+                .text(format!("turn {turn} question foo bar alpha beta\n"))
+                .special("<|Assistant|>")
+                .text(format!("turn {turn} reply foo baz alphabeta\n"));
+            let (ids_c, offs_c) = cached
+                .encode_prompt_with_span_offsets(&mt_prompt)
+                .expect("cached multi-turn");
+            let (ids_u, offs_u) = uncached
+                .encode_prompt_with_span_offsets(&mt_prompt)
+                .expect("uncached multi-turn");
+            assert_eq!(ids_c, ids_u, "multi-turn {turn} token IDs must match");
+            assert_eq!(offs_c, offs_u, "multi-turn {turn} span offsets must match");
+        }
+
+        let st = cached.prefix_tok_cache_stats().expect("stats present");
+        assert!(
+            st.exact_hits >= 5,
+            "expected exact hits from repeat + multi-turn spans, got {st:?}"
+        );
+        assert!(
+            st.prefix_hits >= 4,
+            "expected partial-prefix hits on warm suffix variants, got {st:?}"
+        );
+        assert!(
+            st.saved_input_bytes > (shared.len() as u64) * 5,
+            "expected significant saved input bytes, got {st:?}"
+        );
+        assert!(uncached.prefix_tok_cache_stats().is_none());
     }
 }

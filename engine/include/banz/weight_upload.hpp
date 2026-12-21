@@ -52,6 +52,7 @@ struct PackManifest {
     std::string               model_spec;
     uint32_t                  world_size = 1u;
     bool                      ep         = false;
+    std::string               moe_layout; // "moe_layout" (banz/dsv41_moe_layout.hpp); empty when absent
     std::vector<PackRankFile> ranks;
 
     const PackRankFile* rank_entry(uint32_t rank) const noexcept;
@@ -69,6 +70,9 @@ struct ShardingRules {
     uint32_t    rank             = 0u;     // this card's rank
     std::string ep_mode          = "none"; // ModelGraphSpec::sharding.ep_mode
     uint32_t    n_routed_experts = 0u;     // spec ffn.moe.n_routed_experts (0: the global count is not checked)
+    // A TP-sharded MoE pack (moe_layout "tp<W>_shard_<I>..."): every rank holds a 1 / TP slice of every
+    // "layers.L.ffn.experts.E" tensor, by global id. Experts outside the layers (the MTP block) stay EP.
+    bool        tp_sharded_moe   = false;
 };
 
 struct HbmBudget {

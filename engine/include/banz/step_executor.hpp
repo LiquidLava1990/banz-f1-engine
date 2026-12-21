@@ -197,6 +197,9 @@ struct StepExecTrace {
     double                        total_est_flops        = 0.0;
     double                        total_est_us           = 0.0;
     double                        total_elapsed_us       = 0.0;
+    uint64_t                      sync_flush_count       = 0ull;
+    uint64_t                      async_flush_count      = 0ull;
+    uint64_t                      chain_host_spill_count = 0ull;
     std::map<int32_t, double>     layer_elapsed_us;
     std::vector<std::string>      errors;
 
@@ -255,17 +258,36 @@ struct RooflineSummary {
 // `block` (optional, with skip) gives the ops from this one to the end of its skip block, 0 outside one: the records
 // the hooks skip or run together (one sparse expert's tile loads and MMEs). A skipped block is passed over whole, and
 // a chain never crosses a block edge, so chain segments are the same whatever a step skips.
+// `expand_pred`/`expand_fn` expand an op inline into zero or more `ChainOpSpec`s inside the surrounding chain segment
+// without breaking the chain. `async_collective_pred` marks a lone collective op that submits asynchronously onto the
+// force-ordered compute stream, flushing pending chains without a host drain beforehand.
+// `replace_is_async` / `replace_async_pred` mark `replace_fn` hooks that submit asynchronously onto the same compute
+// stream FIFO: when `BANZ_STEP_ZERO_DRAIN_REPLACE != 0` and the port supports async chains, pending chains flush via
+// `launch_chain_async` / `launch_chains_batch_async` with zero host drain before invoking `replace_fn`.
 struct StepOpHooks {
     std::function<bool(const OpDispatchRecord&)>               skip;
     std::function<bool(const OpDispatchRecord&)>               sync_after;
     std::function<bool(const OpDispatchRecord&)>               async_after;
     std::function<bool(const OpDispatchRecord&, std::string*)> after;
     std::function<uint32_t(const OpDispatchRecord&)>           block;
+    std::function<bool(const OpDispatchRecord&)>               replace_pred;
+    std::function<bool(const OpDispatchRecord&, std::string*)> replace_fn;
+    std::function<bool(const OpDispatchRecord&)>               expand_pred;
+    std::function<bool(const OpDispatchRecord&,
+                       uint8_t prev_group,
+                       std::vector<::ge::MmeDescriptorTemplate>& owned_tmpls,
+                       std::vector<::ge::ChainOpSpec>& out_ops,
+                       uint64_t& seg_sig,
+                       uint8_t& out_last_group,
+                       std::string*)>                          expand_fn;
+    std::function<bool(const OpDispatchRecord&)>               async_collective_pred;
+    bool                                                       replace_is_async = false;
+    std::function<bool(const OpDispatchRecord&)>               replace_async_pred;
 };
 
-// Fixed padded decode row buckets of reused plans, prepared launches and chains: the smallest of {1, 4, 8, 16, 24,
-// 32} that holds `rows`; 0 for 0 and `rows` itself above 32 (no bucket; a caller that wanted one notes a fallback).
-inline constexpr std::array<uint32_t, 14> kPaddedRowBuckets{1u, 4u, 8u, 16u, 24u, 32u, 48u, 64u, 128u, 256u, 512u, 1024u, 2048u, 4096u};
+// Fixed padded decode row buckets of reused plans, prepared launches and chains: the smallest bucket in
+// kPaddedRowBuckets that holds `rows`; 0 for 0 and `rows` itself above 4096 (no bucket; a caller that wanted one notes a fallback).
+inline constexpr std::array<uint32_t, 18> kPaddedRowBuckets{1u, 4u, 5u, 6u, 8u, 16u, 24u, 32u, 48u, 64u, 72u, 96u, 128u, 256u, 512u, 1024u, 2048u, 4096u};
 uint32_t padded_row_bucket(uint32_t rows) noexcept;
 
 // Process-wide count of slower paths taken than the ones asked for (staged launches in place of prepared ones, no
@@ -282,13 +304,15 @@ void     note_fallback(const char* site, const std::string& why) noexcept;
 //                         on the same card, oldest first, a sixteenth of them at a time) and tries again, until it
 //                         succeeds or none is left to free (then the card's error stands).
 //   eviction tiers        out of room frees the lowest chain_evict_tier first: chains of a row bucket of
-//                         kChainEvictFirstRows or more (prefill chunks) go before any 1, 4 or 8 row decode chain, so a
+//                         kChainEvictFirstRows or more (prefill chunks) go before any 1, 4, 5, 6 or 8 row decode chain, so a
 //                         long prompt never evicts the hot decode chains while a prefill chain is left to free.
 // A chain in flight is never freed: an async chain's entry stays alive until the wait that drains it. chain_evictions
 // counts every chain let go this way, process wide; the count goes to stderr as scal_evictions=<n> at 1, 2, 4, 8 ...
 uint64_t chain_evictions() noexcept;
 // Chains prepared on a port, process wide; at 1, 2, 4, 8 ... stderr gets one [STATS] line with the chains kept.
 uint64_t chain_prepares() noexcept;
+// Prepared chain images that spilled outside an active HBM chain slab (e.g. to host_shared), process wide.
+uint64_t chain_host_spill_count() noexcept;
 // The smallest row bucket whose chains are evicted first (tier 0); smaller buckets are tier 1.
 inline constexpr uint32_t kChainEvictFirstRows = 16u;
 uint32_t chain_evict_tier(uint32_t row_bucket) noexcept;
@@ -302,6 +326,9 @@ bool chain_out_of_room(const std::string& err) noexcept;
 // and 54.7 MiB delta packed on the CPU, the one row step 37.8 and 11.4 MiB, so every 16 row expert block fits the
 // card's chain room beside the decode chains. Opt in until a live run checks it token for token on this path.
 bool chain_delta_compaction() noexcept;
+// BANZ_STEP_ZERO_DRAIN_REPLACE (default 1 when unset or != "0"): flushes preceding chain segments asynchronously
+// without a host drain before async-capable replace_fn hooks when the port supports async chains.
+bool step_zero_drain_replace() noexcept;
 
 // The dual-step (two micro-batch overlap) gate: on only when `env_on` and at least two active rows. One row never
 // splits, whatever the flag says.
@@ -326,6 +353,10 @@ struct LiveStepBuffers {
     // whenever the plan has a TPC op: a live step refuses unbound kernels before anything launches.
     std::function<bool(const OpDispatchRecord&, ::ge::TpcLaunchParams&, std::string*)> tpc_params_cb;
     bool tpc_params_exact_grid = false; // true: tpc_params_cb grids are exact kernel index spaces (kernel binders)
+    // Optional: the same binder without the launch refusals tpc_params_cb may carry (a record the plan sizes that
+    // no kernel can run as bound). For an overlay that reads a record's tensor addresses and takes the record
+    // over: a launch built from it is never sent as it is. Unset: tpc_params_cb serves both.
+    std::function<bool(const OpDispatchRecord&, ::ge::TpcLaunchParams&, std::string*)> tpc_plan_bind_cb;
     std::function<bool(const OpDispatchRecord&, uint64_t act_va, std::string*)>        collective_cb;
     std::function<bool(const OpDispatchRecord&, std::string*)>                         edma_cb;
     // A and C of each MME launch, from the step's activation plan (activation_plan.hpp, act::plan_mme_addrs). Unset:
@@ -345,10 +376,13 @@ struct LiveStepBuffers {
 // The outcome of one live step without its per-op records (StepExecutor::execute_live_step_status): the plan the
 // step ran is the executor's kept one, never copied.
 struct LiveStepStatus {
-    bool        ok         = false;
-    bool        aborted    = false;
-    std::string error;            // the step's first error; empty when ok
-    double      elapsed_us = 0.0; // the dispatch loop's wall time
+    bool        ok                     = false;
+    bool        aborted                = false;
+    std::string error;                      // the step's first error; empty when ok
+    double      elapsed_us             = 0.0; // the dispatch loop's wall time
+    uint64_t    sync_flush_count       = 0ull;
+    uint64_t    async_flush_count      = 0ull;
+    uint64_t    chain_host_spill_count = 0ull;
 };
 
 // ============================================================================
@@ -412,6 +446,9 @@ public:
     // Binder calls of the last live step (0 when every launch came from kept bindings, LiveStepBuffers::tpc_bind_key)
     // and the TPC launches kept across steps.
     uint64_t last_step_tpc_binds() const noexcept { return last_tpc_binds_; }
+    uint64_t last_step_sync_flush_count() const noexcept { return last_sync_flush_count_; }
+    uint64_t last_step_async_flush_count() const noexcept { return last_async_flush_count_; }
+    uint64_t last_step_chain_host_spill_count() const noexcept { return last_chain_host_spill_count_; }
     size_t   kept_tpc_binding_count() const noexcept;
     void     clear_kept_bindings() const noexcept { kept_binds_.clear(); }
     void set_hccl_api(const HcclApi* hccl_api, void* hccl_comm = nullptr) noexcept {
@@ -569,7 +606,10 @@ private:
     // Request key to its kept TPC launches. Like the other mutable caches, one executor serves one rank thread (no
     // lock). Dropped on a card or port change and set_record_pass, never inside a step (a step holds its entry).
     mutable std::unordered_map<uint64_t, KeptBindings>  kept_binds_;
-    mutable uint64_t                                    last_tpc_binds_ = 0ull;
+    mutable uint64_t                                    last_tpc_binds_              = 0ull;
+    mutable uint64_t                                    last_sync_flush_count_       = 0ull;
+    mutable uint64_t                                    last_async_flush_count_      = 0ull;
+    mutable uint64_t                                    last_chain_host_spill_count_ = 0ull;
 };
 
 } // namespace banz

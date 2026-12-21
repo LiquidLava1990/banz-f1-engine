@@ -54,14 +54,13 @@ void main(tensor topk_ids, tensor topk_w, tensor route_w, tensor slot_row, int t
   const int tokens = get_dim_size(topk_ids, 1);
   const ms_cfg c = {top_k, ep_rank, ep_shift, get_dim_size(route_w, 0)};
   if (top_k <= 0 || top_k > 16 || ep_shift < 0 || ep_shift > 3 || ep_rank < 0 || ep_rank >= (1 << ep_shift)) return;
-  if (c.local <= 0 || c.local > 128) return;
+  if (c.local <= 0 || c.local > 384) return;
   for (int t = begin[0]; t < end[0] && t < tokens; ++t) {
-    const int5 lo = {0, t, 0, 0, 0};
-    v_f32_st_tnsr(lo, route_w, ms_route_w(topk_ids, topk_w, t, 0, c));
-    if (c.local > 64) {
-      const int5 hi = {64, t, 0, 0, 0};
-      v_f32_st_tnsr(hi, route_w, ms_route_w(topk_ids, topk_w, t, 64, c));
+    for (int l0 = 0; l0 < c.local; l0 += 64) {
+      const int5 at = {l0, t, 0, 0, 0};
+      v_f32_st_tnsr(at, route_w, ms_route_w(topk_ids, topk_w, t, l0, c));
     }
+    const int5 lo = {0, t, 0, 0, 0};
     v_i32_st_tnsr_partial(lo, slot_row, ms_slot_rows(topk_ids, t, c), (char)(top_k - 1), 0, 0);
   }
 }

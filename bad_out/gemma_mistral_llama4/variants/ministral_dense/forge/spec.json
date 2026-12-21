@@ -1,0 +1,272 @@
+{
+  "schema_version": 1,
+  "model_id": "hf",
+  "family": "gqa_dense",
+  "hf_reference": {
+    "model_type": "ministral",
+    "architectures": [
+      "MistralForCausalLM"
+    ],
+    "checkpoint_hint": "C:\\AI Test\\Gemini Test\\Temporary\\gh_banz_f1\\bad_out\\gemma_mistral_llama4\\variants\\ministral_dense\\hf",
+    "quantization": "bf16",
+    "multimodal_vision": false
+  },
+  "architecture": {
+    "hidden_size": 256,
+    "num_hidden_layers": 2,
+    "vocab_size": 512,
+    "max_position_embeddings": 131072,
+    "tie_word_embeddings": false
+  },
+  "primitives": {
+    "norm": "RMSNorm",
+    "token_mixer": [
+      "Attention(Sliding)"
+    ],
+    "ffn": [
+      "FFN(Dense)"
+    ],
+    "engram": "None",
+    "residual": "Residual(Std)",
+    "decode_loop": "DecodeLoop(Autoregressive)"
+  },
+  "dimensions": {
+    "norm": {
+      "type": "RMSNorm",
+      "eps": 1e-05,
+      "placement": "pre",
+      "qk_norm": false,
+      "qk_norm_type": "none"
+    },
+    "attention": {
+      "kind": "Sliding",
+      "num_attention_heads": 4,
+      "num_key_value_heads": 2,
+      "head_dim": 64,
+      "attention_bias": false,
+      "attention_output_gate": false,
+      "rope": {
+        "enabled": true,
+        "rotary_dim": 64,
+        "interleaved": false,
+        "theta": 1000000.0
+      },
+      "sparse_indexer": {
+        "enabled": false
+      },
+      "sliding_window_size": 64
+    },
+    "recurrent": {
+      "enabled": false
+    },
+    "ffn": {
+      "dense_intermediate_size": 128,
+      "activation": "silu",
+      "moe": {
+        "enabled": false
+      }
+    },
+    "residual": {
+      "kind": "Std",
+      "hc_mult": 1,
+      "hc_sinkhorn_iters": 0
+    },
+    "engram_host_prefetch": {
+      "enabled": false
+    }
+  },
+  "layer_schedule": {
+    "attention_layers": [
+      0,
+      1
+    ],
+    "sliding_attention_layers": [
+      0,
+      1
+    ],
+    "sparse_attention_layers": [],
+    "recurrent_layers": [],
+    "ffn_dense_layers": [
+      0,
+      1
+    ],
+    "ffn_moe_layers": [],
+    "engram_layers": []
+  },
+  "sharding": {
+    "supported_tp": [
+      1,
+      2,
+      4,
+      8
+    ],
+    "default_tp": 1,
+    "ep_mode": "none",
+    "fast_ar_shm_max_bytes_per_rank": 524288,
+    "rules": {
+      "column_parallel": [
+        "q_proj",
+        "k_proj",
+        "v_proj",
+        "gate_proj",
+        "up_proj",
+        "w13",
+        "lm_head"
+      ],
+      "row_parallel": [
+        "o_proj",
+        "down_proj",
+        "w2"
+      ],
+      "replicated": [
+        "embed_tokens",
+        "layernorm",
+        "norm"
+      ],
+      "host_ram_only": []
+    }
+  },
+  "context_regimes": {
+    "short": {
+      "max_tokens": 4096,
+      "prefill_mode": "dense_sram_mme",
+      "kv_dtype": "int4_symmetric_group32"
+    },
+    "medium": {
+      "max_tokens": 32768,
+      "prefill_tile_rows": 512,
+      "prefill_mode": "rolling_sram_tiled",
+      "kv_dtype": "int4_symmetric_group32"
+    },
+    "long": {
+      "max_tokens": 131072,
+      "prefill_mode": "cp_macro_chunk_standard",
+      "kv_dtype": "int4_symmetric_group32",
+      "cp_degrees": [
+        2,
+        4,
+        8
+      ]
+    }
+  },
+  "kv_cache": {
+    "dtype": "int4_symmetric_group32",
+    "block_tokens": 128,
+    "tp8_lane_or_ownership": true,
+    "host_ram_preempt_by_swap": true,
+    "block_causal_commit": false
+  },
+  "prefix_cache": {
+    "joint_kv_and_recurrent": false,
+    "prompt_end_only": true,
+    "end_of_gen_tail_fuse": true,
+    "one_row_per_session_supersede": true
+  },
+  "decode_loop": {
+    "kind": "Autoregressive",
+    "async_depth": 2
+  },
+  "levers": {
+    "async_cached_ccb": true,
+    "warm_tpc_icache": true,
+    "barrier_collapse": true,
+    "b2b_no_fence": false,
+    "ecb_cmd_sfg": true,
+    "high_priority_stream": true,
+    "raw_fence_spin": true,
+    "depth2_enqueue_ahead": true,
+    "tpc_two_boxes": false,
+    "resident_hot_swap": true,
+    "tdp_600w_lock": true,
+    "lean_numa1_pin": true,
+    "prmoe_f8mac": false,
+    "qwen4_swz_f8": false,
+    "prmoe_fp8_act": false,
+    "prmoe_grp8_decode": false,
+    "fused_hc_post_norm": false,
+    "fused_hc_pre_mix": false,
+    "gdn_diag_inv16": false,
+    "kda_prefill_causal": false,
+    "ple_host_pdma_overlap": false,
+    "ocp_fp8_div2": true,
+    "dense_fp8_143": true,
+    "lm_head_fp8_143": false,
+    "mme_rmw_bf16_add": false,
+    "mme_dual_out_03ff": false,
+    "sram_lm_head_shortlist": "off",
+    "sub4_weight_unpack": "off",
+    "fp6_weight_unpack": "off",
+    "sram_arena_persist": true,
+    "sram_hot_expert_pin": false,
+    "static_qman_5edma": false,
+    "dynamic_edma_wd_ctxt": false,
+    "drafter_mode": "off",
+    "dflash2_early_tap_overlap": false,
+    "adaptive_curve_k": false,
+    "adaptive_spec_depth": false,
+    "prompt_lookup_spec": true,
+    "ple_conv_spec_rollback": false,
+    "kv_mode": "int4",
+    "enforce_4bit_kv_policy": true,
+    "cascade_prefix_attn": false,
+    "fast_ar_shm": false,
+    "pdma_tx_bf16_add": false,
+    "split_half_mme_ar": false,
+    "skip_load_crc": false,
+    "parallel_load_crc": true,
+    "load_odirect": true,
+    "pdma_4mib_double_buf": true,
+    "nanoflow_mixed_step": true,
+    "thinking_always_on": false,
+    "preserve_thinking": true,
+    "reasoning_effort": "high",
+    "mme_grouped_moe_prefill": false,
+    "mme_grouped_moe_decode": false,
+    "mme_longctx_attn": true,
+    "splitkv_int4_inline": true,
+    "qo_side_fwht": true,
+    "batched_dsa_indexer_mme": false,
+    "decode_compact_elfs": true,
+    "inner_layer_fusion": true,
+    "expert_parallel_moe": "off",
+    "batched_drafter_oncard": false,
+    "hugepages_dma": false,
+    "slim_decode_swiglu_elf": true,
+    "slim_decode_splitkv_short": true
+  },
+  "runner_levers": {
+    "prefix_prefill_skip": true,
+    "cascade_prefix_attn": false,
+    "mme_prefill_flash_attn": true,
+    "mme_prefill_flash_fp8": false,
+    "fused_hc_pre_mix": false,
+    "static_qman_5edma": false,
+    "dynamic_edma_wd_ctxt": false,
+    "sub4_weight_unpack": "off",
+    "fp6_weight_unpack": "off",
+    "barrier_collapse": true,
+    "b2b_no_fence": false,
+    "raw_fence_spin": true,
+    "decode_compact_elfs": true,
+    "prompt_lookup_spec": true
+  },
+  "tp1_runner_levers": {
+    "prefix_prefill_skip": true,
+    "cascade_prefix_attn": false,
+    "mme_prefill_flash_attn": true,
+    "mme_prefill_flash_fp8": false,
+    "fused_hc_pre_mix": false,
+    "static_qman_5edma": false,
+    "dynamic_edma_wd_ctxt": false,
+    "sub4_weight_unpack": "off",
+    "fp6_weight_unpack": "off",
+    "barrier_collapse": true,
+    "b2b_no_fence": false,
+    "raw_fence_spin": true,
+    "decode_compact_elfs": true,
+    "prompt_lookup_spec": true,
+    "device_topk_sample": true,
+    "device_penalty_mask": true,
+    "edma_sram_prefetch": false
+  }
+}

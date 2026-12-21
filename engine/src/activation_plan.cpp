@@ -1,6 +1,7 @@
 // Banz F1 Engine: the activation plan (activation_plan.hpp). Pure: no card, no allocation outside the plan.
 #include "banz/activation_plan.hpp"
 
+#include "banz/dsv41_moe_layout.hpp"
 #include "banz/layer_graph.hpp"
 
 #include <algorithm>
@@ -502,7 +503,7 @@ void Builder::place() {
             ca != nullptr && std::strcmp(ca, "1") == 0 &&
             spec.hf_model_type == "deepseek_v41_text" && spec.ffn.moe.enabled &&
             spec.ffn.moe.n_routed_experts > 0u && spec.ffn.moe.moe_intermediate_size > 0u) {
-            uint32_t m_exp = 64u;
+            uint32_t m_exp = (in_.seqs >= 512u) ? 128u : 64u;
             if (const char* mv = std::getenv("BANZ_DSV41_COMPACT_MOE_M"); mv != nullptr && mv[0] != '\0') {
                 const unsigned long parsed = std::strtoul(mv, nullptr, 10);
                 if (parsed == 16ul || parsed == 32ul || parsed == 64ul ||
@@ -513,9 +514,13 @@ void Builder::place() {
             const uint32_t rows = in_.seqs;
             if (m_exp < rows) {
                 const uint32_t ws = std::max(1u, in_.graph->world_size());
-                const uint32_t n_local = spec.ffn.moe.n_routed_experts / ws;
+                // The experts and the width this rank holds: experts / ws whole ones, or all of them at a slice.
+                const auto shard = dsv41::MoeRankShard::make(
+                    ws > 1u && spec.sharding.ep_mode == dsv41::kTpShardedExperts, ws, 0, spec.ffn.moe.n_routed_experts,
+                    spec.ffn.moe.moe_intermediate_size);
+                const uint32_t n_local = static_cast<uint32_t>(shard.moe_local_experts);
                 const uint32_t hidden = in_.hidden;
-                const uint32_t inter = spec.ffn.moe.moe_intermediate_size;
+                const uint32_t inter = static_cast<uint32_t>(shard.moe_local_inter);
                 const uint32_t top_k = std::max(1u, spec.ffn.moe.num_experts_per_tok);
                 const uint32_t cap = n_local * m_exp;
                 auto au256 = [](uint64_t v) noexcept { return (v + 255ULL) & ~255ULL; };
@@ -557,6 +562,41 @@ void Builder::place() {
                 for (const auto& [pfx, gi] : gu_idx) {
                     if (const auto it = rt_idx.find(pfx); it != rt_idx.end()) {
                         plan_.buffers[gi].last = std::max(plan_.buffers[gi].last, plan_.buffers[it->second].last);
+                    }
+                }
+            }
+        }
+    }
+    // Keep next-sublayer `hc_norm` outputs (`out`, `out_q`) disjoint from the immediate preceding
+    // `mhc_post_*_scatter/mhc_ms_post_bf16` inputs so post-to-next-pre super-kernel fusion (`mode=4`/`0x34`)
+    // fires cleanly on all `mhc_post_mixer_scatter` stages as well as `mhc_post_ffn_scatter`.
+    if (in_.graph != nullptr && in_.trace != nullptr &&
+        in_.graph->spec().hf_model_type == "deepseek_v41_text") {
+        const char* sp = std::getenv("BANZ_DSV41_HC_MIXES_SUPER_POST_NORM");
+        const bool super_on = (sp != nullptr && std::strcmp(sp, "1") == 0);
+        if (super_on) {
+            const auto& ops = in_.trace->ops;
+            for (size_t p = 0u; p + 3u < ops.size() && p + 3u < plan_.records.size(); ++p) {
+                const auto& op_p = ops[p];
+                if (op_p.op_kind != StepOpKind::TPC ||
+                    (op_p.op_name != "mhc_post_mixer_scatter" &&
+                     op_p.op_name != "mhc_post_attn_scatter" &&
+                     op_p.op_name != "mhc_post_mixer_scatter/mhc_ms_post_bf16" &&
+                     op_p.op_name != "mhc_post_attn_scatter/mhc_ms_post_bf16")) {
+                    continue;
+                }
+                if (op_p.tpc_kernel_name != "mhc_ms_post_bf16") continue;
+                const auto& op_n = ops[p + 3u];
+                if (op_n.op_kind != StepOpKind::TPC || op_n.tpc_kernel_name != "banz_dsv4_hc_norm_q32_bf16") {
+                    continue;
+                }
+                for (const ParamBinding& pb : plan_.records[p + 3u].params) {
+                    if (pb.role == Role::Out && pb.buffer < plan_.buffers.size() &&
+                        (pb.param == "out" || pb.param == "out_q")) {
+                        PlannedBuffer& buf = plan_.buffers[pb.buffer];
+                        if (buf.kind == Role::Out && buf.first > static_cast<uint32_t>(p)) {
+                            buf.first = static_cast<uint32_t>(p);
+                        }
                     }
                 }
             }

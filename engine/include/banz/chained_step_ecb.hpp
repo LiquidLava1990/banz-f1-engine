@@ -611,7 +611,7 @@ struct DualStreamDagNode {
     ::ge::VirtSobIds      wait_vsob_ids{};
     std::vector<uint32_t> deps;
     bool                  explicit_sync_barrier = false;
-    // internal Delta Re-Vet N-2: optional producer signal ordinal/slot (0 = auto-compute 1-based ordinal).
+    // Opus Delta Re-Vet N-2: optional producer signal ordinal/slot (0 = auto-compute 1-based ordinal).
     uint32_t              prod_signal_ordinal   = 0u;
     uint16_t              prod_sob_slot_idx     = 0u;
     uint16_t              prod_sob_threshold    = 0u;
@@ -1232,7 +1232,7 @@ struct ChainedOpRecord {
     std::vector<uint32_t> deps;
     bool                  explicit_sync_barrier = false;
     bool                  dual_output_mme       = false;
-    // internal Delta Re-Vet N-2: cumulative producer signal ordinal within (engine_group, lane_parity).
+    // Opus Delta Re-Vet N-2: cumulative producer signal ordinal within (engine_group, lane_parity).
     uint32_t              prod_signal_ordinal   = 0u;
     uint16_t              prod_sob_slot_idx     = 0u;
     uint16_t              prod_sob_threshold    = 0u;

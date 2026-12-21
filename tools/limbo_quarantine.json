@@ -1,0 +1,1307 @@
+{
+  "schema_version": 1,
+  "created": "2026-12-19",
+  "description": "Dated quarantine baseline for pre-existing legacy, diagnostic, test-harness, and in-flight unwired items tracked by tools/banz_limbo_gate.py. Any new unwired kernel, Rust server module, C++ runner driver header, or BANZ_* env lever fails --strict CI immediately; expired entries also fail CI automatically.",
+  "entries": [
+    {
+      "path": "kernels/src/banz_dsv4_compact_route_i32.c",
+      "reason": "Pre-existing DSv4 compact MoE routing kernel registered in forge/layouts; awaiting live C++ runner wiring or retirement.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "kernels/src/banz_expert_column_repair.c",
+      "reason": "Pre-existing legacy expert-major MoE TPC kernel registered in build/layouts; superseded by active Wave-MME/PRMoE paths and queued for wiring review or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "kernels/src/banz_expert_column_select.c",
+      "reason": "Pre-existing legacy expert-major MoE TPC kernel registered in build/layouts; superseded by active Wave-MME/PRMoE paths and queued for wiring review or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "kernels/src/banz_expert_gate_epilogue.c",
+      "reason": "Pre-existing legacy expert-major MoE TPC kernel registered in build/layouts; superseded by active Wave-MME/PRMoE paths and queued for wiring review or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "kernels/src/banz_expert_gate_gather.c",
+      "reason": "Pre-existing legacy expert-major MoE TPC kernel registered in build/layouts; superseded by active Wave-MME/PRMoE paths and queued for wiring review or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "kernels/src/banz_expert_gate_gather_one.c",
+      "reason": "Pre-existing legacy expert-major MoE TPC kernel registered in build/layouts; superseded by active Wave-MME/PRMoE paths and queued for wiring review or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "kernels/src/banz_expert_gate_mask_repair.c",
+      "reason": "Pre-existing legacy expert-major MoE TPC kernel registered in build/layouts; superseded by active Wave-MME/PRMoE paths and queued for wiring review or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "kernels/src/banz_expert_gate_repair.c",
+      "reason": "Pre-existing legacy expert-major MoE TPC kernel registered in build/layouts; superseded by active Wave-MME/PRMoE paths and queued for wiring review or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "kernels/src/banz_expert_gate_select.c",
+      "reason": "Pre-existing legacy expert-major MoE TPC kernel registered in build/layouts; superseded by active Wave-MME/PRMoE paths and queued for wiring review or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "kernels/src/banz_expert_mix_merge.c",
+      "reason": "Pre-existing legacy expert-major MoE TPC kernel registered in build/layouts; superseded by active Wave-MME/PRMoE paths and queued for wiring review or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "kernels/src/banz_expert_mix_select.c",
+      "reason": "Pre-existing legacy expert-major MoE TPC kernel registered in build/layouts; superseded by active Wave-MME/PRMoE paths and queued for wiring review or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "kernels/src/banz_expert_pack.c",
+      "reason": "Pre-existing legacy expert-major MoE TPC kernel registered in build/layouts; superseded by active Wave-MME/PRMoE paths and queued for wiring review or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "kernels/src/banz_expert_pair_one.c",
+      "reason": "Pre-existing legacy expert-major MoE TPC kernel registered in build/layouts; superseded by active Wave-MME/PRMoE paths and queued for wiring review or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "kernels/src/banz_fp6_unpack_bf16.c",
+      "reason": "Pre-existing experimental FP6 unpack kernel registered in forge/layouts; awaiting live C++ runner wiring or retirement.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "tools/banz_ep4_pack_format.hpp",
+      "reason": "Offline EP4 .bnzw repacker and unit-test format header (tools/banz_repack_ep4_bnzw.cpp, tests/test_banz_ep4_repack_and_ksob.cpp); not included by serving runners.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "tools/banz_fp4_weight_path.hpp",
+      "reason": "Experimental FP4 weight-path header referenced only by tools/banz_unified_runner.cpp and FP4 probes/tests, not live serving runners.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "tools/banz_glm53_spec_verify.hpp",
+      "reason": "Experimental GLM-5.3 speculative verification helper currently referenced only by tests/test_banz_spec_pq.cpp.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "tools/banz_hbm_window.hpp",
+      "reason": "Offline compiler-report and unit-test HBM window planner header (tools/banz_e2e_compiler_report.cpp, tests/test_banz_hbm_window.cpp).",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "tools/banz_layer_fusion_planner.hpp",
+      "reason": "Offline compiler-report and unit-test layer fusion planner header (tools/banz_e2e_compiler_report.cpp, tests/test_banz_layer_fusion_planner.cpp).",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "tools/banz_layer_graph_trace.hpp",
+      "reason": "Unit-test-only layer graph trace header (tests/test_banz_layer_graph_trace.cpp).",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "tools/banz_model_op_templates.hpp",
+      "reason": "Offline compiler-report and unit-test model op template header (tools/banz_e2e_compiler_report.cpp, tests/test_banz_layer_fusion_planner.cpp).",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_ABORT_SHM_NAME",
+      "reason": "Pre-existing runtime/infrastructure override (engine/src/direct_scal.cpp); review for forge/deploy tracking or retirement.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_ADAPTIVE_SPEC_DEPTH",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp, tools/banz_qwen4_runner.cpp ...); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_ALLOW_NODE_B",
+      "reason": "Pre-existing runtime/infrastructure override (tools/banz_glm53_p3_helpers.hpp, tools/banz_qman_roce_doorbell.hpp ...); review for forge/deploy tracking or retirement.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_ALLOW_PCHAIN_WITH_HCL",
+      "reason": "Pre-existing runtime/infrastructure override (engine/src/hw_direct_scal.cpp, tools/banz_directwave_spec.hpp ...); review for forge/deploy tracking or retirement.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_ALLOW_UNSAFE_KDA_WY_SHARED_TMPL",
+      "reason": "Pre-existing runtime/infrastructure override (tools/banz_glm53_runner.cpp); review for forge/deploy tracking or retirement.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_ALLOW_UNVERIFIED_WY_SHARED",
+      "reason": "Pre-existing runtime/infrastructure override (tools/banz_glm53_runner.cpp); review for forge/deploy tracking or retirement.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_AR_DEQ_OVERLAP",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_ASYNC_HOST_PIPELINE",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp, tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_ASYNC_SHADOW_PREFIX_CKPT",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_ASYNC_STEP_RING",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_ASYNC_STEP_RING_DEPTH",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_ASYNC_STEP_RING_V2",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_AUTO_SRAM_ACTIVATIONS",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp, tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_B16_WALL_OPT",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_BATCH16_QABS_OABS_MME",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_BATCH_PREFILL_ALLOW_SYS_CKPT",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_BATCH_PREFILL_SERVE",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp, tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_BINNING_AWARE_TPC",
+      "reason": "Pre-existing runtime/infrastructure override (engine/src/hw_direct_scal.cpp); review for forge/deploy tracking or retirement.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_CACHE_DRAFTER_BATCH",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_CACHE_ROCE_DET_LAUNCH",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_CHAIN_BREAK_STATS",
+      "reason": "Pre-existing diagnostic/trace/profiling env flag (engine/src/step_executor.cpp); intentionally off in production deploy configs.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_CHAIN_SLAB_MIB",
+      "reason": "Pre-existing runtime/infrastructure override (tools/banz_qwen4_runner.cpp); review for forge/deploy tracking or retirement.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_CHAIN_TRACE",
+      "reason": "Pre-existing diagnostic/trace/profiling env flag (tools/banz_prepared_trace.hpp); intentionally off in production deploy configs.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_COMPACT_SLOT_DECODE",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DAEMON_DSA_CTX",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DEBUG_DECODE_VAS",
+      "reason": "Pre-existing diagnostic/trace/profiling env flag (tools/banz_qwen4_runner.cpp); intentionally off in production deploy configs.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DENSE_FP8_KDA",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DENSE_FP8_MME",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DET_ROCE_AR",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DEVICE_PENALTY_MASK",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp, tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DEVICE_PROBE",
+      "reason": "Pre-existing diagnostic/trace/profiling env flag (engine/src/hw_direct_scal.cpp, tools/banz_dsv41_runner.cpp ...); intentionally off in production deploy configs.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DEVICE_ROCE_DOORBELL",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DEVICE_TOPK_SAMPLE",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp, tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DF2_DRAFT_FP8",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp, tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DF2_DRAFT_FUSED_KERNEL",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp, tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DF2_EARLY_OV_FUSED",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DF2_ONCARD_TOPK64",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DF2_TOPK_MERGE_ONCARD",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DF2_YIELD_TO_PREFIX",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DFLASH2_BLOCK_SIZE",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DIRECT_CG_POLL",
+      "reason": "Pre-existing legacy/ablation opt-in lever (engine/src/hw_direct_scal.cpp, tools/banz_glm53_runner.cpp ...); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DSA_CACHE_MACRO",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DSA_ECB_PTR_SWAP",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DSA_MME_PREFILL",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DSA_MME_SKIP_EMPTY",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DSA_PREFILL_SINGLE_PLAN",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DSA_SELECTIVE_KV_DEQ",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DSA_SRAM_BF16_ATTN",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DSA_SRAM_INDEXER",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DSA_UNION_GATHER_F8",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DSV41_ASYNC_IDX_MIN_BYTES",
+      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (tools/banz_dsv41_session.hpp); review for deploy/dsv41/best_config.env or forge tracking.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DSV41_COLD_ICACHE",
+      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (tools/banz_dsv41_compact_moe.hpp, tools/banz_dsv41_vmoe.hpp); review for deploy/dsv41/best_config.env or forge tracking.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DSV41_COMPACT_MOE_MIN_ROWS",
+      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (tools/banz_dsv41_compact_moe.hpp); review for deploy/dsv41/best_config.env or forge tracking.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DSV41_DENSE_MOE",
+      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (engine/src/dsv41_driver.cpp); review for deploy/dsv41/best_config.env or forge tracking.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DSV41_DUAL_MME",
+      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (tools/banz_dsv41_fp8_mme.hpp); review for deploy/dsv41/best_config.env or forge tracking.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DSV41_DUAL_STEP",
+      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (engine/src/step_executor.cpp); review for deploy/dsv41/best_config.env or forge tracking.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DSV41_EPLB",
+      "reason": "DSv4.1 EPLB opt-in lever wired live in compact_moe.hpp (default OFF for A/B toggle); pending deploy/dsv41/best_config.env or forge tracking.",
+      "expires": "2027-01-02"
+    },
+    {
+      "path": "env:BANZ_DSV41_EPLB_BUDGET_MIB",
+      "reason": "DSv4.1 EPLB opt-in lever wired live in compact_moe.hpp (default 512 MiB/rank); pending deploy/dsv41/best_config.env or forge tracking.",
+      "expires": "2027-01-02"
+    },
+    {
+      "path": "env:BANZ_DSV41_EPLB_HOT_RATIO",
+      "reason": "DSv4.1 EPLB opt-in lever wired live in compact_moe.hpp (default 1.5); pending deploy/dsv41/best_config.env or forge tracking.",
+      "expires": "2027-01-02"
+    },
+    {
+      "path": "env:BANZ_DSV41_EPLB_MAX_REPLICAS_PER_LAYER",
+      "reason": "DSv4.1 EPLB opt-in lever wired live in compact_moe.hpp (default 4); pending deploy/dsv41/best_config.env or forge tracking.",
+      "expires": "2027-01-02"
+    },
+    {
+      "path": "env:BANZ_DSV41_EPLB_MIN_TOKENS",
+      "reason": "DSv4.1 EPLB opt-in lever wired live in compact_moe.hpp (default 256); pending deploy/dsv41/best_config.env or forge tracking.",
+      "expires": "2027-01-02"
+    },
+    {
+      "path": "env:BANZ_DSV41_FADVISE_MIN_FREE_GIB",
+      "reason": "Pre-existing runtime/infrastructure override (engine/src/dsv41_upload.cpp); review for forge/deploy tracking or retirement.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DSV41_FADVISE_MODE",
+      "reason": "Pre-existing runtime/infrastructure override (engine/src/dsv41_upload.cpp); review for forge/deploy tracking or retirement.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DSV41_HC_MIXES_MME",
+      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (tools/banz_dsv41_hc_mixes_mme.hpp); review for deploy/dsv41/best_config.env or forge tracking.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DSV41_HC_MIXES_MME_MIN_ROWS",
+      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (tools/banz_dsv41_hc_mixes_mme.hpp); review for deploy/dsv41/best_config.env or forge tracking.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DSV41_K3_MOE",
+      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (engine/src/dsv41_driver.cpp); review for deploy/dsv41/best_config.env or forge tracking.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DSV41_META_SLAB",
+      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (tools/banz_dsv41_session.hpp); review for deploy/dsv41/best_config.env or forge tracking.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DSV41_MME_IDX_CAND",
+      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (tools/banz_dsv41_mme_idx.hpp); review for deploy/dsv41/best_config.env or forge tracking.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DSV41_MME_IDX_MIN_ROWS",
+      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (tools/banz_dsv41_mme_idx.hpp); review for deploy/dsv41/best_config.env or forge tracking.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DSV41_MME_IDX_R_TILE",
+      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (tools/banz_dsv41_mme_idx.hpp); review for deploy/dsv41/best_config.env or forge tracking.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DSV41_MME_IDX_S_TILE",
+      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (tools/banz_dsv41_mme_idx.hpp); review for deploy/dsv41/best_config.env or forge tracking.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DSV41_MTP_DENSE",
+      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (engine/src/dsv41_driver.cpp); review for deploy/dsv41/best_config.env or forge tracking.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DSV41_OVF_PIPE",
+      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (tools/banz_dsv41_compact_moe.hpp); review for deploy/dsv41/best_config.env or forge tracking.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DSV41_PER_STEP_BITMASK",
+      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (tools/banz_dsv41_runner.cpp); review for deploy/dsv41/best_config.env or forge tracking.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DSV41_PREPARED",
+      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (engine/src/dsv41_driver.cpp); review for deploy/dsv41/best_config.env or forge tracking.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DSV41_PREWARM",
+      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (tools/banz_dsv41_runner.cpp); review for deploy/dsv41/best_config.env or forge tracking.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DSV41_PROF_STEP",
+      "reason": "Pre-existing diagnostic/trace/profiling env flag (tools/banz_dsv41_compact_moe.hpp, tools/banz_dsv41_mme_attn.hpp ...); intentionally off in production deploy configs.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DSV41_PROTO_V2",
+      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (tools/banz_dsv41_runner.cpp); review for deploy/dsv41/best_config.env or forge tracking.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DSV41_RADIX_CHECKPOINTS",
+      "reason": "Pre-existing diagnostic/trace/profiling env flag (tools/banz_dsv41_serve.hpp); intentionally off in production deploy configs.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DSV41_ROCE_KSOB_ASYNC",
+      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (tools/banz_dsv41_roce_ksob.hpp); review for deploy/dsv41/best_config.env or forge tracking.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DSV41_ROCE_KSOB_SLOT_MIB",
+      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (tools/banz_dsv41_roce_ksob.hpp); review for deploy/dsv41/best_config.env or forge tracking.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DSV41_ROCE_KSOB_TX_SYNC",
+      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (tools/banz_dsv41_roce_ksob.hpp); review for deploy/dsv41/best_config.env or forge tracking.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DSV41_TRACE_BATCH_DIFF",
+      "reason": "Pre-existing diagnostic/trace/profiling env flag (engine/src/dsv41_driver.cpp); intentionally off in production deploy configs.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DSV41_VMOE_MAX_ROWS",
+      "reason": "Pre-existing DSv4.1 opt-in/tuning lever (tools/banz_dsv41_vmoe.hpp); review for deploy/dsv41/best_config.env or forge tracking.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_DUAL_STREAM_SOB_PROBE",
+      "reason": "Pre-existing diagnostic/trace/profiling env flag (tools/banz_glm53_runner.cpp); intentionally off in production deploy configs.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_EDMA5_SRAM_PREFETCH",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_EDMA_SRAM_PREFETCH",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_ENABLE_UNVALIDATED_QMAN_DB_PROBE",
+      "reason": "Unit-test / hardware-probe harness environment override (engine/tests/test_qman_roce_doorbell_probes.cpp); not a production serving lever.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_ENGRAM_PREFAULT",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_p3_helpers.hpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_F8MAC_LIGHT_LANE",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_FAIR_MIXED_STEPS",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_FOLD_MOE_SH_GU_DEQ",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_FUSED_MHC_POST_MS",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_GDN_MEGA_24TPC",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_GLM53_GEN_DSA",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_GLM_DOWN_24BOX",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_GLM_DOWN_24BOX_VERIFY",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_GLM_DSA_DEV_CHAIN_T1",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_GLM_DSA_IDX_SPLIT",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_GLM_DSA_IDX_SPLIT_CHECK",
+      "reason": "Pre-existing diagnostic/trace/profiling env flag (tools/banz_glm53_runner.cpp); intentionally off in production deploy configs.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_GLM_DSA_INDEX_CLASSES",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_GLM_DSA_MME_MAX_CTX",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_GLM_DSA_SWAP_CACHE_MIB",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_GLM_DSA_SWAP_CHAIN_MIB",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_GLM_DSA_SWAP_ENTRY_MIB",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_GLM_DSA_UNION_LONG",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_GLM_DSA_UNION_LONG_ASYNC",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_GLM_DSA_UNION_LONG_BUCKET",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_GLM_DSA_UNION_LONG_CHECK",
+      "reason": "Pre-existing diagnostic/trace/profiling env flag (tools/banz_glm53_runner.cpp); intentionally off in production deploy configs.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_GLM_DSA_UNION_LONG_GROUPS",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_GLM_DSA_UNION_LONG_MAX_TOKS",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_GLM_PREFILL_SHORTEST_FIRST",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_GLM_PREFILL_TAIL_OVERLAP",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_GLM_SAMPLED_SPEC_MAX_LANES",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_GLM_UNION_STATS",
+      "reason": "Pre-existing diagnostic/trace/profiling env flag (tools/banz_glm53_runner.cpp); intentionally off in production deploy configs.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_GLM_VERIFY_DEV_CHAIN",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_GLM_WRITE_SHARE_PCT",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_GU_SYNC_CONTROL",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_HC_FN_SPLITK_BGEMM",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_HC_PRE_MIX_T1_FP8",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_HC_PRE_MIX_T8",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_HOST_PDMA_OPT",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_HUGEPAGE_PREFIX_CACHE",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp, tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_INCHAIN_TOPK64",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp, tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_INCR_KV_DEQ_MAX_GIB",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_INDEX_SHARE_MTP",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_KDA_MEGA",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_KDA_ONE_ALL_BATCH",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_KDA_SLIM_SPLIT_V2",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_KDA_WY_DELTA_HILO",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_KDA_WY_F32_AUX",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_KDA_WY_F32_IO",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_KDA_WY_FULL_HILO",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_KDA_WY_HILO_FP32",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_KDA_WY_SHARED_TMPL",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_KV_SEQ_SHARD",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_LAUNCH_POOL",
+      "reason": "Pre-existing legacy/ablation opt-in lever (engine/src/hw_direct_scal.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_LAUNCH_PORT_DUMP",
+      "reason": "Unit-test / hardware-probe harness environment override (engine/tests/test_launch_port.cpp); not a production serving lever.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_LAZY_COW_SPEC",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp, tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_LEVER_PRMOE_SWZ_F8",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_runner.cpp, tools/banz_qwen4_tp_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_LEVER_QWEN4_SWZ_F8",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_runner.cpp, tools/banz_qwen4_tp_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_LOAD_ODIRECT",
+      "reason": "Pre-existing runtime/infrastructure override (engine/src/bnzw_loader.cpp); review for forge/deploy tracking or retirement.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_MEGA_POST_F8",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_MEGA_POST_FUSE_MOE_SUM",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_MHC24_FIXED_PARTS",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_p3_helpers.hpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_MHC24_MAX_T",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_p3_helpers.hpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_MHC24_PARTS_W24",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_p3_helpers.hpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_MHC_24TPC",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_MHC_MS_MULTI_TPC",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_MHC_SINK_NORM_F8",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_MHC_SINK_NORM_PARALLEL",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_MIXED_PIGGYBACK_TOKENS",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_MIXED_PREFILL_DECODE",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp, tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_MIXED_PREFILL_DECODE_DF2",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_MLA_BATCH16_T1",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_MME_B2B_NO_EB",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_MME_HW_AUTOSIGNAL",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp, tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_MME_PREFILL_FLASH_ATTN",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_MME_PREFILL_FLASH_FP8",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_MODEL_SPEC",
+      "reason": "Pre-existing runtime/infrastructure override (tools/banz_qwen4_runner.cpp, tools/banz_qwen4_tp_runner.cpp); review for forge/deploy tracking or retirement.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_MOE_MME_MIN_TOKENS",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_MOE_VERIFY_PIN_TPC",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_MTP_DRAFT_K",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_NATIVE_PDMA_POLL",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_O1_CONV1D_COW",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp, tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_OP9_SKIP_GATHER_F8",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_OVERLAP_AR_DEQUANT",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_PCHAIN_DEP_WAITS",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_PCHAIN_V2_DAG",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp, tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_PERSLOT_SPEC_CTRL",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp, tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_PREFILL_FUSED_OPS",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_PREFILL_INTERLEAVE_SLICE",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp, tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_PREFILL_POOL_TRIM",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_PREFILL_SEG_CACHE",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_PREFILL_SHORTEST_FIRST",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_PREFIX_CACHED_TOKENS",
+      "reason": "Pre-existing legacy/ablation opt-in lever (engine/src/step_executor.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_PREFIX_CACHE_MAX_MIB",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_p3_helpers.hpp, tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_PREFIX_CKPT_MIN_TOKENS",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_PRMOE_EXPERT_MAJOR",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_PRMOE_GRP8_DECODE",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_PRMOE_GU_SWIGLU_FP8",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp, tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_PRMOE_REG2_T8",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_PROMPT_LOOKUP_FASTPATH",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp, tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_PROMPT_LOOKUP_SPEC",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp, tools/banz_qwen4_runner.cpp ...); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_Q4_INDEXER_ROPE",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_p3_helpers.hpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_QMAN_COMPACTION",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp, tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_QMAN_DELTA_COMPACTION",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp, tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_QMAN_MME_TPC_OVERLAP",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp, tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_QSA_SPARSE_IDX",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_QWEN4_SRAM_BF16_MIN_T",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_p3_helpers.hpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_REPO_ROOT",
+      "reason": "Unit-test / hardware-probe harness environment override (engine/tests/test_shared_m64_dispatch.cpp, engine/tests/test_speed_levers.cpp ...); not a production serving lever.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_RESET_ZERO_KV",
+      "reason": "Pre-existing runtime/infrastructure override (tools/banz_qwen4_runner.cpp, tools/banz_qwen4_tp_runner.cpp); review for forge/deploy tracking or retirement.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_ROCE_INCHAIN_ASYNC_SUBMIT",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_ROCE_INCHAIN_KSOB",
+      "reason": "Pre-existing legacy/ablation opt-in lever (engine/src/direct_roce_nic.cpp, tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_ROCE_RS_AG_MIN_BYTES",
+      "reason": "Pre-existing legacy/ablation opt-in lever (engine/src/direct_roce_nic.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_ROCE_SKIP_REDUNDANT_VOTES",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_ROCE_ZERO_COPY_POST",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_ROUTER_TOPK_FAST",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp, tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_RUNNER_TIMING",
+      "reason": "Pre-existing diagnostic/trace/profiling env flag (tools/banz_dsv41_runner.cpp); intentionally off in production deploy configs.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_SAMPLED_SPEC_VERIFY",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_SHUTDOWN_TIMEOUT_MS",
+      "reason": "Pre-existing runtime/infrastructure override (tools/banz_qwen4_tp_runner.cpp); review for forge/deploy tracking or retirement.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_SKIP_CRC",
+      "reason": "Pre-existing runtime/infrastructure override (engine/src/bnzw_loader.cpp, tools/banz_qwen4_runner.cpp); review for forge/deploy tracking or retirement.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_SLIM_SPLITKV_SHORT",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp, tools/banz_qwen4_runner.cpp ...); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_SLIM_SWIGLU",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp, tools/banz_qwen4_runner.cpp ...); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_SPEC_GOODPUT",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_SPEC_MEGACHAIN_K1",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp, tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_SPEC_ROW_BUCKETS",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_SPEC_STEP_CURVE",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_dsv41_serve.hpp, tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_SPEC_VERIFY_PQ",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_SPLITKV_INT4_24TPC",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_STDIO_BATCHED_EVENTS",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_STEP_FAMILY_STEP",
+      "reason": "Pre-existing legacy/ablation opt-in lever (engine/src/step_executor.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_STEP_FAMILY_TIMING",
+      "reason": "Pre-existing diagnostic/trace/profiling env flag (engine/src/step_executor.cpp); intentionally off in production deploy configs.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_SYSTEM_PREFIX_CHECKPOINT",
+      "reason": "Pre-existing diagnostic/trace/profiling env flag (tools/banz_glm53_runner.cpp, tools/banz_qwen4_runner.cpp); intentionally off in production deploy configs.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_TEST_SCRATCH",
+      "reason": "Unit-test / hardware-probe harness environment override (engine/tests/test_kernel_binder_ops.cpp, engine/tests/test_weight_upload.cpp); not a production serving lever.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_TEST_SCRATCH_DIR",
+      "reason": "Unit-test / hardware-probe harness environment override (engine/tests/test_step_executor.cpp); not a production serving lever.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_TEST_TMP_DIR",
+      "reason": "Unit-test / hardware-probe harness environment override (engine/tests/test_async_mtp.cpp); not a production serving lever.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_TOPK64_FAST",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp, tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_TP4_PIN_THREADS",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_TPC_ELF_DIR",
+      "reason": "Pre-existing runtime/infrastructure override (engine/src/direct_scal.cpp); review for forge/deploy tracking or retirement.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_TPC_ICACHE_PREFETCH",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_TPC_SHADOW_PRELOAD_FIX",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp, tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_TRACE_AR_ARRIVALS",
+      "reason": "Pre-existing diagnostic/trace/profiling env flag (tools/banz_glm53_runner.cpp); intentionally off in production deploy configs.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_TRACE_BENCH",
+      "reason": "Pre-existing diagnostic/trace/profiling env flag (tools/banz_glm53_runner.cpp); intentionally off in production deploy configs.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_TRACE_DIR",
+      "reason": "Pre-existing diagnostic/trace/profiling env flag (engine/include/banz/decode_trace.hpp, engine/src/hw_direct_scal.cpp); intentionally off in production deploy configs.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_TRACE_PACKED_GU",
+      "reason": "Pre-existing diagnostic/trace/profiling env flag (tools/banz_glm53_runner.cpp); intentionally off in production deploy configs.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_TRACE_WARM_ONLY",
+      "reason": "Pre-existing diagnostic/trace/profiling env flag (engine/include/banz/decode_trace.hpp); intentionally off in production deploy configs.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_TRACE_WAVE_FP32",
+      "reason": "Pre-existing diagnostic/trace/profiling env flag (tools/banz_qwen4_runner.cpp); intentionally off in production deploy configs.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_UNIFORM_TAIL_VERIFY",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_WAVE_MME_ARC_OP9",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp, tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_WAVE_MME_ARC_OP9_DEDUP",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp, tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_WAVE_MME_ARC_V5",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp, tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_WAVE_MME_ARC_V5_DYN_PATCH",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp, tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_WAVE_MME_FP8_MOE",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp, tools/banz_qwen4_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_WAVE_OP9_TELEM",
+      "reason": "Pre-existing diagnostic/trace/profiling env flag (tools/banz_glm53_runner.cpp, tools/banz_qwen4_runner.cpp); intentionally off in production deploy configs.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_WORKSPACE_PRERESERVE",
+      "reason": "Pre-existing runtime/infrastructure override (tools/banz_glm53_runner.cpp); review for forge/deploy tracking or retirement.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_WY_CHUNK",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_WY_FULL_HILO",
+      "reason": "Pre-existing legacy/ablation opt-in lever (tools/banz_glm53_runner.cpp); review for forge/deploy promotion or removal.",
+      "expires": "2027-01-19"
+    },
+    {
+      "path": "env:BANZ_WY_POOL_HEADROOM_MIB",
+      "reason": "Pre-existing runtime/infrastructure override (tools/banz_qwen4_runner.cpp); review for forge/deploy tracking or retirement.",
+      "expires": "2027-01-19"
+    }
+  ]
+}

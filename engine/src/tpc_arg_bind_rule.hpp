@@ -99,6 +99,7 @@ public:
     void i32_fixed(const char* name, int32_t v) { args_.i32(name, v); }
     void f32_fixed(const char* name, float v) { args_.f32(name, v); }
     void max_tensors(uint32_t n) { args_.max_tensors(n); }
+    void max_scalars(uint32_t n) { args_.max_scalars(n); }
     void space(std::array<uint32_t, 3> grid, std::array<uint32_t, 3> box = {1u, 1u, 1u}) {
         args_.space(space3(grid, box));
     }

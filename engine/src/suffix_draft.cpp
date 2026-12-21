@@ -77,7 +77,7 @@ uint32_t SuffixDrafter::match_tail(std::span<const int32_t> tail) const noexcept
             node = child(node, tail[i]);
             if (node == 0u) break;
         }
-        if (node != 0u) return node;
+        if (node != 0u && nodes_[node].first_child != 0u) return node;
     }
     return 0u;
 }

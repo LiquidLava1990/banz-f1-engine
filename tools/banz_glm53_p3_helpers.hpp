@@ -421,7 +421,7 @@ inline bool select_glm53_moe_block_scale(MoeScalePolicy policy,
 
 // ---------------------------------------------------------------------------
 // 2. Card 5 Attention MME, Cascade Shared-Prefix, Pure3Bit KV & DSA Dispatch
-//    Wired via `tools/banz_mme_attn_dispatch.hpp` (48/48 PASS, internal #23 approved).
+//    Wired via `tools/banz_mme_attn_dispatch.hpp` (48/48 PASS, Opus #23 approved).
 //    GLM-5.3 D=512 K==V uses BF16 MME (SP2048 & T=12288 dense) per receipt.
 // ---------------------------------------------------------------------------
 
@@ -719,7 +719,7 @@ inline bool make_fnh_mhc_collapse_norm_f8_params(uint64_t k_va,
 
 // Wave 8 (W8-GLM-1): Fail-closed host ABI validator & builder for `banz_glm53_mhc_sink_norm_f8.o`
 // (12 tensors, 9 SRFs, single-launch `flags |= 16` eliminates 90 barriers + 90 TPC launches/step!).
-// internal Vet W8 [P2-2] & [N2]/[N3]:
+// Opus Vet W8 [P2-2] & [N2]/[N3]:
 //   - Always set `small_vlm = false` (16 KiB static VLM leaves 0 B margin with small_vlm=1).
 //   - Always pass `kRmsEps` (NOT `kHcEps`!) in SRF 5 `hc_rms_eps` to match `mhc_sinkhorn_f32.o`.
 //   - NEVER set `flags & 32` (`emit_pre_only`) when `mhc_sinkhorn_f32.o` runs in the same barrier group.
@@ -876,7 +876,7 @@ inline bool make_mhc_sink_norm_f8_params(uint64_t k_va,
     out = ge::TpcLaunchParams{};
     out.kernel_text_hbm_va = k_va;
     out.code_hash          = k_hash;
-    out.small_vlm          = false; // internal W8 N3: 16 KiB static VLM
+    out.small_vlm          = false; // Opus W8 N3: 16 KiB static VLM
     out.tensors = {
         make_tpc_nd(h_stream_va, ge::kTpcDtBf16, 2u,
                     {width, 4u, num_rows, 1u, 1u}, {1u, width, width * 4u, 0u, 0u}),
@@ -902,7 +902,7 @@ inline bool make_mhc_sink_norm_f8_params(uint64_t k_va,
         sinkhorn_iters,
         f32_to_u32(rms_eps),
         f32_to_u32(0.0f) /*w_off=0.0f for GLM-5.3*/,
-        f32_to_u32(hc_rms_eps) /*internal W8 P2-2: caller passes kRmsEps, NOT kHcEps!*/,
+        f32_to_u32(hc_rms_eps) /*Opus W8 P2-2: caller passes kRmsEps, NOT kHcEps!*/,
         f32_to_u32(hc_eps),
         f32_to_u32(hc_eps),
         f32_to_u32(post_mult),
@@ -992,7 +992,7 @@ inline uint32_t pick_mla_abs_bgemm_batch(const ge::MmeDescriptorCache& mme_cache
     return 0u;
 }
 
-// Wave 8 (internal W7 P2-2): Cross-rank optional ELF agreement check (prevents silent TP shard drift).
+// Wave 8 (Opus W7 P2-2): Cross-rank optional ELF agreement check (prevents silent TP shard drift).
 struct TpRankOptionalElfState {
     uint64_t elf_bundle_hash   = 0ULL;
     bool     has_wy_hilo       = false;
@@ -1037,7 +1037,7 @@ inline bool check_tp_optional_elf_parity(const TpRankOptionalElfState* states,
     return true;
 }
 
-// Wave 8 (internal W7 P2-1): Trim drafter context append span to the newest `ring_toks` (2304) rows
+// Wave 8 (Opus W7 P2-1): Trim drafter context append span to the newest `ring_toks` (2304) rows
 // so a single ring-scatter launch never overwrites positions `p` and `p + ring_toks` out of order.
 struct DraftAppendTrim {
     uint32_t skip_rows = 0u;
@@ -1819,7 +1819,7 @@ inline SeededVerifyResult verify_seeded_draft_sequence(const uint16_t* verify_lo
         const SampleOutcome so = sample_logits_host_bf16(
             row, vocab_size, sp, track_pen ? tok_counts_opt : nullptr, nullptr,
             base_step_idx + uint64_t(i));
-        // internal #A [P1-1]: Never accept invalid negative token_id (-1) or score_nan row against a -1 draft pad!
+        // Opus #A [P1-1]: Never accept invalid negative token_id (-1) or score_nan row against a -1 draft pad!
         if (!drafts || so.token_id < 0 || so.score_nan || so.token_id != drafts[i]) {
             out.bonus_outcome = so;
             undo_bumps();
@@ -1858,7 +1858,7 @@ inline size_t choose_prefill_interleave_chunk(size_t eff_chunk_base,
         return std::min<size_t>(eff_chunk_base, std::max<uint32_t>(64u, req_budget_tokens));
     }
     if (default_interleave_slice > 0u) {
-        // internal #2B #5: when <= 4 decode slots are active, bump slice to >= 1024 to cut
+        // Opus #2B #5: when <= 4 decode slots are active, bump slice to >= 1024 to cut
         // interleaved prefill loop overhead 4x and coalesce burst arrivals into 1 wave.
         const uint32_t eff_slice = (adaptive_low_concurrency && n_decoding <= 4u)
                                        ? std::max<uint32_t>(default_interleave_slice, 1024u)
@@ -2039,7 +2039,7 @@ inline bool parse_glm53_module_mask_csv(const char* csv,
         size_t b = tok.size();
         while (b > a && std::isspace(static_cast<unsigned char>(tok[b - 1u]))) --b;
         const std::string t = tok.substr(a, b - a);
-        // internal #44b [P2-4]: Strictly reject empty CSV entries ("4,,5", "4,", ",4", ",", "4, ,5").
+        // Opus #44b [P2-4]: Strictly reject empty CSV entries ("4,,5", "4,", ",4", ",", "4, ,5").
         if (t.empty()) {
             if (err) *err = std::string("Empty module token in BANZ_ALLOWED_MODULES: ") + csv;
             out_mask = 0u;
@@ -2143,7 +2143,7 @@ inline bool discover_allowed_node_a_roce(const std::vector<uint32_t>& modules,
     return true;
 }
 
-// internal #44b [P1-3]: Derive host NUMA binding node from per-module sysfs topology (fallback:
+// Opus #44b [P1-3]: Derive host NUMA binding node from per-module sysfs topology (fallback:
 // Gaudi 2 HLS-2 Node B modules 0..3 -> NUMA 0, Node A modules 4..7 -> NUMA 1). Returns -1
 // (no hard single-socket bind) when modules span multiple sockets or the list is empty.
 inline int resolve_glm53_numa_node(const std::vector<uint32_t>& modules,
@@ -4171,12 +4171,12 @@ struct BakedTpcEcbTemplate {
         if (err) *err = "Invalid TpcLaunchParams for static ECB template";
         return false;
     }
-    // internal A R3: rate_limit_rst_token == 0 deadlocks Gaudi 2 TPC!
+    // Opus A R3: rate_limit_rst_token == 0 deadlocks Gaudi 2 TPC!
     if (params.wr_rate_limit_rst_token == 0u || params.rd_rate_limit_rst_token == 0u) {
         if (err) *err = "Invalid TpcLaunchParams: rate_limit_rst_token must be non-zero";
         return false;
     }
-    // internal A P0-3: refuse unowned or forbidden long-monitor WA sink SOB.
+    // Opus A P0-3: refuse unowned or forbidden long-monitor WA sink SOB.
     if (tpc_sink_sob_lbw == 0u || tpc_sink_sob_lbw == kForbiddenTpcSinkSobLbw) {
         if (err) *err = "Invalid TPC sink SOB LBW address";
         return false;
@@ -5523,7 +5523,7 @@ inline bool run_p4_cpu_selftests(uint32_t& passed_counter,
                  "p4_tpc_ecb_template_patch_memcmp0")) {
             return false;
         }
-        // Fail-closed rate-limit == 0 and forbidden sink SOB guards (internal A R3 / P0-3).
+        // Fail-closed rate-limit == 0 and forbidden sink SOB guards (Opus A R3 / P0-3).
         auto p_bad_rl = p_a;
         p_bad_rl.wr_rate_limit_rst_token = 0u;
         BakedTpcEcbTemplate dummy_bt{};
@@ -6043,7 +6043,7 @@ inline uint32_t build_dsa_sparse_token_indices(const int32_t* pool_ids,
         if (seq_len <= out_width) {
             for (uint32_t t = 0u; t < seq_len; ++t) out_idx[w++] = static_cast<int32_t>(t);
         } else {
-            // Preserve newest incomplete tail tokens when out_width < seq_len (internal P2-3).
+            // Preserve newest incomplete tail tokens when out_width < seq_len (Opus P2-3).
             const uint32_t keep_tail = std::min(tail_cnt, out_width);
             const uint32_t keep_head = out_width - keep_tail;
             for (uint32_t t = 0u; t < keep_head; ++t) out_idx[w++] = static_cast<int32_t>(t);
@@ -6177,7 +6177,7 @@ inline uint32_t select_topk_pool_ids_nth_element(const float* scores,
         const bool na = std::isnan(sa);
         const bool nb = std::isnan(sb);
         if (na != nb) return !na; // finite always beats NaN
-        if (na && nb) return a < b; // deterministic lowest-id tie-break on NaN ties (internal P2-1)
+        if (na && nb) return a < b; // deterministic lowest-id tie-break on NaN ties (Opus P2-1)
         if (sa != sb) return sa > sb;
         return a < b;
     };
@@ -6245,7 +6245,7 @@ inline DrafterTapPackPlan plan_drafter_tap_pack(uint64_t taps_arena_va,
     }
     if (tot == 0u) return p;
     p.total_rows = tot;
-    // internal P2-2: Check padded MME bucket row count (`tb >= tot`) against `max_taps_rows` so
+    // Opus P2-2: Check padded MME bucket row count (`tb >= tot`) against `max_taps_rows` so
     // the drafter `fc` MME never reads even unused padding rows past the end of `s_taps`.
     const uint32_t eff_need = std::max(tot, padded_rows);
     if (contiguous) {
@@ -7107,7 +7107,7 @@ inline bool make_moe_dedup_pack_mode0_params(
 // aligns to a 256-byte cache line (2x 128-elem tiles for FP8_143 stores, 0 mid-line false sharing!)
 // AND set `bypass_l0 = true` (`L0CD = 1`) on multi-TPC 4-byte scalar outputs (`ms_out`, `out_scales`,
 // `ss_part`, `amax_part`) so concurrent TPC cores never overwrite neighbors in shared L0D lines!
-// [Wave-26 internal Gap #1] Opt-in fixed partition count (`BANZ_MHC24_FIXED_PARTS=4|8|16`):
+// [Wave-26 Opus 5.5 Gap #1] Opt-in fixed partition count (`BANZ_MHC24_FIXED_PARTS=4|8|16`):
 // Forces identical FP32 reduction order across ALL T in [1..32] (T=1 decode, T=8 DFlash2 verify,
 // and B=16/32), achieving 0-ULP decode/verify parity while unlocking -0.70 ms at B=1 and eliminating
 // the 16/24-TPC tail wave at B=32!
@@ -7128,7 +7128,7 @@ inline uint32_t pick_mhc_24tpc_parts(uint32_t T) noexcept {
     if (const uint32_t fp = mhc_24tpc_fixed_parts(); fp != 0u) {
         return fp;
     }
-    // internal B R2 A/B: `BANZ_MHC24_PARTS_W24=1` restores the W24-staged table (24/12/6/3), which R2 silicon
+    // Opus B R2 A/B: `BANZ_MHC24_PARTS_W24=1` restores the W24-staged table (24/12/6/3), which R2 silicon
     // measured lossless-exact at T<=8 on two prompts, while 16/8/4/2 gave an 8-ulp verify-row error.
     static const bool w24_parts = read_bool_env_flag("BANZ_MHC24_PARTS_W24", false);
     if (w24_parts) {
@@ -7189,7 +7189,7 @@ inline std::string lossless_logit_json(float value) {
 inline constexpr bool mhc_24tpc_rows_ok(uint32_t T, uint32_t max_t) noexcept {
     return T >= 1u && T <= max_t;
 }
-// internal B R2: A/B override `BANZ_MHC24_MAX_T` (1..8, default kMhc24TpcMaxProvenT). R2 silicon found the
+// Opus B R2: A/B override `BANZ_MHC24_MAX_T` (1..8, default kMhc24TpcMaxProvenT). R2 silicon found the
 // T=1-only split (24-TPC decode vs reference verify) is what breaks `--verify-lossless` (1-ulp tie).
 inline uint32_t mhc_24tpc_max_t() noexcept {
     static const uint32_t v = [] {
@@ -7869,7 +7869,7 @@ inline bool build_inchain_roce_spliced_ccb(
         n_db_writes += 2u;
     }
 
-    // 2. internal A1 P0 fix: consume per-call receive wait (MON_ARM LBW write + FENCE_WAIT)
+    // 2. Astra A1 P0 fix: consume per-call receive wait (MON_ARM LBW write + FENCE_WAIT)
     // strictly BEFORE reduction dispatch so incoming peer stripes are certified visible.
     const uint32_t arm_lbu = static_cast<uint32_t>(
         banz::inchain_roce::kG2LbuWindowBase + (arm_pkt.addr - banz::inchain_roce::kG2CfgBase));
@@ -7926,7 +7926,7 @@ inline bool build_inchain_roce_spliced_ccb(
     return !out_ccb_bytes.empty() && ((out_ccb_bytes.size() % 256u) == 0u);
 }
 
-// Wave 27 (internal #1 BIG lever): True whole-layer in-chain CCB splicing a compute `PreparedChain`
+// Wave 27 (Opus #1 BIG lever): True whole-layer in-chain CCB splicing a compute `PreparedChain`
 // prefix + Scheduler-ARC compute-completion fence (MON_ARM + FENCE_WAIT) strictly ahead of the
 // first RoCEv2 doorbell pair, followed by receive fence + deterministic TPC reduction + SOB reset.
 // Sets `out_metrics->has_compute_prefix = true` when a valid compute chain prefix is spliced.
@@ -8201,7 +8201,7 @@ inline banz::DeterministicArAlgorithm select_glm53_roce_ar_algorithm(
     return banz::DeterministicArAlgorithm::DirectFullMesh;
 }
 
-// internal B R2 (`kda_mega`): parameter builder for `banz_glm53_kda_mega_bf16.o` matching the kernel's
+// Opus B R2 (`kda_mega`): parameter builder for `banz_glm53_kda_mega_bf16.o` matching the kernel's
 // real ABI (kernels/src/banz_glm53_kda_mega_bf16.c: 15 tensors, 10 SRFs, grid {1, H, b_stride}).
 // The Wave-24 stub that lived here used a different SRF order and a [4B+4] meta vector the kernel
 // never reads; it had zero call sites.
@@ -9197,7 +9197,7 @@ inline DsaIndexerSubTilePlan pick_dsa_indexer_subtile_sm(uint32_t rem_rows,
     return plan;
 }
 
-// Phase 3B (internal #43 P0-2 / Gate A `--binary`): Clean-room parser for top-level `"runner_levers"`
+// Phase 3B (Opus #43 P0-2 / Gate A `--binary`): Clean-room parser for top-level `"runner_levers"`
 // in `models/glm53_flash.json`. Skips `"opt_in_notes"` (and nested comment objects), enforces
 // immutable owner policy locks, and applies each scalar `key=value` via `apply_kv`.
 template <typename ApplyKvFn>
@@ -9462,7 +9462,7 @@ inline bool apply_glm53_model_spec_runner_levers_json(std::string_view raw_json,
                     if (err) *err = "runner_levers policy lock: dynamic_edma_wd_ctxt must remain false";
                     return false;
                 }
-                // internal P3B Audit B [P2]: A model-spec JSON must never open the experimental gate.
+                // Opus P3B Audit B [P2]: A model-spec JSON must never open the experimental gate.
                 if (kl == "allow_experimental") {
                     if (err) *err = "runner_levers policy lock: allow_experimental cannot be set in model-spec JSON";
                     return false;
@@ -9488,7 +9488,7 @@ inline bool apply_glm53_model_spec_runner_levers_json(std::string_view raw_json,
     return false;
 }
 
-// Phase 3B Gap #2D (internal P3B Audit B [P1]): Compute per-slot speculative draft cap `ck` with
+// Phase 3B Gap #2D (Opus P3B Audit B [P1]): Compute per-slot speculative draft cap `ck` with
 // `uniform_tail_verify` bounded strictly by `min(daemon_kv_cap, dsa_daemon_ctx_cap)` for DSA slots
 // (never exceeding `dsa_pools_per_seq * kIdxKpoolSize`!) and `min(daemon_kv_cap, max_deq_toks)` for dense slots.
 inline uint32_t compute_uniform_tail_verify_cap_k(bool uniform_tail_verify,
@@ -9871,7 +9871,7 @@ struct BoundedLruTracker {
         return pop_oldest_except(out_key, Key{}, /*has_skip=*/false, out_bytes);
     }
 
-    // Pop the oldest entry skipping an optionally pinned in-use key (internal #35 [P1-1]).
+    // Pop the oldest entry skipping an optionally pinned in-use key (Opus #35 [P1-1]).
     bool pop_oldest_except(Key& out_key,
                            const Key& skip_key,
                            bool has_skip,
@@ -10527,7 +10527,7 @@ inline PrefixTokenHash compute_prefix_token_hash(const int32_t* tokens, size_t l
     return PrefixTokenHash{h0, h1};
 }
 
-// internal #35 [P1-2] + Pass-6 [P6-02]: Spec decode gating under live 11-layer DSA kpool tracking.
+// Opus #35 [P1-2] + Pass-6 [P6-02]: Spec decode gating under live 11-layer DSA kpool tracking.
 // Without per-sequence DSA kpool CoW snapshot (`has_dsa_cow_snapshot == false`), fails closed to
 // exact non-spec K=0 decode. With Pass-6 `DsaKpoolCowSnapshot` enabled (`true`), speculative verify
 // runs losslessly past 4096 with exact kpool + tail rollback on all 11 MLA layers!
@@ -10714,7 +10714,7 @@ struct DsaKpoolCowSeqState {
         }
     }
 
-    // internal #2A [P2-2]: Fail closed if n_rows > kMaxVerify instead of silently truncating.
+    // Opus #2A [P2-2]: Fail closed if n_rows > kMaxVerify instead of silently truncating.
     bool stage_layer_rows(uint32_t mi, uint32_t n_rows, const uint16_t* k_rows, const uint16_t* g_rows) {
         if (!armed || mi >= kLayers || !k_rows || !g_rows || n_rows == 0u || n_rows > kMaxVerify) {
             return false;
@@ -10758,7 +10758,7 @@ struct DsaKpoolCowSeqState {
                          WritePoolFn&& write_pool) {
         if (!armed) return true;
         const size_t t_elems = size_t(kPoolSize) * kHeadDim;
-        // internal #2A [P2-2]: Pre-validate ALL 11 layers before mutating any tail or writing any HBM pool
+        // Opus #2A [P2-2]: Pre-validate ALL 11 layers before mutating any tail or writing any HBM pool
         // so a short/missing layer can NEVER leave a half-committed multi-layer state.
         for (uint32_t mi = 0u; mi < kLayers; ++mi) {
             if (seq_id >= tail_cnt[mi].size()) continue;
@@ -11245,7 +11245,7 @@ inline uint32_t pick_verify_m_bucket_loaded(const ge::MmeDescriptorCache& mme_ca
     return 0u;
 }
 
-// internal #35 [P1-3]: Collective TP consensus helper (returns true iff every rank voted ok).
+// Opus #35 [P1-3]: Collective TP consensus helper (returns true iff every rank voted ok).
 inline bool all_ranks_consensus_ok(const uint8_t* votes, uint32_t world_size) noexcept {
     if (!votes || world_size == 0u) return false;
     for (uint32_t r = 0u; r < world_size; ++r) {
@@ -11260,7 +11260,7 @@ inline bool all_ranks_consensus_ok(const uint8_t* votes, uint32_t world_size) no
 //   - 11L MLA INT4 paged KV packed bytes + FP32 scales (2,904 B/tok/rank) + block count
 //   - Retained KV length, 11L DSA kpool=4 snapshot (unlocks >4K reuse!), incomplete tail buffers
 //   - Speculative drafter ctx watermark (`draft_ctx_len`) & optional 1L MTP KV snapshot
-// internal #42b [P1-N1]: Pure CPU classifier for daemon DSA arena admission & drain-on-regrow.
+// Opus #42b [P1-N1]: Pure CPU classifier for daemon DSA arena admission & drain-on-regrow.
 // Never rejects a long-context request solely because sibling slots are active if it can fit
 // once active slots drain (`DrainAndRetry`); only rejects when `need_ctx` exceeds `daemon_kv_cap`
 // or the maximum physically allocatable idle HBM capacity (`max_fit_ctx`).
@@ -11281,7 +11281,7 @@ inline DsaAdmitAction classify_dsa_admission(size_t need_ctx,
                                              size_t max_deq_toks) noexcept {
     if (need_ctx > daemon_kv_cap) return DsaAdmitAction::RejectTooLarge;
     if (need_ctx <= max_deq_toks) return DsaAdmitAction::Ready;
-    // internal #2A [P1-2]: Never return Ready when `!want_dsa && need_ctx > max_deq_toks`
+    // Opus #2A [P1-2]: Never return Ready when `!want_dsa && need_ctx > max_deq_toks`
     // (otherwise dense attention silently truncates context to the last `max_deq_toks` tokens!).
     if (!want_dsa) return DsaAdmitAction::RejectTooLarge;
     if (dsa_active && need_ctx <= cur_dsa_ctx_cap) return DsaAdmitAction::Ready;
@@ -11292,7 +11292,7 @@ inline DsaAdmitAction classify_dsa_admission(size_t need_ctx,
 struct KdaPrefixCheckpointSlot {
     static constexpr size_t kMlaLayers = 11u;
     uint64_t                             checkpoint_id   = 0ULL; // primary v2 radix checkpoint_id (P6-01/P6-18)
-    std::vector<uint64_t>                alias_ids;              // internal #42b [P2-4]: preserved prior IDs on dedupe!
+    std::vector<uint64_t>                alias_ids;              // Opus #42b [P2-4]: preserved prior IDs on dedupe!
 
     bool matches_id(uint64_t cid) const noexcept {
         if (cid == 0ULL) return false;
@@ -11303,7 +11303,7 @@ struct KdaPrefixCheckpointSlot {
         return false;
     }
     PrefixTokenHash                      hash{};
-    uint64_t                             config_sig      = 0ULL; // plan_cache_sig + elf_bundle_hash + model_id (internal #35 [P2-2])
+    uint64_t                             config_sig      = 0ULL; // plan_cache_sig + elf_bundle_hash + model_id (Opus #35 [P2-2])
     uint32_t                             seq_len         = 0u;
     bool                                 has_kda_init    = false;
     bool                                 fwht_kv         = true;
@@ -11364,7 +11364,7 @@ public:
         if (max_bytes_ > 0ULL && sz > max_bytes_) return false;
 
         // Replace existing exact match in place while preserving ALL prior checkpoint IDs as
-        // ref-counted aliases (internal #42b [P2-4]) so no running slot's `saved_ck_id` ever dangles!
+        // ref-counted aliases (Opus #42b [P2-4]) so no running slot's `saved_ck_id` ever dangles!
         for (size_t i = 0u; i < slots_.size(); ++i) {
             if (slots_[i].seq_len == slot.seq_len && slots_[i].hash == slot.hash &&
                 slots_[i].fwht_kv == slot.fwht_kv &&
@@ -11564,7 +11564,7 @@ public:
     }
 
     // Evict explicit checkpoint by v2 `checkpoint_id` (returns false if unknown -> non-fatal error).
-    // internal #42b [P2-4]: Reference-counted across dedupe aliases - drops only the requested ID while
+    // Opus #42b [P2-4]: Reference-counted across dedupe aliases - drops only the requested ID while
     // sibling aliases remain live, freeing slot bytes when the final ID is evicted!
     bool evict_by_id(uint64_t checkpoint_id, bool force_erase_slot = false) noexcept {
         if (checkpoint_id == 0ULL) return false;
@@ -12045,7 +12045,7 @@ inline bool run_p5_audit_flash_cpu_selftests(uint32_t& passed,
         }
     }
 
-    // 9. internal #35 [P1-1]: Pinned MLA MME plan key cannot be evicted during LRU reclaim
+    // 9. Opus #35 [P1-1]: Pinned MLA MME plan key cannot be evicted during LRU reclaim
     {
         BoundedLruTracker<uint64_t> lru(4u, 0ULL);
         lru.record_insert(101ULL, 10ULL);
@@ -12064,7 +12064,7 @@ inline bool run_p5_audit_flash_cpu_selftests(uint32_t& passed,
         }
     }
 
-    // 10. internal #35 [P1-2]: Fail-closed spec decode gating under live DSA kpool tracking (>4096)
+    // 10. Opus #35 [P1-2]: Fail-closed spec decode gating under live DSA kpool tracking (>4096)
     {
         const bool ok_gate =
             should_allow_spec_cow_verify(/*dsa_live_tracking=*/false) &&
@@ -12079,7 +12079,7 @@ inline bool run_p5_audit_flash_cpu_selftests(uint32_t& passed,
         }
     }
 
-    // 11. internal #35 [P1-3]: Collective TP4 consensus check for build_lm_head_fp8
+    // 11. Opus #35 [P1-3]: Collective TP4 consensus check for build_lm_head_fp8
     {
         const uint8_t all_ok[4] = {1u, 1u, 1u, 1u};
         const uint8_t r2_fail[4] = {1u, 1u, 0u, 1u};
@@ -12098,7 +12098,7 @@ inline bool run_p5_audit_flash_cpu_selftests(uint32_t& passed,
                 "(FP8 lm_head rescale, KDA B>1 conv init_f, MME FlashAttn tile+fail-closed, "
                 "BoundedCancelSet, <think> strip, KDA+KV prefix checkpoint LRU+config_sig, "
                 "has_seed, WY partial-chunk guard T=77/93, prefix_prefill_skipped+progress JSONL, "
-                "internal P1-1/P1-2/P1-3 guards)\n");
+                "Opus #35 P1-1/P1-2/P1-3 guards)\n");
     return true;
 }
 
@@ -12168,7 +12168,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
                  "ndjson_v2_framing_enqueue_cancel_evict_nonfatal")) {
             return false;
         }
-        // internal #42 P2-1/P2-2/P2-3: overflow rejection, trailing cmd_seq on bad checkpoint_id, cancelled checkpoint_id
+        // Opus #42 P2-1/P2-2/P2-3: overflow rejection, trailing cmd_seq on bad checkpoint_id, cancelled checkpoint_id
         StdioCmd c_ovf{}, c_emp{}, c_len{};
         std::string pe;
         const bool rej_ovf = !parse_stdio_jsonl_line(
@@ -12544,7 +12544,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
         const bool hit_ok = hit && hit->has_dsa_kpool && hit->spec_compatible && hit->has_mtp_kv &&
                             !hit->offloaded_to_ddr && hit->dsa_kpool_bf16 == sl.dsa_kpool_bf16 &&
                             hit->mtp_kv_packed_host == sl.mtp_kv_packed_host;
-        // internal #42b [P2-4]: Dedupe preserves prior checkpoint_id as a ref-counted alias!
+        // Opus #42b [P2-4]: Dedupe preserves prior checkpoint_id as a ref-counted alias!
         KdaPrefixCheckpointSlot sl_dup = sl;
         sl_dup.checkpoint_id = 778ULL;
         std::vector<uint64_t> ev_ids;
@@ -12562,7 +12562,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
                  "prefix_cache_gt4k_dsa_spec_evict_and_idle_offload")) {
             return false;
         }
-        // internal #42b [P1-N1]: DSA admission drain-and-requeue classifier (never drop long-ctx while siblings run!)
+        // Opus #42b [P1-N1]: DSA admission drain-and-requeue classifier (never drop long-ctx while siblings run!)
         const bool dsa_cls_ok =
             (classify_dsa_admission(4096u, 524288u, 131072u, 262144u, true, true, 4u, 4096u) == DsaAdmitAction::Ready) &&
             (classify_dsa_admission(131072u, 524288u, 131072u, 262144u, true, true, 4u, 4096u) == DsaAdmitAction::Ready) &&
@@ -12617,7 +12617,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
         }
     }
 
-    // 15. internal #44b [P1-3]: Topology-derived NUMA node resolution (Node B 0..3 -> 0, Node A 4..7 -> 1, mixed -> -1)
+    // 15. Opus #44b [P1-3]: Topology-derived NUMA node resolution (Node B 0..3 -> 0, Node A 4..7 -> 1, mixed -> -1)
     {
         const int nb_fb   = resolve_glm53_numa_node({0u, 1u, 2u, 3u}, {-1, -1, -1, -1});
         const int na_fb   = resolve_glm53_numa_node({4u, 5u, 6u, 7u}, {-1, -1, -1, -1});
@@ -12807,7 +12807,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
         const auto r_v0 = verify_seeded_draft_sequence(rows.data(), kV, nullptr, 0u, sp, cnt_e.data(), 100ULL, is_eos);
         const bool ok_v0 = (r_v0.accepted == 0u && !r_v0.hit_eos &&
                             r_v0.bonus_outcome.token_id == ref_out[0].token_id && cnt_e == init_cnt);
-        // (f) internal Audit A [P1-1]: all-NaN row returns token_id=-1, score_nan=true -> MUST NOT match -1 draft pad!
+        // (f) Opus Audit A [P1-1]: all-NaN row returns token_id=-1, score_nan=true -> MUST NOT match -1 draft pad!
         std::vector<uint16_t> nan_rows(2u * kV, 0x7FC0u);
         const int32_t d_pad[1] = {-1};
         std::vector<int32_t> cnt_f = init_cnt;
@@ -13109,7 +13109,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
         for (uint32_t i = 0u; i < kK && eq_ok; ++i) {
             if (got[i] != ref_idx[i]) eq_ok = false;
         }
-        // internal P2-1: verify NaN-vs-NaN tie-break strictly orders by lowest pool index!
+        // Opus P2-1: verify NaN-vs-NaN tie-break strictly orders by lowest pool index!
         const float nan_v = std::numeric_limits<float>::quiet_NaN();
         const float nan_sc[5] = {nan_v, 1.0f, nan_v, nan_v, 2.0f};
         int32_t nan_out[4] = {-1, -1, -1, -1};
@@ -13122,7 +13122,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
         std::vector<int32_t> o1(32u), o2(32u);
         const uint32_t c1 = build_dsa_sparse_token_indices(p1.data(), uint32_t(p1.size()), 4099u, 4u, 4u, true, o1.data(), 32u);
         const uint32_t c2 = build_dsa_sparse_token_indices(p2.data(), uint32_t(p2.size()), 8193u, 4u, 4u, true, o2.data(), 32u);
-        // internal P2-3: short-circuit preserves newest incomplete tail tokens when out_width < seq_len!
+        // Opus P2-3: short-circuit preserves newest incomplete tail tokens when out_width < seq_len!
         int32_t o3[6]{};
         const uint32_t c3 = build_dsa_sparse_token_indices(nullptr, 0u, 11u, 4u, 4u, true, o3, 6u);
         const bool tail_ok = (c3 == 6u) && (o3[0] == 0 && o3[2] == 2 && o3[3] == 8 && o3[4] == 9 && o3[5] == 10);
@@ -13213,7 +13213,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
                             pick_dsa_sram_mla_box_h(16u, 4u) == 1u &&
                             pick_dsa_sram_mla_box_h(16u, 6u) == 4u &&
                             pick_dsa_sram_mla_box_h(16u, 256u) == 4u;
-        // internal P2-2: padded `tb` overflow guard + fixed_pack_row=256 constant base VA
+        // Opus P2-2: padded `tb` overflow guard + fixed_pack_row=256 constant base VA
         const uint32_t tn[2] = {3u, 4u};
         const uint64_t tva[2] = {0x100000ULL, 0x100000ULL + 8ULL * 40960ULL};
         const auto pf_fix = plan_drafter_tap_pack(0x100000ULL, 2048u, 40960ULL, tn, tva, 2u, 16u, 256u);
@@ -13270,7 +13270,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
             !apply_glm53_model_spec_runner_levers_json(R"({"runner_levers":{"dynamic_edma_wd_ctxt":true}})", noop, &perr) &&
             !apply_glm53_model_spec_runner_levers_json(R"({"runner_levers":{"allow_experimental":true}})", noop, &perr) &&
             !apply_glm53_model_spec_runner_levers_json(R"({"runner_levers":{"allow_experimental":false}})", noop, &perr);
-        // internal P3B Audit B [P1]: uniform_tail_verify clamps strictly to `min(daemon_kv_cap, dsa_daemon_ctx_cap)`!
+        // Opus P3B Audit B [P1]: uniform_tail_verify clamps strictly to `min(daemon_kv_cap, dsa_daemon_ctx_cap)`!
         const bool tail_cap_ok =
             compute_uniform_tail_verify_cap_k(true, 4u, 8u, 1u, 8u, true, 16383u, 65536u, 16384u, 4096u) == 0u &&
             compute_uniform_tail_verify_cap_k(true, 4u, 8u, 1u, 8u, true, 16380u, 65536u, 16384u, 4096u) == 3u &&
@@ -13280,7 +13280,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
             compute_uniform_tail_verify_cap_k(true, 1u, 8u, 1u, 8u, false, 100u, 65536u, 16384u, 4096u) == 0u &&
             compute_uniform_tail_verify_cap_k(false, 4u, 8u, 1u, 8u, true, 100u, 65536u, 16384u, 4096u) == 0u &&
             compute_uniform_tail_verify_cap_k(true, 4u, 8u, 1u, 8u, true, 100u, 65536u, 0u, 4096u) == 0u;
-        // internal #2A [P1-2, P2-2] & internal #2B #5 checks:
+        // Opus #2A [P1-2, P2-2] & Opus #2B #5 checks:
         const bool p12_ok =
             classify_dsa_admission(4096u, 262144u, 0u, 262144u, false, false, 0u, 4096u) == DsaAdmitAction::Ready &&
             classify_dsa_admission(4097u, 262144u, 0u, 262144u, false, false, 0u, 4096u) == DsaAdmitAction::RejectTooLarge;
@@ -13749,7 +13749,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
             bm_ok &= build_dsa_bitmask_row_from_pools(p8, 4u, 9000u, 9000u, 512u, 8u, true, 2176u, 320u, fp.data());
             bm_ok &= (fp == ref);
         }
-        // internal Vet W6 [P1-2] OOB & signed-overflow canary tests (`seq_len > t_kv`, `u + 3 >= t_kv`)
+        // Opus Vet W6 [P1-2] OOB & signed-overflow canary tests (`seq_len > t_kv`, `u + 3 >= t_kv`)
         {
             constexpr uint32_t kCanary = 0xA5A55A5Au;
             // Exact regression case: t_kv=32, stride=1, indices [30, 31, 32, 33]
@@ -14003,7 +14003,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
         }
     }
 
-    // 37. Wave 8 (W8-GLM-1/2/3 + internal W7 P2-1/P2-2): mhc_sink_norm_f8, WY f32_io, batch16 q_abs/o_abs, TP ELF parity
+    // 37. Wave 8 (W8-GLM-1/2/3 + Opus W7 P2-1/P2-2): mhc_sink_norm_f8, WY f32_io, batch16 q_abs/o_abs, TP ELF parity
     {
         std::string w8err;
         // (a) W8-GLM-1: make_mhc_sink_norm_f8_params + validate_mhc_sink_norm_f8_host (pos + neg + P2-2 + N2/N3)
@@ -14012,7 +14012,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
             0x9000ULL, 0xABCDULL, 0x10000ULL, 0x20000ULL, 0x30000ULL, 16u /*mix_stride*/,
             0x40000ULL, 0x50000ULL, 0x60000ULL, 0x70000ULL, 0x80000ULL, 0x90000ULL,
             0xA0000ULL, 0xB0000ULL, 0xC0000ULL, 16u /*out_stride*/, 0xD0000ULL,
-            4096u, 8u, 20u, 1e-5f, 1e-5f /*internal W8 P2-2: kRmsEps!*/, 1e-6f, 2.0f, false, mp, &w8err);
+            4096u, 8u, 20u, 1e-5f, 1e-5f /*Opus W8 P2-2: kRmsEps!*/, 1e-6f, 2.0f, false, mp, &w8err);
         ge::TpcLaunchParams mp_blk128{};
         const bool mp_b128 = make_mhc_sink_norm_f8_params(
             0x9000ULL, 0xABCDULL, 0x10000ULL, 0x20000ULL, 0x30000ULL, 128u,
@@ -14022,7 +14022,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
         auto mp_svlm = mp; mp_svlm.small_vlm = true;
         auto mp_flg  = mp; mp_flg.srfs[1] |= 1u; // unknown bit 0
         auto mp_pre  = mp; mp_pre.srfs[1] = kMsnfFlagEmitPreOnly;
-        auto mp_it65 = mp; mp_it65.srfs[2] = 65u; // exceeds internal N2 cap 64
+        auto mp_it65 = mp; mp_it65.srfs[2] = 65u; // exceeds Opus N2 cap 64
         auto mp_nege = mp; mp_nege.srfs[5] = f32_to_u32(-1e-5f);
         auto mp_nane = mp; mp_nane.srfs[3] = 0x7FC00000u;
         auto mp_grid = mp; mp_grid.grid_size[0] = 4u; // partial grid illegal w/ emit_sinkhorn
@@ -14047,7 +14047,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
             !validate_mhc_sink_norm_f8_host(mp_wbig, false, &w8err) &&
             !validate_mhc_sink_norm_f8_host(mp_t11, false, &w8err);
 
-        // (b) W8-GLM-2: WY f32_io scratch sizing, ELF min-text guard, Mode 4/6 dtype guard (internal W8 P2-3), JSON lock
+        // (b) W8-GLM-2: WY f32_io scratch sizing, ELF min-text guard, Mode 4/6 dtype guard (Opus W8 P2-3), JSON lock
         banz_wy::WyConfig w_hi{};
         w_hi.model = banz_wy::ModelKind::kKdaPerK; w_hi.num_k_heads = 16u; w_hi.num_v_heads = 16u;
         w_hi.chunk_size = 16u; w_hi.dh_fp32 = true; w_hi.use_sram_state = true;
@@ -14115,7 +14115,7 @@ inline bool run_p6_glm_cpu_selftests(uint32_t& passed,
                         qb16_8, ob16_8, qb16_128, ob16_128, qb12_16, qb8_16);
         }
 
-        // (d) internal W7 P2-1 & P2-2: drafter ring append trim + all-rank optional ELF parity check
+        // (d) Opus W7 P2-1 & P2-2: drafter ring append trim + all-rank optional ELF parity check
         const auto tr_ok = trim_draft_append_to_ring(2048u, 2304u);
         const auto tr_ov = trim_draft_append_to_ring(4096u, 2304u);
         std::array<TpRankOptionalElfState, 4u> es{};
@@ -14965,7 +14965,7 @@ inline bool allowlist_pool_contract_ok() {
 
 } // namespace w24_selftest_detail
 
-// internal B R2: `kda_mega` ABI contract (kernel source: 15 tensors, 10 SRFs, grid {1, H, b_stride}).
+// Opus B R2: `kda_mega` ABI contract (kernel source: 15 tensors, 10 SRFs, grid {1, H, b_stride}).
 inline bool kda_mega_abi_contract_ok() {
     Glm53KdaMegaConfig c{};
     c.k_va = 0x1000ULL; c.k_hash = 7ULL;
@@ -15015,7 +15015,7 @@ inline bool kda_mega_abi_contract_ok() {
 inline bool run_w24_opus_glm_cpu_selftests(uint32_t& passed) {
     auto chk = [&](bool cond, const char* name) -> bool {
         if (!cond) {
-            std::fprintf(stderr, "  [FAIL] W24 internal GLM selftest: %s\n", name);
+            std::fprintf(stderr, "  [FAIL] W24 Opus GLM selftest: %s\n", name);
             return false;
         }
         ++passed;
@@ -15053,7 +15053,7 @@ inline bool run_w24_opus_glm_cpu_selftests(uint32_t& passed) {
              lossless_logit_json(-std::numeric_limits<float>::infinity()) == "null" &&
              lossless_logit_json(13.75f) == "13.75000", "r2_lossless_diagnostic_logits_valid_json")) return false;
     if (!chk(kda_mega_abi_contract_ok(), "r2_kda_mega_abi_15t_10srf_meta_cow")) return false;
-    std::printf("  [OK] Wave-24 internal GLM CPU selftests ALL PASSED (9 checks: roce_min_bytes exact-plan B=1..32, "
+    std::printf("  [OK] Wave-24 Opus GLM CPU selftests ALL PASSED (9 checks: roce_min_bytes exact-plan B=1..32, "
                 "overlap_ar_dequant window, in-chain src/bytes guard, auto_sram allow-list pool, "
                 "mhc_24tpc T=1 guard, R2 spec exactness guards, R2 kda_mega ABI)\n");
     return true;

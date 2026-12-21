@@ -349,262 +349,62 @@ struct BatchedMmeBuildOpts {
         return false;
     }
 
-    static const bool moe_ecb_zc = !(std::getenv("BANZ_MOE_ECB_ZC") && std::getenv("BANZ_MOE_ECB_ZC")[0] == '0');
     struct RawAct {
         std::array<uint32_t, ge::kGaudi2MmeDescDwords> dw{};
         uint32_t cmd = kMmeDualOutCommitCmd;
         bool     can_delta = false;
     };
-    thread_local std::vector<RawAct> per_eng[2];
-    per_eng[0].clear();
-    per_eng[1].clear();
-    if (per_eng[0].capacity() < ops.size()) per_eng[0].reserve(ops.size());
-    if (per_eng[1].capacity() < ops.size()) per_eng[1].reserve(ops.size());
-    thread_local ge::MmeDescriptorTemplate tmp;
-    const ge::MmeDescriptorTemplate* prev_tmpl[2] = {nullptr, nullptr};
-    int prev_raw_idx[2] = {-1, -1};
-    bool prev_special[2] = {true, true};
+    std::vector<RawAct> per_eng[2];
+    per_eng[0].reserve(ops.size());
+    per_eng[1].reserve(ops.size());
 
-    struct EngChunk {
-        uint8_t              cpu_index = 0u;
-        uint32_t             rel_off   = 0u;
-        std::vector<uint8_t> bytes;
-    };
-    thread_local std::vector<EngChunk> eng_chunks[2];
-    thread_local size_t ec_used[2] = {0u, 0u};
-    ec_used[0] = 0u;
-    ec_used[1] = 0u;
-    uint64_t cur_rel_off = 0ULL;
-    auto acquire_chunk = [&](uint8_t eid) -> EngChunk& {
-        auto& v = eng_chunks[eid];
-        if (ec_used[eid] == v.size()) {
-            v.emplace_back();
-            v.back().bytes.reserve(kMaxStaticChunkBytes);
-        }
-        EngChunk& ec = v[ec_used[eid]++];
-        ec.cpu_index = eid;
-        ec.rel_off = static_cast<uint32_t>(cur_rel_off);
-        ec.bytes.clear();
-        return ec;
-    };
-    auto finish_chunk = [&](const EngChunk& ec) -> bool {
-        if (ec.bytes.empty()) return true;
-        if (ec.bytes.size() > ge::kMaxEngStaticDescBytes || cur_rel_off > 0xFFFFFFFFULL) {
-            if (err) *err = "batched MME static chunk overflow";
-            return false;
-        }
-        cur_rel_off = align_up_u64(cur_rel_off + ec.bytes.size(), 64ULL);
-        return true;
-    };
-
-    bool did_zc = false;
-    if (moe_ecb_zc && !opts.inter_op_eng_barrier && opts.omit_qman_delay) {
-        // Direct zero-copy emit into eng_chunks[eid] (1 copy instead of 3; patches only A/B/C/Cout1/dw[80]!)
-        EngChunk* cur_ec[2] = {nullptr, nullptr};
-        thread_local std::array<uint32_t, ge::kGaudi2MmeDescDwords> zc_prev_dw[2];
-        uint32_t zc_prev_cmd[2] = {0u, 0u};
-        bool zc_has_prev[2] = {false, false};
-        auto zc_emit = [&](uint8_t eid,
-                           const ge::MmeDescriptorTemplate& tmpl,
-                           const std::array<uint32_t, ge::kGaudi2MmeDescDwords>& raw_dw,
-                           int raw_idx,
-                           int64_t da, int64_t db, int64_t dc, int64_t dc1,
-                           const MmeOpItem& op) -> bool {
-            if (eid >= 2u) { if (err) *err = "unsupported MME engine_id >= 2"; return false; }
-            const bool is_spec = op.dual_out_03ff || op.rmw_bf16_add;
-            if (is_spec) return false; // caller falls back to full path only if special op present
-            if (ge::MmeDescriptorTemplate::has_store_en1(raw_dw) && op.addr_cout1 == 0ULL) {
-                if (err) *err = "dual-output descriptor missing addr_cout1";
-                return false;
-            }
-            const bool same_tmpl = zc_has_prev[eid] && opts.delta_addr_only && !prev_special[eid] &&
-                                   prev_tmpl[eid] == &tmpl && prev_raw_idx[eid] == raw_idx &&
-                                   zc_prev_cmd[eid] == kMmeDualOutCommitCmd;
-            // Fast address computation matching MmeDescriptorTemplate::patch_into
-            uint32_t hdr[8];
-            std::memcpy(hdr, raw_dw.data(), 32u);
-            auto patch_pair = [&](uint32_t idx, uint64_t base, int64_t td, int64_t ad) {
-                if (idx + 1u < 8u) {
-                    const uint64_t eff = static_cast<uint64_t>(static_cast<int64_t>(base) + td + ad);
-                    hdr[idx] = static_cast<uint32_t>(eff & 0xFFFFFFFFu);
-                    hdr[idx + 1u] = static_cast<uint32_t>(eff >> 32);
-                }
-            };
-            const bool addrs_in_hdr = (tmpl.a_addr_lo_idx + 1u < 8u && tmpl.b_addr_lo_idx + 1u < 8u &&
-                                       tmpl.c_addr_lo_idx + 1u < 8u &&
-                                       (op.addr_cout1 == 0ULL || tmpl.cout1_addr_lo_idx + 1u < 8u) &&
-                                       (tmpl.sob_addr_idx >= ge::kGaudi2MmeDescDwords ||
-                                        raw_dw[tmpl.sob_addr_idx] == 0u));
-            if (!addrs_in_hdr) return false;
-            patch_pair(tmpl.a_addr_lo_idx, op.addr_a, tmpl.delta_a, da);
-            patch_pair(tmpl.b_addr_lo_idx, op.addr_b, tmpl.delta_b, db);
-            patch_pair(tmpl.c_addr_lo_idx, op.addr_c, tmpl.delta_c, dc);
-            if (op.addr_cout1 != 0ULL) patch_pair(tmpl.cout1_addr_lo_idx, op.addr_cout1, tmpl.delta_cout1, dc1);
-
-            bool can_delta = same_tmpl;
-            if (!can_delta && zc_has_prev[eid] && opts.delta_addr_only && !prev_special[eid] &&
-                zc_prev_cmd[eid] == kMmeDualOutCommitCmd) {
-                uint32_t d80 = raw_dw[80] & ~(0x40u | 0x4000u | 0x20000u);
-                if (d80 == zc_prev_dw[eid][80] &&
-                    std::memcmp(zc_prev_dw[eid].data() + 8, raw_dw.data() + 8, (80u - 8u) * 4u) == 0 &&
-                    std::memcmp(zc_prev_dw[eid].data() + 81, raw_dw.data() + 81, (ge::kGaudi2MmeDescDwords - 81u) * 4u) == 0) {
-                    can_delta = true;
-                }
-            }
-            const size_t est = (can_delta ? 56u : 760u) + 16u;
-            if (!cur_ec[eid]) {
-                cur_ec[eid] = &acquire_chunk(eid);
-            } else if (cur_ec[eid]->bytes.size() + est > kMaxStaticChunkBytes) {
-                if (!finish_chunk(*cur_ec[eid])) return false;
-                cur_ec[eid] = &acquire_chunk(eid);
-            }
-            auto& dst = cur_ec[eid]->bytes;
-            if (can_delta) {
-                ge::append_qman_wreg_bulk(dst, ge::kRegMmeBaseAddrCout1Lo, hdr, 4u, false);
-            } else {
-                const uint32_t old80 = raw_dw[80];
-                const uint32_t new80 = old80 & ~(0x40u | 0x4000u | 0x20000u);
-                ge::append_qman_wreg_bulk(dst, ge::kRegMmeBaseAddrCout1Lo, hdr, 1u, false);
-                ge::append_qman_wreg_bulk(dst, ge::kRegMmeBaseAddrCout1Lo + 0x8u, hdr + 2, 3u, false);
-                const size_t bulk_off = dst.size();
-                ge::append_qman_wreg_bulk(dst, ge::kRegMmeBaseAddrCout1Lo + 0x20u, raw_dw.data() + 8, 87u, false);
-                // Patch dw[80] in-place inside the emitted WREG_BULK payload (offset 8B hdr + (80-8)*4)
-                const size_t d80_byte = bulk_off + sizeof(ge::QmanPacketWregBulkHdr) + (80u - 8u) * 4u;
-                std::memcpy(dst.data() + d80_byte, &new80, 4u);
-                std::memcpy(zc_prev_dw[eid].data() + 8, raw_dw.data() + 8, (ge::kGaudi2MmeDescDwords - 8u) * 4u);
-                zc_prev_dw[eid][80] = new80;
-            }
-            ge::append_qman_wreg32(dst, ge::kRegMmeCtrlLoCmd, kMmeDualOutCommitCmd, false);
-            zc_has_prev[eid] = true;
-            zc_prev_cmd[eid] = kMmeDualOutCommitCmd;
-            prev_tmpl[eid] = &tmpl;
-            prev_raw_idx[eid] = raw_idx;
-            prev_special[eid] = false;
-            return true;
-        };
-        bool zc_ok = true;
-        for (const auto& op : ops) {
-            if (!op.tmpl) { if (err) *err = "null MmeDescriptorTemplate in MmeOpItem"; return false; }
-            if (op.dual_out_03ff || op.rmw_bf16_add) { zc_ok = false; break; }
-            if (!op.tmpl->descs.empty()) {
-                for (size_t di = 0u; di < op.tmpl->descs.size(); ++di) {
-                    const auto& ed = op.tmpl->descs[di];
-                    if (!zc_emit(static_cast<uint8_t>(ed.engine_id), *op.tmpl, ed.dwords, int(di),
-                                 ed.delta_a, ed.delta_b, ed.delta_c, ed.delta_cout1, op)) {
-                        zc_ok = false; break;
-                    }
-                }
-            } else {
-                for (uint8_t eid = 0u; eid < 2u; ++eid) {
-                    if (!zc_emit(eid, *op.tmpl, op.tmpl->dwords, -1, 0, 0, 0, 0, op)) {
-                        zc_ok = false; break;
-                    }
-                }
-            }
-            if (!zc_ok) break;
-        }
-        if (zc_ok) {
-            // Note: append nop_end/nop_idle per engine and re-pack contiguous rel_off across eid=0 then eid=1
-            for (uint8_t eid = 0u; eid < 2u; ++eid) {
-                if (!cur_ec[eid]) {
-                    EngChunk& ec = acquire_chunk(eid);
-                    const uint32_t nop_idle[2] = {0x00000000u, 0xCA000000u};
-                    const auto* np = reinterpret_cast<const uint8_t*>(nop_idle);
-                    ec.bytes.insert(ec.bytes.end(), np, np + sizeof(nop_idle));
-                } else {
-                    const uint32_t nop_end[2] = {0x00000000u, 0xEA000000u};
-                    const auto* np = reinterpret_cast<const uint8_t*>(nop_end);
-                    cur_ec[eid]->bytes.insert(cur_ec[eid]->bytes.end(), np, np + sizeof(nop_end));
-                }
-            }
-            // Wait: rel_off was assigned interleaved during zc_emit, which is already strictly non-overlapping and 64B-aligned
-            // EXCEPT cur_ec[eid] wasn't finish_chunk()'d yet! Re-verify final chunk size and recompute clean rel_off.
-            cur_rel_off = 0ULL;
-            for (uint8_t eid = 0u; eid < 2u; ++eid) {
-                for (size_t ci = 0u; ci < ec_used[eid]; ++ci) {
-                    EngChunk& ec = eng_chunks[eid][ci];
-                    ec.rel_off = static_cast<uint32_t>(cur_rel_off);
-                    if (!finish_chunk(ec)) return false;
-                }
-            }
-            did_zc = true;
-        }
-        if (!did_zc) {
-            // Fallback: reset chunk state and run original path
-            ec_used[0] = 0u; ec_used[1] = 0u; cur_rel_off = 0ULL;
-            prev_tmpl[0] = prev_tmpl[1] = nullptr;
-            prev_raw_idx[0] = prev_raw_idx[1] = -1;
-            prev_special[0] = prev_special[1] = true;
-            if (err) err->clear();
-        }
-    }
-
-    if (!did_zc) {
     auto push_desc = [&](uint8_t eid,
                          const ge::MmeDescriptorTemplate& tmpl,
                          const std::array<uint32_t, ge::kGaudi2MmeDescDwords>& raw_dw,
-                         int raw_idx,
                          int64_t da, int64_t db, int64_t dc, int64_t dc1,
                          const MmeOpItem& op) -> bool {
         if (eid >= 2u) {
             if (err) *err = "unsupported MME engine_id >= 2";
             return false;
         }
+        ge::MmeDescriptorTemplate tmp = tmpl;
+        tmp.dwords = raw_dw;
+        std::array<uint32_t, ge::kGaudi2MmeDescDwords> patched{};
         if (op.dual_out_03ff && op.addr_cout1 == 0ULL) {
             if (err) *err = "dual_out_03ff requested with addr_cout1 == 0";
             return false;
         }
-        // Copy POD metadata only (NEVER copy tmpl.descs vector -> kills 77K heap malloc/free per PF8K!)
-        tmp.key               = tmpl.key;
-        tmp.dwords            = raw_dw;
-        tmp.a_addr_lo_idx     = tmpl.a_addr_lo_idx;
-        tmp.b_addr_lo_idx     = tmpl.b_addr_lo_idx;
-        tmp.c_addr_lo_idx     = tmpl.c_addr_lo_idx;
-        tmp.sob_addr_idx      = tmpl.sob_addr_idx;
-        tmp.cout1_addr_lo_idx = tmpl.cout1_addr_lo_idx;
-        tmp.delta_a           = tmpl.delta_a;
-        tmp.delta_b           = tmpl.delta_b;
-        tmp.delta_c           = tmpl.delta_c;
-        tmp.delta_cout1       = tmpl.delta_cout1;
-        auto& vec = per_eng[eid];
-        vec.emplace_back();
-        RawAct& act = vec.back();
-        if (!tmp.patch_into(op.addr_a, op.addr_b, op.addr_c, /*sob_addr=*/0u, act.dw,
+        if (!tmp.patch_into(op.addr_a, op.addr_b, op.addr_c, /*sob_addr=*/0u, patched,
                             op.addr_cout1, da, db, dc, dc1)) {
             if (err) *err = "MME patch_into failed (storeEn1 without addr_cout1?)";
             return false;
         }
         uint32_t cmd = kMmeDualOutCommitCmd;
-        const bool is_spec = op.dual_out_03ff || op.rmw_bf16_add;
         if (op.dual_out_03ff) {
             const uint64_t c0_eff = static_cast<uint64_t>(static_cast<int64_t>(op.addr_c) + dc);
             const uint64_t c1_eff = static_cast<uint64_t>(static_cast<int64_t>(op.addr_cout1) + dc1);
-            if (!mme_dual_out_03ff(act.dw, cmd, c0_eff, c1_eff, /*patch_cout0=*/true)) {
+            if (!mme_dual_out_03ff(patched, cmd, c0_eff, c1_eff, /*patch_cout0=*/true)) {
                 if (err) *err = "mme_dual_out_03ff failed";
                 return false;
             }
         }
         if (op.rmw_bf16_add) {
-            mme_rmw_bf16_add(act.dw);
+            mme_rmw_bf16_add(patched);
         }
         // Clear internal MME SOB signaling; QMAN EB + DISPATCH_BARRIER synchronize cleanly.
-        act.dw[80] &= ~(0x40u | 0x4000u | 0x20000u);
+        patched[80] &= ~(0x40u | 0x4000u | 0x20000u);
+
+        RawAct act{};
+        act.dw = patched;
         act.cmd = cmd;
-        act.can_delta = false;
-        if (opts.delta_addr_only && vec.size() > 1u) {
-            const RawAct& prev = vec[vec.size() - 2u];
-            if (prev.cmd == cmd) {
-                if (!is_spec && !prev_special[eid] && prev_tmpl[eid] == &tmpl && prev_raw_idx[eid] == raw_idx) {
-                    act.can_delta = true;
-                } else if (std::memcmp(prev.dw.data() + 8, act.dw.data() + 8,
-                                       (ge::kGaudi2MmeDescDwords - 8u) * sizeof(uint32_t)) == 0) {
-                    act.can_delta = true;
-                }
+        auto& vec = per_eng[eid];
+        if (opts.delta_addr_only && !vec.empty() && vec.back().cmd == cmd) {
+            if (std::memcmp(vec.back().dw.data() + 8, patched.data() + 8,
+                            (ge::kGaudi2MmeDescDwords - 8u) * sizeof(uint32_t)) == 0) {
+                act.can_delta = true;
             }
         }
-        prev_tmpl[eid] = &tmpl;
-        prev_raw_idx[eid] = raw_idx;
-        prev_special[eid] = is_spec;
+        vec.push_back(std::move(act));
         return true;
     };
 
@@ -614,73 +414,96 @@ struct BatchedMmeBuildOpts {
             return false;
         }
         if (!op.tmpl->descs.empty()) {
-            for (size_t di = 0u; di < op.tmpl->descs.size(); ++di) {
-                const auto& ed = op.tmpl->descs[di];
-                if (!push_desc(static_cast<uint8_t>(ed.engine_id), *op.tmpl, ed.dwords, int(di),
+            for (const auto& ed : op.tmpl->descs) {
+                if (!push_desc(static_cast<uint8_t>(ed.engine_id), *op.tmpl, ed.dwords,
                                ed.delta_a, ed.delta_b, ed.delta_c, ed.delta_cout1, op)) {
                     return false;
                 }
             }
         } else {
             for (uint8_t eid = 0u; eid < 2u; ++eid) {
-                if (!push_desc(eid, *op.tmpl, op.tmpl->dwords, -1, 0, 0, 0, 0, op)) return false;
+                if (!push_desc(eid, *op.tmpl, op.tmpl->dwords, 0, 0, 0, 0, op)) return false;
             }
         }
     }
 
+    struct EngChunk {
+        uint8_t              cpu_index = 0u;
+        uint32_t             rel_off   = 0u;
+        std::vector<uint8_t> bytes;
+    };
+    std::vector<EngChunk> eng_chunks[2];
+    uint64_t cur_rel_off = 0ULL;
+    auto flush_chunk = [&](uint8_t eid, std::vector<uint8_t>& buf) -> bool {
+        if (buf.empty()) return true;
+        if (buf.size() > ge::kMaxEngStaticDescBytes || cur_rel_off > 0xFFFFFFFFULL) {
+            if (err) *err = "batched MME static chunk overflow";
+            return false;
+        }
+        EngChunk ec{};
+        ec.cpu_index = eid;
+        ec.rel_off   = static_cast<uint32_t>(cur_rel_off);
+        ec.bytes     = std::move(buf);
+        buf.clear();
+        cur_rel_off = align_up_u64(cur_rel_off + ec.bytes.size(), 64ULL);
+        eng_chunks[eid].push_back(std::move(ec));
+        return true;
+    };
+
+    std::vector<uint8_t> act_pkt;
+    act_pkt.reserve(832u);
     for (uint8_t eid = 0u; eid < 2u; ++eid) {
         const auto& vec = per_eng[eid];
+        std::vector<uint8_t> cbuf;
         if (vec.empty()) {
-            EngChunk& ec = acquire_chunk(eid);
-            const uint32_t nop_idle[2] = {0x00000000u, 0xCA000000u};
+            const uint32_t nop_idle[2] = {0x00000000u, 0xCA000000u}; // SWTC=1, MB=1
             const auto* np = reinterpret_cast<const uint8_t*>(nop_idle);
-            ec.bytes.insert(ec.bytes.end(), np, np + sizeof(nop_idle));
-            if (!finish_chunk(ec)) return false;
+            cbuf.insert(cbuf.end(), np, np + sizeof(nop_idle));
+            if (!flush_chunk(eid, cbuf)) return false;
             continue;
         }
-        EngChunk* cur_ec = &acquire_chunk(eid);
+        cbuf.reserve(kMaxStaticChunkBytes);
         for (size_t i = 0; i < vec.size(); ++i) {
             const RawAct& a = vec[i];
             const bool is_last = (i + 1u == vec.size());
-            const size_t est = (opts.omit_qman_delay ? 0u : 16u) + (a.can_delta ? 56u : 760u) + 16u;
-            if (!cur_ec->bytes.empty() && cur_ec->bytes.size() + est > kMaxStaticChunkBytes) {
-                if (!finish_chunk(*cur_ec)) return false;
-                cur_ec = &acquire_chunk(eid);
-            }
-            auto& dst = cur_ec->bytes;
+            act_pkt.clear();
             if (!opts.omit_qman_delay) {
                 const uint32_t qd[4] = {0x00000001u, 0x81a2c800u, 0x80010001u, 0x08000000u};
                 const auto* dp = reinterpret_cast<const uint8_t*>(qd);
-                dst.insert(dst.end(), dp, dp + sizeof(qd));
+                act_pkt.insert(act_pkt.end(), dp, dp + sizeof(qd));
             }
             if (a.can_delta) {
-                ge::append_qman_wreg_bulk(dst, ge::kRegMmeBaseAddrCout1Lo, a.dw.data(), 4u, false);
+                // Only update Cout1/Cout0/A/B (4 QW = 32B) + CMD = 0x03FF (shadow regs retain dw[8..181]).
+                ge::append_qman_wreg_bulk(act_pkt, ge::kRegMmeBaseAddrCout1Lo, a.dw.data(), 4u, false);
             } else {
-                ge::append_qman_wreg_bulk(dst, ge::kRegMmeBaseAddrCout1Lo, a.dw.data(), 1u, false);
-                ge::append_qman_wreg_bulk(dst, ge::kRegMmeBaseAddrCout1Lo + 0x8u, a.dw.data() + 2, 3u, false);
-                ge::append_qman_wreg_bulk(dst, ge::kRegMmeBaseAddrCout1Lo + 0x20u, a.dw.data() + 8, 87u, false);
+                ge::append_qman_wreg_bulk(act_pkt, ge::kRegMmeBaseAddrCout1Lo, a.dw.data(), 1u, false);
+                ge::append_qman_wreg_bulk(act_pkt, ge::kRegMmeBaseAddrCout1Lo + 0x8u, a.dw.data() + 2, 3u, false);
+                ge::append_qman_wreg_bulk(act_pkt, ge::kRegMmeBaseAddrCout1Lo + 0x20u, a.dw.data() + 8, 87u, false);
             }
-            ge::append_qman_wreg32(dst, ge::kRegMmeCtrlLoCmd, a.cmd, false);
+            ge::append_qman_wreg32(act_pkt, ge::kRegMmeCtrlLoCmd, a.cmd, false);
             if (is_last) {
-                const uint32_t nop_end[2] = {0x00000000u, 0xEA000000u};
+                const uint32_t nop_end[2] = {0x00000000u, 0xEA000000u}; // EB=1, SWTC=1, MB=1
                 const auto* np = reinterpret_cast<const uint8_t*>(nop_end);
-                dst.insert(dst.end(), np, np + sizeof(nop_end));
+                act_pkt.insert(act_pkt.end(), np, np + sizeof(nop_end));
             } else if (opts.inter_op_eng_barrier) {
-                const uint32_t nop_mid[2] = {0x00000000u, 0xAA000000u};
+                const uint32_t nop_mid[2] = {0x00000000u, 0xAA000000u}; // EB=1, MB=1
                 const auto* np = reinterpret_cast<const uint8_t*>(nop_mid);
-                dst.insert(dst.end(), np, np + sizeof(nop_mid));
+                act_pkt.insert(act_pkt.end(), np, np + sizeof(nop_mid));
             }
+            if (!cbuf.empty() && cbuf.size() + act_pkt.size() > kMaxStaticChunkBytes) {
+                if (!flush_chunk(eid, cbuf)) return false;
+                cbuf.reserve(kMaxStaticChunkBytes);
+            }
+            cbuf.insert(cbuf.end(), act_pkt.begin(), act_pkt.end());
         }
-        if (!finish_chunk(*cur_ec)) return false;
+        if (!flush_chunk(eid, cbuf)) return false;
     }
 
-    }
     uint32_t max_stat_chunks = 1u;
     for (uint8_t eid = 0u; eid < 2u; ++eid) {
-        thread_local ge::EngineEcbBuilder probe;
+        ge::EngineEcbBuilder probe;
         probe.begin(true);
-        for (size_t _ci = 0u; _ci < ec_used[eid]; ++_ci) {
-            const auto& ec = eng_chunks[eid][_ci];
+        for (const auto& ec : eng_chunks[eid]) {
             probe.emit_static_desc(ec.cpu_index, 1u, 0u, static_cast<uint16_t>(ec.bytes.size()), false);
         }
         probe.finish_256();
@@ -705,18 +528,17 @@ struct BatchedMmeBuildOpts {
         return false;
     }
 
-    out_img.resize(static_cast<size_t>(total_bytes));
-    thread_local ge::EngineEcbBuilder dyn;
+    out_img.assign(static_cast<size_t>(total_bytes), 0u);
+    ge::EngineEcbBuilder dyn;
     dyn.begin(true);
     dyn.emit_nop(/*switch_cq=*/true, /*yield=*/false);
     dyn.finish_256();
     std::memcpy(out_img.data() + kDynOff, dyn.bytes().data(), ge::kEcbChunkBytes);
 
     for (uint8_t eid = 0u; eid < 2u; ++eid) {
-        thread_local ge::EngineEcbBuilder stat;
+        ge::EngineEcbBuilder stat;
         stat.begin(true);
-        for (size_t _ci = 0u; _ci < ec_used[eid]; ++_ci) {
-            const auto& ec = eng_chunks[eid][_ci];
+        for (const auto& ec : eng_chunks[eid]) {
             stat.emit_static_desc(ec.cpu_index, /*addr_index=*/1u,
                                   payload_base + ec.rel_off,
                                   static_cast<uint16_t>(ec.bytes.size()), false);
@@ -728,22 +550,12 @@ struct BatchedMmeBuildOpts {
         }
         std::memcpy(out_img.data() + kStatOff + static_cast<size_t>(eid) * per_eng_bytes,
                     stat.bytes().data(), per_eng_bytes);
-        for (size_t _ci = 0u; _ci < ec_used[eid]; ++_ci) {
-            const auto& ec = eng_chunks[eid][_ci];
+        for (const auto& ec : eng_chunks[eid]) {
             std::memcpy(out_img.data() + payload_base + ec.rel_off,
                         ec.bytes.data(), ec.bytes.size());
-            const uint64_t next_off = align_up_u64(ec.rel_off + ec.bytes.size(), 64ULL);
-            if (next_off > ec.rel_off + ec.bytes.size()) {
-                std::memset(out_img.data() + payload_base + ec.rel_off + ec.bytes.size(), 0,
-                            static_cast<size_t>(next_off - (ec.rel_off + ec.bytes.size())));
-            }
         }
     }
 
-    if (total_bytes > payload_base + cur_rel_off) {
-        std::memset(out_img.data() + payload_base + cur_rel_off, 0,
-                    static_cast<size_t>(total_bytes - (payload_base + cur_rel_off)));
-    }
     out_dyn_off           = kDynOff;
     out_stat_off          = kStatOff;
     out_eng_offset_chunks = static_cast<uint16_t>(max_stat_chunks);
@@ -872,7 +684,7 @@ struct EdmaSramDoubleBuffer {
         }
     }
 
-    thread_local ge::EngineEcbBuilder dyn, stat_probe;
+    ge::EngineEcbBuilder dyn, stat_probe;
     dyn.begin(true);
     dyn.emit_nop(/*switch_cq=*/true, /*yield=*/false);
     dyn.finish_256();
@@ -892,7 +704,7 @@ struct EdmaSramDoubleBuffer {
     const uint32_t payload_base = kStatOff + stat_bytes;
     const uint32_t total_bytes  = align_up_u32(payload_base + cur_rel, 256u);
 
-    thread_local ge::EngineEcbBuilder stat;
+    ge::EngineEcbBuilder stat;
     stat.begin(true);
     for (const auto& ec : all_chunks) {
         stat.emit_static_desc(ec.cpu_index, 1u, payload_base + ec.rel_off,
@@ -1100,8 +912,6 @@ inline uint32_t pick_bucket_m(uint32_t count, bool allow_m1_m2, uint32_t max_m =
     if (count <= 16u) return 16u;
     if (count <= 32u) return 32u;
     if (count <= 64u) return 64u;
-    if (count <= 128u && max_m > 128u) return 128u;
-    if (count <= 256u && max_m > 256u) return 256u;
     return max_m;
 }
 
@@ -1470,7 +1280,7 @@ inline bool should_use_mme_moe(ModelFamily fam, uint32_t num_tokens, BlockScaleM
                                uint32_t min_tokens_override = 0u) noexcept {
     if (!scale_mode_allowed(mode, lossy_oracle_verified)) return false;
     if (mode == BlockScaleMode::kPerExpertFp8 || mode == BlockScaleMode::kPerNBlock128Fp8) {
-        // internal audit P1 gate (OPUS_VET_P3_MOE_MME.md): block lossy rescaled FP8 unless caller
+        // Opus audit P1 gate (OPUS_VET_P3_MOE_MME.md): block lossy rescaled FP8 unless caller
         // explicitly certifies full-model oracle/C840 verification passed.
         return num_tokens >= (fam == ModelFamily::kQwen4_35B_TP1
                                   ? kCrossoverT_Qwen4_PerExpertFp8

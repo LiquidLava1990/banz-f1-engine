@@ -13,6 +13,7 @@
 #include <atomic>
 #include <bit>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -22,6 +23,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <thread>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
@@ -292,6 +294,8 @@ bool compile_graph(const DriverOptions& opts, ge::LayerGraph& out, std::string* 
     if (!ge::ModelGraphSpec::load_file(opts.spec_path, spec, &why)) {
         return fail(err, "dsv41 driver: spec " + opts.spec_path + " does not load: " + why);
     }
+    // A TP-sharded MoE pack holds every layer expert on every rank, a 1 / world slice wide. Its MTP block stays EP.
+    if (opts.tp_sharded_moe && opts.graph == GraphKind::Backbone) spec.sharding.ep_mode = kTpShardedExperts;
     ge::CompileVerificationReport rep{};
     bool                          ok = false;
     {
@@ -647,15 +651,19 @@ bool RankDriver::compile(const DriverOptions& opts, std::string* err) {
     if (!compile_graph(err) || !resolve_tiles(err)) return false;
     compact_ = uses_rgemv(graph_);
     if (!tile_gemms(graph_, opts_.budget, gemms_, &why)) return fail(err, "dsv41 driver: tiles: " + why);
-    if (opts_.graph == GraphKind::Backbone && env_is("BANZ_DSV41_CACHE_DENSE_BF16", "1")) {
+    if (opts_.graph != GraphKind::Backbone && !mtp_gemms(err)) return false;
+    const bool strip_backbone_dense = opts_.graph == GraphKind::Backbone &&
+        (env_is("BANZ_DSV41_CACHE_DENSE_BF16", "1") || env_is("BANZ_DSV41_DENSE_FP8", "1"));
+    const bool strip_mtp_dense = opts_.graph != GraphKind::Backbone &&
+        env_is("BANZ_DSV41_DENSE_FP8", "1") && !env_is("BANZ_DSV41_DENSE_FP8_MTP", "0");
+    if (strip_backbone_dense || strip_mtp_dense) {
         gemms_.erase(std::remove_if(gemms_.begin(), gemms_.end(), [](const TiledGemm& g) {
             if (g.plan.expand != Expand::Fp8Block32 || g.batch != 1u) return false;
             return g.op == "dsv4_shared_up" || g.op == "dsv4_shared_down" || g.op == "mla_qkv_a_proj" ||
                    g.op == "mla_q_b_proj" || g.op == "attn_o_b_proj" || g.op == "engram_wkv" ||
-                   g.op == "idx_wq_b";
+                   g.op == "idx_wq_b" || g.op == kMainProjOp;
         }), gemms_.end());
     }
-    if (opts_.graph != GraphKind::Backbone && !mtp_gemms(err)) return false;
     for (TiledGemm& g : gemms_) g.rows = std::max(1u, opts_.rows);  // a batched GEMM's tiles run one MME a row
     return make_executor(err);
 }
@@ -683,6 +691,24 @@ bool RankDriver::share_kernels(const RankDriver& from, std::string* err) {
     return true;
 }
 
+namespace {
+
+// A dense tile expand of the routed down projection ("dsv4_moe_down/x<tile>.<load>").
+bool is_dense_down_expand(const OpDispatchRecord& rec) {
+    return rec.op_kind == StepOpKind::TPC && rec.op_name.rfind(std::string(kMoeDownOp) + "/x", 0) == 0u;
+}
+
+} // namespace
+
+std::string dense_tail_blocker(const ge::LayerGraph& graph) {
+    const MoeRankShard shard = moe_rank_shard(graph);
+    if (!shard.tp_sharded_moe || !shard.k_tail64()) return {};
+    return "dsv41 driver: this pack's routed w2 is " + std::to_string(shard.moe_local_inter) +
+           " wide on a rank (a TP-sharded MoE pack) and banz_mxfp4_weight_unpack_sram unpacks whole 256 wide tiles "
+           "only, so the dense routed down GEMM would drop its 64 wide tail: these experts run through CompactMoE "
+           "FP8 (BANZ_DSV41_COMPACT_MOE_MME=1 with BANZ_DSV41_FP8_MME=1) or Direct Decode, never the dense tiles";
+}
+
 StepRequest RankDriver::request() const {
     StepRequest req{};
     req.decode_rows        = opts_.rows;
@@ -692,6 +718,9 @@ StepRequest RankDriver::request() const {
 }
 
 uint32_t RankDriver::local_experts() const noexcept {
+    if (const MoeRankShard shard = moe_rank_shard(graph_); shard.tp_sharded_moe) {
+        return static_cast<uint32_t>(shard.moe_local_experts);
+    }
     const uint32_t world = std::max(1u, opts_.world);
     return (graph_.spec().ffn.moe.n_routed_experts + world - 1u) / world;
 }
@@ -716,7 +745,10 @@ bool RankDriver::enable_fast_path(FastPath fp, std::string* err) {
     if (host_sparse) {
         index = std::make_shared<MoeTileIndex>();
         std::string why;
-        if (local_experts() > kMaxLocalExperts) return fail(err, "dsv41 driver: more local experts than the mask holds");
+        if (local_experts() > kMaxLocalExperts) {
+            return fail(err, "dsv41 driver: " + std::to_string(local_experts()) + " local experts, the sparse expert mask and "
+                             "banz_dsv4_moe_slots_f32 hold " + std::to_string(kMaxLocalExperts));
+        }
         if (!moe_tile_index(gemms_, local_experts(), *index, &why)) return fail(err, "dsv41 driver: " + why);
     }
     exec_->set_prepared_launches(fp.prepared);
@@ -773,8 +805,16 @@ bool RankDriver::pin_tap(std::string* err) {
 }
 
 bool RankDriver::cache_mme(std::string* err) {
+    const bool skip_dense_moe = !dense_tail_blocker(graph_).empty();
     for (const OpDispatchRecord& op : trace_.ops) {
         if (op.op_kind != StepOpKind::MME || mme_.lookup_or_synthesize(op.mme_shape, true).has_value()) continue;
+        // TP-sharded MoE packs with a 64-wide tail never execute dense BF16 routed tiles
+        // (`dense_tail_blocker`), and 384-expert wide c_row_pitch overflows 32-bit MME C coords at 2048 rows.
+        if (skip_dense_moe &&
+            (op.op_name.rfind(std::string(kMoeDownOp) + "/", 0) == 0u ||
+             op.op_name.rfind(std::string(kMoeUpOp) + "/", 0) == 0u)) {
+            continue;
+        }
         return fail(err, "dsv41 driver: no MME template for " + record_key(op) + " (" + op.mme_shape_name + ")");
     }
     return true;
@@ -792,8 +832,18 @@ LiveStepBuffers RankDriver::base_buffers(uint64_t arena_va) const {
     add_tile_b_vas(gemms_, slots_, b.op_weight_vas);
     b.act_in_va  = arena_va; // A and C come from mme_addrs_cb; the readiness check wants both set
     b.act_out_va = arena_va;
-    b.tpc_params_cb = binders::make_tpc_params_cb(
-        graph_, act::make_plan_provider(plan_, arena_va, weight_va(addrs_), binder_views()));
+    auto shared_tpc_cb = std::make_shared<const binders::TpcParamsCallback>(binders::make_tpc_params_cb(
+        graph_, act::make_plan_provider(plan_, arena_va, weight_va(addrs_), binder_views())));
+    const std::string tail = dense_tail_blocker(graph_);
+    if (!tail.empty()) {
+        b.tpc_plan_bind_cb = [shared_tpc_cb](const OpDispatchRecord& rec, ::ge::TpcLaunchParams& params,
+                                             std::string* e) { return (*shared_tpc_cb)(rec, params, e); };
+    }
+    b.tpc_params_cb = [shared_tpc_cb = std::move(shared_tpc_cb), tail](
+                          const OpDispatchRecord& rec, ::ge::TpcLaunchParams& params, std::string* e) {
+        if (!tail.empty() && is_dense_down_expand(rec)) return fail(e, tail);
+        return (*shared_tpc_cb)(rec, params, e);
+    };
     b.tpc_params_exact_grid = true;
     const act::ActivationPlan* plan = &plan_;
     b.mme_addrs_cb = [plan, arena_va](const OpDispatchRecord& rec, uint64_t& a, uint64_t& c, std::string* e) {
@@ -815,8 +865,11 @@ LiveStepBuffers RankDriver::base_buffers(uint64_t arena_va) const {
 void RankDriver::add_hooks(LiveStepBuffers& b, uint64_t arena_va) const {
     b.op_hooks = StepOpHooks{};
     if (moe_index_ != nullptr && skips_ != nullptr) {
+        // A TP-sharded rank holds every expert under its own id: one owner world, rank 0.
+        const bool tp_sharded = moe_rank_shard(graph_).tp_sharded_moe;
         auto s      = std::make_shared<SparseMoeStep>(SparseMoeStep{
-            skips_, &plan_, arena_va, fast_.copy, std::max(1u, opts_.world), opts_.rank, local_experts(), {}, {}});
+            skips_, &plan_, arena_va, fast_.copy, tp_sharded ? 1u : std::max(1u, opts_.world),
+            tp_sharded ? 0u : opts_.rank, local_experts(), {}, {}});
         s->active.resize(skips_->layers);
         s->read.assign(skips_->layers, 0u);
         b.op_hooks = sparse_hooks(std::move(s));
@@ -1040,14 +1093,10 @@ bool pin_buffers(act::ActivationPlan& plan, const std::vector<std::string>& name
     return true;
 }
 
-bool collapse_hc_rows(const uint8_t* raw, size_t bytes, uint32_t rows, uint32_t hc, uint32_t hidden,
-                      std::vector<uint16_t>& out, std::string* err) {
-    const size_t values = size_t(rows) * hc * hidden;
-    if (raw == nullptr || hc == 0u || hidden == 0u || bytes != values * 2u) {
-        return fail(err, std::to_string(bytes) + " B is not " + std::to_string(rows) + " rows of " +
-                             std::to_string(hc) + " x " + std::to_string(hidden) + " BF16 streams");
-    }
-    out.resize(size_t(rows) * hidden);
+namespace {
+
+void collapse_hc_rows_range(const uint8_t* raw, size_t r_begin, size_t r_end, uint32_t hc, uint32_t hidden,
+                            uint16_t* out_data) noexcept {
     auto load_u16 = [](const uint8_t* p) noexcept -> uint16_t {
         uint16_t v = 0u;
         std::memcpy(&v, p, sizeof(v));
@@ -1055,36 +1104,52 @@ bool collapse_hc_rows(const uint8_t* raw, size_t bytes, uint32_t rows, uint32_t 
     };
     const size_t h_bytes = size_t(hidden) * 2u;
     if (hc == 4u) {
-        for (size_t r = 0; r < rows; ++r) {
+#if defined(__AVX512F__)
+        const __m512  v_quarter = _mm512_set1_ps(0.25f);
+        const __m512i v_7fff    = _mm512_set1_epi32(0x7FFF);
+        const __m512i v_one     = _mm512_set1_epi32(1);
+        const __m512i v_qnan    = _mm512_set1_epi32(0x40);
+        auto collapse16 = [&](const uint8_t* p0, const uint8_t* p1, const uint8_t* p2, const uint8_t* p3,
+                              uint16_t* dst) noexcept {
+            auto load16_f32 = [](const uint8_t* p) noexcept -> __m512 {
+                __m256i u16 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
+                __m512i u32 = _mm512_slli_epi32(_mm512_cvtepu16_epi32(u16), 16);
+                return _mm512_castsi512_ps(u32);
+            };
+            __m512 a    = load16_f32(p0);
+            __m512 b    = load16_f32(p1);
+            __m512 x    = load16_f32(p2);
+            __m512 d    = load16_f32(p3);
+            __m512 avg  = _mm512_mul_ps(_mm512_add_ps(_mm512_add_ps(_mm512_add_ps(a, b), x), d), v_quarter);
+            __m512i bits  = _mm512_castps_si512(avg);
+            __mmask16 nan_m = _mm512_cmp_ps_mask(avg, avg, _CMP_UNORD_Q);
+            __m512i lsb   = _mm512_and_si512(_mm512_srli_epi32(bits, 16), v_one);
+            __m512i r_res = _mm512_srli_epi32(_mm512_add_epi32(_mm512_add_epi32(bits, v_7fff), lsb), 16);
+            __m512i n_res = _mm512_or_si512(_mm512_srli_epi32(bits, 16), v_qnan);
+            __m512i fin   = _mm512_mask_blend_epi32(nan_m, r_res, n_res);
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst), _mm512_cvtepi32_epi16(fin));
+        };
+#endif
+        for (size_t r = r_begin; r < r_end; ++r) {
             const uint8_t* p0 = raw + (r * 4u) * h_bytes;
             const uint8_t* p1 = p0 + h_bytes;
             const uint8_t* p2 = p1 + h_bytes;
             const uint8_t* p3 = p2 + h_bytes;
-            uint16_t* dst = out.data() + r * hidden;
+            uint16_t* dst = out_data + r * hidden;
             size_t c = 0u;
 #if defined(__AVX512F__)
-            const __m512  v_quarter = _mm512_set1_ps(0.25f);
-            const __m512i v_7fff    = _mm512_set1_epi32(0x7FFF);
-            const __m512i v_one     = _mm512_set1_epi32(1);
-            const __m512i v_qnan    = _mm512_set1_epi32(0x40);
+            for (; c + 32u <= hidden; c += 32u) {
+                const size_t off = c * 2u;
+                __builtin_prefetch(p0 + off + 256u, 0, 0);
+                __builtin_prefetch(p1 + off + 256u, 0, 0);
+                __builtin_prefetch(p2 + off + 256u, 0, 0);
+                __builtin_prefetch(p3 + off + 256u, 0, 0);
+                collapse16(p0 + off, p1 + off, p2 + off, p3 + off, dst + c);
+                collapse16(p0 + off + 32u, p1 + off + 32u, p2 + off + 32u, p3 + off + 32u, dst + c + 16u);
+            }
             for (; c + 16u <= hidden; c += 16u) {
-                auto load16_f32 = [](const uint8_t* p) noexcept -> __m512 {
-                    __m256i u16 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
-                    __m512i u32 = _mm512_slli_epi32(_mm512_cvtepu16_epi32(u16), 16);
-                    return _mm512_castsi512_ps(u32);
-                };
-                __m512 a   = load16_f32(p0 + c * 2u);
-                __m512 b   = load16_f32(p1 + c * 2u);
-                __m512 x   = load16_f32(p2 + c * 2u);
-                __m512 d   = load16_f32(p3 + c * 2u);
-                __m512 avg = _mm512_mul_ps(_mm512_add_ps(_mm512_add_ps(_mm512_add_ps(a, b), x), d), v_quarter);
-                __m512i bits = _mm512_castps_si512(avg);
-                __mmask16 nan_m = _mm512_cmp_ps_mask(avg, avg, _CMP_UNORD_Q);
-                __m512i lsb   = _mm512_and_si512(_mm512_srli_epi32(bits, 16), v_one);
-                __m512i r_res = _mm512_srli_epi32(_mm512_add_epi32(_mm512_add_epi32(bits, v_7fff), lsb), 16);
-                __m512i n_res = _mm512_or_si512(_mm512_srli_epi32(bits, 16), v_qnan);
-                __m512i fin   = _mm512_mask_blend_epi32(nan_m, r_res, n_res);
-                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + c), _mm512_cvtepi32_epi16(fin));
+                const size_t off = c * 2u;
+                collapse16(p0 + off, p1 + off, p2 + off, p3 + off, dst + c);
             }
 #endif
             for (; c < hidden; ++c) {
@@ -1095,15 +1160,132 @@ bool collapse_hc_rows(const uint8_t* raw, size_t bytes, uint32_t rows, uint32_t 
         }
     } else {
         const float div = float(hc);
-        for (size_t r = 0; r < rows; ++r) {
+        for (size_t r = r_begin; r < r_end; ++r) {
             const uint8_t* rbase = raw + r * hc * h_bytes;
-            uint16_t* dst = out.data() + r * hidden;
+            uint16_t* dst = out_data + r * hidden;
             for (size_t c = 0; c < hidden; ++c) {
                 float sum = 0.0f;
                 for (size_t k = 0; k < hc; ++k) sum += bf16_to_f32(load_u16(rbase + k * h_bytes + c * 2u));
                 dst[c] = f32_to_bf16(sum / div);
             }
         }
+    }
+}
+
+class CollapsePool {
+public:
+    static constexpr uint32_t kMaxWorkers = 8u;
+
+    CollapsePool() {
+        threads_.reserve(kMaxWorkers - 1u);
+        for (uint32_t w = 1u; w < kMaxWorkers; ++w) {
+            threads_.emplace_back([this, w] { worker_loop(w); });
+        }
+    }
+
+    ~CollapsePool() {
+        {
+            const std::lock_guard<std::mutex> lk(mu_);
+            stop_ = true;
+        }
+        start_cv_.notify_all();
+        for (auto& th : threads_) {
+            if (th.joinable()) th.join();
+        }
+    }
+
+    CollapsePool(const CollapsePool&)            = delete;
+    CollapsePool& operator=(const CollapsePool&) = delete;
+
+    void run(const uint8_t* raw, uint32_t rows, uint32_t hc, uint32_t hidden, uint16_t* out_data) noexcept {
+        std::unique_lock<std::mutex> busy_lk(busy_mu_, std::try_to_lock);
+        if (!busy_lk.owns_lock()) {
+            collapse_hc_rows_range(raw, 0u, rows, hc, hidden, out_data);
+            return;
+        }
+        const uint32_t active = std::min<uint32_t>(kMaxWorkers, std::max<uint32_t>(1u, rows / 8u));
+        if (active <= 1u) {
+            collapse_hc_rows_range(raw, 0u, rows, hc, hidden, out_data);
+            return;
+        }
+        {
+            const std::lock_guard<std::mutex> lk(mu_);
+            raw_      = raw;
+            rows_     = rows;
+            hc_       = hc;
+            hidden_   = hidden;
+            out_data_ = out_data;
+            active_   = active;
+            pending_  = active - 1u;
+            ++gen_;
+        }
+        start_cv_.notify_all();
+        const size_t b0 = 0u;
+        const size_t e0 = size_t(rows) / active;
+        collapse_hc_rows_range(raw, b0, e0, hc, hidden, out_data);
+        std::unique_lock<std::mutex> lk(mu_);
+        done_cv_.wait(lk, [this] { return pending_ == 0u; });
+    }
+
+private:
+    void worker_loop(uint32_t w) noexcept {
+        uint64_t seen = 0u;
+        for (;;) {
+            const uint8_t* raw = nullptr;
+            uint32_t rows = 0u, hc = 0u, hidden = 0u, active = 0u;
+            uint16_t* out_data = nullptr;
+            {
+                std::unique_lock<std::mutex> lk(mu_);
+                start_cv_.wait(lk, [&] { return stop_ || gen_ != seen; });
+                if (stop_) return;
+                seen = gen_;
+                if (w >= active_) continue;
+                raw      = raw_;
+                rows     = rows_;
+                hc       = hc_;
+                hidden   = hidden_;
+                out_data = out_data_;
+                active   = active_;
+            }
+            const size_t rb = size_t(rows) * w / active;
+            const size_t re = size_t(rows) * (w + 1u) / active;
+            if (rb < re) collapse_hc_rows_range(raw, rb, re, hc, hidden, out_data);
+            const std::lock_guard<std::mutex> lk(mu_);
+            if (--pending_ == 0u) done_cv_.notify_one();
+        }
+    }
+
+    std::mutex               busy_mu_;
+    std::mutex               mu_;
+    std::condition_variable  start_cv_;
+    std::condition_variable  done_cv_;
+    std::vector<std::thread> threads_;
+    const uint8_t*           raw_      = nullptr;
+    uint32_t                 rows_     = 0u;
+    uint32_t                 hc_       = 0u;
+    uint32_t                 hidden_   = 0u;
+    uint32_t                 active_   = 0u;
+    uint16_t*                out_data_ = nullptr;
+    uint64_t                 gen_      = 0u;
+    uint32_t                 pending_  = 0u;
+    bool                     stop_     = false;
+};
+
+} // namespace
+
+bool collapse_hc_rows(const uint8_t* raw, size_t bytes, uint32_t rows, uint32_t hc, uint32_t hidden,
+                      std::vector<uint16_t>& out, std::string* err) {
+    const size_t values = size_t(rows) * hc * hidden;
+    if (raw == nullptr || hc == 0u || hidden == 0u || bytes != values * 2u) {
+        return fail(err, std::to_string(bytes) + " B is not " + std::to_string(rows) + " rows of " +
+                             std::to_string(hc) + " x " + std::to_string(hidden) + " BF16 streams");
+    }
+    out.resize(size_t(rows) * hidden);
+    if (rows >= 32u) {
+        static CollapsePool pool;
+        pool.run(raw, rows, hc, hidden, out.data());
+    } else {
+        collapse_hc_rows_range(raw, 0u, rows, hc, hidden, out.data());
     }
     return true;
 }
@@ -1210,6 +1392,12 @@ void MtpRing::committed(int32_t first, uint32_t n) {
     }
 }
 
+void MtpRing::truncate_from(int32_t pos) {
+    for (int32_t& slot_p : pos_) {
+        if (slot_p >= pos) slot_p = -1;
+    }
+}
+
 void MtpRing::drafted(int32_t first, uint32_t n) {
     for (uint32_t i = 0; i < n; ++i) {
         const int64_t p = int64_t(first) + i;
@@ -1259,6 +1447,12 @@ MtpTapLog::MtpTapLog(uint32_t width, uint32_t ring)
 
 void MtpTapLog::reset() {
     std::fill(pos_.begin(), pos_.end(), -1);
+}
+
+void MtpTapLog::truncate_from(int32_t pos) {
+    for (int32_t& slot_p : pos_) {
+        if (slot_p >= pos) slot_p = -1;
+    }
 }
 
 void MtpTapLog::put(int32_t p, std::span<const uint16_t> row) {

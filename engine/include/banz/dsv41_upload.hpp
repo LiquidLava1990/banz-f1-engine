@@ -7,6 +7,7 @@
 #pragma once
 
 #include "banz/bnzw_loader.hpp"
+#include "banz/dsv41_moe_layout.hpp"
 #include "banz/weight_upload.hpp"
 
 #include <cstdint>
@@ -22,8 +23,28 @@ struct CardUpload {
     std::vector<int32_t> layers;                       // window layers, e.g. {0, 1}
     std::string          ep_mode          = "ep_local_experts";
     uint32_t             n_routed_experts = 0u;        // 0: the global count is not checked
+    // The pack's routed expert layout (read_moe_pack_layout). TP-sharded: every rank file holds a 1 / world slice of
+    // every layer expert (384 x 576 at TP4) and the graph must be compiled under kTpShardedExperts.
+    bool                 tp_sharded_moe    = false;
+    int64_t              moe_local_inter   = 0;        // 0: not stated (the EP pack as B4 writes it)
+    int64_t              moe_local_experts = 0;
     weights::HbmBudget   budget;
 };
+
+// The routed expert layout of the pack in folder `pack` at the model's grid `m`: manifest.json's `moe_layout` when it
+// has one, else every rank file's TOC (its tag, else the stored shape of its first layer's expert 0 `w1.weight`),
+// which must all agree. Refuses, naming the cause, an unknown tag, ranks that disagree, and a layout whose slices the
+// tail kernels cannot read. `only_rank` of 0 or more reads just that rank's TOC when the manifest carries no tag (a
+// card booting its own rank: the upload then checks every file it reads against the layout, check_pack_sharding).
+bool read_moe_pack_layout(const std::string& pack, const MoeModelDims& m, MoePackLayout& out, std::string* err,
+                          int32_t only_rank = -1);
+
+// The layout one rank file's TOC shows: its `moe_layout` tag, else the stored shape of the first "layers.L.ffn.
+// experts.0.w1.weight" it lists (EP when it lists none: rank r of an EP pack holds expert 0 only when r == 0).
+bool moe_layout_of_toc(const ge::BnzwManifest& toc, const MoeModelDims& m, MoePackLayout& out, std::string* err);
+
+// `up` with the layout's three fields set.
+CardUpload with_moe_layout(CardUpload up, const MoePackLayout& layout);
 
 // The own file's tensors a window reads: "layers.L." per window layer, the embedding, the final norm and the head.
 std::vector<std::string> own_prefixes(const std::vector<int32_t>& layers);

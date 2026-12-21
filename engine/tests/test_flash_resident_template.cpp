@@ -845,7 +845,7 @@ void test_aligned_buf_memo_and_fail_closed_api() {
             }
         }
     }
-    // Declare `card` BEFORE `tc` so reverse destruction destroys the cache first (internal P2-1).
+    // Declare `card` BEFORE `tc` so reverse destruction destroys the cache first (Opus 5.5 P2-1).
     ge::DirectScalCard card;
     banz_mme_flash::PrefillFlashTemplateCache tc(24ULL << 20);
     for (uint32_t q_off : {0u, 1024u, 16384u, 64512u, 130048u}) {
@@ -904,7 +904,7 @@ void test_opus_p1_context_guard_mme_hash_and_p2_fixes() {
 
     // Normal ELF reload (`invalidate_tpc_icache()`) increments `kernel_epoch()` (triggering
     // `clear()` on next `execute_sync`) while leaving `scal_instance_id()` UNCHANGED so
-    // `free_slot` still frees SCAL HBM and calls `unmap_host` with zero leak (internal R2).
+    // `free_slot` still frees SCAL HBM and calls `unmap_host` with zero leak (Opus 5.5 R2).
     ge::DirectScalCard card;
     banz_mme_flash::PrefillFlashTemplateCache tc(24ULL << 20);
     const uint64_t e0 = card.kernel_epoch();
@@ -1012,7 +1012,7 @@ void test_opus_p1_context_guard_mme_hash_and_p2_fixes() {
     REQUIRE(st.map_host_fallbacks == 0ULL);
 
     ++g_passed;
-    std::printf("[PASS] internal P1-1 (+R2) scal_instance_id guard, P1-2 MME FNV-1a key hash, P2-4/5/7 checks\n");
+    std::printf("[PASS] Opus 5.5 P1-1 (+R2) scal_instance_id guard, P1-2 MME FNV-1a key hash, P2-4/5/7 checks\n");
 }
 
 void bench_qwen4_64k_host_cpu() {

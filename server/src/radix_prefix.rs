@@ -20,6 +20,7 @@
 //!   `cached_tokens` MUST stay `0` unless the runner confirms actual prefill skip.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
@@ -43,6 +44,9 @@ pub struct RadixCheckpointMeta {
     pub spec_compatible: bool,
     pub dsa_kpool_saved: bool,
     pub pin_count: u32,
+    /// Concurrent active swarm slots sharing this read-only prefix checkpoint.
+    #[serde(default)]
+    pub shared_slot_pins: u32,
 }
 
 /// Result returned by [`RadixPrefixTree::lookup_longest_prefix`].
@@ -114,6 +118,15 @@ pub struct RadixPrefixStats {
     pub matched_tokens_total: u64,
     pub evictions: u64,
     pub idle_offloads: u64,
+    /// Cumulative concurrent shared-prefix swarm hits (2+ active slots sharing a prefix node).
+    #[serde(default)]
+    pub swarm_shared_hits: u64,
+    /// Current number of radix prefix nodes pinned concurrently by 2+ active swarm slots.
+    #[serde(default)]
+    pub active_shared_prefix_nodes: usize,
+    /// Total active concurrent slot pins currently held across shared prefix nodes.
+    #[serde(default)]
+    pub active_shared_slot_pins: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -136,6 +149,8 @@ pub struct RadixPrefixTree {
     /// O(log N) LRU index of strictly unpinned (`pin_count == 0`) checkpoints ordered by
     /// `(last_used_seq, checkpoint_id)` (`P2-8`).
     lru_unpinned: BTreeSet<(u64, u64)>,
+    /// Active concurrent swarm slot IDs pinning each shared prefix checkpoint (`checkpoint_id -> {slot_id}`).
+    shared_slot_pins: HashMap<u64, BTreeSet<usize>>,
     /// Runner subprocess restart generation this tree's checkpoint IDs belong to (`P1-2`).
     generation: u64,
     max_entries: usize,
@@ -148,6 +163,7 @@ pub struct RadixPrefixTree {
     matched_tokens_total: u64,
     evictions: u64,
     idle_offloads: u64,
+    swarm_shared_hits: u64,
 }
 
 impl Default for RadixPrefixTree {
@@ -170,6 +186,7 @@ impl RadixPrefixTree {
             free_list: Vec::new(),
             checkpoint_index: HashMap::new(),
             lru_unpinned: BTreeSet::new(),
+            shared_slot_pins: HashMap::new(),
             generation: 0,
             max_entries,
             max_bytes,
@@ -181,6 +198,7 @@ impl RadixPrefixTree {
             matched_tokens_total: 0,
             evictions: 0,
             idle_offloads: 0,
+            swarm_shared_hits: 0,
         }
     }
 
@@ -223,6 +241,8 @@ impl RadixPrefixTree {
     pub fn stats(&self) -> RadixPrefixStats {
         let mut live_hbm = 0usize;
         let mut offloaded = 0usize;
+        let mut active_shared_nodes = 0usize;
+        let mut active_shared_pins = 0u64;
         for &node_idx in self.checkpoint_index.values() {
             if let Some(Some(node)) = self.nodes.get(node_idx)
                 && let Some(ref ck) = node.checkpoint
@@ -231,6 +251,13 @@ impl RadixPrefixTree {
                     offloaded += 1;
                 } else {
                     live_hbm += 1;
+                }
+                if ck.shared_slot_pins > 0 {
+                    active_shared_pins =
+                        active_shared_pins.saturating_add(u64::from(ck.shared_slot_pins));
+                    if ck.shared_slot_pins >= 2 {
+                        active_shared_nodes += 1;
+                    }
                 }
             }
         }
@@ -248,6 +275,9 @@ impl RadixPrefixTree {
             matched_tokens_total: self.matched_tokens_total,
             evictions: self.evictions,
             idle_offloads: self.idle_offloads,
+            swarm_shared_hits: self.swarm_shared_hits,
+            active_shared_prefix_nodes: active_shared_nodes,
+            active_shared_slot_pins: active_shared_pins,
         }
     }
 
@@ -488,6 +518,7 @@ impl RadixPrefixTree {
         let seq = self.lru_seq;
         let mut replaced_checkpoint_id = None;
         let mut preserved_pins = 0u32;
+        let mut preserved_shared_pins = 0u32;
         if let Some(Some(node)) = self.nodes.get_mut(target_node) {
             if let Some(ref existing) = node.checkpoint
                 && existing.pin_count > 0
@@ -507,7 +538,9 @@ impl RadixPrefixTree {
                 }
                 if old.checkpoint_id == ck_id {
                     preserved_pins = old.pin_count;
+                    preserved_shared_pins = old.shared_slot_pins;
                 } else {
+                    self.shared_slot_pins.remove(&old.checkpoint_id);
                     replaced_checkpoint_id = Some(old.checkpoint_id);
                 }
             }
@@ -523,6 +556,7 @@ impl RadixPrefixTree {
                 spec_compatible: req.spec_compatible,
                 dsa_kpool_saved: req.dsa_kpool_saved,
                 pin_count: preserved_pins,
+                shared_slot_pins: preserved_shared_pins,
             });
         }
         if preserved_pins == 0 {
@@ -586,9 +620,108 @@ impl RadixPrefixTree {
         self.unpin(checkpoint_id);
     }
 
+    /// Pins `checkpoint_id` on behalf of active concurrent swarm slot `slot_id`.
+    ///
+    /// Idempotent per `(checkpoint_id, slot_id)`: re-pinning the same slot does not double-count.
+    /// Increments `swarm_shared_hits` whenever a second or subsequent concurrent slot pins an
+    /// already-active shared prefix node, keeping hot system/repo prefixes protected from LRU
+    /// eviction and idle DDR offload under high concurrency.
+    pub fn pin_shared_prefix(&mut self, checkpoint_id: u64, slot_id: usize) -> Option<u32> {
+        let &idx = self.checkpoint_index.get(&checkpoint_id)?;
+        let slots = self.shared_slot_pins.entry(checkpoint_id).or_default();
+        let inserted = slots.insert(slot_id);
+        let active_slots = slots.len() as u32;
+        if let Some(Some(node)) = self.nodes.get_mut(idx)
+            && let Some(ref mut ck) = node.checkpoint
+        {
+            if inserted {
+                if ck.pin_count == 0 {
+                    self.lru_unpinned.remove(&(ck.last_used_seq, ck.checkpoint_id));
+                }
+                self.lru_seq = self.lru_seq.wrapping_add(1);
+                ck.last_used_seq = self.lru_seq;
+                ck.offloaded_to_ddr = false;
+                ck.pin_count = ck.pin_count.saturating_add(1);
+                ck.shared_slot_pins = active_slots;
+                if active_slots >= 2 {
+                    self.swarm_shared_hits = self.swarm_shared_hits.saturating_add(1);
+                }
+            }
+            return Some(ck.shared_slot_pins);
+        }
+        None
+    }
+
+    /// Generation-fenced [`Self::pin_shared_prefix`]: returns `None` if `generation != self.generation`.
+    pub fn pin_shared_prefix_for_gen(
+        &mut self,
+        checkpoint_id: u64,
+        slot_id: usize,
+        generation: u64,
+    ) -> Option<u32> {
+        if generation != self.generation {
+            return None;
+        }
+        self.pin_shared_prefix(checkpoint_id, slot_id)
+    }
+
+    /// Releases `slot_id`'s shared-prefix pin on `checkpoint_id`, returning remaining concurrent
+    /// shared-slot pins on that prefix node. Re-enables LRU eviction once `pin_count` hits `0`.
+    pub fn unpin_shared_prefix(&mut self, checkpoint_id: u64, slot_id: usize) -> u32 {
+        let Some(&idx) = self.checkpoint_index.get(&checkpoint_id) else {
+            self.shared_slot_pins.remove(&checkpoint_id);
+            return 0;
+        };
+        let mut removed = false;
+        let mut remaining = 0u32;
+        if let Some(slots) = self.shared_slot_pins.get_mut(&checkpoint_id) {
+            removed = slots.remove(&slot_id);
+            remaining = slots.len() as u32;
+            if slots.is_empty() {
+                self.shared_slot_pins.remove(&checkpoint_id);
+            }
+        }
+        if let Some(Some(node)) = self.nodes.get_mut(idx)
+            && let Some(ref mut ck) = node.checkpoint
+        {
+            if removed {
+                ck.shared_slot_pins = remaining;
+                if ck.pin_count > 0 {
+                    ck.pin_count -= 1;
+                    if ck.pin_count == 0 {
+                        self.lru_unpinned.insert((ck.last_used_seq, ck.checkpoint_id));
+                    }
+                }
+            }
+            return ck.shared_slot_pins;
+        }
+        0
+    }
+
+    /// Generation-fenced [`Self::unpin_shared_prefix`]: no-op if `generation != self.generation`.
+    pub fn unpin_shared_prefix_for_gen(
+        &mut self,
+        checkpoint_id: u64,
+        slot_id: usize,
+        generation: u64,
+    ) -> u32 {
+        if generation != self.generation {
+            return 0;
+        }
+        self.unpin_shared_prefix(checkpoint_id, slot_id)
+    }
+
+    /// Returns the number of active concurrent swarm slots currently pinning `checkpoint_id`.
+    pub fn shared_prefix_pin_count(&self, checkpoint_id: u64) -> u32 {
+        self.shared_slot_pins
+            .get(&checkpoint_id)
+            .map_or(0, |s| s.len() as u32)
+    }
+
     /// Explicitly removes a checkpoint and prunes any empty dead trie nodes along its ancestry.
     pub fn remove_checkpoint(&mut self, checkpoint_id: u64) -> Option<EvictedCheckpoint> {
         let node_idx = self.checkpoint_index.remove(&checkpoint_id)?;
+        self.shared_slot_pins.remove(&checkpoint_id);
         let old = self.nodes[node_idx].as_mut()?.checkpoint.take()?;
         if old.pin_count == 0 {
             self.lru_unpinned.remove(&(old.last_used_seq, old.checkpoint_id));
@@ -715,6 +848,7 @@ impl RadixPrefixTree {
         self.free_list.clear();
         self.checkpoint_index.clear();
         self.lru_unpinned.clear();
+        self.shared_slot_pins.clear();
         self.total_bytes = 0;
     }
 
@@ -894,6 +1028,531 @@ impl RadixPrefixTree {
             }
         }
     }
+}
+
+/// Default maximum cached prompt entries in [`PrefixTokenizationCache`].
+pub const DEFAULT_PREFIX_TOK_CACHE_MAX_ENTRIES: usize = 64;
+
+/// Default minimum shared prefix byte length eligible for partial-prefix suffix tokenization.
+pub const DEFAULT_PREFIX_TOK_CACHE_MIN_PREFIX_BYTES: usize = 1024;
+
+/// Default minimum text byte length eligible for exact-span tokenization caching.
+pub const DEFAULT_PREFIX_TOK_CACHE_MIN_EXACT_BYTES: usize = 64;
+
+/// Default total memory cap (32 MiB) for [`PrefixTokenizationCache`].
+pub const DEFAULT_PREFIX_TOK_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
+
+/// Returns `true` unless `BANZ_PREFIX_TOK_CACHE` is explicitly set to `"0"`, `"false"`, `"off"`, or `"no"`.
+pub fn prefix_tok_cache_env_enabled() -> bool {
+    match std::env::var("BANZ_PREFIX_TOK_CACHE") {
+        Ok(val) => {
+            let trimmed = val.trim();
+            !(trimmed == "0"
+                || trimmed.eq_ignore_ascii_case("false")
+                || trimmed.eq_ignore_ascii_case("off")
+                || trimmed.eq_ignore_ascii_case("no"))
+        }
+        Err(_) => true,
+    }
+}
+
+/// Telemetry counters for [`PrefixTokenizationCache`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrefixTokCacheStats {
+    pub lookups: u64,
+    pub exact_hits: u64,
+    pub prefix_hits: u64,
+    pub anchor_rejects: u64,
+    pub misses: u64,
+    pub entries: usize,
+    pub cached_bytes: usize,
+    pub saved_input_bytes: u64,
+}
+
+/// Verified suffix-tokenization plan derived from a cached prefix entry.
+///
+/// The caller tokenizes ONLY `&text[anchor_byte..]` outside any cache lock, then calls
+/// [`Self::verify_and_merge`] to confirm the leading anchor tokens (`[anchor_tok..safe_tok)`)
+/// reproduce identically before splicing `prefix_ids[..anchor_tok] ++ tail_ids`.
+#[derive(Debug, Clone)]
+pub struct PrefixTokAnchorPlan {
+    pub prefix_ids: Arc<Vec<u32>>,
+    pub prefix_offsets: Option<Arc<Vec<(usize, usize)>>>,
+    pub anchor_tok: usize,
+    pub safe_tok: usize,
+    pub anchor_byte: usize,
+    pub lcp_bytes: usize,
+}
+
+impl PrefixTokAnchorPlan {
+    /// Verifies that `tail_ids` starts with the exact expected anchor slice
+    /// `prefix_ids[anchor_tok..safe_tok]`, returning the merged bit-exact token vector on match
+    /// or `None` (fail closed) on any boundary mismatch.
+    pub fn verify_and_merge(&self, tail_ids: &[u32]) -> Option<Vec<u32>> {
+        if self.safe_tok <= self.anchor_tok || self.safe_tok > self.prefix_ids.len() {
+            return None;
+        }
+        let expected = &self.prefix_ids[self.anchor_tok..self.safe_tok];
+        if tail_ids.len() < expected.len() || &tail_ids[..expected.len()] != expected {
+            return None;
+        }
+        let mut merged = Vec::with_capacity(self.anchor_tok + tail_ids.len());
+        merged.extend_from_slice(&self.prefix_ids[..self.anchor_tok]);
+        merged.extend_from_slice(tail_ids);
+        Some(merged)
+    }
+
+    /// Reconstructs full-prompt byte offsets by splicing `prefix_offsets[..anchor_tok]` with
+    /// `tail_offsets` shifted by `+ anchor_byte`.
+    pub fn merge_offsets(
+        &self,
+        tail_offsets: &[(usize, usize)],
+        text_len: usize,
+    ) -> Option<Vec<(usize, usize)>> {
+        let po = self.prefix_offsets.as_ref()?;
+        if self.anchor_tok > po.len() {
+            return None;
+        }
+        let mut merged = Vec::with_capacity(self.anchor_tok + tail_offsets.len());
+        merged.extend_from_slice(&po[..self.anchor_tok]);
+        for &(s, e) in tail_offsets {
+            let ns = s.checked_add(self.anchor_byte)?;
+            let ne = e.checked_add(self.anchor_byte)?;
+            if ns > ne || ne > text_len {
+                return None;
+            }
+            merged.push((ns, ne));
+        }
+        Some(merged)
+    }
+}
+
+/// Outcome of [`PrefixTokenizationCache::lookup`].
+#[derive(Debug, Clone)]
+pub enum PrefixTokLookup {
+    /// Exact byte match against a cached entry; caller can clone `Arc<Vec<u32>>` outside the lock.
+    ExactHit(Arc<Vec<u32>>),
+    /// Partial prefix match with a verified anchor window; caller tokenizes only `&text[anchor_byte..]`.
+    PrefixPlan(PrefixTokAnchorPlan),
+    /// No reusable entry found; caller should perform full tokenization.
+    Miss,
+}
+
+#[derive(Debug, Clone)]
+struct PrefixTokEntry {
+    text: String,
+    prefix64_hash: u64,
+    exact_hash: u64,
+    ids: Arc<Vec<u32>>,
+    offsets: Option<Arc<Vec<(usize, usize)>>>,
+    approx_bytes: usize,
+    last_used_seq: u64,
+}
+
+/// Bounded LRU Prompt Prefix Tokenization Cache.
+///
+/// Accelerates repeated long prompts (warm prefix prefill) and multi-turn chats by:
+/// 1. Returning O(1) exact matches for identical spans (`>= 64` bytes).
+/// 2. Planning verified suffix-only tokenization for prompts sharing a `>= 1024`-byte prefix,
+///    backing off to a clean boundary before the divergence point and requiring an exact multi-token
+///    anchor match before accepting the splice (fail closed on any discrepancy).
+#[derive(Debug)]
+pub struct PrefixTokenizationCache {
+    entries: Vec<PrefixTokEntry>,
+    max_entries: usize,
+    min_prefix_bytes: usize,
+    min_exact_bytes: usize,
+    max_bytes: usize,
+    cached_bytes: usize,
+    lru_seq: u64,
+    lookups: u64,
+    exact_hits: u64,
+    prefix_hits: u64,
+    anchor_rejects: u64,
+    misses: u64,
+    saved_input_bytes: u64,
+}
+
+impl Default for PrefixTokenizationCache {
+    fn default() -> Self {
+        Self::new(
+            DEFAULT_PREFIX_TOK_CACHE_MAX_ENTRIES,
+            DEFAULT_PREFIX_TOK_CACHE_MIN_PREFIX_BYTES,
+        )
+    }
+}
+
+impl PrefixTokenizationCache {
+    /// Creates a bounded prefix tokenization cache with default 32 MiB byte cap.
+    pub fn new(max_entries: usize, min_prefix_bytes: usize) -> Self {
+        Self::with_limits(
+            max_entries,
+            min_prefix_bytes,
+            DEFAULT_PREFIX_TOK_CACHE_MIN_EXACT_BYTES,
+            DEFAULT_PREFIX_TOK_CACHE_MAX_BYTES,
+        )
+    }
+
+    /// Creates a bounded prefix tokenization cache with explicit entry, threshold, and byte caps.
+    pub fn with_limits(
+        max_entries: usize,
+        min_prefix_bytes: usize,
+        min_exact_bytes: usize,
+        max_bytes: usize,
+    ) -> Self {
+        Self {
+            entries: Vec::with_capacity(max_entries.min(64)),
+            max_entries,
+            min_prefix_bytes,
+            min_exact_bytes,
+            max_bytes,
+            cached_bytes: 0,
+            lru_seq: 0,
+            lookups: 0,
+            exact_hits: 0,
+            prefix_hits: 0,
+            anchor_rejects: 0,
+            misses: 0,
+            saved_input_bytes: 0,
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn min_prefix_bytes(&self) -> usize {
+        self.min_prefix_bytes
+    }
+
+    pub fn min_exact_bytes(&self) -> usize {
+        self.min_exact_bytes
+    }
+
+    pub fn stats(&self) -> PrefixTokCacheStats {
+        PrefixTokCacheStats {
+            lookups: self.lookups,
+            exact_hits: self.exact_hits,
+            prefix_hits: self.prefix_hits,
+            anchor_rejects: self.anchor_rejects,
+            misses: self.misses,
+            entries: self.entries.len(),
+            cached_bytes: self.cached_bytes,
+            saved_input_bytes: self.saved_input_bytes,
+        }
+    }
+
+    /// Looks up an exact span hit or plans a verified partial-prefix suffix tokenization.
+    pub fn lookup(&mut self, text: &str) -> PrefixTokLookup {
+        self.lookups += 1;
+        if self.max_entries == 0 || self.entries.is_empty() || text.len() < self.min_exact_bytes {
+            self.misses += 1;
+            return PrefixTokLookup::Miss;
+        }
+        let bytes = text.as_bytes();
+        let p64 = fnv1a_64(&bytes[..bytes.len().min(64)]);
+        let mut exact_hash_cache: Option<u64> = None;
+
+        // First scan: exact hit (instant) while tracking the longest partial-prefix candidate.
+        let mut best_prefix_idx: Option<usize> = None;
+        let mut best_lcp: usize = 0;
+
+        for (idx, entry) in self.entries.iter().enumerate() {
+            if entry.prefix64_hash != p64 {
+                continue;
+            }
+            if entry.text.len() == text.len() {
+                let eh = *exact_hash_cache.get_or_insert_with(|| fnv1a_64(bytes));
+                if entry.exact_hash == eh && entry.text == text {
+                    self.lru_seq = self.lru_seq.wrapping_add(1);
+                    let seq = self.lru_seq;
+                    let ids = Arc::clone(&self.entries[idx].ids);
+                    self.entries[idx].last_used_seq = seq;
+                    self.exact_hits += 1;
+                    self.saved_input_bytes =
+                        self.saved_input_bytes.saturating_add(text.len() as u64);
+                    return PrefixTokLookup::ExactHit(ids);
+                }
+            }
+            if text.len() >= self.min_prefix_bytes && entry.offsets.is_some() {
+                let lcp = common_prefix_bytes(&entry.text, text);
+                if lcp >= self.min_prefix_bytes && lcp > best_lcp {
+                    best_lcp = lcp;
+                    best_prefix_idx = Some(idx);
+                }
+            }
+        }
+
+        if let Some(idx) = best_prefix_idx {
+            let plan = {
+                let entry = &self.entries[idx];
+                entry.offsets.as_ref().and_then(|offsets| {
+                    plan_verified_anchor(
+                        &entry.text,
+                        &entry.ids,
+                        offsets,
+                        text,
+                        best_lcp,
+                    )
+                })
+            };
+            if let Some(plan) = plan {
+                self.lru_seq = self.lru_seq.wrapping_add(1);
+                self.entries[idx].last_used_seq = self.lru_seq;
+                return PrefixTokLookup::PrefixPlan(plan);
+            }
+        }
+
+        self.misses += 1;
+        PrefixTokLookup::Miss
+    }
+
+    /// Records a verified partial-prefix hit after the caller confirms anchor equality.
+    pub fn record_prefix_hit(&mut self, saved_bytes: usize) {
+        self.prefix_hits += 1;
+        self.saved_input_bytes = self.saved_input_bytes.saturating_add(saved_bytes as u64);
+    }
+
+    /// Records a fail-closed anchor rejection (caller fell back to full tokenization).
+    pub fn record_anchor_reject(&mut self) {
+        self.anchor_rejects += 1;
+    }
+
+    /// Inserts or refreshes a tokenized text entry with optional validated byte offsets.
+    pub fn insert(
+        &mut self,
+        text: &str,
+        ids: Vec<u32>,
+        offsets: Option<Vec<(usize, usize)>>,
+    ) {
+        if self.max_entries == 0 || text.len() < self.min_exact_bytes || ids.is_empty() {
+            return;
+        }
+        let valid_offsets = offsets.filter(|offs| validate_offsets(offs, ids.len(), text.len()));
+        let approx_bytes = estimate_entry_bytes(text.len(), ids.len(), valid_offsets.is_some());
+        if self.max_bytes > 0 && approx_bytes > self.max_bytes {
+            return;
+        }
+        let bytes = text.as_bytes();
+        let p64 = fnv1a_64(&bytes[..bytes.len().min(64)]);
+        let eh = fnv1a_64(bytes);
+
+        // Refresh existing exact entry in place if present.
+        if let Some(pos) = self
+            .entries
+            .iter()
+            .position(|e| e.prefix64_hash == p64 && e.text.len() == text.len() && e.exact_hash == eh && e.text == text)
+        {
+            self.lru_seq = self.lru_seq.wrapping_add(1);
+            let old_bytes = self.entries[pos].approx_bytes;
+            let new_offsets = valid_offsets.map(Arc::new);
+            let keep_offsets = new_offsets.or_else(|| self.entries[pos].offsets.clone());
+            let new_approx = estimate_entry_bytes(text.len(), ids.len(), keep_offsets.is_some());
+            self.cached_bytes = self
+                .cached_bytes
+                .saturating_sub(old_bytes)
+                .saturating_add(new_approx);
+            self.entries[pos].ids = Arc::new(ids);
+            self.entries[pos].offsets = keep_offsets;
+            self.entries[pos].approx_bytes = new_approx;
+            self.entries[pos].last_used_seq = self.lru_seq;
+            self.evict_if_over_budget(Some(pos));
+            return;
+        }
+
+        // Evict oldest LRU entries until both entry count and byte caps fit.
+        while !self.entries.is_empty()
+            && (self.entries.len() >= self.max_entries
+                || (self.max_bytes > 0
+                    && self.cached_bytes.saturating_add(approx_bytes) > self.max_bytes))
+        {
+            self.evict_oldest_lru(None);
+        }
+
+        if self.entries.len() >= self.max_entries
+            || (self.max_bytes > 0 && self.cached_bytes.saturating_add(approx_bytes) > self.max_bytes)
+        {
+            return;
+        }
+
+        self.lru_seq = self.lru_seq.wrapping_add(1);
+        self.cached_bytes = self.cached_bytes.saturating_add(approx_bytes);
+        self.entries.push(PrefixTokEntry {
+            text: text.to_owned(),
+            prefix64_hash: p64,
+            exact_hash: eh,
+            ids: Arc::new(ids),
+            offsets: valid_offsets.map(Arc::new),
+            approx_bytes,
+            last_used_seq: self.lru_seq,
+        });
+    }
+
+    fn evict_if_over_budget(&mut self, protect_idx: Option<usize>) {
+        while self.entries.len() > 1
+            && self.max_bytes > 0
+            && self.cached_bytes > self.max_bytes
+        {
+            if !self.evict_oldest_lru(protect_idx) {
+                break;
+            }
+        }
+    }
+
+    fn evict_oldest_lru(&mut self, skip_idx: Option<usize>) -> bool {
+        let victim = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| Some(i) != skip_idx)
+            .min_by_key(|(_, e)| e.last_used_seq)
+            .map(|(i, _)| i);
+        let Some(idx) = victim else {
+            return false;
+        };
+        let removed = self.entries.swap_remove(idx);
+        self.cached_bytes = self.cached_bytes.saturating_sub(removed.approx_bytes);
+        true
+    }
+}
+
+fn estimate_entry_bytes(text_len: usize, ids_len: usize, has_offsets: bool) -> usize {
+    let ids_bytes = ids_len.saturating_mul(std::mem::size_of::<u32>());
+    let offs_bytes = if has_offsets {
+        ids_len.saturating_mul(std::mem::size_of::<(usize, usize)>())
+    } else {
+        0
+    };
+    text_len
+        .saturating_add(ids_bytes)
+        .saturating_add(offs_bytes)
+        .saturating_add(128)
+}
+
+fn validate_offsets(offsets: &[(usize, usize)], ids_len: usize, text_len: usize) -> bool {
+    if offsets.len() != ids_len {
+        return false;
+    }
+    let mut prev_end = 0usize;
+    for &(s, e) in offsets {
+        if s > e || e > text_len || e < prev_end {
+            return false;
+        }
+        prev_end = e;
+    }
+    true
+}
+
+#[inline]
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h
+}
+
+/// Fast chunked longest-common-byte-prefix length between two UTF-8 strings.
+pub(crate) fn common_prefix_bytes(a: &str, b: &str) -> usize {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    let lim = ab.len().min(bb.len());
+    let mut i = 0usize;
+    while i + 8 <= lim {
+        if ab[i..i + 8] != bb[i..i + 8] {
+            break;
+        }
+        i += 8;
+    }
+    while i < lim && ab[i] == bb[i] {
+        i += 1;
+    }
+    i
+}
+
+/// Chooses a clean boundary `(anchor_tok, safe_tok, anchor_byte)` strictly inside the shared byte
+/// prefix `[0..lcp_bytes)` so that re-tokenizing `&text[anchor_byte..]` can verify at least
+/// `MIN_ANCHOR_TOKS` contiguous tokens before the divergence point.
+fn plan_verified_anchor(
+    entry_text: &str,
+    entry_ids: &Arc<Vec<u32>>,
+    offsets: &Arc<Vec<(usize, usize)>>,
+    text: &str,
+    lcp_bytes: usize,
+) -> Option<PrefixTokAnchorPlan> {
+    const MIN_TAIL_MARGIN_BYTES: usize = 24;
+    const MIN_ANCHOR_TOKS: usize = 6;
+    const PREFERRED_ANCHOR_TOKS: usize = 12;
+    const MAX_ANCHOR_LOOKBACK: usize = 64;
+
+    if offsets.len() != entry_ids.len() || entry_ids.len() <= MIN_ANCHOR_TOKS + 1 {
+        return None;
+    }
+    let safe_byte_limit = lcp_bytes.checked_sub(MIN_TAIL_MARGIN_BYTES)?;
+    let safe_tok = offsets.partition_point(|&(_, end)| end <= safe_byte_limit);
+    if safe_tok <= MIN_ANCHOR_TOKS {
+        return None;
+    }
+
+    let max_anchor_tok = safe_tok - MIN_ANCHOR_TOKS;
+    let min_anchor_tok = safe_tok.saturating_sub(MAX_ANCHOR_LOOKBACK).max(1);
+    let eb = entry_text.as_bytes();
+
+    let mut tier1: Option<usize> = None;
+    let mut tier2: Option<usize> = None;
+    let mut tier3: Option<usize> = None;
+
+    for tok_idx in (min_anchor_tok..=max_anchor_tok).rev() {
+        let (start_b, end_b) = offsets[tok_idx];
+        if start_b >= end_b || start_b == 0 || start_b >= lcp_bytes {
+            continue;
+        }
+        // Require a non-overlapping, gapless token boundary on a valid UTF-8 char boundary.
+        if offsets[tok_idx - 1].1 != start_b {
+            continue;
+        }
+        if !entry_text.is_char_boundary(start_b) || !text.is_char_boundary(start_b) {
+            continue;
+        }
+        let prev_b = eb[start_b - 1];
+        let cur_b = eb[start_b];
+        // Tier 1: hard newline boundary or role/tag closing delimiter (`>`).
+        if prev_b == b'\n' || (prev_b == b'>' && start_b >= 3 && eb[start_b - 2] != b'-') {
+            tier1 = Some(tok_idx);
+            break;
+        }
+        // Tier 2: ASCII whitespace followed by non-whitespace.
+        if tier2.is_none()
+            && matches!(prev_b, b' ' | b'\t' | b'\r')
+            && !cur_b.is_ascii_whitespace()
+        {
+            tier2 = Some(tok_idx);
+        }
+        // Tier 3: clean interior token boundary with generous margin when no whitespace exists.
+        if tier3.is_none()
+            && safe_tok.saturating_sub(tok_idx) >= PREFERRED_ANCHOR_TOKS
+            && start_b >= 256
+            && lcp_bytes.saturating_sub(start_b) >= 64
+        {
+            tier3 = Some(tok_idx);
+        }
+    }
+
+    let anchor_tok = tier1.or(tier2).or(tier3)?;
+    let anchor_byte = offsets[anchor_tok].0;
+    Some(PrefixTokAnchorPlan {
+        prefix_ids: Arc::clone(entry_ids),
+        prefix_offsets: Some(Arc::clone(offsets)),
+        anchor_tok,
+        safe_tok,
+        anchor_byte,
+        lcp_bytes,
+    })
 }
 
 #[cfg(test)]
@@ -1143,5 +1802,160 @@ mod tests {
         assert!(tree.unmark_offloaded_for_gen(1, 1));
         assert_eq!(tree.stats().offloaded_ddr_entries, 0);
         assert_eq!(tree.stats().idle_offloads, 0);
+    }
+
+    #[test]
+    fn swarm_shared_prefix_pinning_protects_hot_prefixes_and_tracks_hits() {
+        let mut tree = RadixPrefixTree::new(2, 2_000);
+        let shared_repo: Vec<u32> = (100..=2_147).collect();
+        let ck_shared = tree
+            .insert(mk_req(&shared_repo, Some(0), 1_000, 100))
+            .checkpoint_id
+            .unwrap();
+        let ck_cold = tree
+            .insert(mk_req(&[1, 2, 3, 4], Some(1), 500, 110))
+            .checkpoint_id
+            .unwrap();
+
+        // 24 concurrent swarm agents pin the same shared repository prefix!
+        for slot_id in 0..24usize {
+            let pins = tree
+                .pin_shared_prefix(ck_shared, slot_id)
+                .expect("shared checkpoint must exist");
+            assert_eq!(pins, (slot_id + 1) as u32);
+        }
+        // Idempotent re-pinning of an already-pinned slot does not double-count or inflate hits!
+        assert_eq!(tree.pin_shared_prefix(ck_shared, 5), Some(24));
+        assert_eq!(tree.shared_prefix_pin_count(ck_shared), 24);
+        let st = tree.stats();
+        assert_eq!(st.swarm_shared_hits, 23);
+        assert_eq!(st.active_shared_prefix_nodes, 1);
+        assert_eq!(st.active_shared_slot_pins, 24);
+
+        // Under LRU + idle pressure, cold unpinned prefix is evicted/offloaded, NEVER ck_shared!
+        let idle = tree.collect_idle_checkpoints(100_000, 5_000, 8);
+        assert_eq!(idle.len(), 1);
+        assert_eq!(idle[0].checkpoint_id, ck_cold);
+
+        let ins_other = tree.insert(mk_req(&[77, 88, 99], Some(2), 1_000, 200));
+        assert!(ins_other.checkpoint_id.is_some());
+        assert_eq!(ins_other.evicted.len(), 1);
+        assert_eq!(ins_other.evicted[0].checkpoint_id, ck_cold);
+
+        // Unpinning 23 slots still protects ck_shared; unpinning the 24th makes it evictable again.
+        for slot_id in 0..23usize {
+            assert_eq!(
+                tree.unpin_shared_prefix(ck_shared, slot_id),
+                (23 - slot_id) as u32
+            );
+        }
+        // Double-unpin of already released slot is a safe no-op.
+        assert_eq!(tree.unpin_shared_prefix(ck_shared, 0), 1);
+        assert_eq!(tree.stats().active_shared_prefix_nodes, 0);
+        assert_eq!(tree.stats().active_shared_slot_pins, 1);
+
+        // Pin the second entry too; ck_shared still has 1 pin so inserting a 3rd fails gracefully.
+        let ck_other = ins_other.checkpoint_id.unwrap();
+        assert!(tree.pin(ck_other));
+        assert!(tree.insert(mk_req(&[55, 66], Some(3), 500, 210)).checkpoint_id.is_none());
+
+        // Release final swarm slot 23 -> ck_shared returns to LRU and can be evicted cleanly!
+        assert_eq!(tree.unpin_shared_prefix(ck_shared, 23), 0);
+        let ins_final = tree.insert(mk_req(&[55, 66], Some(3), 500, 220));
+        assert!(ins_final.checkpoint_id.is_some());
+        assert_eq!(ins_final.evicted.len(), 1);
+        assert_eq!(ins_final.evicted[0].checkpoint_id, ck_shared);
+        // Generation-fenced pin/unpin rejects stale generations safely.
+        assert!(tree.sync_generation(2));
+        assert!(tree.pin_shared_prefix_for_gen(ck_other, 0, 1).is_none());
+        assert_eq!(tree.unpin_shared_prefix_for_gen(ck_other, 0, 1), 0);
+    }
+
+    #[test]
+    fn prefix_tok_cache_exact_partial_anchor_fail_closed_and_lru() {
+        // Synthetic whitespace tokenizer: 1 token per word/newline with exact byte offsets.
+        let tok_with_offsets = |s: &str| -> (Vec<u32>, Vec<(usize, usize)>) {
+            let mut ids = Vec::new();
+            let mut offs = Vec::new();
+            let mut i = 0usize;
+            let bytes = s.as_bytes();
+            while i < bytes.len() {
+                let start = i;
+                if bytes[i] == b'\n' || bytes[i] == b' ' {
+                    i += 1;
+                } else {
+                    while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b' ' {
+                        i += 1;
+                    }
+                }
+                let piece = &s[start..i];
+                let id = (fnv1a_64(piece.as_bytes()) % 50_000) as u32 + 1;
+                ids.push(id);
+                offs.push((start, i));
+            }
+            (ids, offs)
+        };
+
+        let mut cache = PrefixTokenizationCache::new(4, 256);
+        let mut base = String::new();
+        for line in 0..40 {
+            base.push_str(&format!("line {line:02} alpha beta gamma delta\n"));
+        }
+        let prompt_a = format!("{base}question alpha one two three");
+        let prompt_b = format!("{base}question beta four five six");
+        let (ids_a, offs_a) = tok_with_offsets(&prompt_a);
+        let (ids_b_ref, _) = tok_with_offsets(&prompt_b);
+
+        // Cold miss -> insert.
+        assert!(matches!(cache.lookup(&prompt_a), PrefixTokLookup::Miss));
+        cache.insert(&prompt_a, ids_a.clone(), Some(offs_a));
+        assert_eq!(cache.len(), 1);
+
+        // Exact hit returns identical token IDs.
+        match cache.lookup(&prompt_a) {
+            PrefixTokLookup::ExactHit(hit) => assert_eq!(&*hit, &ids_a),
+            other => panic!("expected ExactHit, got {other:?}"),
+        }
+
+        // Warm prefix hit plans a short verified tail splice.
+        match cache.lookup(&prompt_b) {
+            PrefixTokLookup::PrefixPlan(plan) => {
+                assert!(
+                    plan.anchor_byte > base.len() / 2,
+                    "anchor_byte={} should reuse majority of shared prefix {}",
+                    plan.anchor_byte,
+                    base.len()
+                );
+                let (tail_ids, tail_offs) = tok_with_offsets(&prompt_b[plan.anchor_byte..]);
+                let merged = plan
+                    .verify_and_merge(&tail_ids)
+                    .expect("anchor verification must pass");
+                assert_eq!(merged, ids_b_ref);
+                let merged_offs = plan
+                    .merge_offsets(&tail_offs, prompt_b.len())
+                    .expect("merged offsets must validate");
+                assert_eq!(merged_offs.len(), merged.len());
+                cache.record_prefix_hit(plan.anchor_byte);
+
+                // Corrupting a single anchor token MUST fail closed (`None`).
+                let mut bad_tail = tail_ids.clone();
+                bad_tail[0] ^= 0x1234;
+                assert!(plan.verify_and_merge(&bad_tail).is_none());
+            }
+            other => panic!("expected PrefixPlan, got {other:?}"),
+        }
+
+        let st = cache.stats();
+        assert_eq!(st.exact_hits, 1);
+        assert_eq!(st.prefix_hits, 1);
+        assert!(st.saved_input_bytes > base.len() as u64);
+
+        // Bounded LRU eviction honors max_entries=4 cleanly.
+        for k in 0..8usize {
+            let s = format!("unique entry {k} {}", "payload ".repeat(20));
+            let (ids, offs) = tok_with_offsets(&s);
+            cache.insert(&s, ids, Some(offs));
+        }
+        assert_eq!(cache.len(), 4);
     }
 }

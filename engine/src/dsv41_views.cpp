@@ -477,47 +477,80 @@ bool batch_slot_tables(const StepViews& views, const KvPoolLayout& pool, const s
     }
     const size_t rows = row_slots.size();
     std::unordered_map<uint32_t, std::vector<TableWrite>> cache;
+    int64_t last_sl = -1;
+    const std::vector<TableWrite>* last_one = nullptr;
     auto get_slot = [&](uint32_t sl, const std::vector<TableWrite>*& ptr) -> bool {
+        if (static_cast<int64_t>(sl) == last_sl && last_one != nullptr) {
+            ptr = last_one;
+            return true;
+        }
         auto it = cache.find(sl);
         if (it == cache.end()) {
             std::vector<TableWrite> raw;
             if (!slot_tables(views, pool, sl, raw, err)) return false;
             it = cache.emplace(sl, std::move(raw)).first;
         }
-        ptr = &it->second;
+        last_sl  = static_cast<int64_t>(sl);
+        last_one = &it->second;
+        ptr      = last_one;
         return true;
     };
-    bool reused = false;
-    for (size_t r = 0; r < rows; ++r) {
-        const bool pad = row_slots[r] < 0;
-        const std::vector<TableWrite>* one = nullptr;
-        if (!get_slot(pad ? 0u : static_cast<uint32_t>(row_slots[r]), one)) {
-            out.clear();
-            return false;
+
+    const std::vector<TableWrite>* first_one = nullptr;
+    if (!get_slot(row_slots[0] < 0 ? 0u : static_cast<uint32_t>(row_slots[0]), first_one)) {
+        out.clear();
+        return false;
+    }
+    const size_t nt = first_one->size();
+    bool reused = (out.size() == nt);
+    for (size_t t = 0; reused && t < nt; ++t) {
+        if (out[t].va != (*first_one)[t].va || out[t].values.size() != (*first_one)[t].values.size() * rows) {
+            reused = false;
         }
-        if (r == 0u) {
-            reused = (out.size() == one->size());
-            for (size_t t = 0; reused && t < one->size(); ++t) {
-                if (out[t].va != (*one)[t].va || out[t].values.size() != (*one)[t].values.size() * rows) {
-                    reused = false;
+    }
+    if (!reused) {
+        out.clear();
+        out.reserve(nt);
+        for (const TableWrite& w : *first_one) out.push_back({w.va, std::vector<int32_t>(w.values.size() * rows, -1)});
+    }
+
+    // Fill contiguous same-slot runs in table-major order so each 1-row template stays L1-resident.
+    for (size_t r = 0; r < rows;) {
+        const int32_t cur = row_slots[r];
+        if (cur < 0) {
+            size_t run_end = r + 1u;
+            while (run_end < rows && row_slots[run_end] < 0) ++run_end;
+            const std::vector<TableWrite>* pad_one = nullptr;
+            if (!get_slot(0u, pad_one)) {
+                out.clear();
+                return false;
+            }
+            if (reused) {
+                for (size_t t = 0; t < nt; ++t) {
+                    const size_t n = (*pad_one)[t].values.size();
+                    std::memset(out[t].values.data() + r * n, 0xFF, (run_end - r) * n * sizeof(int32_t));
                 }
             }
-            if (!reused) {
+            r = run_end;
+        } else {
+            size_t run_end = r + 1u;
+            while (run_end < rows && row_slots[run_end] == cur) ++run_end;
+            const std::vector<TableWrite>* one = nullptr;
+            if (!get_slot(static_cast<uint32_t>(cur), one)) {
                 out.clear();
-                out.reserve(one->size());
-                for (const TableWrite& w : *one) out.push_back({w.va, std::vector<int32_t>(w.values.size() * rows, -1)});
+                return false;
             }
-        }
-        if (!pad) {
-            for (size_t t = 0; t < one->size(); ++t) {
-                const auto& vals = (*one)[t].values;
-                std::memcpy(out[t].values.data() + r * vals.size(), vals.data(), vals.size() * sizeof(int32_t));
+            for (size_t t = 0; t < nt; ++t) {
+                const auto&  vals = (*one)[t].values;
+                const size_t n    = vals.size();
+                if (n == 0u) continue;
+                int32_t* dst = out[t].values.data() + r * n;
+                const size_t row_bytes = n * sizeof(int32_t);
+                for (size_t k = r; k < run_end; ++k, dst += n) {
+                    std::memcpy(dst, vals.data(), row_bytes);
+                }
             }
-        } else if (reused) {
-            for (size_t t = 0; t < one->size(); ++t) {
-                const size_t n = (*one)[t].values.size();
-                std::memset(out[t].values.data() + r * n, 0xFF, n * sizeof(int32_t));
-            }
+            r = run_end;
         }
     }
     return true;

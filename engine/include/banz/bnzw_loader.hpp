@@ -187,6 +187,7 @@ struct BnzwManifest {
     uint32_t                     rank        = 0u;
     uint32_t                     world_size  = 1u;
     bool                         ep          = false;
+    std::string                  moe_layout;   // TOC "moe_layout" (banz/dsv41_moe_layout.hpp); empty when absent
     uint64_t                     align_bytes = kBnzwAlign;
     uint64_t                     data_offset   = 0ull;
     uint64_t                     data_bytes    = 0ull;

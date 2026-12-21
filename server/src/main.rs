@@ -3,13 +3,15 @@
 use std::env;
 use std::fs;
 use std::process::ExitCode;
+use std::sync::Arc;
 
+use banz_f1_server::host_kv_offload::BYTES_PER_GIB;
 use banz_f1_server::http_server::{
     BackendMode, ForceThinkingAction, ServerConfig, resolve_speed_levers, serve,
 };
 use banz_f1_server::{
     BlockDiffusionState, ContextRegime, EngramTableLayout, GaudiScheduler, JointPrefixCache,
-    ModelRegistry, SpeedLevers, ffi,
+    ModelRegistry, NvmePrefixL2Store, SpeedLevers, compute_model_topology_fingerprint, ffi,
 };
 
 fn print_usage() {
@@ -39,6 +41,8 @@ fn print_usage() {
            --tp <1|2|4|8>                 Tensor-parallel world size (default: 4)\n  \
            --rank <u32>                   Local tensor-parallel rank in [0, tp) (default: 0)\n  \
            --host-kv-gib <f64>            Host-RAM KV + recurrent state LRU cache GiB (alias --host-kv-cache-gib; default: 0, off)\n  \
+           --prefix-disk-dir <path>       Optional NVMe L2 persistent prefix block cache directory (or BANZ_PREFIX_L2_NVME_DIR; default: off)\n  \
+           --prefix-disk-max-gib <f64>    Max NVMe L2 prefix cache GiB (or BANZ_PREFIX_L2_NVME_GIB; default: 0, off)\n  \
            --radix-prefix-max-entries <n> Max cached exact-token radix checkpoints (default: 512)\n  \
            --radix-prefix-max-mib <u64>   Max tracked radix checkpoint MiB (>=1, default: 4096)\n  \
            --enable-prefix-prefill-skip   Enable exact-token radix prefix prefill skip (safe with --strict-levers)\n  \
@@ -80,6 +84,27 @@ struct ParsedCli {
     action: CliAction,
     explicit_model_flag: bool,
     cfg: ServerConfig,
+    prefix_disk_dir: Option<String>,
+    prefix_disk_max_gib: Option<f64>,
+}
+
+const MAX_PREFIX_DISK_GIB: f64 = 1_048_576.0;
+
+fn parse_prefix_disk_max_gib_bytes(gib: f64) -> Result<u64, String> {
+    if !gib.is_finite() || gib < 0.0 {
+        return Err(format!(
+            "invalid --prefix-disk-max-gib value {gib}; expected finite value >= 0"
+        ));
+    }
+    if gib > MAX_PREFIX_DISK_GIB {
+        return Err(format!(
+            "invalid --prefix-disk-max-gib value {gib}; exceeds max {MAX_PREFIX_DISK_GIB} GiB"
+        ));
+    }
+    if gib == 0.0 {
+        return Ok(0);
+    }
+    Ok(((gib * (BYTES_PER_GIB as f64)).round() as u64).max(1))
 }
 
 fn next_arg<'a>(args: &'a [String], i: usize, flag: &str, hint: &str) -> Result<&'a str, String> {
@@ -110,6 +135,8 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCli, String> {
     let mut serve_mode = false;
     let mut explicit_model_flag = false;
     let mut cfg = ServerConfig::default();
+    let mut prefix_disk_dir: Option<String> = None;
+    let mut prefix_disk_max_gib: Option<f64> = None;
 
     let mut i = 0;
     while i < args.len() {
@@ -260,6 +287,21 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCli, String> {
             i += 1;
             continue;
         }
+        if let Some(val) = arg.strip_prefix("--prefix-disk-dir=") {
+            let trimmed = val.trim();
+            prefix_disk_dir = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+            i += 1;
+            continue;
+        }
+        if let Some(val) = arg.strip_prefix("--prefix-disk-max-gib=") {
+            let gib = val
+                .parse::<f64>()
+                .map_err(|_| format!("invalid --prefix-disk-max-gib value {val:?}"))?;
+            parse_prefix_disk_max_gib_bytes(gib)?;
+            prefix_disk_max_gib = Some(gib);
+            i += 1;
+            continue;
+        }
         if let Some(val) = arg.strip_prefix("--min-free-hbm-gib=") {
             cfg.min_free_hbm_gib = val
                 .parse::<f64>()
@@ -296,6 +338,8 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCli, String> {
                     action: CliAction::Help,
                     explicit_model_flag,
                     cfg,
+                    prefix_disk_dir,
+                    prefix_disk_max_gib,
                 });
             }
             "--list-models" => {
@@ -303,6 +347,8 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCli, String> {
                     action: CliAction::ListModels,
                     explicit_model_flag,
                     cfg,
+                    prefix_disk_dir,
+                    prefix_disk_max_gib,
                 });
             }
             "--list-levers" => {
@@ -310,6 +356,8 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCli, String> {
                     action: CliAction::ListLevers,
                     explicit_model_flag,
                     cfg,
+                    prefix_disk_dir,
+                    prefix_disk_max_gib,
                 });
             }
             "--serve" => {
@@ -459,6 +507,21 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCli, String> {
                     .map_err(|_| format!("invalid {arg} value {val:?}"))?;
                 banz_f1_server::host_kv_offload::parse_host_kv_cache_gib_bytes(gib)?;
                 cfg.host_kv_cache_gib = gib;
+                i += 2;
+            }
+            "--prefix-disk-dir" => {
+                let val = next_arg(args, i, "--prefix-disk-dir", "a directory path")?;
+                let trimmed = val.trim();
+                prefix_disk_dir = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+                i += 2;
+            }
+            "--prefix-disk-max-gib" => {
+                let val = next_arg(args, i, "--prefix-disk-max-gib", "a non-negative float GiB")?;
+                let gib = val
+                    .parse::<f64>()
+                    .map_err(|_| format!("invalid --prefix-disk-max-gib value {val:?}"))?;
+                parse_prefix_disk_max_gib_bytes(gib)?;
+                prefix_disk_max_gib = Some(gib);
                 i += 2;
             }
             "--min-free-hbm-gib" => {
@@ -632,6 +695,8 @@ fn parse_cli_args(args: &[String]) -> Result<ParsedCli, String> {
         },
         explicit_model_flag,
         cfg,
+        prefix_disk_dir,
+        prefix_disk_max_gib,
     })
 }
 
@@ -697,6 +762,43 @@ fn finalize_auth_config(
         );
     }
     Ok(())
+}
+
+/// Resolves optional NVMe L2 prefix disk cache settings (CLI flags override env vars
+/// `BANZ_PREFIX_L2_NVME_DIR` / `BANZ_PREFIX_L2_NVME_GIB`). Returns `Ok(None)` when disabled.
+fn finalize_prefix_disk_config(
+    cli_dir: Option<&str>,
+    cli_max_gib: Option<f64>,
+    env_dir: Option<&str>,
+    env_max_gib: Option<&str>,
+) -> Result<Option<(String, u64)>, String> {
+    let resolved_dir = cli_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| env_dir.map(str::trim).filter(|s| !s.is_empty()))
+        .map(ToOwned::to_owned);
+
+    let resolved_gib = if let Some(gib) = cli_max_gib {
+        gib
+    } else if let Some(raw_env) = env_max_gib.map(str::trim).filter(|s| !s.is_empty()) {
+        raw_env
+            .parse::<f64>()
+            .map_err(|_| format!("invalid BANZ_PREFIX_L2_NVME_GIB value {raw_env:?}"))?
+    } else {
+        0.0
+    };
+
+    let max_bytes = parse_prefix_disk_max_gib_bytes(resolved_gib)?;
+    if max_bytes == 0 {
+        return Ok(None);
+    }
+    let Some(dir) = resolved_dir else {
+        return Err(
+            "--prefix-disk-max-gib (or BANZ_PREFIX_L2_NVME_GIB) > 0 requires --prefix-disk-dir or BANZ_PREFIX_L2_NVME_DIR"
+                .to_owned(),
+        );
+    };
+    Ok(Some((dir, max_bytes)))
 }
 
 fn main() -> ExitCode {
@@ -782,6 +884,43 @@ fn main() -> ExitCode {
         eprintln!("error: {e}");
         return ExitCode::FAILURE;
     }
+
+    let env_prefix_dir = env::var("BANZ_PREFIX_L2_NVME_DIR").ok();
+    let env_prefix_gib = env::var("BANZ_PREFIX_L2_NVME_GIB").ok();
+    parsed.cfg.nvme_l2_store = match finalize_prefix_disk_config(
+        parsed.prefix_disk_dir.as_deref(),
+        parsed.prefix_disk_max_gib,
+        env_prefix_dir.as_deref(),
+        env_prefix_gib.as_deref(),
+    ) {
+        Ok(Some((dir, max_bytes))) => {
+            let topology_tag = format!("tp{}_rank{}", parsed.cfg.world_size, parsed.cfg.rank);
+            let kv_tag = registry
+                .get(&parsed.cfg.model_id)
+                .map(|spec| format!("{:?}", spec.attention))
+                .unwrap_or_else(|| "default".to_owned());
+            let fp = compute_model_topology_fingerprint(&parsed.cfg.model_id, &topology_tag, &kv_tag);
+            match NvmePrefixL2Store::open(&dir, fp, max_bytes) {
+                Ok(store) => {
+                    let snap = store.snapshot();
+                    eprintln!(
+                        "banz-f1-server: NVMe L2 prefix cache ready dir={dir:?} max_bytes={} warm_entries={} warm_bytes={}",
+                        snap.max_bytes, snap.warm_scanned_entries, snap.used_bytes
+                    );
+                    Some(Arc::new(store))
+                }
+                Err(e) => {
+                    eprintln!("error: failed to initialize NVMe L2 prefix cache at {dir:?}: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
+        Ok(None) => None,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
 
     let rt = match tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -1085,5 +1224,71 @@ mod tests {
         assert_eq!(mb24.cfg.max_batch, Some(24));
         assert!(parse_cli_args(&to_strings(&["--serve", "--max-batch", "0"])).is_err());
         assert!(parse_cli_args(&to_strings(&["--serve", "--max-batch=0"])).is_err());
+    }
+
+    #[test]
+    fn parses_and_validates_prefix_disk_flags_and_env() {
+        let def = parse_cli_args(&to_strings(&["--serve"])).expect("default parse");
+        assert_eq!(def.prefix_disk_dir, None);
+        assert_eq!(def.prefix_disk_max_gib, None);
+        assert!(def.cfg.nvme_l2_store.is_none());
+        assert_eq!(
+            finalize_prefix_disk_config(None, None, None, None).unwrap(),
+            None
+        );
+
+        let sp = parse_cli_args(&to_strings(&[
+            "--serve",
+            "--prefix-disk-dir",
+            "/mnt/nvme/prefix_l2",
+            "--prefix-disk-max-gib",
+            "64",
+        ]))
+        .expect("parse space-separated prefix disk flags");
+        assert_eq!(sp.prefix_disk_dir.as_deref(), Some("/mnt/nvme/prefix_l2"));
+        assert_eq!(sp.prefix_disk_max_gib, Some(64.0));
+        let resolved_sp = finalize_prefix_disk_config(
+            sp.prefix_disk_dir.as_deref(),
+            sp.prefix_disk_max_gib,
+            Some("/env/ignored"),
+            Some("8"),
+        )
+        .expect("CLI overrides env");
+        assert_eq!(
+            resolved_sp,
+            Some(("/mnt/nvme/prefix_l2".to_owned(), 64 * BYTES_PER_GIB))
+        );
+
+        let eq = parse_cli_args(&to_strings(&[
+            "--serve",
+            "--prefix-disk-dir=/nvme/cache",
+            "--prefix-disk-max-gib=12.5",
+        ]))
+        .expect("parse equals prefix disk flags");
+        assert_eq!(eq.prefix_disk_dir.as_deref(), Some("/nvme/cache"));
+        assert_eq!(eq.prefix_disk_max_gib, Some(12.5));
+
+        // Env fallback when CLI flags are omitted.
+        let from_env =
+            finalize_prefix_disk_config(None, None, Some(" /nvme/env_l2 "), Some("16"))
+                .expect("env fallback");
+        assert_eq!(
+            from_env,
+            Some(("/nvme/env_l2".to_owned(), 16 * BYTES_PER_GIB))
+        );
+
+        // Zero budget disables even when dir is provided.
+        assert_eq!(
+            finalize_prefix_disk_config(Some("/nvme/cache"), Some(0.0), None, None).unwrap(),
+            None
+        );
+
+        // Fail-closed validation on invalid numbers or missing dir with positive budget.
+        assert!(parse_cli_args(&to_strings(&["--serve", "--prefix-disk-max-gib=-1"])).is_err());
+        assert!(parse_cli_args(&to_strings(&["--serve", "--prefix-disk-max-gib", "NaN"])).is_err());
+        assert!(parse_cli_args(&to_strings(&["--serve", "--prefix-disk-max-gib=abc"])).is_err());
+        assert!(finalize_prefix_disk_config(None, Some(32.0), None, None).is_err());
+        assert!(finalize_prefix_disk_config(None, None, None, Some("32")).is_err());
+        assert!(finalize_prefix_disk_config(None, None, Some("/nvme/cache"), Some("bogus")).is_err());
     }
 }

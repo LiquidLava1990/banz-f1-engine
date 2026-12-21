@@ -1,0 +1,10852 @@
+{
+  "model_id": "hf",
+  "family": "hybrid_kda_mla_moe",
+  "tp_degrees": [
+    1,
+    4,
+    8
+  ],
+  "bucket_profile": "p7",
+  "m_buckets": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10,
+    12,
+    14,
+    16,
+    20,
+    24,
+    28,
+    32,
+    40,
+    48,
+    56,
+    64,
+    80,
+    96,
+    112,
+    128,
+    192,
+    256,
+    384,
+    512,
+    768,
+    1024,
+    1536,
+    2048,
+    4096
+  ],
+  "unique_shape_count": 646,
+  "estimated_cpu_bake_seconds": 7.75,
+  "shapes": [
+    {
+      "m": 1,
+      "k": 64,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 2,
+      "k": 64,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 3,
+      "k": 64,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 4,
+      "k": 64,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 5,
+      "k": 64,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 6,
+      "k": 64,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 7,
+      "k": 64,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 8,
+      "k": 64,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 9,
+      "k": 64,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 10,
+      "k": 64,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 12,
+      "k": 64,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 14,
+      "k": 64,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 16,
+      "k": 64,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 20,
+      "k": 64,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 24,
+      "k": 64,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 28,
+      "k": 64,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 32,
+      "k": 64,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 40,
+      "k": 64,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 48,
+      "k": 64,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 56,
+      "k": 64,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 64,
+      "k": 64,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 80,
+      "k": 64,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 96,
+      "k": 64,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 112,
+      "k": 64,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 128,
+      "k": 64,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 192,
+      "k": 64,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 256,
+      "k": 64,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 384,
+      "k": 64,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 512,
+      "k": 64,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 768,
+      "k": 64,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 1024,
+      "k": 64,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 1536,
+      "k": 64,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 2048,
+      "k": 64,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 4096,
+      "k": 64,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 1,
+      "k": 64,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 2,
+      "k": 64,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 3,
+      "k": 64,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 4,
+      "k": 64,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 5,
+      "k": 64,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 6,
+      "k": 64,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 7,
+      "k": 64,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 8,
+      "k": 64,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 9,
+      "k": 64,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 10,
+      "k": 64,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 12,
+      "k": 64,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 14,
+      "k": 64,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 16,
+      "k": 64,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 20,
+      "k": 64,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 24,
+      "k": 64,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 28,
+      "k": 64,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 32,
+      "k": 64,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 40,
+      "k": 64,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 48,
+      "k": 64,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 56,
+      "k": 64,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 64,
+      "k": 64,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 80,
+      "k": 64,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 96,
+      "k": 64,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 112,
+      "k": 64,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 128,
+      "k": 64,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 192,
+      "k": 64,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 256,
+      "k": 64,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 384,
+      "k": 64,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 512,
+      "k": 64,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 768,
+      "k": 64,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 1024,
+      "k": 64,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 1536,
+      "k": 64,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 2048,
+      "k": 64,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 4096,
+      "k": 64,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_b_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 1,
+      "k": 128,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 2,
+      "k": 128,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 3,
+      "k": 128,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 4,
+      "k": 128,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 5,
+      "k": 128,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 6,
+      "k": 128,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 7,
+      "k": 128,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 8,
+      "k": 128,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 9,
+      "k": 128,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 10,
+      "k": 128,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 12,
+      "k": 128,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 14,
+      "k": 128,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 16,
+      "k": 128,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 20,
+      "k": 128,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 24,
+      "k": 128,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 28,
+      "k": 128,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 32,
+      "k": 128,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 40,
+      "k": 128,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 48,
+      "k": 128,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 56,
+      "k": 128,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 64,
+      "k": 128,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 80,
+      "k": 128,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 96,
+      "k": 128,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 112,
+      "k": 128,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 128,
+      "k": 128,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 192,
+      "k": 128,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 256,
+      "k": 128,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 384,
+      "k": 128,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 512,
+      "k": 128,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 768,
+      "k": 128,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 1024,
+      "k": 128,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 1536,
+      "k": 128,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 2048,
+      "k": 128,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 4096,
+      "k": 128,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 1,
+      "k": 128,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 2,
+      "k": 128,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 3,
+      "k": 128,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 4,
+      "k": 128,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 5,
+      "k": 128,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 6,
+      "k": 128,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 7,
+      "k": 128,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 8,
+      "k": 128,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 9,
+      "k": 128,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 10,
+      "k": 128,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 12,
+      "k": 128,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 14,
+      "k": 128,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 16,
+      "k": 128,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 20,
+      "k": 128,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 24,
+      "k": 128,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 28,
+      "k": 128,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 32,
+      "k": 128,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 40,
+      "k": 128,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 48,
+      "k": 128,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 56,
+      "k": 128,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 64,
+      "k": 128,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 80,
+      "k": 128,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 96,
+      "k": 128,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 112,
+      "k": 128,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 128,
+      "k": 128,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 192,
+      "k": 128,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 256,
+      "k": 128,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 384,
+      "k": 128,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 512,
+      "k": 128,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 768,
+      "k": 128,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 1024,
+      "k": 128,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 1536,
+      "k": 128,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 2048,
+      "k": 128,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 4096,
+      "k": 128,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_f_b_g_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 1,
+      "k": 256,
+      "n": 1,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 2,
+      "k": 256,
+      "n": 1,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 3,
+      "k": 256,
+      "n": 1,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 4,
+      "k": 256,
+      "n": 1,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 5,
+      "k": 256,
+      "n": 1,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 6,
+      "k": 256,
+      "n": 1,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 7,
+      "k": 256,
+      "n": 1,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 8,
+      "k": 256,
+      "n": 1,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 9,
+      "k": 256,
+      "n": 1,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 10,
+      "k": 256,
+      "n": 1,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 12,
+      "k": 256,
+      "n": 1,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 14,
+      "k": 256,
+      "n": 1,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 16,
+      "k": 256,
+      "n": 1,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 20,
+      "k": 256,
+      "n": 1,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 24,
+      "k": 256,
+      "n": 1,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 28,
+      "k": 256,
+      "n": 1,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 32,
+      "k": 256,
+      "n": 1,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 40,
+      "k": 256,
+      "n": 1,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 48,
+      "k": 256,
+      "n": 1,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 56,
+      "k": 256,
+      "n": 1,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 64,
+      "k": 256,
+      "n": 1,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 80,
+      "k": 256,
+      "n": 1,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 96,
+      "k": 256,
+      "n": 1,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 112,
+      "k": 256,
+      "n": 1,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 128,
+      "k": 256,
+      "n": 1,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 192,
+      "k": 256,
+      "n": 1,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 256,
+      "k": 256,
+      "n": 1,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 384,
+      "k": 256,
+      "n": 1,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 512,
+      "k": 256,
+      "n": 1,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 768,
+      "k": 256,
+      "n": 1,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 1024,
+      "k": 256,
+      "n": 1,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 1536,
+      "k": 256,
+      "n": 1,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 2048,
+      "k": 256,
+      "n": 1,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 4096,
+      "k": 256,
+      "n": 1,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 1,
+      "k": 256,
+      "n": 4,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 2,
+      "k": 256,
+      "n": 4,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 3,
+      "k": 256,
+      "n": 4,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 4,
+      "k": 256,
+      "n": 4,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 5,
+      "k": 256,
+      "n": 4,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 6,
+      "k": 256,
+      "n": 4,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 7,
+      "k": 256,
+      "n": 4,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 8,
+      "k": 256,
+      "n": 4,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 9,
+      "k": 256,
+      "n": 4,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 10,
+      "k": 256,
+      "n": 4,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 12,
+      "k": 256,
+      "n": 4,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 14,
+      "k": 256,
+      "n": 4,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 16,
+      "k": 256,
+      "n": 4,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 20,
+      "k": 256,
+      "n": 4,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 24,
+      "k": 256,
+      "n": 4,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 28,
+      "k": 256,
+      "n": 4,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 32,
+      "k": 256,
+      "n": 4,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 40,
+      "k": 256,
+      "n": 4,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 48,
+      "k": 256,
+      "n": 4,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 56,
+      "k": 256,
+      "n": 4,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 64,
+      "k": 256,
+      "n": 4,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 80,
+      "k": 256,
+      "n": 4,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 96,
+      "k": 256,
+      "n": 4,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 112,
+      "k": 256,
+      "n": 4,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 128,
+      "k": 256,
+      "n": 4,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 192,
+      "k": 256,
+      "n": 4,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 256,
+      "k": 256,
+      "n": 4,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 384,
+      "k": 256,
+      "n": 4,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 512,
+      "k": 256,
+      "n": 4,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 768,
+      "k": 256,
+      "n": 4,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 1024,
+      "k": 256,
+      "n": 4,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 1536,
+      "k": 256,
+      "n": 4,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 2048,
+      "k": 256,
+      "n": 4,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 4096,
+      "k": 256,
+      "n": 4,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_b_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 1,
+      "k": 256,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 2,
+      "k": 256,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 3,
+      "k": 256,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 4,
+      "k": 256,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 5,
+      "k": 256,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 6,
+      "k": 256,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 7,
+      "k": 256,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 8,
+      "k": 256,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 9,
+      "k": 256,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 10,
+      "k": 256,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 12,
+      "k": 256,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 14,
+      "k": 256,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 16,
+      "k": 256,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 20,
+      "k": 256,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 24,
+      "k": 256,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 28,
+      "k": 256,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 32,
+      "k": 256,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 40,
+      "k": 256,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 48,
+      "k": 256,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 56,
+      "k": 256,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 64,
+      "k": 256,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 80,
+      "k": 256,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 96,
+      "k": 256,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 112,
+      "k": 256,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 128,
+      "k": 256,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 192,
+      "k": 256,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 256,
+      "k": 256,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 384,
+      "k": 256,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 512,
+      "k": 256,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 768,
+      "k": 256,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 1024,
+      "k": 256,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 1536,
+      "k": 256,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 2048,
+      "k": 256,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 4096,
+      "k": 256,
+      "n": 64,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 1,
+      "k": 256,
+      "n": 96,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_a_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 2,
+      "k": 256,
+      "n": 96,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_a_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 3,
+      "k": 256,
+      "n": 96,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_a_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 4,
+      "k": 256,
+      "n": 96,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_a_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 5,
+      "k": 256,
+      "n": 96,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_a_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 6,
+      "k": 256,
+      "n": 96,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_a_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 7,
+      "k": 256,
+      "n": 96,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_a_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 8,
+      "k": 256,
+      "n": 96,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_a_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 9,
+      "k": 256,
+      "n": 96,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_a_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 10,
+      "k": 256,
+      "n": 96,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_a_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 12,
+      "k": 256,
+      "n": 96,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_a_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 14,
+      "k": 256,
+      "n": 96,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_a_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 16,
+      "k": 256,
+      "n": 96,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_a_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 20,
+      "k": 256,
+      "n": 96,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_a_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 24,
+      "k": 256,
+      "n": 96,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_a_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 28,
+      "k": 256,
+      "n": 96,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_a_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 32,
+      "k": 256,
+      "n": 96,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_a_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 40,
+      "k": 256,
+      "n": 96,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_a_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 48,
+      "k": 256,
+      "n": 96,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_a_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 56,
+      "k": 256,
+      "n": 96,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_a_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 64,
+      "k": 256,
+      "n": 96,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_a_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 80,
+      "k": 256,
+      "n": 96,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_a_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 96,
+      "k": 256,
+      "n": 96,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_a_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 112,
+      "k": 256,
+      "n": 96,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_a_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 128,
+      "k": 256,
+      "n": 96,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_a_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 192,
+      "k": 256,
+      "n": 96,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_a_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 256,
+      "k": 256,
+      "n": 96,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_a_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 384,
+      "k": 256,
+      "n": 96,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_a_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 512,
+      "k": 256,
+      "n": 96,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_a_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 768,
+      "k": 256,
+      "n": 96,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_a_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 1024,
+      "k": 256,
+      "n": 96,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_a_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 1536,
+      "k": 256,
+      "n": 96,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_a_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 2048,
+      "k": 256,
+      "n": 96,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_a_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 4096,
+      "k": 256,
+      "n": 96,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_kv_a_proj"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 1,
+      "k": 256,
+      "n": 128,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_a_proj",
+        "recurrent_f_a_g_a_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 2,
+      "k": 256,
+      "n": 128,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_a_proj",
+        "recurrent_f_a_g_a_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 3,
+      "k": 256,
+      "n": 128,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_a_proj",
+        "recurrent_f_a_g_a_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 4,
+      "k": 256,
+      "n": 128,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_a_proj",
+        "recurrent_f_a_g_a_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 5,
+      "k": 256,
+      "n": 128,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_a_proj",
+        "recurrent_f_a_g_a_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 6,
+      "k": 256,
+      "n": 128,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_a_proj",
+        "recurrent_f_a_g_a_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 7,
+      "k": 256,
+      "n": 128,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_a_proj",
+        "recurrent_f_a_g_a_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 8,
+      "k": 256,
+      "n": 128,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_a_proj",
+        "recurrent_f_a_g_a_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 9,
+      "k": 256,
+      "n": 128,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_a_proj",
+        "recurrent_f_a_g_a_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 10,
+      "k": 256,
+      "n": 128,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_a_proj",
+        "recurrent_f_a_g_a_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 12,
+      "k": 256,
+      "n": 128,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_a_proj",
+        "recurrent_f_a_g_a_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 14,
+      "k": 256,
+      "n": 128,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_a_proj",
+        "recurrent_f_a_g_a_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 16,
+      "k": 256,
+      "n": 128,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_a_proj",
+        "recurrent_f_a_g_a_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 20,
+      "k": 256,
+      "n": 128,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_a_proj",
+        "recurrent_f_a_g_a_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 24,
+      "k": 256,
+      "n": 128,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_a_proj",
+        "recurrent_f_a_g_a_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 28,
+      "k": 256,
+      "n": 128,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_a_proj",
+        "recurrent_f_a_g_a_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 32,
+      "k": 256,
+      "n": 128,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_a_proj",
+        "recurrent_f_a_g_a_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 40,
+      "k": 256,
+      "n": 128,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_a_proj",
+        "recurrent_f_a_g_a_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 48,
+      "k": 256,
+      "n": 128,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_a_proj",
+        "recurrent_f_a_g_a_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 56,
+      "k": 256,
+      "n": 128,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_a_proj",
+        "recurrent_f_a_g_a_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 64,
+      "k": 256,
+      "n": 128,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_a_proj",
+        "recurrent_f_a_g_a_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 80,
+      "k": 256,
+      "n": 128,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_a_proj",
+        "recurrent_f_a_g_a_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 96,
+      "k": 256,
+      "n": 128,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_a_proj",
+        "recurrent_f_a_g_a_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 112,
+      "k": 256,
+      "n": 128,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_a_proj",
+        "recurrent_f_a_g_a_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 128,
+      "k": 256,
+      "n": 128,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_a_proj",
+        "recurrent_f_a_g_a_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 192,
+      "k": 256,
+      "n": 128,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_a_proj",
+        "recurrent_f_a_g_a_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 256,
+      "k": 256,
+      "n": 128,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_a_proj",
+        "recurrent_f_a_g_a_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 384,
+      "k": 256,
+      "n": 128,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_a_proj",
+        "recurrent_f_a_g_a_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 512,
+      "k": 256,
+      "n": 128,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_a_proj",
+        "recurrent_f_a_g_a_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 768,
+      "k": 256,
+      "n": 128,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_a_proj",
+        "recurrent_f_a_g_a_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 1024,
+      "k": 256,
+      "n": 128,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_a_proj",
+        "recurrent_f_a_g_a_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 1536,
+      "k": 256,
+      "n": 128,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_a_proj",
+        "recurrent_f_a_g_a_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 2048,
+      "k": 256,
+      "n": 128,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_a_proj",
+        "recurrent_f_a_g_a_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 4096,
+      "k": 256,
+      "n": 128,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_a_proj",
+        "recurrent_f_a_g_a_proj",
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 1,
+      "k": 256,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 2,
+      "k": 256,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 3,
+      "k": 256,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 4,
+      "k": 256,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 5,
+      "k": 256,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 6,
+      "k": 256,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 7,
+      "k": 256,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 8,
+      "k": 256,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 9,
+      "k": 256,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 10,
+      "k": 256,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 12,
+      "k": 256,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 14,
+      "k": 256,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 16,
+      "k": 256,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 20,
+      "k": 256,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 24,
+      "k": 256,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 28,
+      "k": 256,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 32,
+      "k": 256,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 40,
+      "k": 256,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 48,
+      "k": 256,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 56,
+      "k": 256,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 64,
+      "k": 256,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 80,
+      "k": 256,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 96,
+      "k": 256,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 112,
+      "k": 256,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 128,
+      "k": 256,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 192,
+      "k": 256,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 256,
+      "k": 256,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 384,
+      "k": 256,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 512,
+      "k": 256,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 768,
+      "k": 256,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 1024,
+      "k": 256,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 1536,
+      "k": 256,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 2048,
+      "k": 256,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 4096,
+      "k": 256,
+      "n": 256,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "recurrent_q_k_v_proj",
+        "recurrent_o_proj"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 1,
+      "k": 256,
+      "n": 512,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 2,
+      "k": 256,
+      "n": 512,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 3,
+      "k": 256,
+      "n": 512,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 4,
+      "k": 256,
+      "n": 512,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 5,
+      "k": 256,
+      "n": 512,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 6,
+      "k": 256,
+      "n": 512,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 7,
+      "k": 256,
+      "n": 512,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 8,
+      "k": 256,
+      "n": 512,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 9,
+      "k": 256,
+      "n": 512,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 10,
+      "k": 256,
+      "n": 512,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 12,
+      "k": 256,
+      "n": 512,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 14,
+      "k": 256,
+      "n": 512,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 16,
+      "k": 256,
+      "n": 512,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 20,
+      "k": 256,
+      "n": 512,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 24,
+      "k": 256,
+      "n": 512,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 28,
+      "k": 256,
+      "n": 512,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 32,
+      "k": 256,
+      "n": 512,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 40,
+      "k": 256,
+      "n": 512,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 48,
+      "k": 256,
+      "n": 512,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 56,
+      "k": 256,
+      "n": 512,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 64,
+      "k": 256,
+      "n": 512,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 80,
+      "k": 256,
+      "n": 512,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 96,
+      "k": 256,
+      "n": 512,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 112,
+      "k": 256,
+      "n": 512,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 128,
+      "k": 256,
+      "n": 512,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 192,
+      "k": 256,
+      "n": 512,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 256,
+      "k": 256,
+      "n": 512,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 384,
+      "k": 256,
+      "n": 512,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 512,
+      "k": 256,
+      "n": 512,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 768,
+      "k": 256,
+      "n": 512,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 1024,
+      "k": 256,
+      "n": 512,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 1536,
+      "k": 256,
+      "n": 512,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 2048,
+      "k": 256,
+      "n": 512,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 4096,
+      "k": 256,
+      "n": 512,
+      "dtype": "BF16",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "lm_head_full",
+        "lm_head_shortlist_32k"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 1,
+      "k": 256,
+      "n": 8,
+      "dtype": "FP32",
+      "out_dtype": "FP32",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_router_gate"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 2,
+      "k": 256,
+      "n": 8,
+      "dtype": "FP32",
+      "out_dtype": "FP32",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_router_gate"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 3,
+      "k": 256,
+      "n": 8,
+      "dtype": "FP32",
+      "out_dtype": "FP32",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_router_gate"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 4,
+      "k": 256,
+      "n": 8,
+      "dtype": "FP32",
+      "out_dtype": "FP32",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_router_gate"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 5,
+      "k": 256,
+      "n": 8,
+      "dtype": "FP32",
+      "out_dtype": "FP32",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_router_gate"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 6,
+      "k": 256,
+      "n": 8,
+      "dtype": "FP32",
+      "out_dtype": "FP32",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_router_gate"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 7,
+      "k": 256,
+      "n": 8,
+      "dtype": "FP32",
+      "out_dtype": "FP32",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_router_gate"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 8,
+      "k": 256,
+      "n": 8,
+      "dtype": "FP32",
+      "out_dtype": "FP32",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_router_gate"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 9,
+      "k": 256,
+      "n": 8,
+      "dtype": "FP32",
+      "out_dtype": "FP32",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_router_gate"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 10,
+      "k": 256,
+      "n": 8,
+      "dtype": "FP32",
+      "out_dtype": "FP32",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_router_gate"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 12,
+      "k": 256,
+      "n": 8,
+      "dtype": "FP32",
+      "out_dtype": "FP32",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_router_gate"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 14,
+      "k": 256,
+      "n": 8,
+      "dtype": "FP32",
+      "out_dtype": "FP32",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_router_gate"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 16,
+      "k": 256,
+      "n": 8,
+      "dtype": "FP32",
+      "out_dtype": "FP32",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_router_gate"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 20,
+      "k": 256,
+      "n": 8,
+      "dtype": "FP32",
+      "out_dtype": "FP32",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_router_gate"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 24,
+      "k": 256,
+      "n": 8,
+      "dtype": "FP32",
+      "out_dtype": "FP32",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_router_gate"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 28,
+      "k": 256,
+      "n": 8,
+      "dtype": "FP32",
+      "out_dtype": "FP32",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_router_gate"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 32,
+      "k": 256,
+      "n": 8,
+      "dtype": "FP32",
+      "out_dtype": "FP32",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_router_gate"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 40,
+      "k": 256,
+      "n": 8,
+      "dtype": "FP32",
+      "out_dtype": "FP32",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_router_gate"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 48,
+      "k": 256,
+      "n": 8,
+      "dtype": "FP32",
+      "out_dtype": "FP32",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_router_gate"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 56,
+      "k": 256,
+      "n": 8,
+      "dtype": "FP32",
+      "out_dtype": "FP32",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_router_gate"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 64,
+      "k": 256,
+      "n": 8,
+      "dtype": "FP32",
+      "out_dtype": "FP32",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_router_gate"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 80,
+      "k": 256,
+      "n": 8,
+      "dtype": "FP32",
+      "out_dtype": "FP32",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_router_gate"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 96,
+      "k": 256,
+      "n": 8,
+      "dtype": "FP32",
+      "out_dtype": "FP32",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_router_gate"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 112,
+      "k": 256,
+      "n": 8,
+      "dtype": "FP32",
+      "out_dtype": "FP32",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_router_gate"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 128,
+      "k": 256,
+      "n": 8,
+      "dtype": "FP32",
+      "out_dtype": "FP32",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_router_gate"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 192,
+      "k": 256,
+      "n": 8,
+      "dtype": "FP32",
+      "out_dtype": "FP32",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_router_gate"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 256,
+      "k": 256,
+      "n": 8,
+      "dtype": "FP32",
+      "out_dtype": "FP32",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_router_gate"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 384,
+      "k": 256,
+      "n": 8,
+      "dtype": "FP32",
+      "out_dtype": "FP32",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_router_gate"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 512,
+      "k": 256,
+      "n": 8,
+      "dtype": "FP32",
+      "out_dtype": "FP32",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_router_gate"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 768,
+      "k": 256,
+      "n": 8,
+      "dtype": "FP32",
+      "out_dtype": "FP32",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_router_gate"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 1024,
+      "k": 256,
+      "n": 8,
+      "dtype": "FP32",
+      "out_dtype": "FP32",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_router_gate"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 1536,
+      "k": 256,
+      "n": 8,
+      "dtype": "FP32",
+      "out_dtype": "FP32",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_router_gate"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 2048,
+      "k": 256,
+      "n": 8,
+      "dtype": "FP32",
+      "out_dtype": "FP32",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_router_gate"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 4096,
+      "k": 256,
+      "n": 8,
+      "dtype": "FP32",
+      "out_dtype": "FP32",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_router_gate"
+      ],
+      "tp_degrees": [
+        1,
+        4,
+        8
+      ]
+    },
+    {
+      "m": 1,
+      "k": 16,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 2,
+      "k": 16,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 3,
+      "k": 16,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 4,
+      "k": 16,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 5,
+      "k": 16,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 6,
+      "k": 16,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 7,
+      "k": 16,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 8,
+      "k": 16,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 9,
+      "k": 16,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 10,
+      "k": 16,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 12,
+      "k": 16,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 14,
+      "k": 16,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 16,
+      "k": 16,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 20,
+      "k": 16,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 24,
+      "k": 16,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 28,
+      "k": 16,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 32,
+      "k": 16,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 40,
+      "k": 16,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 48,
+      "k": 16,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 56,
+      "k": 16,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 64,
+      "k": 16,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 80,
+      "k": 16,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 96,
+      "k": 16,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 112,
+      "k": 16,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 128,
+      "k": 16,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 192,
+      "k": 16,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 256,
+      "k": 16,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 384,
+      "k": 16,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 512,
+      "k": 16,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 768,
+      "k": 16,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 1024,
+      "k": 16,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 1536,
+      "k": 16,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 2048,
+      "k": 16,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 4096,
+      "k": 16,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 1,
+      "k": 32,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 2,
+      "k": 32,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 3,
+      "k": 32,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 4,
+      "k": 32,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 5,
+      "k": 32,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 6,
+      "k": 32,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 7,
+      "k": 32,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 8,
+      "k": 32,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 9,
+      "k": 32,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 10,
+      "k": 32,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 12,
+      "k": 32,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 14,
+      "k": 32,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 16,
+      "k": 32,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 20,
+      "k": 32,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 24,
+      "k": 32,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 28,
+      "k": 32,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 32,
+      "k": 32,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 40,
+      "k": 32,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 48,
+      "k": 32,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 56,
+      "k": 32,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 64,
+      "k": 32,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 80,
+      "k": 32,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 96,
+      "k": 32,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 112,
+      "k": 32,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 128,
+      "k": 32,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 192,
+      "k": 32,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 256,
+      "k": 32,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 384,
+      "k": 32,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 512,
+      "k": 32,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 768,
+      "k": 32,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 1024,
+      "k": 32,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 1536,
+      "k": 32,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 2048,
+      "k": 32,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 4096,
+      "k": 32,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 1,
+      "k": 128,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 2,
+      "k": 128,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 3,
+      "k": 128,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 4,
+      "k": 128,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 5,
+      "k": 128,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 6,
+      "k": 128,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 7,
+      "k": 128,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 8,
+      "k": 128,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 9,
+      "k": 128,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 10,
+      "k": 128,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 12,
+      "k": 128,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 14,
+      "k": 128,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 16,
+      "k": 128,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 20,
+      "k": 128,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 24,
+      "k": 128,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 28,
+      "k": 128,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 32,
+      "k": 128,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 40,
+      "k": 128,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 48,
+      "k": 128,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 56,
+      "k": 128,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 64,
+      "k": 128,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 80,
+      "k": 128,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 96,
+      "k": 128,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 112,
+      "k": 128,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 128,
+      "k": 128,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 192,
+      "k": 128,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 256,
+      "k": 128,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 384,
+      "k": 128,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 512,
+      "k": 128,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 768,
+      "k": 128,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 1024,
+      "k": 128,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 1536,
+      "k": 128,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 2048,
+      "k": 128,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 4096,
+      "k": 128,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj"
+      ],
+      "tp_degrees": [
+        4,
+        8
+      ]
+    },
+    {
+      "m": 1,
+      "k": 128,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj",
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 2,
+      "k": 128,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj",
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 3,
+      "k": 128,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj",
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 4,
+      "k": 128,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj",
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 5,
+      "k": 128,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj",
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 6,
+      "k": 128,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj",
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 7,
+      "k": 128,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj",
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 8,
+      "k": 128,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj",
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 9,
+      "k": 128,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj",
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 10,
+      "k": 128,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj",
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 12,
+      "k": 128,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj",
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 14,
+      "k": 128,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj",
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 16,
+      "k": 128,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj",
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 20,
+      "k": 128,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj",
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 24,
+      "k": 128,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj",
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 28,
+      "k": 128,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj",
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 32,
+      "k": 128,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj",
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 40,
+      "k": 128,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj",
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 48,
+      "k": 128,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj",
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 56,
+      "k": 128,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj",
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 64,
+      "k": 128,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj",
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 80,
+      "k": 128,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj",
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 96,
+      "k": 128,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj",
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 112,
+      "k": 128,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj",
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 128,
+      "k": 128,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj",
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 192,
+      "k": 128,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj",
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 256,
+      "k": 128,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj",
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 384,
+      "k": 128,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj",
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 512,
+      "k": 128,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj",
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 768,
+      "k": 128,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj",
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 1024,
+      "k": 128,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj",
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 1536,
+      "k": 128,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj",
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 2048,
+      "k": 128,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj",
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 4096,
+      "k": 128,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "mla_q_b_proj",
+        "attn_o_proj",
+        "moe_expert_w2_down",
+        "moe_shared_down"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 1,
+      "k": 256,
+      "n": 32,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 2,
+      "k": 256,
+      "n": 32,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 3,
+      "k": 256,
+      "n": 32,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 4,
+      "k": 256,
+      "n": 32,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 5,
+      "k": 256,
+      "n": 32,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 6,
+      "k": 256,
+      "n": 32,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 7,
+      "k": 256,
+      "n": 32,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 8,
+      "k": 256,
+      "n": 32,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 9,
+      "k": 256,
+      "n": 32,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 10,
+      "k": 256,
+      "n": 32,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 12,
+      "k": 256,
+      "n": 32,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 14,
+      "k": 256,
+      "n": 32,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 16,
+      "k": 256,
+      "n": 32,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 20,
+      "k": 256,
+      "n": 32,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 24,
+      "k": 256,
+      "n": 32,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 28,
+      "k": 256,
+      "n": 32,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 32,
+      "k": 256,
+      "n": 32,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 40,
+      "k": 256,
+      "n": 32,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 48,
+      "k": 256,
+      "n": 32,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 56,
+      "k": 256,
+      "n": 32,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 64,
+      "k": 256,
+      "n": 32,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 80,
+      "k": 256,
+      "n": 32,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 96,
+      "k": 256,
+      "n": 32,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 112,
+      "k": 256,
+      "n": 32,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 128,
+      "k": 256,
+      "n": 32,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 192,
+      "k": 256,
+      "n": 32,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 256,
+      "k": 256,
+      "n": 32,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 384,
+      "k": 256,
+      "n": 32,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 512,
+      "k": 256,
+      "n": 32,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 768,
+      "k": 256,
+      "n": 32,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 1024,
+      "k": 256,
+      "n": 32,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 1536,
+      "k": 256,
+      "n": 32,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 2048,
+      "k": 256,
+      "n": 32,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 4096,
+      "k": 256,
+      "n": 32,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        8
+      ]
+    },
+    {
+      "m": 1,
+      "k": 256,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        4
+      ]
+    },
+    {
+      "m": 2,
+      "k": 256,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        4
+      ]
+    },
+    {
+      "m": 3,
+      "k": 256,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        4
+      ]
+    },
+    {
+      "m": 4,
+      "k": 256,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        4
+      ]
+    },
+    {
+      "m": 5,
+      "k": 256,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        4
+      ]
+    },
+    {
+      "m": 6,
+      "k": 256,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        4
+      ]
+    },
+    {
+      "m": 7,
+      "k": 256,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        4
+      ]
+    },
+    {
+      "m": 8,
+      "k": 256,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        4
+      ]
+    },
+    {
+      "m": 9,
+      "k": 256,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        4
+      ]
+    },
+    {
+      "m": 10,
+      "k": 256,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        4
+      ]
+    },
+    {
+      "m": 12,
+      "k": 256,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        4
+      ]
+    },
+    {
+      "m": 14,
+      "k": 256,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        4
+      ]
+    },
+    {
+      "m": 16,
+      "k": 256,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        4
+      ]
+    },
+    {
+      "m": 20,
+      "k": 256,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        4
+      ]
+    },
+    {
+      "m": 24,
+      "k": 256,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        4
+      ]
+    },
+    {
+      "m": 28,
+      "k": 256,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        4
+      ]
+    },
+    {
+      "m": 32,
+      "k": 256,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        4
+      ]
+    },
+    {
+      "m": 40,
+      "k": 256,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        4
+      ]
+    },
+    {
+      "m": 48,
+      "k": 256,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        4
+      ]
+    },
+    {
+      "m": 56,
+      "k": 256,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        4
+      ]
+    },
+    {
+      "m": 64,
+      "k": 256,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        4
+      ]
+    },
+    {
+      "m": 80,
+      "k": 256,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        4
+      ]
+    },
+    {
+      "m": 96,
+      "k": 256,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        4
+      ]
+    },
+    {
+      "m": 112,
+      "k": 256,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        4
+      ]
+    },
+    {
+      "m": 128,
+      "k": 256,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        4
+      ]
+    },
+    {
+      "m": 192,
+      "k": 256,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        4
+      ]
+    },
+    {
+      "m": 256,
+      "k": 256,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        4
+      ]
+    },
+    {
+      "m": 384,
+      "k": 256,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        4
+      ]
+    },
+    {
+      "m": 512,
+      "k": 256,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        4
+      ]
+    },
+    {
+      "m": 768,
+      "k": 256,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        4
+      ]
+    },
+    {
+      "m": 1024,
+      "k": 256,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        4
+      ]
+    },
+    {
+      "m": 1536,
+      "k": 256,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        4
+      ]
+    },
+    {
+      "m": 2048,
+      "k": 256,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        4
+      ]
+    },
+    {
+      "m": 4096,
+      "k": 256,
+      "n": 64,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        4
+      ]
+    },
+    {
+      "m": 1,
+      "k": 256,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 2,
+      "k": 256,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 3,
+      "k": 256,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 4,
+      "k": 256,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 5,
+      "k": 256,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 6,
+      "k": 256,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 7,
+      "k": 256,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 8,
+      "k": 256,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 9,
+      "k": 256,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 10,
+      "k": 256,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 12,
+      "k": 256,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 14,
+      "k": 256,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 16,
+      "k": 256,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 20,
+      "k": 256,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 24,
+      "k": 256,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 28,
+      "k": 256,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 32,
+      "k": 256,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 40,
+      "k": 256,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 48,
+      "k": 256,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 56,
+      "k": 256,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 64,
+      "k": 256,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 80,
+      "k": 256,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 96,
+      "k": 256,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 112,
+      "k": 256,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 128,
+      "k": 256,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 192,
+      "k": 256,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 256,
+      "k": 256,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 384,
+      "k": 256,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 512,
+      "k": 256,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 768,
+      "k": 256,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 1024,
+      "k": 256,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 1536,
+      "k": 256,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 2048,
+      "k": 256,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    },
+    {
+      "m": 4096,
+      "k": 256,
+      "n": 256,
+      "dtype": "FP8_143",
+      "out_dtype": "BF16",
+      "trans_a": 0,
+      "trans_b": 1,
+      "roles": [
+        "moe_expert_w13_gate_up",
+        "moe_shared_gate_up"
+      ],
+      "tp_degrees": [
+        1
+      ]
+    }
+  ],
+  "roofline": {
+    "available": true,
+    "bandwidth_tb_s": 2.45,
+    "op_us": {
+      "mme": 3.38,
+      "tpc": 2.367,
+      "scheduler": 2.55
+    },
+    "scope": "single-card weight payload, maximal routing spread, overlapping engines and scheduler",
+    "dense_bytes_per_layer": [
+      864256,
+      864256,
+      864256,
+      483328
+    ],
+    "bytes_per_routed_expert": 98304,
+    "lm_head_bytes": 262144,
+    "batches": {
+      "1": {
+        "bytes_per_step": 4125184,
+        "floor_a_us": 1.6837485714285714,
+        "engine_us": 106.515,
+        "scheduler_us": 183.6,
+        "floor_b_us": 183.6,
+        "mme_ops": 27,
+        "tpc_ops": 45,
+        "distinct_experts_per_layer": 2,
+        "rows_per_expert": 1.0,
+        "moe_regime": "tpc_mac"
+      },
+      "8": {
+        "bytes_per_step": 6488064,
+        "floor_a_us": 2.648189387755102,
+        "engine_us": 118.3,
+        "scheduler_us": 183.6,
+        "floor_b_us": 183.6,
+        "mme_ops": 35,
+        "tpc_ops": 37,
+        "distinct_experts_per_layer": 8,
+        "rows_per_expert": 2.0,
+        "moe_regime": "grouped_mme"
+      },
+      "24": {
+        "bytes_per_step": 6496256,
+        "floor_a_us": 2.6515330612244896,
+        "engine_us": 118.3,
+        "scheduler_us": 183.6,
+        "floor_b_us": 183.6,
+        "mme_ops": 35,
+        "tpc_ops": 37,
+        "distinct_experts_per_layer": 8,
+        "rows_per_expert": 6.0,
+        "moe_regime": "grouped_mme"
+      }
+    },
+    "estimated_launch_count": 72,
+    "launch_count_budget": 104
+  }
+}

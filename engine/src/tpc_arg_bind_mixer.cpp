@@ -266,6 +266,7 @@ void rule_rope_tail(Rule& r) {
     r.t("positions", tensor_1d(0, kI32, r.in.rows));
     r.view("table");
     r.view("output");
+    r.max_tensors(4u);
     i32_from_node(r, "inverse", rp != nullptr, rp && rp->inverse ? 1 : 0, 0);
     r.i32_fixed("grouped", grouped);
     i32_from_node(r, "rope_dim", rp != nullptr, rp ? static_cast<int32_t>(rp->rope_dim) : 0, 64);
@@ -337,6 +338,7 @@ void rule_fp8_fake_quant_b32(Rule& r) {
     }
     r.view("input");
     r.view("output");
+    r.max_tensors(2u);
     r.i32_fixed("scale_fmt", 0);
     fq_space(r, *in);
 }

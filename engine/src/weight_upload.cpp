@@ -297,12 +297,33 @@ std::string ep_slice_problem(const ge::BnzwTensorEntry& e, const ShardingRules& 
            ep_rule_text(s);
 }
 
+// A routed expert of the layers ("layers.L.ffn.experts.E..."), the tensors a TP-sharded MoE pack slices by rank.
+bool is_layer_expert(const std::string& name) {
+    return name.rfind("layers.", 0) == 0 && name.find(".ffn.experts.") != std::string::npos && expert_id(name).has_value();
+}
+
 // Under ep_local_experts at TP >= 2, LayerGraph binds whole experts by global id: a TP-sliced expert cannot bind.
+// A TP-sharded MoE pack turns that around for the layers' experts: every one of them must be a slice.
 std::string expert_layout_problem(const ge::BnzwTensorEntry& e, const ShardingRules& s) {
     const bool sliced = e.shard_mode != "ep" && e.shard_mode != "rep";
-    if (s.ep_mode != kEpLocal || s.world_size < 2u || !sliced || !expert_id(e.name)) return "";
+    if (s.ep_mode != kEpLocal || s.world_size < 2u || !expert_id(e.name)) return "";
+    if (s.tp_sharded_moe && is_layer_expert(e.name)) {
+        return sliced ? "" : "is a routed expert stored whole ('" + e.shard_mode + "'), but the pack's moe_layout says "
+                             "every rank holds a 1/" + std::to_string(s.world_size) + " slice of every layer expert";
+    }
+    if (!sliced) return "";
     return "is a routed expert stored '" + e.shard_mode + "' (sliced by TP), but the spec places whole experts per rank" +
-           ep_rule_text(s) + "; repack with --ep";
+           ep_rule_text(s) + "; repack with --ep, or load it as a TP-sharded MoE pack (moe_layout tp<W>_shard_<I>)";
+}
+
+// A rank file whose TOC says its layer experts are TP-sharded reads right only under the matching rule (and back).
+bool check_moe_layout(const ge::BnzwLoader& L, const ShardingRules& s, const std::string& name, std::string* err) {
+    const std::string& tag    = L.manifest().moe_layout;
+    const bool         tp_toc = tag.rfind("tp", 0) == 0;
+    if (tag.empty() || tp_toc == s.tp_sharded_moe) return true;
+    return fail(err, name + " has moe_layout '" + tag + "' but the plan reads its routed experts as " +
+                         (s.tp_sharded_moe ? "TP-sharded slices" : "whole experts (EP)") +
+                         "; compile the graph for the pack's layout (dsv41::read_moe_pack_layout)");
 }
 
 // Empty when the TOC entry is a valid rank-local piece of its global tensor under the sharding rules.
@@ -347,7 +368,7 @@ bool check_pack_sharding(const ge::BnzwLoader& L, const ShardingRules& s, const 
     if (h.rank != s.rank) {
         return fail(err, name + " holds rank " + std::to_string(h.rank) + " but this card is rank " + std::to_string(s.rank));
     }
-    if (!check_ep_mode(L, s, name, err)) return false;
+    if (!check_ep_mode(L, s, name, err) || !check_moe_layout(L, s, name, err)) return false;
     for (const auto& e : L.manifest().tensors) {
         std::string why = shard_problem(e, s);
         if (why.empty()) why = expert_layout_problem(e, s);
@@ -594,6 +615,7 @@ bool read_pack_manifest(const std::string& dir, PackManifest& out, std::string* 
     out.ep         = field(top, "ep") != nullptr && *field(top, "ep") == "true";
     out.model_id   = field(top, "model_id") != nullptr ? *field(top, "model_id") : "";
     out.model_spec = field(top, "model_spec") != nullptr ? *field(top, "model_spec") : "";
+    out.moe_layout = field(top, "moe_layout") != nullptr ? *field(top, "moe_layout") : "";
     for (const Flat& f : ranks) {
         PackRankFile r;
         if (!rank_from(f, r)) return fail(err, p.string() + ": a ranks entry has no rank or file");

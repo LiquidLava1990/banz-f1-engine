@@ -1357,7 +1357,7 @@ struct Fp4WeightPlan {
 struct Wave16LeverPlan {
     bool        device_topk_sample          = true;   // Safe default ON for all models (banz_topk64_bf16.o)
     bool        device_penalty_mask         = true;   // [Wave 18 Promoted] Safe default ON for all models (banz_apply_penalties_bf16.o; fails closed to host if ELF absent)
-    bool        device_penalty_mask_explicit = false; // [internal W16 P2-21] True if user explicitly passed `device_penalty_mask=...`
+    bool        device_penalty_mask_explicit = false; // [Opus W16 P2-21] True if user explicitly passed `device_penalty_mask=...`
     bool        wave_mme_fp8_moe            = false;  // Opt-in experimental default OFF (Path A single_ccb_sched_fence for FP8/FP4 MoE)
     bool        wave_mme_arc_op9            = false;  // [Wave 25] Opt-in experimental default OFF (fw_v1.3 ABI v5 Compact v5 + op9_dedup + v5_dyn_patch)
     bool        dsa_ecb_ptr_swap            = false;  // [Wave 18 Promoted] Enabled by default when dsa_swap_eligible (MLA/DSA sparse models)
@@ -2698,7 +2698,7 @@ static void attach_wave16_elfs(ExecutionPlan& plan) {
         }
     };
     const bool has_tpc_dir = !plan.cfg.tpc_dir.empty();
-    // [internal W16 P2-21] Never claim an ELF exists on disk when `tpc_dir` is empty!
+    // [Opus W16 P2-21] Never claim an ELF exists on disk when `tpc_dir` is empty!
     const bool tk_exists = has_tpc_dir &&
                            fs::exists(fs::path(plan.cfg.tpc_dir) / "banz_topk64_bf16.o");
     const bool pen_exists = has_tpc_dir &&

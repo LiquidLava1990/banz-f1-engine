@@ -120,6 +120,12 @@ std::string batch_diff_report();
 // e / world, banz_dsv4_moe_slots_f32); ids out of [0, world * n_local) are ignored.
 ExpertMask owned_experts(const std::vector<int32_t>& ids, uint32_t world, uint32_t rank, uint32_t n_local);
 
+// Why the dense routed down GEMM of `graph` must never launch, empty when it may: a TP-sharded MoE pack whose rank
+// slice ends in a 64 wide tail (576) has no dense tile unpack for it. The step plan still sizes those records (an
+// overlay reads their addresses); a live bind of one is refused with this text, so a step that no overlay took fails
+// closed instead of running a GEMM over an unwritten tail.
+std::string dense_tail_blocker(const ge::LayerGraph& graph);
+
 // The sparse expert skip of a planned trace, by dispatch index: each routed expert tile record's layer and local
 // expert span, and the records left in its block (the consecutive records of the same span, which a step skips or
 // runs together; StepOpHooks::block). Other records have layer -1 and rest 0. A record is matched by its index, its
@@ -178,6 +184,9 @@ struct DriverOptions {
     std::vector<uint32_t>    hidden_tap;                               // DSpark target layers (hidden_tap_buffers);
                                                                        // empty: the plan exactly as before
     GraphKind                graph       = GraphKind::Backbone;        // a DSpark graph: `layers` empty (every stage)
+    bool                     tp_sharded_moe = false;                   // the pack's layer experts are TP-sharded
+                                                                       // (MoePackLayout): the backbone compiles
+                                                                       // under kTpShardedExperts; DSpark stays EP
 };
 
 // ---- The DSpark / MTP hidden state tap (BANZ_DSV41_NEXTN above 0, opt in) ----
@@ -241,6 +250,7 @@ public:
     explicit MtpRing(uint32_t ring = mtp::kDefaultMtpRingSize, uint32_t window = mtp::kDefaultMtpSlidingWindow);
 
     void     reset();
+    void     truncate_from(int32_t pos);             // invalidates positions >= pos while keeping valid < pos KV
     void     committed(int32_t first, uint32_t n);  // rows of first .. first + n - 1 hold their committed KV
     void     drafted(int32_t first, uint32_t n);    // rows of first .. first + n - 1 hold draft KV: none committed
     void     taken_back(const mtp::KvRollbackPlan& plan);  // the plan's truncated rows hold nothing committed
@@ -268,6 +278,7 @@ public:
     explicit MtpTapLog(uint32_t width = mtp::kDefaultMtpConcatHidden, uint32_t ring = mtp::kDefaultMtpRingSize);
 
     void            reset();
+    void            truncate_from(int32_t pos);                     // invalidates logged positions >= pos
     void            put(int32_t p, std::span<const uint16_t> row);  // a row of another width is ignored
     const uint16_t* row(int32_t p) const noexcept;                  // nullptr unless position p is logged
     uint32_t        width() const noexcept { return width_; }

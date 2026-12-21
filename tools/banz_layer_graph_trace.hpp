@@ -2,7 +2,7 @@
 // Banz F1: typed layer graph (ge::LayerPlan) -> hbmsched::ModelTrace bridge
 // (`tools/banz_layer_graph_trace.hpp`).
 //
-// internal F2 asks for ONE authoritative graph with the analyzer as a view of it. This header makes
+// Astra F2 asks for ONE authoritative graph with the analyzer as a view of it. This header makes
 // the compiler passes consume the schema-driven `ge::LayerGraph` plan directly (spec-only path,
 // no runner, no hand template): every LayerOpNode expands into the chain ops its payload names,
 // with weight IDs, stable value IDs and roles taken from the payload kind (not from code names).

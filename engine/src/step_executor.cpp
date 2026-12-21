@@ -386,6 +386,7 @@ struct PreparedChainCacheEntry {
     uint64_t            plan_epoch     = 0ull;
     uint64_t            registry_epoch = 0ull;
     bool                cold_icache    = false;
+    bool                spilled_from_slab = false;
     // Least recently used first out (step_executor.hpp chain_evictions): the chain tick of its last launch, and the
     // card it was prepared on (the port's own address for a port without one), shared by every executor of that card.
     std::atomic<uint64_t> last_use{0ull};
@@ -707,6 +708,46 @@ std::atomic<uint64_t>& chain_prepare_counter() noexcept {
     return count;
 }
 
+std::atomic<uint64_t>& chain_host_spill_counter() noexcept {
+    static std::atomic<uint64_t> count{0ull};
+    return count;
+}
+
+void note_chain_host_spills(uint64_t n) noexcept {
+    if (n == 0ull) {
+        return;
+    }
+    const uint64_t before = chain_host_spill_counter().fetch_add(n, std::memory_order_relaxed);
+    const uint64_t after  = before + n;
+    uint64_t       mark   = 1ull;
+    while (mark <= after / 2ull) {
+        mark *= 2ull;
+    }
+    if (mark > before) {
+        std::fprintf(stderr, "[STATS] chain cache: host_spills=%llu\n", static_cast<unsigned long long>(after));
+    }
+}
+
+// Counts images of a newly prepared chain that spilled outside an active HBM chain slab (e.g. to host_shared
+// when BANZ_CHAIN_HOST_SPILL=1). Returns 0 when no chain slab is reserved or every image stayed in the slab.
+uint64_t count_chain_slab_spills(const LaunchPort& port, const ::ge::PreparedChain& ch) noexcept {
+    const auto* card_port = dynamic_cast<const DirectScalLaunchPort*>(&port);
+    if (card_port == nullptr || card_port->card() == nullptr) {
+        return 0ull;
+    }
+    if (card_port->card()->chain_slab_stats().slab_bytes == 0ULL) {
+        return 0ull;
+    }
+    uint64_t spills = 0ull;
+    if (ch.has_tpc() && !ch.tpc_slab_block.valid() && ch.tpc_scal_buf != nullptr) {
+        spills += 1ull;
+    }
+    if (ch.has_mme() && !ch.mme_slab_block.valid() && ch.mme_scal_buf != nullptr) {
+        spills += 1ull;
+    }
+    return spills;
+}
+
 // One more chain prepared; at 1, 2, 4, 8 ... prepares stderr gets the count and the chains every executor keeps.
 void note_chain_prepared() {
     const uint64_t n = chain_prepare_counter().fetch_add(1ull, std::memory_order_relaxed) + 1ull;
@@ -718,9 +759,10 @@ void note_chain_prepared() {
         std::unique_lock<std::shared_mutex> lock(aux_state_mutex());
         kept = kept_chains_locked();
     }
-    std::fprintf(stderr, "[STATS] chain cache: prepared=%llu kept=%zu scal_evictions=%llu\n",
+    std::fprintf(stderr, "[STATS] chain cache: prepared=%llu kept=%zu scal_evictions=%llu host_spills=%llu\n",
                  static_cast<unsigned long long>(n), kept,
-                 static_cast<unsigned long long>(chain_eviction_counter().load(std::memory_order_relaxed)));
+                 static_cast<unsigned long long>(chain_eviction_counter().load(std::memory_order_relaxed)),
+                 static_cast<unsigned long long>(chain_host_spill_counter().load(std::memory_order_relaxed)));
 }
 
 // The least recently launched chains on `device` nothing holds, of the lowest eviction tier present
@@ -1172,6 +1214,10 @@ uint64_t chain_prepares() noexcept {
     return chain_prepare_counter().load(std::memory_order_relaxed);
 }
 
+uint64_t chain_host_spill_count() noexcept {
+    return chain_host_spill_counter().load(std::memory_order_relaxed);
+}
+
 uint32_t chain_evict_tier(uint32_t row_bucket) noexcept {
     return row_bucket >= kChainEvictFirstRows ? 0u : 1u;
 }
@@ -1200,6 +1246,11 @@ bool chain_out_of_room(const std::string& err) noexcept {
 bool chain_delta_compaction() noexcept {
     const char* raw = std::getenv("BANZ_CHAIN_DELTA_COMPACTION");
     return raw != nullptr && std::strcmp(raw, "1") == 0;
+}
+
+bool step_zero_drain_replace() noexcept {
+    const char* raw = std::getenv("BANZ_STEP_ZERO_DRAIN_REPLACE");
+    return raw == nullptr || raw[0] == '\0' || std::strcmp(raw, "0") != 0;
 }
 
 bool dual_step_active(uint32_t active_batch, bool env_on) noexcept {
@@ -2395,9 +2446,34 @@ uint64_t step_family_timing_target() noexcept {
     return target;
 }
 
-bool claim_step_family_timing(uint64_t step_id) noexcept {
+bool claim_step_family_timing(uint64_t step_id, uint32_t rows, uint32_t rank) noexcept {
     (void)step_id;
+    (void)rank;
     if (!step_family_timing_on()) return false;
+    if (const char* rv = std::getenv("BANZ_STEP_FAMILY_ROWS"); rv != nullptr && rv[0] != '\0') {
+        const uint32_t bucket = padded_row_bucket(rows);
+        // Match comma-separated row counts or padded row buckets on the 2nd warm call (all ranks in lockstep).
+        bool matched = false;
+        const char* p = rv;
+        while (*p != '\0') {
+            char* end = nullptr;
+            const unsigned long n = std::strtoul(p, &end, 10);
+            if (end != p && (static_cast<uint32_t>(n) == rows || static_cast<uint32_t>(n) == bucket)) {
+                matched = true;
+                break;
+            }
+            if (end == p) break;
+            p = end;
+            while (*p == ',' || *p == ' ') ++p;
+        }
+        if (!matched) return false;
+        static std::mutex mu;
+        static std::unordered_map<uint64_t, uint32_t> seen;
+        std::lock_guard<std::mutex> lk(mu);
+        const uint64_t key = (static_cast<uint64_t>(rank) << 32) | static_cast<uint64_t>(bucket);
+        const uint32_t c   = ++seen[key];
+        return c == 2u || c == 8u;
+    }
     static std::atomic<uint64_t> call_seq{0};
     if (call_seq.fetch_add(1, std::memory_order_relaxed) != step_family_timing_target()) {
         return false;
@@ -2471,6 +2547,15 @@ void StepExecutor::LiveReadiness::check_step() {
 }
 
 void StepExecutor::LiveReadiness::check_op(const OpDispatchRecord& op) {
+    if (bufs.op_hooks.skip && bufs.op_hooks.skip(op)) {
+        return;
+    }
+    if (bufs.op_hooks.replace_pred && bufs.op_hooks.replace_fn && bufs.op_hooks.replace_pred(op)) {
+        return;
+    }
+    if (bufs.op_hooks.expand_pred && bufs.op_hooks.expand_fn && bufs.op_hooks.expand_pred(op)) {
+        return;
+    }
     switch (op.op_kind) {
         case StepOpKind::TPC:
         case StepOpKind::MTP_VERIFY: check_tpc(op); return;
@@ -2569,6 +2654,9 @@ struct StepExecutor::LiveDispatch {
     bool     plan();
     bool     run();
     uint64_t binder_calls() const noexcept { return bind_calls; }
+    uint64_t sync_flush_count() const noexcept { return sync_flushes; }
+    uint64_t async_flush_count() const noexcept { return async_flushes; }
+    uint64_t chain_host_spill_count() const noexcept { return step_chain_host_spills; }
 
 private:
     const std::vector<OpDispatchRecord>& ops() const noexcept { return src->ops; }
@@ -2580,6 +2668,11 @@ private:
     bool       aborted_before(const OpDispatchRecord& op);
     size_t     chain_end(size_t op_pos) const;
     bool       skipped(size_t op_pos) const;
+    bool       replaced(size_t op_pos) const;
+    bool       replace_is_async_op(size_t op_pos) const;
+    bool       next_is_async_replace(size_t pos) const;
+    bool       expanded(size_t op_pos) const;
+    bool       async_collective(size_t op_pos) const;
     size_t     skip_span(size_t op_pos) const;
     uint32_t   block_len(size_t op_pos) const;
     bool       syncs(size_t op_pos) const;
@@ -2587,21 +2680,23 @@ private:
     bool       after_op(size_t op_pos);
     void       note_slow_paths() const;
     bool       run_family_timed(std::chrono::steady_clock::time_point step_t0);
-    bool       run_chain(size_t op_pos, size_t seg_end);
+    bool       run_chain(size_t op_pos, size_t seg_end, bool force_async = false);
     uint64_t   segment_key(size_t op_pos, size_t seg_len) const noexcept;
     bool       chain_fits(const PreparedChainCacheEntry& entry) const noexcept;
     void       stamp_chain(PreparedChainCacheEntry& entry) const noexcept;
     std::shared_ptr<PreparedChainCacheEntry> kept_chain(size_t op_pos, size_t seg_len) const;
-    bool       launch_entry(const std::shared_ptr<PreparedChainCacheEntry>& entry, size_t op_pos);
+    bool       launch_entry(const std::shared_ptr<PreparedChainCacheEntry>& entry, size_t op_pos,
+                            bool force_async = false);
     bool       launch_async(const std::shared_ptr<PreparedChainCacheEntry>& entry, size_t op_pos);
-    bool     flush_pending_chains();
+    bool       flush_pending_chains(bool for_sync_drain = false);
     bool       drain();
     bool       abandon();
     bool     chain_mme(const OpDispatchRecord& op, std::vector<::ge::MmeDescriptorTemplate>& owned,
                        ::ge::ChainOpSpec& cop, uint64_t& seg_sig);
     bool     chain_tpc(const OpDispatchRecord& op, ::ge::ChainOpSpec& cop, uint64_t& seg_sig);
     void     set_barrier(const OpDispatchRecord& op, ::ge::ChainOpSpec& cop);
-    bool     launch_chain(size_t op_pos, size_t seg_len, uint64_t seg_sig, const std::vector<::ge::ChainOpSpec>& ops);
+    bool     launch_chain(size_t op_pos, size_t seg_len, uint64_t seg_sig, const std::vector<::ge::ChainOpSpec>& ops,
+                          bool force_async = false);
     std::shared_ptr<PreparedChainCacheEntry> cached_chain(size_t op_pos, size_t seg_len, uint64_t seg_sig,
                                                           uint64_t epoch);
     std::shared_ptr<PreparedChainCacheEntry> prepare_entry(const std::vector<::ge::ChainOpSpec>& ops, size_t op_pos,
@@ -2639,13 +2734,18 @@ private:
     SpeedLevers            levers{};
     bool                   use_chain      = false;
     bool                   use_async      = false;  // chains launch with no host wait (BANZ_ASYNC_CHAIN=1)
+    bool                   zero_drain_replace = false; // BANZ_STEP_ZERO_DRAIN_REPLACE != 0 && port.has_async_chain()
     bool                   family_timing  = false;
     std::vector<std::shared_ptr<PreparedChainCacheEntry>> in_flight;       // async chains not yet waited on, kept alive
     std::vector<std::shared_ptr<PreparedChainCacheEntry>> pending_chains;  // queued for packed-CCB batch submit
-    bool                   hook_async_launched = false;  // async_after hook submitted async chains directly on compute0
+    bool                   hook_async_launched  = false;  // async hook submitted async chains directly on compute0
+    bool                   replace_async_active = false;  // zero-drain async replace ran since last drain
     uint8_t                prev_group     = 0xFFu;  // engine group of the chain op before the one being built
     ::ge::ChainBarrierMode group_wait     = ::ge::ChainBarrierMode::kNone;  // wait of the barrier group's lead op
-    uint64_t               chain_launches = 0ull;
+    uint64_t               chain_launches         = 0ull;
+    uint64_t               sync_flushes           = 0ull;
+    uint64_t               async_flushes          = 0ull;
+    uint64_t               step_chain_host_spills = 0ull;
     uint32_t               row_bucket     = 0u;     // padded_row_bucket of the step's decode rows: cache key part
     uint32_t               cache_cap      = 0u;     // chain_cache_cap at the step's start (0: no cap)
     bool                   delta_chains   = false;  // chain_delta_compaction at the step's start
@@ -2682,13 +2782,16 @@ bool StepExecutor::LiveDispatch::plan() {
     const bool want_chain = levers.chained_step_ecb || ex.config_.force_chained_launches;
     use_chain = ex.config_.use_prepared_launches && !ex.config_.enable_layer_timing && port.has_qman_chain_sync() &&
                 want_chain;
-    use_async = use_chain && port.has_async_chain() && async_chain_on();
+    use_async          = use_chain && port.has_async_chain() && async_chain_on();
+    zero_drain_replace = port.has_async_chain() && step_zero_drain_replace();
     cache_cap = use_chain ? chain_cache_cap() : 0u;
     delta_chains = use_chain && chain_delta_compaction();
-    family_timing = claim_step_family_timing(req.step_id);
+    const uint32_t fam_rows = req.decode_rows + req.prefill_chunk_tokens;
+    family_timing = claim_step_family_timing(req.step_id, fam_rows, ex.config_.rank);
     if (family_timing) {
-        use_chain = false;
-        use_async = false;
+        use_chain          = false;
+        use_async          = false;
+        zero_drain_replace = false;
     } else {
         note_slow_paths();
     }
@@ -2757,7 +2860,9 @@ uint64_t StepExecutor::LiveDispatch::bufs_signature() const noexcept {
     }
     const uint8_t set = static_cast<uint8_t>((bufs.tpc_params_cb ? 1u : 0u) | (bufs.collective_cb ? 2u : 0u) |
                                              (ex.hybrid_ar_.has_live_hccl() ? 4u : 0u) |
-                                             (bufs.tpc_params_exact_grid ? 8u : 0u));
+                                             (bufs.tpc_params_exact_grid ? 8u : 0u) |
+                                             ((bufs.op_hooks.expand_pred && bufs.op_hooks.expand_fn) ? 16u : 0u) |
+                                             ((bufs.op_hooks.replace_pred && bufs.op_hooks.replace_fn) ? 32u : 0u));
     fnv1a_mix_pod(h, set);
     return h;
 }
@@ -2804,29 +2909,112 @@ bool StepExecutor::LiveDispatch::run() {
             op_pos += skip - 1u;
             continue;
         }
+        const bool use_expand = use_chain && expanded(op_pos);
+        if (!use_expand && (replaced(op_pos) || (expanded(op_pos) && bufs.op_hooks.replace_fn))) {
+            const bool is_async_rep = replace_is_async_op(op_pos);
+            const bool async_rep    = zero_drain_replace && is_async_rep;
+            if (cb_stats) {
+                auto t0 = std::chrono::steady_clock::now();
+                bool okd = async_rep ? flush_pending_chains(false) : drain();
+                auto t1 = std::chrono::steady_clock::now();
+                if (!async_rep) {
+                    us_drain += now_us(t0, t1);
+                    ++n_drains;
+                }
+                if (!okd) {
+                    return abandon();
+                }
+                if (!bufs.op_hooks.replace_fn(ops()[op_pos], &err)) {
+                    fail("op hook replace failed on " + ops()[op_pos].op_name + ": " + err);
+                    return abandon();
+                }
+                auto t2 = std::chrono::steady_clock::now();
+                double dt_l = now_us(t1, t2);
+                us_lone += dt_l;
+                ++n_lone;
+                auto& lm = lone_map[ops()[op_pos].op_name];
+                ++lm.first;
+                lm.second += dt_l;
+            } else {
+                const bool okd = async_rep ? flush_pending_chains(false) : drain();
+                if (!okd) {
+                    return abandon();
+                }
+                if (!bufs.op_hooks.replace_fn(ops()[op_pos], &err)) {
+                    fail("op hook replace failed on " + ops()[op_pos].op_name + ": " + err);
+                    return abandon();
+                }
+            }
+            if (async_rep) {
+                hook_async_launched  = true;
+                replace_async_active = true;
+            } else if (port.has_async_chain()) {
+                hook_async_launched = true;
+                if (!zero_drain_replace && is_async_rep) {
+                    if (cb_stats) {
+                        auto t0 = std::chrono::steady_clock::now();
+                        bool okd = drain();
+                        us_drain += now_us(t0, std::chrono::steady_clock::now());
+                        ++n_drains;
+                        if (!okd) return abandon();
+                    } else if (!drain()) {
+                        return abandon();
+                    }
+                }
+            }
+            ++n_ops_run;
+            continue;
+        }
         const size_t seg_end = chain_end(op_pos);
         bool ran = false;
         if (seg_end == op_pos) {
-            if (cb_stats) {
-                auto t0 = std::chrono::steady_clock::now();
-                bool okd = drain();
-                auto t1 = std::chrono::steady_clock::now();
-                us_drain += now_us(t0, t1); ++n_drains;
-                ran = okd && run_op(op_pos);
-                auto t2 = std::chrono::steady_clock::now();
-                double dt_l = now_us(t1, t2); us_lone += dt_l; ++n_lone; ++n_ops_run;
-                auto& lm = lone_map[ops()[op_pos].op_name]; ++lm.first; lm.second += dt_l;
+            if (expanded(op_pos)) {
+                if (!port.has_qman_chain_sync()) {
+                    fail("op hook expand_fn requires QMAN chain sync or replace_fn fallback on " +
+                         ops()[op_pos].op_name);
+                    return abandon();
+                }
+                ran = drain() && run_chain(op_pos, op_pos + 1u);
+                if (cb_stats) {
+                    ++n_chains;
+                    ++n_ops_run;
+                }
             } else {
-                ran = drain() && run_op(op_pos);
+                const bool async_coll = async_collective(op_pos);
+                if (cb_stats) {
+                    auto t0 = std::chrono::steady_clock::now();
+                    bool okd = async_coll ? flush_pending_chains(false) : drain();
+                    auto t1 = std::chrono::steady_clock::now();
+                    if (!async_coll) {
+                        us_drain += now_us(t0, t1);
+                        ++n_drains;
+                    }
+                    ran = okd && run_op(op_pos);
+                    if (ran && async_coll && port.has_async_chain()) {
+                        hook_async_launched = true;
+                    }
+                    auto t2 = std::chrono::steady_clock::now();
+                    double dt_l = now_us(t1, t2); us_lone += dt_l; ++n_lone; ++n_ops_run;
+                    auto& lm = lone_map[ops()[op_pos].op_name]; ++lm.first; lm.second += dt_l;
+                } else {
+                    ran = (async_coll ? flush_pending_chains(false) : drain()) && run_op(op_pos);
+                    if (ran && async_coll && port.has_async_chain()) {
+                        hook_async_launched = true;
+                    }
+                }
             }
         } else {
+            const bool force_async =
+                !use_async && zero_drain_replace &&
+                (replace_async_active ||
+                 (!syncs(seg_end - 1u) && !async_afters(seg_end - 1u) && next_is_async_replace(seg_end)));
             if (cb_stats) {
                 auto t0 = std::chrono::steady_clock::now();
-                ran = run_chain(op_pos, seg_end);
+                ran = run_chain(op_pos, seg_end, force_async);
                 us_chain += now_us(t0, std::chrono::steady_clock::now());
                 ++n_chains; n_ops_run += (seg_end - op_pos);
             } else {
-                ran = run_chain(op_pos, seg_end);
+                ran = run_chain(op_pos, seg_end, force_async);
             }
             op_pos = seg_end - 1u;
         }
@@ -2843,7 +3031,7 @@ bool StepExecutor::LiveDispatch::run() {
                 return abandon();
             }
         } else if (do_async) {
-            if (!flush_pending_chains()) {
+            if (!flush_pending_chains(false)) {
                 return abandon();
             }
         }
@@ -2855,7 +3043,7 @@ bool StepExecutor::LiveDispatch::run() {
         } else if (!after_op(op_pos)) {
             return abandon();
         }
-        if (do_async) {
+        if (do_async && port.has_async_chain()) {
             hook_async_launched = true;
         }
     }
@@ -2869,9 +3057,10 @@ bool StepExecutor::LiveDispatch::run() {
         const uint64_t c = printed.fetch_add(1, std::memory_order_relaxed);
         if (c < 40 || (c % 50) == 0) {
             double tot_ms = now_us(step_t0, t1) / 1000.0;
-            std::fprintf(stderr, "[CB_STATS] c=%llu total_ops=%zu run=%llu skip=%llu chains=%llu lone=%llu drains=%llu syncs=%llu tot=%.2fms chain=%.2fms drain=%.2fms lone=%.2fms after=%.2fms\n",
+            std::fprintf(stderr, "[CB_STATS] c=%llu total_ops=%zu run=%llu skip=%llu chains=%llu lone=%llu drains=%llu syncs=%llu sync_flushes=%llu async_flushes=%llu host_spills=%llu tot=%.2fms chain=%.2fms drain=%.2fms lone=%.2fms after=%.2fms\n",
                 (unsigned long long)c, ops().size(), (unsigned long long)n_ops_run, (unsigned long long)n_skips,
                 (unsigned long long)n_chains, (unsigned long long)n_lone, (unsigned long long)n_drains, (unsigned long long)n_syncs,
+                (unsigned long long)sync_flushes, (unsigned long long)async_flushes, (unsigned long long)step_chain_host_spills,
                 tot_ms, us_chain/1000.0, us_drain/1000.0, us_lone/1000.0, us_after/1000.0);
             if (c == 4 || c == 26 || c == 50 || c == 100) {
                 std::vector<std::tuple<double, uint64_t, std::string>> v;
@@ -2903,12 +3092,50 @@ bool StepExecutor::LiveDispatch::run_family_timed(std::chrono::steady_clock::tim
             op_pos += skip - 1u;
             continue;
         }
+        if (expanded(op_pos) && !bufs.op_hooks.replace_fn) {
+            const auto op_t0 = std::chrono::steady_clock::now();
+            const bool ran   = drain() && run_chain(op_pos, op_pos + 1u) && drain();
+            const double elapsed_us =
+                std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - op_t0).count();
+            const std::string family = step_op_family(ops()[op_pos].op_name);
+            FamilyTiming& timing = families[family];
+            timing.count += 1ull;
+            timing.total_us += elapsed_us;
+            op_count += 1ull;
+            if (!ran) {
+                return abandon();
+            }
+            continue;
+        }
+        if (replaced(op_pos) || (expanded(op_pos) && bufs.op_hooks.replace_fn)) {
+            const auto op_t0 = std::chrono::steady_clock::now();
+            bool ran = drain() && bufs.op_hooks.replace_fn(ops()[op_pos], &err);
+            if (ran && port.has_async_chain()) {
+                hook_async_launched = true;
+                ran = drain();
+            }
+            const double elapsed_us =
+                std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - op_t0).count();
+            const std::string family = step_op_family(ops()[op_pos].op_name);
+            FamilyTiming& timing = families[family];
+            timing.count += 1ull;
+            timing.total_us += elapsed_us;
+            op_count += 1ull;
+            if (!ran) {
+                fail("op hook replace failed on " + ops()[op_pos].op_name + ": " + err);
+                return abandon();
+            }
+            continue;
+        }
         const auto op_t0  = std::chrono::steady_clock::now();
         const bool ran    = drain() && run_op(op_pos);
         const bool synced = ran && (!syncs(op_pos) || drain());
         const bool after  = synced && after_op(op_pos);
-        if (after && async_afters(op_pos)) {
+        if (after && port.has_async_chain() && (async_afters(op_pos) || bufs.op_hooks.after)) {
             hook_async_launched = true;
+            if (!drain()) {
+                return abandon();
+            }
         }
         const double elapsed_us =
             std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - op_t0).count();
@@ -2933,21 +3160,26 @@ bool StepExecutor::LiveDispatch::run_family_timed(std::chrono::steady_clock::tim
     std::sort(sorted.begin(), sorted.end(), [](const auto& a, const auto& b) {
         return a.second.total_us != b.second.total_us ? a.second.total_us > b.second.total_us : a.first < b.first;
     });
-    const size_t limit = std::min<size_t>(25u, sorted.size());
-    for (size_t i = 0u; i < limit; ++i) {
-        std::fprintf(stderr, "[FAM] %s count=%llu total_us=%.3f\n", sorted[i].first.c_str(),
-                     static_cast<unsigned long long>(sorted[i].second.count), sorted[i].second.total_us);
+    const uint32_t fam_rows   = req.decode_rows + req.prefill_chunk_tokens;
+    const uint32_t fam_bucket = padded_row_bucket(fam_rows);
+    if (ex.config_.rank == 0u) {
+        const size_t limit = std::min<size_t>(30u, sorted.size());
+        for (size_t i = 0u; i < limit; ++i) {
+            std::fprintf(stderr, "[FAM b=%u rows=%u] %s count=%llu total_us=%.3f\n", fam_bucket, fam_rows,
+                         sorted[i].first.c_str(), static_cast<unsigned long long>(sorted[i].second.count),
+                         sorted[i].second.total_us);
+        }
+        const double step_ms = std::chrono::duration<double, std::milli>(step_t1 - step_t0).count();
+        std::fprintf(stderr, "[FAM_TOTAL b=%u rows=%u] step=%llu step_ms=%.3f ops=%llu\n", fam_bucket, fam_rows,
+                     static_cast<unsigned long long>(req.step_id), step_ms,
+                     static_cast<unsigned long long>(op_count));
     }
-    const double step_ms = std::chrono::duration<double, std::milli>(step_t1 - step_t0).count();
-    std::fprintf(stderr, "[FAM_TOTAL] step=%llu step_ms=%.3f ops=%llu\n",
-                 static_cast<unsigned long long>(req.step_id), step_ms,
-                 static_cast<unsigned long long>(op_count));
     return true;
 }
 
 // One wait for every async chain in flight (the last one's completion covers the earlier ones), then their cache
 // entries are let go. True at once with none in flight, so synchronous chains never wait here.
-bool StepExecutor::LiveDispatch::flush_pending_chains() {
+bool StepExecutor::LiveDispatch::flush_pending_chains(bool for_sync_drain) {
     if (pending_chains.empty()) {
         return true;
     }
@@ -2957,22 +3189,35 @@ bool StepExecutor::LiveDispatch::flush_pending_chains() {
     const bool ok = port.launch_chains_batch_async(ptrs.data(), ptrs.size(), &err);
     for (auto& e : pending_chains) in_flight.push_back(std::move(e));
     pending_chains.clear();
-    return ok || fail("launch_chains_batch_async failed: " + err);
+    if (!ok) {
+        return fail("launch_chains_batch_async failed: " + err);
+    }
+    if (!for_sync_drain) {
+        async_flushes += 1ull;
+    }
+    return true;
 }
 
 bool StepExecutor::LiveDispatch::drain() {
-    if (!flush_pending_chains()) {
+    if (!flush_pending_chains(/*for_sync_drain=*/true)) {
         in_flight.clear();
-        hook_async_launched = false;
+        hook_async_launched  = false;
+        replace_async_active = false;
         return false;
     }
     if (in_flight.empty() && !hook_async_launched) {
+        replace_async_active = false;
         return true;
     }
     const bool ok = port.wait_chain(&err);
     in_flight.clear();
-    hook_async_launched = false;
-    return ok || fail("wait_chain failed with async chains in flight: " + err);
+    hook_async_launched  = false;
+    replace_async_active = false;
+    if (!ok) {
+        return fail("wait_chain failed with async chains in flight: " + err);
+    }
+    sync_flushes += 1ull;
+    return true;
 }
 
 // The step ends early: its async chains are still waited on before their entries go, the first error kept first.
@@ -2986,11 +3231,45 @@ bool StepExecutor::LiveDispatch::abandon() {
         in_flight.clear();
         hook_async_launched = false;
     }
+    replace_async_active = false;
     return false;
 }
 
 bool StepExecutor::LiveDispatch::skipped(size_t op_pos) const {
     return bufs.op_hooks.skip && bufs.op_hooks.skip(ops()[op_pos]);
+}
+
+bool StepExecutor::LiveDispatch::replaced(size_t op_pos) const {
+    return bufs.op_hooks.replace_pred && bufs.op_hooks.replace_fn && bufs.op_hooks.replace_pred(ops()[op_pos]);
+}
+
+bool StepExecutor::LiveDispatch::replace_is_async_op(size_t op_pos) const {
+    return bufs.op_hooks.replace_is_async ||
+           (bufs.op_hooks.replace_async_pred && bufs.op_hooks.replace_async_pred(ops()[op_pos]));
+}
+
+bool StepExecutor::LiveDispatch::next_is_async_replace(size_t pos) const {
+    if (!zero_drain_replace) {
+        return false;
+    }
+    while (pos < ops().size()) {
+        if (const size_t skip = skip_span(pos); skip > 0u) {
+            pos += skip;
+            continue;
+        }
+        const bool use_exp = use_chain && expanded(pos);
+        return !use_exp && (replaced(pos) || (expanded(pos) && bufs.op_hooks.replace_fn)) &&
+               replace_is_async_op(pos);
+    }
+    return false;
+}
+
+bool StepExecutor::LiveDispatch::expanded(size_t op_pos) const {
+    return bufs.op_hooks.expand_pred && bufs.op_hooks.expand_fn && bufs.op_hooks.expand_pred(ops()[op_pos]);
+}
+
+bool StepExecutor::LiveDispatch::async_collective(size_t op_pos) const {
+    return bufs.op_hooks.async_collective_pred && bufs.op_hooks.async_collective_pred(ops()[op_pos]);
 }
 
 // Ops from op_pos to the end of its skip block (StepOpHooks::block), 0 outside one, never past the plan's end.
@@ -3044,15 +3323,18 @@ bool StepExecutor::LiveDispatch::aborted_before(const OpDispatchRecord& op) {
 // segment that starts in a block ends with it; one outside ends before the next block). op_pos itself when the op
 // runs alone.
 size_t StepExecutor::LiveDispatch::chain_end(size_t op_pos) const {
-    if (!use_chain || !is_chainable_op_kind(ops()[op_pos].op_kind) || syncs(op_pos)) {
+    const auto replaced_not_expanded = [this](size_t p) { return replaced(p) && !expanded(p); };
+    const bool first_exp             = expanded(op_pos);
+    if (!use_chain || (!is_chainable_op_kind(ops()[op_pos].op_kind) && !first_exp) ||
+        (syncs(op_pos) && !first_exp) || replaced_not_expanded(op_pos)) {
         return op_pos;
     }
     const uint32_t own     = block_len(op_pos);
     const size_t   limit   = own > 0u ? op_pos + own : ops().size();
     size_t         seg_end = op_pos + 1u;
-    if (!async_afters(op_pos)) {
-        while (seg_end < limit && is_chainable_op_kind(ops()[seg_end].op_kind) &&
-               (own > 0u || block_len(seg_end) == 0u) && !skipped(seg_end)) {
+    if (!syncs(op_pos) && !async_afters(op_pos)) {
+        while (seg_end < limit && (is_chainable_op_kind(ops()[seg_end].op_kind) || expanded(seg_end)) &&
+               (own > 0u || block_len(seg_end) == 0u) && !skipped(seg_end) && !replaced_not_expanded(seg_end)) {
             ++seg_end;
             if (syncs(seg_end - 1u) || async_afters(seg_end - 1u)) {
                 break;
@@ -3060,23 +3342,51 @@ size_t StepExecutor::LiveDispatch::chain_end(size_t op_pos) const {
         }
     }
     static const bool single_op = [](){ const char* v = std::getenv("BANZ_CHAIN_SINGLE_OP"); return v == nullptr || v[0] != '0'; }();
-    return seg_end - op_pos >= (single_op ? 1u : 2u) ? seg_end : op_pos;
+    return (seg_end - op_pos >= (single_op ? 1u : 2u) || first_exp) ? seg_end : op_pos;
 }
 
 // Under a bind key, the chain kept for this segment is launched as it is (kept_chain): no template copy, address
 // callback, binding or hash. Else the chain ops of ops [op_pos, seg_end) and the segment signature (position,
 // length, then each op's launch signature, row balance and barrier), then the cached chain's launch.
-bool StepExecutor::LiveDispatch::run_chain(size_t op_pos, size_t seg_end) {
+bool StepExecutor::LiveDispatch::run_chain(size_t op_pos, size_t seg_end, bool force_async) {
     const size_t seg_len = seg_end - op_pos;
     if (bufs.tpc_bind_key != 0ull) {
         if (const std::shared_ptr<PreparedChainCacheEntry> kept = kept_chain(op_pos, seg_len); kept != nullptr) {
-            return launch_entry(kept, op_pos);
+            return launch_entry(kept, op_pos, force_async);
         }
     }
-    std::vector<::ge::MmeDescriptorTemplate> owned_tmpls;  // chain ops point into it: reserved, never reallocated
-    owned_tmpls.reserve(seg_len);
+    std::vector<::ge::MmeDescriptorTemplate> owned_tmpls;  // chain ops point into it: reserved & relocated on growth
+    owned_tmpls.reserve(seg_len * 4u);
     std::vector<::ge::ChainOpSpec> chain_ops;
-    chain_ops.reserve(seg_len);
+    chain_ops.reserve(seg_len * 2u);
+    auto relocate_tmpl_ptrs = [](uintptr_t old_base, size_t old_n, const ::ge::MmeDescriptorTemplate* new_data,
+                                 std::vector<::ge::ChainOpSpec>& c_ops, size_t limit_ops) noexcept {
+        const uintptr_t new_base = reinterpret_cast<uintptr_t>(new_data);
+        if (old_n == 0u || new_base == old_base) {
+            return;
+        }
+        const uintptr_t old_end = old_base + old_n * sizeof(::ge::MmeDescriptorTemplate);
+        for (size_t k = 0u; k < limit_ops; ++k) {
+            if (c_ops[k].mme_tmpl != nullptr) {
+                const uintptr_t p = reinterpret_cast<uintptr_t>(c_ops[k].mme_tmpl);
+                if (p >= old_base && p < old_end) {
+                    const size_t idx = (p - old_base) / sizeof(::ge::MmeDescriptorTemplate);
+                    c_ops[k].mme_tmpl = new_data + idx;
+                }
+            }
+        }
+    };
+    auto ensure_tmpl_room = [&relocate_tmpl_ptrs](std::vector<::ge::MmeDescriptorTemplate>& tmpls,
+                                                  std::vector<::ge::ChainOpSpec>& c_ops,
+                                                  size_t need) {
+        if (tmpls.capacity() - tmpls.size() >= need) {
+            return;
+        }
+        const uintptr_t old_base = reinterpret_cast<uintptr_t>(tmpls.data());
+        const size_t    old_n    = tmpls.size();
+        tmpls.reserve(std::max(tmpls.capacity() * 2u, tmpls.size() + need));
+        relocate_tmpl_ptrs(old_base, old_n, tmpls.data(), c_ops, c_ops.size());
+    };
     uint64_t seg_sig = 14695981039346656037ULL;
     fnv1a_mix_pod(seg_sig, op_pos);
     fnv1a_mix_pod(seg_sig, seg_len);
@@ -3084,8 +3394,33 @@ bool StepExecutor::LiveDispatch::run_chain(size_t op_pos, size_t seg_end) {
     group_wait = ::ge::ChainBarrierMode::kNone;
     for (size_t j = op_pos; j < seg_end; ++j) {
         const OpDispatchRecord& sop = ops()[j];
-        ::ge::ChainOpSpec       cop{};
+        if (expanded(j)) {
+            ensure_tmpl_room(owned_tmpls, chain_ops, 16u);
+            const uintptr_t pre_base = reinterpret_cast<uintptr_t>(owned_tmpls.data());
+            const size_t    pre_n    = owned_tmpls.size();
+            const size_t    pre_ops  = chain_ops.size();
+            uint8_t         last_grp = prev_group;
+            if (!bufs.op_hooks.expand_fn(sop, prev_group, owned_tmpls, chain_ops, seg_sig, last_grp, &err)) {
+                return fail("op hook expand_fn failed on " + sop.op_name + ": " + err);
+            }
+            relocate_tmpl_ptrs(pre_base, pre_n, owned_tmpls.data(), chain_ops, pre_ops);
+            const size_t added_ops = chain_ops.size() - pre_ops;
+            fnv1a_mix_pod(seg_sig, added_ops);
+            for (size_t k = pre_ops; k < chain_ops.size(); ++k) {
+                fnv1a_mix_pod(seg_sig, chain_ops[k].wait_before);
+                if (chain_ops[k].flags != 0u) {
+                    fnv1a_mix_pod(seg_sig, chain_ops[k].flags);
+                }
+            }
+            prev_group = last_grp;
+            group_wait = ::ge::ChainBarrierMode::kNone;
+            continue;
+        }
+        ::ge::ChainOpSpec cop{};
         cop.signal_after = true;
+        if (sop.op_kind == StepOpKind::MME) {
+            ensure_tmpl_room(owned_tmpls, chain_ops, 1u);
+        }
         const bool built = sop.op_kind == StepOpKind::MME ? chain_mme(sop, owned_tmpls, cop, seg_sig)
                                                           : chain_tpc(sop, cop, seg_sig);
         if (!built) {
@@ -3097,7 +3432,10 @@ bool StepExecutor::LiveDispatch::run_chain(size_t op_pos, size_t seg_end) {
         }
         chain_ops.push_back(std::move(cop));
     }
-    return launch_chain(op_pos, seg_len, seg_sig, chain_ops);
+    if (chain_ops.empty()) {
+        return true;
+    }
+    return launch_chain(op_pos, seg_len, seg_sig, chain_ops, force_async);
 }
 
 ChainBarrier chain_barrier(const OpDispatchRecord& op, uint8_t prev_group, ::ge::ChainBarrierMode lead_wait) noexcept {
@@ -3216,14 +3554,22 @@ std::shared_ptr<PreparedChainCacheEntry> StepExecutor::LiveDispatch::kept_chain(
 }
 
 // One launch of a prepared chain (async when the step allows it); the segment's head op names it in errors.
-bool StepExecutor::LiveDispatch::launch_entry(const std::shared_ptr<PreparedChainCacheEntry>& entry, size_t op_pos) {
-    if (use_async) {
+bool StepExecutor::LiveDispatch::launch_entry(const std::shared_ptr<PreparedChainCacheEntry>& entry, size_t op_pos,
+                                              bool force_async) {
+    if (entry->spilled_from_slab) {
+        step_chain_host_spills += 1ull;
+    }
+    if (use_async || force_async) {
         return launch_async(entry, op_pos);
+    }
+    if ((!in_flight.empty() || !pending_chains.empty() || hook_async_launched) && !drain()) {
+        return false;
     }
     if (!port.launch_chain_sync(entry->chain, nullptr, &err)) {
         return fail("launch_chain_sync failed at op " + ops()[op_pos].op_name + ": " + err);
     }
     chain_launches += 1ull;
+    sync_flushes += 1ull;
     return true;
 }
 
@@ -3240,7 +3586,7 @@ bool StepExecutor::LiveDispatch::launch_async(const std::shared_ptr<PreparedChai
     if (batch_ccb) {
         pending_chains.push_back(entry);
         chain_launches += 1ull;
-        if (pending_chains.size() >= 16u && !flush_pending_chains()) {
+        if (pending_chains.size() >= 16u && !flush_pending_chains(/*for_sync_drain=*/false)) {
             return false;
         }
         return true;
@@ -3250,6 +3596,7 @@ bool StepExecutor::LiveDispatch::launch_async(const std::shared_ptr<PreparedChai
     }
     in_flight.push_back(entry);
     chain_launches += 1ull;
+    async_flushes += 1ull;
     return true;
 }
 
@@ -3257,7 +3604,7 @@ bool StepExecutor::LiveDispatch::launch_async(const std::shared_ptr<PreparedChai
 // changed (prepare_entry, which makes room when the card has none), stamped for later steps under the same bind key
 // (chain_fits), kept least recently used first out (keep_chain), then launched.
 bool StepExecutor::LiveDispatch::launch_chain(size_t op_pos, size_t seg_len, uint64_t seg_sig,
-                                              const std::vector<::ge::ChainOpSpec>& chain_ops) {
+                                              const std::vector<::ge::ChainOpSpec>& chain_ops, bool force_async) {
     const uint64_t cur_epoch = port.kernel_epoch();
     if ((!in_flight.empty() && in_flight.back()->chain.kernel_epoch != cur_epoch) ||
         (!pending_chains.empty() && pending_chains.back()->chain.kernel_epoch != cur_epoch)) {
@@ -3275,7 +3622,7 @@ bool StepExecutor::LiveDispatch::launch_chain(size_t op_pos, size_t seg_len, uin
         entry->seg_len = static_cast<uint32_t>(seg_len);
         keep_chain(op_pos, seg_len, entry);
     }
-    return launch_entry(entry, op_pos);
+    return launch_entry(entry, op_pos, force_async);
 }
 
 // The kept chain of the segment while its signature holds, touched as just used, else nullptr: a stale one is let go
@@ -3337,6 +3684,10 @@ std::shared_ptr<PreparedChainCacheEntry> StepExecutor::LiveDispatch::prepare_ent
             fail("prepare_chain failed at op " + ops()[op_pos].op_name + ": " + why);
             return nullptr;
         }
+    }
+    if (const uint64_t spilled_imgs = count_chain_slab_spills(port, entry->chain); spilled_imgs > 0ull) {
+        entry->spilled_from_slab = true;
+        note_chain_host_spills(spilled_imgs);
     }
     return entry;
 }
@@ -3472,7 +3823,7 @@ bool StepExecutor::LiveDispatch::bind_all() {
                         std::to_string(op.dispatch_idx) + " at position " + std::to_string(pos) +
                         " (compile_step_plan numbers ops in order)");
         }
-        if (tpc && !bind_at(pos)) {
+        if (tpc && !expanded(pos) && !replaced(pos) && !bind_at(pos)) {
             return false;
         }
     }
@@ -3656,9 +4007,12 @@ void StepExecutor::LiveDispatch::finish(std::chrono::steady_clock::time_point st
         std::unique_lock<std::shared_mutex> lock(aux_state_mutex());
         aux_state_map()[&ex].last_chain_launches = chain_launches;
     }
-    const auto step_t1     = std::chrono::steady_clock::now();
-    trace.total_elapsed_us = std::chrono::duration<double, std::micro>(step_t1 - step_t0).count();
-    trace.ok               = true;
+    trace.sync_flush_count       = sync_flushes;
+    trace.async_flush_count      = async_flushes;
+    trace.chain_host_spill_count = step_chain_host_spills;
+    const auto step_t1           = std::chrono::steady_clock::now();
+    trace.total_elapsed_us       = std::chrono::duration<double, std::micro>(step_t1 - step_t0).count();
+    trace.ok                     = true;
 }
 
 void StepExecutor::run_live_step(const StepRequest& req, const LiveStepBuffers& bufs, StepExecTrace& trace,
@@ -3690,7 +4044,13 @@ void StepExecutor::run_live_step(const StepRequest& req, const LiveStepBuffers& 
     if (dispatch.plan()) {
         dispatch.run();
     }
-    last_tpc_binds_ = dispatch.binder_calls();
+    last_tpc_binds_              = dispatch.binder_calls();
+    last_sync_flush_count_       = dispatch.sync_flush_count();
+    last_async_flush_count_      = dispatch.async_flush_count();
+    last_chain_host_spill_count_ = dispatch.chain_host_spill_count();
+    trace.sync_flush_count       = last_sync_flush_count_;
+    trace.async_flush_count      = last_async_flush_count_;
+    trace.chain_host_spill_count = last_chain_host_spill_count_;
 }
 
 StepExecTrace StepExecutor::execute_live_step(const StepRequest& req, const LiveStepBuffers& bufs) const {
@@ -3704,10 +4064,13 @@ bool StepExecutor::execute_live_step_status(const StepRequest& req, const LiveSt
     StepExecTrace trace{};  // the step's outcome only: the records stay in the kept plan
     run_live_step(req, bufs, trace, false);
     if (out != nullptr) {
-        out->ok         = trace.ok;
-        out->aborted    = trace.aborted;
-        out->error      = trace.errors.empty() ? std::string() : trace.errors.front();
-        out->elapsed_us = trace.total_elapsed_us;
+        out->ok                     = trace.ok;
+        out->aborted                = trace.aborted;
+        out->error                  = trace.errors.empty() ? std::string() : trace.errors.front();
+        out->elapsed_us             = trace.total_elapsed_us;
+        out->sync_flush_count       = trace.sync_flush_count;
+        out->async_flush_count      = trace.async_flush_count;
+        out->chain_host_spill_count = trace.chain_host_spill_count;
     }
     return trace.ok;
 }

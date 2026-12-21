@@ -161,9 +161,9 @@ server_cmd() {
     device_flags "$modules"
     # Keep --network host: RDMA netns visibility requires it so hlibv_get_device_list
     # finds uverbs0-3 when BANZ_DSV41_ROCE_FP32=1 (--network none hides them).
-    CMD=(docker run -d --name "$(container_name "$copy")" --restart no --network host "${DEV[@]}"
+    CMD=(docker run -d --name "$(container_name "$copy")" --restart no --network host --ipc host --cap-add=SYS_NICE --cap-add=IPC_LOCK "${DEV[@]}"
          -e "HABANA_VISIBLE_MODULES=$modules" -e "BANZ_ALLOWED_MODULES=$modules" -e "LD_LIBRARY_PATH=$RUNNER_LIB_DIR:/usr/lib/habanalabs"
-         -e "DSV41_LAYOUT=$LAYOUT" -e "DSV41_COPY=$copy" -e "BANZ_DSV41_VISION=$BANZ_DSV41_VISION"
+         -e "DSV41_LAYOUT=$LAYOUT" -e "DSV41_COPY=$copy" -e "BANZ_DSV41_VISION=$BANZ_DSV41_VISION" -e "BANZ_DSV41_USE_BEST_CFG=${BANZ_DSV41_USE_BEST_CFG:-1}"
          -e "BANZ_DSV41_LONG_SLOT=$BANZ_DSV41_LONG_SLOT"
          -v /mnt/fastmodels:/mnt/fastmodels:ro -v /mnt/data1/banz-packs:/mnt/data1/banz-packs:ro
          -v "$MODEL_DIR:$MODEL_DIR:ro" -v "$LOG_DIR:/var/log/banz-f1")
@@ -173,8 +173,10 @@ server_cmd() {
     [[ -z "$cpus" ]] || CMD+=(--cpuset-cpus "$cpus")
     CMD+=("$IMAGE" "$SERVER_BIN" --serve --live --backend runner --bind "0.0.0.0:$port"
           --model "$MODEL_NAME" --spec "$SPEC" --tokenizer "$TOKENIZER" --weights "$PACK"
-          --tp "$TP" --rank 0 --runner-bin "$RUNNER_WRAP" --runner-startup-timeout-secs 900 --runner-watchdog-timeout-secs 120 --runner-prefill-timeout-secs 900
-          --max-context-tokens "$MAX_CONTEXT" --reasoning-effort high)
+          --tp "$TP" --rank 0 --runner-bin "$RUNNER_WRAP" --runner-startup-timeout-secs 900 --runner-watchdog-timeout-secs 180 --runner-prefill-timeout-secs 900
+          --max-context-tokens "$MAX_CONTEXT" --host-kv-gib "${HOST_KV_GIB:-64}"
+          --prefill-budget-tokens "${PREFILL_BUDGET_TOKENS:-8192}"
+          --enable-prefix-prefill-skip --preserve-thinking --reasoning-effort high)
 }
 
 router_cmd() {
@@ -224,4 +226,5 @@ main() {
 }
 
 main "$@"
+
 

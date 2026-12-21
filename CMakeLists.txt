@@ -70,7 +70,7 @@ add_library(banz_f1 SHARED
     engine/src/c_abi.cpp
 )
 
-# Guard against orphaned C++20 engine sources (internal Track C P1-30).
+# Guard against orphaned C++20 engine sources (Opus Track C P1-30).
 add_library(banz_hbm_stream_scheduler STATIC engine/src/hbm_stream_scheduler.cpp)
 get_target_property(_BANZ_SCHED_SRCS banz_hbm_stream_scheduler SOURCES)
 file(GLOB _BANZ_ENGINE_SRCS CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/engine/src/*.cpp")
@@ -244,6 +244,31 @@ if(BANZ_BUILD_DECODE_ELFS)
     banz_decode_variant(banz_greedy_token_bf16 batched_sampler_penalty_bf16 -DBANZ_GREEDY_TOKEN_ONLY=1)
     add_custom_target(banz_decode_selection DEPENDS ${decode_dir}/moe_router_topk_bf16.o
                       ${decode_dir}/banz_greedy_token_bf16.o)
+    set(decode_dir ${CMAKE_CURRENT_BINARY_DIR}/dsv41_elfs)
+    set(dsv41_elf_outputs)
+    foreach(dsv41_kernel IN ITEMS
+            banz_dsv4_moe_active_plan_i32
+            banz_dsv4_mxfp4_vmoe_bf16
+            banz_dsv4_mxfp4_vmoe_f8
+            banz_dsv4_mxfp4_unpack_sram_f8_pc
+            banz_dsv4_mxfp8_to_f8_pc
+            banz_dsv4_bf16_to_f8_row
+            banz_dsv41_idx_q_to_f8
+            banz_dsv41_idx_mme_reduce_f32
+            banz_dsv4_kv_prep_fused_bf16
+            banz_dsv4_mhc_pre_fused_bf16
+            banz_dsv4_shared_mid_f8
+            banz_dsv4_dec_attn_glue_bf16
+            banz_dsv4_dec_dq_pcie_send_bf16
+            banz_dsv4_dec_hc_fused_fp8
+            banz_dsv4_dec_mla_pv_oq_bf16
+            banz_dsv4_dec_rmw_2op_f8
+            banz_dsv4_dec_route_rmw_i32
+            banz_ondev_spec_verify_i32)
+        banz_decode_object(${dsv41_kernel} -I${CMAKE_CURRENT_SOURCE_DIR}/kernels/common)
+        list(APPEND dsv41_elf_outputs ${decode_dir}/${dsv41_kernel}.o)
+    endforeach()
+    add_custom_target(banz_dsv41_elfs DEPENDS ${dsv41_elf_outputs})
     set(decode_dir ${CMAKE_CURRENT_BINARY_DIR}/decode_elfs)
     if(BANZ_BUILD_C2_DECODE)
         set(c2_flags -DBANZ_C2_BROADCAST_SCALES=1 -DBANZ_F8MAC_TWO_GROUPS=1 -DBANZ_F8MAC_DIRECT_ROUTE=1)
@@ -572,6 +597,17 @@ if(BANZ_BUILD_TESTS)
     target_link_libraries(banz_dsv41_engram_h2d PRIVATE banz_f1)
     target_compile_options(banz_dsv41_engram_h2d PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
 
+    add_executable(banz_engram_keeper tools/banz_engram_keeper.cpp)
+    target_link_libraries(banz_engram_keeper PRIVATE banz_f1)
+    target_compile_options(banz_engram_keeper PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+
+    add_executable(test_engram_residency engine/tests/test_engram_residency.cpp)
+    target_include_directories(test_engram_residency PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_engram_residency PRIVATE banz_f1)
+    target_compile_options(test_engram_residency PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME test_engram_residency COMMAND test_engram_residency
+             "${CMAKE_CURRENT_BINARY_DIR}/test_scratch/engram_residency")
+
     # docs/plans/dsv41-step-driver.md step 3 (e2 HANDOFF C1): the 1214 rank driver runs the layer 0 probe through the
     # live dispatch on the recording port at TP4.
     add_executable(test_dsv41_driver engine/tests/test_dsv41_driver.cpp)
@@ -584,6 +620,75 @@ if(BANZ_BUILD_TESTS)
     target_link_libraries(test_dsv41_fast_path PRIVATE banz_f1)
     target_compile_options(test_dsv41_fast_path PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
     add_test(NAME test_dsv41_fast_path COMMAND test_dsv41_fast_path ${CMAKE_CURRENT_SOURCE_DIR})
+
+    add_executable(test_dsv41_arc_wave engine/tests/test_dsv41_arc_wave.cpp)
+    target_include_directories(test_dsv41_arc_wave PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_dsv41_arc_wave PRIVATE banz_f1)
+    target_compile_options(test_dsv41_arc_wave PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME test_dsv41_arc_wave COMMAND test_dsv41_arc_wave)
+
+    add_executable(test_dsv41_swarm_prefix engine/tests/test_dsv41_swarm_prefix.cpp)
+    target_include_directories(test_dsv41_swarm_prefix PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_dsv41_swarm_prefix PRIVATE banz_f1)
+    target_compile_options(test_dsv41_swarm_prefix PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME test_dsv41_swarm_prefix COMMAND test_dsv41_swarm_prefix)
+
+    add_executable(test_dsv41_cp4_prefill engine/tests/test_dsv41_cp4_prefill.cpp)
+    target_include_directories(test_dsv41_cp4_prefill PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_dsv41_cp4_prefill PRIVATE banz_f1)
+    target_compile_options(test_dsv41_cp4_prefill PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME test_dsv41_cp4_prefill COMMAND test_dsv41_cp4_prefill)
+
+    add_executable(test_dsv41_direct_decode engine/tests/test_dsv41_direct_decode.cpp)
+    target_include_directories(test_dsv41_direct_decode PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_dsv41_direct_decode PRIVATE banz_f1)
+    target_compile_options(test_dsv41_direct_decode PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME test_dsv41_direct_decode COMMAND test_dsv41_direct_decode)
+
+    # The EP4 and TP4-sharded routed expert layouts of a 1214 pack, from the pack tag to the Direct Decode launches.
+    add_executable(test_dsv41_tp4_moe_loader engine/tests/test_dsv41_tp4_moe_loader.cpp)
+    target_include_directories(test_dsv41_tp4_moe_loader PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_dsv41_tp4_moe_loader PRIVATE banz_f1)
+    target_compile_options(test_dsv41_tp4_moe_loader PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME test_dsv41_tp4_moe_loader COMMAND test_dsv41_tp4_moe_loader ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(test_dsv41_tp4_moe_loader PROPERTIES
+                         ENVIRONMENT "BANZ_TEST_SCRATCH=${CMAKE_CURRENT_BINARY_DIR}/test_scratch")
+
+    add_executable(test_qwen4_direct_decode engine/tests/test_qwen4_direct_decode.cpp)
+    target_include_directories(test_qwen4_direct_decode PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_qwen4_direct_decode PRIVATE banz_f1)
+    target_compile_options(test_qwen4_direct_decode PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME test_qwen4_direct_decode COMMAND test_qwen4_direct_decode)
+
+    add_executable(test_ondev_spec_loop engine/tests/test_ondev_spec_loop.cpp)
+    target_include_directories(test_ondev_spec_loop PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_ondev_spec_loop PRIVATE banz_f1)
+    target_compile_options(test_ondev_spec_loop PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME test_ondev_spec_loop COMMAND test_ondev_spec_loop)
+
+    add_executable(test_dsv41_direct_mtp engine/tests/test_dsv41_direct_mtp.cpp)
+    target_include_directories(test_dsv41_direct_mtp PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_dsv41_direct_mtp PRIVATE banz_f1)
+    target_compile_options(test_dsv41_direct_mtp PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME test_dsv41_direct_mtp COMMAND test_dsv41_direct_mtp)
+
+    add_executable(test_dsv41_cp4_direct_chain engine/tests/test_dsv41_cp4_direct_chain.cpp)
+    target_include_directories(test_dsv41_cp4_direct_chain PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_dsv41_cp4_direct_chain PRIVATE banz_f1)
+    target_compile_options(test_dsv41_cp4_direct_chain PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME test_dsv41_cp4_direct_chain COMMAND test_dsv41_cp4_direct_chain)
+
+    add_executable(test_dsv41_tp4_moe engine/tests/test_dsv41_tp4_moe.cpp)
+    target_include_directories(test_dsv41_tp4_moe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_dsv41_tp4_moe PRIVATE banz_f1)
+    target_compile_options(test_dsv41_tp4_moe PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME test_dsv41_tp4_moe COMMAND test_dsv41_tp4_moe)
+
+    add_executable(test_unified_kv_pool engine/tests/test_unified_kv_pool.cpp)
+    target_include_directories(test_unified_kv_pool PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_unified_kv_pool PRIVATE banz_f1)
+    target_compile_options(test_unified_kv_pool PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME test_unified_kv_pool COMMAND test_unified_kv_pool)
 
     # e2 HANDOFF C3: the rank order all-reduce of the 1214 parity runs and the driver's collective callback.
     add_executable(test_rank_reduce engine/tests/test_rank_reduce.cpp)

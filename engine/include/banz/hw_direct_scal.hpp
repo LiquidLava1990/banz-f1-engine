@@ -14,6 +14,7 @@
 #include <cstdint>
 #include <deque>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <thread>
@@ -553,6 +554,88 @@ struct ChainOpSpecLayoutProbe {
 };
 static_assert(sizeof(ChainOpSpec) == sizeof(ChainOpSpecLayoutProbe),
               "ChainOpSpec layout must match ChainOpSpecLayoutProbe (signal_sob_slot in padding; wait_sob_mask appended)");
+// Variable 256B-aligned byte-offset ring allocator for asynchronous transient ECB images.
+// Eliminates fixed-slot internal fragmentation (e.g. 120 KiB chains wasting 1 MiB slots) and
+// tracks exact in-flight byte spans against monotonic compute0 completion group targets.
+struct TempEcbRing {
+    struct Span {
+        uint32_t beg    = 0u;
+        uint32_t end    = 0u;
+        uint64_t target = 0ULL;
+    };
+    struct Reservation {
+        uint32_t beg      = 0u;
+        uint32_t end      = 0u;
+        uint64_t wait_tgt = 0ULL;
+    };
+
+    uint32_t         cursor    = 0u;
+    bool             monotonic = true;
+    std::deque<Span> inflight;
+
+    void clear() noexcept {
+        cursor    = 0u;
+        monotonic = true;
+        inflight.clear();
+    }
+    bool empty() const noexcept { return inflight.empty(); }
+    size_t size() const noexcept { return inflight.size(); }
+
+    uint64_t max_target() const noexcept {
+        if (inflight.empty()) return 0ULL;
+        if (monotonic) return inflight.back().target;
+        uint64_t t = 0ULL;
+        for (const auto& sp : inflight) {
+            if (sp.target > t) t = sp.target;
+        }
+        return t;
+    }
+
+    // Computes the next contiguous 256B-aligned span `[beg, end)` inside `[0, ring_bytes)` and
+    // the highest in-flight completion target overlapping `[beg, end)` (0 if immediately free).
+    // Does not mutate ring state so a failed wait/submit leaves the ring uncorrupted.
+    Reservation reserve(uint32_t ring_bytes, uint32_t alloc_bytes) const noexcept {
+        if (ring_bytes == 0u || alloc_bytes == 0u || alloc_bytes > ring_bytes) {
+            return Reservation{0u, 0u, 0ULL};
+        }
+        uint32_t beg = cursor;
+        if (beg > ring_bytes || beg + alloc_bytes > ring_bytes) {
+            beg = 0u;
+        }
+        const uint32_t end = beg + alloc_bytes;
+        uint64_t wait_tgt = 0ULL;
+        for (const auto& sp : inflight) {
+            if (sp.beg < end && beg < sp.end) {
+                if (sp.target > wait_tgt) wait_tgt = sp.target;
+            }
+        }
+        return Reservation{beg, end, wait_tgt};
+    }
+
+    void retire_up_to(uint64_t completed_target) noexcept {
+        while (!inflight.empty() && inflight.front().target <= completed_target) {
+            inflight.pop_front();
+        }
+        if (!monotonic) {
+            for (auto it = inflight.begin(); it != inflight.end(); ) {
+                if (it->target <= completed_target) {
+                    it = inflight.erase(it);
+                } else {
+                    ++it;
+                }
+            }
+            if (inflight.empty()) monotonic = true;
+        }
+    }
+
+    void commit(uint32_t ring_bytes, uint32_t beg, uint32_t end, uint64_t target) {
+        if (!inflight.empty() && target < inflight.back().target) {
+            monotonic = false;
+        }
+        cursor = (end >= ring_bytes) ? 0u : end;
+        inflight.push_back(Span{beg, end, target});
+    }
+};
 } // namespace detail
 
 struct ChainBuildOptions {
@@ -774,6 +857,12 @@ bool build_prepared_chain_single_ccb(const PreparedChain& ch,
                                      CommandStreamBuilder& out_ccb,
                                      std::string* err_msg = nullptr);
 
+// Opaque reusable scratch buffers for `compile_chain_images` (defined in `hw_direct_scal.cpp`).
+struct ChainCompileScratch;
+struct ChainCompileScratchDeleter {
+    void operator()(ChainCompileScratch* p) const noexcept;
+};
+
 // Thread-safety: single-owner-thread per DirectScalCard instance (except atomic poisoned_ reads/latches).
 class DirectScalCard {
 public:
@@ -935,6 +1024,8 @@ public:
     bool     has_qman_chain_sync() const noexcept { return chain_sync_.ready; }
     // Lazily initializes PreparedChain Sync Manager state (`chain_sync_.num_tpc` / `num_mme`).
     bool     init_chain_sync(std::string* err_msg = nullptr);
+    // Lazily initializes and exports the active `ChainSyncConfig` for clean Host-ECB compilers.
+    bool     get_chain_sync_config(ChainSyncConfig& out, std::string* err_msg = nullptr);
     // Exact SCAL `numEngines` used by `prepare_chain` (falls back to `*_completions_` before init).
     uint32_t chain_num_tpc() const noexcept {
         return chain_sync_.ready ? chain_sync_.num_tpc : tpc_completions_;
@@ -959,14 +1050,18 @@ public:
                            std::string* err_msg = nullptr,
                            double timeout_ms = 5000.0);
     // Compiles and executes a transient multi-op chain synchronously using the pre-allocated
-    // 4 MiB ECB staging buffer (`ecb_hbm_dev_va_`) with zero SCAL pool allocations.
+    // host_shared ECB staging buffer (`ecb_size_`, default 64 MiB via BANZ_TEMP_ECB_MIB in [4, 128] MiB
+    // with graceful fallback down to 4 MiB) with zero SCAL pool allocations.
     bool launch_temp_chain_sync(const std::vector<ChainOpSpec>& ops,
                                 const ChainBuildOptions& opts = {},
                                 std::string* err_msg = nullptr,
                                 double timeout_ms = 5000.0);
     // Compiles and submits a transient multi-op chain asynchronously on force-ordered compute0
-    // using ping-pong 2 MiB halves of `ecb_hbm_dev_va_` (zero SCAL pool allocs, zero host stall).
-    // Falls back cleanly to `launch_temp_chain_sync` if `total_bytes > ecb_size_/2` or `!has_async_chain()`.
+    // using a 256B-aligned variable byte-offset ring in host_shared (`ecb_size_`, default 64 MiB via
+    // BANZ_TEMP_ECB_MIB in [4, 128] MiB) with direct zero-PDMA host_shared execution
+    // (BANZ_TEMP_ECB_HOST_DIRECT=0 opts back into H2D staging) and non-blocking CG completion polling
+    // (zero SCAL pool allocs, zero fixed-slot waste).
+    // Falls back cleanly to `launch_temp_chain_sync` if `total_bytes > ring_bytes/2` or `!has_async_chain()`.
     bool launch_temp_chain_async(const std::vector<ChainOpSpec>& ops,
                                  const ChainBuildOptions& opts = {},
                                  std::string* err_msg = nullptr,
@@ -1059,6 +1154,7 @@ private:
                            uint64_t* out_target, double* submit_us, std::string* err_msg,
                            uint64_t cg_inc = 1ULL);
     bool wait_stream_cg(StreamCtx& ctx, uint64_t target, double timeout_ms, std::string* err_msg);
+    bool try_poll_compute_cg(uint64_t target, uint64_t* out_cur_val = nullptr) noexcept;
 
     bool build_tpc_image(const TpcLaunchParams& params,
                          bool invalidate_icache,
@@ -1161,14 +1257,14 @@ private:
     uint64_t          abort_epoch_ = 0ULL;
     std::atomic<bool> poisoned_{false};
 
-    static constexpr uint32_t kTempEcbSlots = 8u;
-    uint64_t kernel_epoch_          = 1ULL;
-    uint64_t async_chain_target_    = 0ULL;  // compute0 target of the last launch_chain_async not yet waited on
-    uint64_t temp_ecb_targets_[kTempEcbSlots] = {}; // compute0 targets of ring-buffered async temp ECB slots
-    uint8_t  temp_ecb_slot_         = 0u;
-    uint64_t last_tpc_isa_va_       = 0ULL;
-    uint64_t last_recipe_base0_tpc_ = 0ULL;
-    uint64_t last_recipe_base0_mme_ = 0ULL;
+    uint64_t            kernel_epoch_            = 1ULL;
+    uint64_t            async_chain_target_      = 0ULL;  // compute0 target of the last launch_chain_async not yet waited on
+    detail::TempEcbRing temp_ecb_ring_{};                 // 256B-aligned variable byte-offset async temp ECB ring
+    bool                chain_group_equal_waits_ = false; // cached BANZ_GROUP_EQUAL_WAITS at open()
+    bool                chain_fold_box_          = false; // cached BANZ_INLINE_FIRST_BOX at open()
+    uint64_t            last_tpc_isa_va_         = 0ULL;
+    uint64_t            last_recipe_base0_tpc_   = 0ULL;
+    uint64_t            last_recipe_base0_mme_   = 0ULL;
 
     void*    host_pool_       = nullptr;
     void*    hbm_pool_        = nullptr;
@@ -1186,7 +1282,12 @@ private:
     uint32_t ecb_core_addr_     = 0u;
     uint64_t ecb_hbm_dev_va_    = 0u;
     uint32_t ecb_hbm_core_addr_ = 0u;
-    uint32_t ecb_size_          = 4u * 1024u * 1024u;
+    uint32_t ecb_size_          = 64u * 1024u * 1024u;
+    uint32_t ecb_hbm_size_      = 0u;
+
+    CompiledChainImages temp_compiled_{};
+    CommandStreamBuilder reusable_ccb_{};
+    std::unique_ptr<ChainCompileScratch, ChainCompileScratchDeleter> compile_scratch_;
 
     void*    scratch_host_    = nullptr;
     uint64_t scratch_dev_va_  = 0u;

@@ -19,15 +19,22 @@ struct Scored {
 };
 
 // Finite candidates scaled by 1 / temperature, best first, lowest id on ties.
-std::vector<Scored> sorted_scores(std::span<const int32_t> ids, std::span<const float> logits, float inv_temp) {
-    std::vector<Scored> live;
-    live.reserve(ids.size());
+void fill_sorted_scores(std::span<const int32_t> ids, std::span<const float> logits, float inv_temp,
+                        size_t top_k_limit, std::vector<Scored>& live) {
+    live.clear();
+    if (live.capacity() < ids.size()) live.reserve(ids.size());
     for (size_t i = 0u; i < ids.size(); ++i) {
         if (ids[i] >= 0 && std::isfinite(logits[i])) live.push_back({logits[i] * inv_temp, ids[i]});
     }
-    std::sort(live.begin(), live.end(),
-              [](const Scored& a, const Scored& b) { return (a.z != b.z) ? (a.z > b.z) : (a.id < b.id); });
-    return live;
+    const auto cmp = [](const Scored& a, const Scored& b) noexcept {
+        return (a.z != b.z) ? (a.z > b.z) : (a.id < b.id);
+    };
+    if (top_k_limit > 0u && top_k_limit < live.size()) {
+        std::partial_sort(live.begin(), live.begin() + std::ptrdiff_t(top_k_limit), live.end(), cmp);
+        live.resize(top_k_limit);
+    } else {
+        std::sort(live.begin(), live.end(), cmp);
+    }
 }
 
 // Count kept by the nucleus cut over softmax weights `w` (best first) at `top_p`.
@@ -130,15 +137,38 @@ void shape_dist(std::span<const int32_t> ids, std::span<const float> logits, con
                 SparseDist& out) {
     out.clear();
     if (ids.size() != logits.size()) return;
-    const bool greedy = shape.greedy();
-    std::vector<Scored> live = sorted_scores(ids, logits, greedy ? 1.0f : 1.0f / shape.temperature);
+    if (shape.greedy()) {
+        bool    found   = false;
+        float   best_z  = 0.0f;
+        int32_t best_id = -1;
+        for (size_t i = 0u; i < ids.size(); ++i) {
+            const int32_t id = ids[i];
+            const float   z  = logits[i];
+            if (id < 0 || !std::isfinite(z)) continue;
+            if (!found || z > best_z || (z == best_z && id < best_id)) {
+                found   = true;
+                best_z  = z;
+                best_id = id;
+            }
+        }
+        if (found) {
+            out.ids.push_back(best_id);
+            out.probs.push_back(1.0);
+        }
+        return;
+    }
+    thread_local std::vector<Scored> live;
+    thread_local std::vector<double> w;
+    const size_t top_k_lim = shape.top_k > 0 ? size_t(shape.top_k) : 0u;
+    fill_sorted_scores(ids, logits, 1.0f / shape.temperature, top_k_lim, live);
     if (live.empty()) return;
-    size_t keep = greedy ? 1u : live.size();
-    if (shape.top_k > 0) keep = std::min(keep, size_t(shape.top_k));
-    std::vector<double> w(keep);
+    const size_t keep = live.size();
+    w.resize(keep);
     for (size_t i = 0u; i < keep; ++i) w[i] = std::exp(double(live[i].z) - double(live[0].z));
     w.resize(nucleus_count(w, shape.top_p));
     const double total = std::accumulate(w.begin(), w.end(), 0.0);
+    out.ids.reserve(w.size());
+    out.probs.reserve(w.size());
     for (size_t i = 0u; i < w.size(); ++i) {
         out.ids.push_back(live[i].id);
         out.probs.push_back(w[i] / total);
@@ -192,14 +222,23 @@ ChainResult verify_chain(std::span<const SparseDist> p_rows, std::span<const Spa
 
 namespace {
 
-// (pred[prev] * proj) . succ[cand]; 0 when either side is not a token (the card's unary only fallback).
-float pair_score(const PairTables& t, const float* proj, int32_t prev, int32_t cand) noexcept {
-    if (!t.has(prev) || !t.has(cand)) return 0.0f;
-    const float* pr = t.pred + size_t(prev) * t.rank;
-    const float* sc = t.succ + size_t(cand) * t.rank;
+// Dot product with pre-multiplied w_prev[r] = pred[prev][r] * proj[r]; preserves exact FP32 accumulation order.
+inline float dot_premul(const float* w_prev, const float* sc, uint32_t rank) noexcept {
     float dot = 0.0f;
-    for (uint32_t r = 0u; r < t.rank; ++r) dot += pr[r] * proj[r] * sc[r];
+    for (uint32_t r = 0u; r < rank; ++r) dot += w_prev[r] * sc[r];
     return dot;
+}
+
+inline void prefetch_succ_row(const PairTables& t, int32_t cand) noexcept {
+#if defined(__GNUC__) || defined(__clang__)
+    if (!t.has(cand)) return;
+    const char*  p     = reinterpret_cast<const char*>(t.succ + size_t(cand) * t.rank);
+    const size_t bytes = size_t(t.rank) * sizeof(float);
+    for (size_t off = 0u; off < bytes; off += 64u) __builtin_prefetch(p + off, 0, 1);
+#else
+    (void)t;
+    (void)cand;
+#endif
 }
 
 } // namespace
@@ -209,17 +248,64 @@ uint32_t draw_walk(const PairTables& t, const WalkRows& rows, uint32_t steps, in
     q_rows.clear();
     if (!t.ready() || rows.k_in == 0u || !rows.ids || !rows.unary || !rows.proj) return 0u;
     const size_t n = std::min<size_t>(steps, guesses.size());
-    std::vector<float> score(rows.k_in);
+    if (q_rows.capacity() < n) q_rows.reserve(n);
+    thread_local std::vector<float> score;
+    thread_local std::vector<float> w_prev;
+    const uint32_t rank = t.rank;
+    if (w_prev.size() < rank) w_prev.resize(rank);
+    const bool greedy = shape.greedy();
+    if (!greedy && score.size() < rows.k_in) score.resize(rows.k_in);
+    constexpr uint32_t kPrefetchDist = 4u;
     int32_t prev = anchor;
     for (size_t s = 0u; s < n; ++s) {
         const std::span<const int32_t> ids(rows.ids + s * rows.k_in, rows.k_in);
         const float* unary = rows.unary + s * rows.k_in;
-        const float* proj = rows.proj + s * t.rank;
+        const float* proj  = rows.proj + s * rank;
+        const bool   has_prev = t.has(prev);
+        if (has_prev) {
+            const float* pr = t.pred + size_t(prev) * rank;
+            for (uint32_t r = 0u; r < rank; ++r) w_prev[r] = pr[r] * proj[r];
+            const uint32_t pre_lim = std::min(rows.k_in, kPrefetchDist);
+            for (uint32_t p = 0u; p < pre_lim; ++p) prefetch_succ_row(t, ids[p]);
+        }
+        if (greedy) {
+            bool    found   = false;
+            float   best_z  = 0.0f;
+            int32_t best_id = -1;
+            for (uint32_t k = 0u; k < rows.k_in; ++k) {
+                if (has_prev && k + kPrefetchDist < rows.k_in) prefetch_succ_row(t, ids[k + kPrefetchDist]);
+                const int32_t cid = ids[k];
+                if (!t.has(cid)) continue;
+                const float pair = has_prev ? dot_premul(w_prev.data(), t.succ + size_t(cid) * rank, rank) : 0.0f;
+                const float z    = unary[k] + pair;
+                if (!std::isfinite(z)) continue;
+                if (!found || z > best_z || (z == best_z && cid < best_id)) {
+                    found   = true;
+                    best_z  = z;
+                    best_id = cid;
+                }
+            }
+            if (!found || best_id < 0) break;
+            guesses[s] = best_id;
+            SparseDist q;
+            q.ids.push_back(best_id);
+            q.probs.push_back(1.0);
+            q_rows.push_back(std::move(q));
+            prev = best_id;
+            continue;
+        }
         for (uint32_t k = 0u; k < rows.k_in; ++k) {
-            score[k] = t.has(ids[k]) ? unary[k] + pair_score(t, proj, prev, ids[k]) : -INFINITY;
+            if (has_prev && k + kPrefetchDist < rows.k_in) prefetch_succ_row(t, ids[k + kPrefetchDist]);
+            const int32_t cid = ids[k];
+            if (!t.has(cid)) {
+                score[k] = -INFINITY;
+            } else {
+                const float pair = has_prev ? dot_premul(w_prev.data(), t.succ + size_t(cid) * rank, rank) : 0.0f;
+                score[k] = unary[k] + pair;
+            }
         }
         SparseDist q;
-        shape_dist(ids, score, shape, q);
+        shape_dist(ids, std::span<const float>(score.data(), rows.k_in), shape, q);
         const int32_t g = draw_from(q, lane_uniforms(key, base_pos + s, DrawStream::kDraft).a);
         if (g < 0) break;
         guesses[s] = g;

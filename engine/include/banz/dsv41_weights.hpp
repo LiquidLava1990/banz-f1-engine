@@ -10,6 +10,7 @@
 
 #include "banz/activation_plan.hpp"
 #include "banz/bnzw_loader.hpp"
+#include "banz/dsv41_moe_layout.hpp"
 #include "banz/layer_graph.hpp"
 
 #include <cstddef>
@@ -61,9 +62,19 @@ struct GemmSource {
     std::vector<BPiece> pieces;
 };
 
+// The routed experts the graph's rank holds: world * l + rank at the whole intermediate under kEpLocalExperts (96 x
+// 2304 at TP4), every expert at a 1 / world slice of it under kTpShardedExperts (384 x 576 at TP4).
+MoeRankShard moe_rank_shard(const ge::LayerGraph& graph);
+
+// The same from a spec, before any graph is compiled.
+MoeRankShard moe_rank_shard(const ge::ModelGraphSpec& spec, uint32_t world, uint32_t rank);
+
+// The model's routed expert grid at `world` ranks, as read_moe_pack_layout checks a pack against.
+MoeModelDims moe_model_dims(const ge::ModelGraphSpec& spec, uint32_t world);
+
 // Every expanded GEMM of a compiled 1214 graph at its rank and TP world: qkv_a (wq_a rows then wkv rows), q_b, wo_b,
 // the shared expert up (w1 then w3, each from every rank's piece in rank order) and down (w2 pieces by columns), and
-// the local experts e = world * l + rank (up: w1 rows then w3 rows per expert; down: w2 per expert).
+// the local experts MoeRankShard::expert_id(l) (up: w1 rows then w3 rows per expert; down: w2 per expert).
 std::vector<GemmSource> gemm_sources(const ge::LayerGraph& graph);
 
 // Every slot of a compiled 1214 graph (its layers, the embedding and the head): the BF16 GEMM B matrices, the TPC

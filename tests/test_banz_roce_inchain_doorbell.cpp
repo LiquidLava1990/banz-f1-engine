@@ -725,18 +725,18 @@ void test_fail_closed_rejections() {
         expect_fail(cfg, InChainFallbackReason::kSobOverflowOrMonotonicity);
     }
     {
-        // internal W22 P1-2: Odd calls_per_step must fail closed under kCausalPerCall too (bank parity!)
+        // Opus W22 P1-2: Odd calls_per_step must fail closed under kCausalPerCall too (bank parity!)
         auto cfg = make_valid_config(4u, 0u, 8192u, 91u, SobResetPolicy::kCausalPerCall, false, 1024u);
         expect_fail(cfg, InChainFallbackReason::kSobOverflowOrMonotonicity);
     }
     {
-        // internal W22 P1-2: Odd initial_wqe_pi must fail closed (WQE slot 1 targets bank 1 while call 0 waits bank 0!)
+        // Opus W22 P1-2: Odd initial_wqe_pi must fail closed (WQE slot 1 targets bank 1 while call 0 waits bank 0!)
         auto cfg = make_valid_config(4u, 0u, 8192u, 90u, SobResetPolicy::kCausalPerCall, false, 1024u);
         cfg.endpoints[0].initial_wqe_pi = 1u;
         expect_fail(cfg, InChainFallbackReason::kInvalidQpHandle);
     }
     {
-        // internal W22 P1-3: track_tx_sob=true must fail closed until TX SOB init/wait/reset is implemented!
+        // Opus W22 P1-3: track_tx_sob=true must fail closed until TX SOB init/wait/reset is implemented!
         auto cfg = make_valid_config(4u, 0u, 8192u, 90u, SobResetPolicy::kCausalPerCall, false, 1024u);
         cfg.sync.track_tx_sob = true;
         expect_fail(cfg, InChainFallbackReason::kInvalidSobMapping);
@@ -759,7 +759,7 @@ void test_fail_closed_rejections() {
 }
 
 // ============================================================================
-// Test 6: internal A1 P0 Transactional Snapshot/Rollback & Live FIFO CI Hygiene
+// Test 6: Astra A1 P0 Transactional Snapshot/Rollback & Live FIFO CI Hygiene
 // ============================================================================
 
 void test_astra_p0_snapshot_rollback_and_live_ci() {

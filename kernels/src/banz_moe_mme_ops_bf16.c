@@ -35,6 +35,7 @@
 //       flags bit 1 (2): per-column super-scale w_scales [N, num_kb, E] (FP4 consumer).
 //       flags bit 2 (4): residual add into out_bf16.
 //       flags bit 3 (8): skip slot_xsc (treat as 1.0f).
+//       flags bit 4 (16): skip out_bf16 store on invalid expert rows (e < 0 || e >= E; num_kb==1 fast path).
 //       Tensors: t0=partials([N,M_tot,num_kb]), t1=w_scales, t2=slot_exp(I32 [M_tot]),
 //                t3=slot_xsc(F32 [M_tot]), t4=out_bf16(BF16 [N,M_tot]), t5=dummy.
 //       SRFs: dim0=N (N%128==0), dim1=M_tot, dim2=num_kb (>=1), flags.
@@ -61,12 +62,41 @@
 //                t4=out_bf16(BF16 [H,T]), t5=dummy.
 //       SRFs: dim0=H (H%128==0), dim1=T, dim2=top_k (1..32), flags.
 //       Grid: dim0=H/128, dim1=T.
+//   - mode 6 (fused_up_rescale_swiglu_q32_f8):
+//       Fused post-Up-MME pipeline (0-ULP bit-exact vs Mode-2 rescale + dsv4_swiglu_q32 +
+//       dsv4_bf16_to_f8_row Mode 0): per-column/row BF16 rescale -> clamped SwiGLU * route_w ->
+//       UE8M0 Q32 fake-quant -> single-read VLM dynamic per-row FP8_143 quant + row_scale.
+//       flags bit 0 (1): single-expert col_scale (e = 0; e.g. EPLB replica or single-expert ovf).
+//       flags bit 1 (2): fixed-bucket expert mapping (e = m / dim2, requires dim2 > 0).
+//       flags bit 2 (4): skip route_w load (treat w = 1.0f).
+//       flags bit 3 (8): skip act_f8 / row_scale stores on invalid expert pad rows (e < 0 || e >= E).
+//       flags bit 4 (16): 8-row block-cyclic row distribution across TPCs (requires !(flags&2) &&
+//                         dim2 > 0; grid dim0 = dim2 = tpcs, box dim0 = 1).
+//       Tensors: t0=moe_gu(BF16 [2*I,M_tot]), t1=up_col_scale(F32 [2*I,E]),
+//                t2=slot_exp(I32 [M_tot]), t3=act_f8(U8/FP8 [I,M_tot]),
+//                t4=row_scales(F32 [M_tot,2]: row 0=x_row_scale in, row 1=act_row_scale out;
+//                              dim1==1 operates in-place on row 0),
+//                t5=route_w(F32 [M_tot]).
+//       SRFs: dim0=I (I%256==0, I<=6144), dim1=M_tot, dim2=m_exp (if flags&2) or tpcs (if flags&16),
+//             flags, fparam=limit.
+//       Grid: dim0=M_tot (or dim0=tpcs with box0=1 when flags&16).
+//   - mode 7 (fused_gather_f8_exact):
+//       Single-read VLM BF16 gather + exact per-row FP8_143 dynamic quant (0-ULP bit-exact vs
+//       Mode-0 gather + dsv4_bf16_to_f8_row Mode 0; skips HBM reads on tok < 0 pad rows).
+//       flags bit 3 (8): skip x_f8 / row_scale stores on invalid pad rows (tok < 0 || tok >= T).
+//       flags bit 4 (16): 8-row block-cyclic row distribution across TPCs (requires dim2 > 0;
+//                         grid dim0 = dim2 = tpcs, box dim0 = 1).
+//       Tensors: t0=x_in(BF16 [K,T]), t1=slot_tok(I32 [M_tot]), t2=dummy,
+//                t3=x_f8(U8/FP8 [K,M_tot]), t4=row_scale(F32 [M_tot]), t5=dummy.
+//       SRFs: dim0=K (K%256==0, K<=6144), dim1=M_tot, dim2=0 (or tpcs if flags&16), flags, fparam=0.
+//       Grid: dim0=M_tot (or dim0=tpcs with box0=1 when flags&16).
 //
 // Host Preconditions:
-//   - small_vlm = 0 (8 KiB static VLM g_sw_buf, .tpc_metadata[4] == 0x00).
+//   - small_vlm = 0 or 1 safe (12 KiB static VLM g_vlm_buf, .tpc_metadata[4] == 0x00).
 //   - l0cd = 0 on index/scale tensors and mode 1 w_fp8 (for 2x128B L0 coalescing).
 
 #include "../common/tpc_math_safe.h"
+#include "../common/banz_dsv4_lanes.h"
 #ifdef BANZ_NATIVE_PANEL_GU
 #include "../common/tpc_fp8_zip.h"
 // Native FP8 partials are [column bank, K panel, route]. Keep the
@@ -91,8 +121,10 @@ static inline float256 moe_native_sum(tensor p, tensor ws, int m, int col,
 }
 #endif
 
-// 8 KiB static VLM scratch (fits up to I = 2048 FP32 activated elems = 32 float64).
-static __local__ float64 g_sw_buf[32];
+// 12 KiB shared per-TPC VLM scratch (48 x 256 B < 16 KiB small_vlm budget, 0 spills).
+// Mode 3 stores up to 32 float64 vectors (I <= 2048); Modes 6 & 7 store up to 48 bfloat128
+// vectors (width <= 6144) for single-pass HBM reads.
+static __local__ bfloat128 g_vlm_buf[48];
 
 #ifdef BANZ_MOE_REPAIR_MASK
 #ifndef BANZ_MOE_FP32_GATE_UP
@@ -159,6 +191,47 @@ static inline float64 moe_rcp_pos_f32(float64 x) {
 static inline float64 moe_sanitize_f32(float64 x) {
   const uint64 ax = (uint64)x & 0x7FFFFFFFu;
   return v_f32_sel_geq_u32_b(ax, 0x7F800000u, (float64)0.0f, x);
+}
+
+static inline bfloat128 moe_sanitize_bf16(const bfloat128 v) {
+  const ushort128 ab = (ushort128)v & (unsigned short)0x7FFFu;
+  return v_bf16_sel_less_u16_b(ab, (unsigned short)0x7F80u, v, (bfloat128)(bf16)0.0f);
+}
+
+// Single-rounded FP32 -> round-to-odd BF16 (`SW_RZ`) so subsequent RHNE BF16 -> `fp8_143`
+// matches `banz_dsv4_bf16_to_f8_row.c` with 0-ULP / bit-exact parity.
+static inline bfloat128 moe_f8_scale_rto_bf16(const bfloat128 x, const float64 isc) {
+  const float128 f = v_convert_bf16_to_f32_all_b(x);
+  const float64 c0 = v_f32_min_b(v_f32_max_b(f.v1 * isc, -240.0f), 240.0f);
+  const float64 c1 = v_f32_min_b(v_f32_max_b(f.v2 * isc, -240.0f), 240.0f);
+  const uint64 u0  = (uint64)c0;
+  const uint64 u1  = (uint64)c1;
+  const uint64 r0  = v_u32_sel_eq_u32_b(u0 & 0xFFFFu, 0u, u0, u0 | 0x00010000u);
+  const uint64 r1  = v_u32_sel_eq_u32_b(u1 & 0xFFFFu, 0u, u1, u1 | 0x00010000u);
+  return convert_float128_to_bfloat128((float128){(float64)r0, (float64)r1}, SW_RZ);
+}
+
+// Finalize per-row `row_scale = max(amax, 1e-30f) / 240.0f` and emit FP8_143 row from `g_vlm_buf`.
+static inline void moe_f8_emit_vlm_row(tensor dst_f8,
+                                       tensor dst_sc,
+                                       const int m,
+                                       const int sc_row,
+                                       const int chunks256,
+                                       const bfloat128 vmax_bf) {
+  const float128 vf  = v_convert_bf16_to_f32_all_b(vmax_bf);
+  const float64 amax = moe_sanitize_f32(moe_reduce_max_f32(v_f32_max_b(vf.v1, vf.v2)));
+  const float64 sc   = v_f32_max_b(amax, 1.0e-30f) * (1.0f / 240.0f);
+  const float64 isc  = tpc_rcp_nonneg_f32(sc);
+  v_f32_st_tnsr_partial((int5){m, sc_row, 0, 0, 0}, dst_sc, sc, 0, 0, 0);
+  #pragma clang loop unroll(disable)
+  for (int c = 0; c < chunks256; ++c) {
+    const int vi = c << 1;
+    const bfloat128 q0 = moe_f8_scale_rto_bf16(g_vlm_buf[vi], isc);
+    const bfloat128 q1 = moe_f8_scale_rto_bf16(g_vlm_buf[vi + 1], isc);
+    const minifloat256 mf = convert_bfloat256_to_minifloat256(
+        (bfloat256){q0, q1}, SW_LINEAR | SW_RHNE | SW_CLIP_FP);
+    v_u8_st_tnsr((int5){c << 8, m, 0, 0, 0}, dst_f8, (uchar256)mf, 0);
+  }
 }
 
 // Mode 0 (flags&2 == 0): 256B raw gather copy (handles FP8 [K,T] or BF16 as U8 [2*K,T]).
@@ -461,10 +534,10 @@ static inline void moe_quant_or_swiglu(tensor t0,
             hi = v_convert_bf16_to_f32_all_b(convert_float128_to_bfloat128(hi, SW_RHNE));
           }
 #endif
-          g_sw_buf[vi + 0] = lo.v1;
-          g_sw_buf[vi + 1] = lo.v2;
-          g_sw_buf[vi + 2] = hi.v1;
-          g_sw_buf[vi + 3] = hi.v2;
+          g_vlm_buf[vi + 0] = (bfloat128)lo.v1;
+          g_vlm_buf[vi + 1] = (bfloat128)lo.v2;
+          g_vlm_buf[vi + 2] = (bfloat128)hi.v1;
+          g_vlm_buf[vi + 3] = (bfloat128)hi.v2;
           const float64 am01 = v_f32_max_b(v_f32_abs_b(lo.v1), v_f32_abs_b(lo.v2));
           const float64 am23 = v_f32_max_b(v_f32_abs_b(hi.v1), v_f32_abs_b(hi.v2));
           vmax = v_f32_max_b(vmax, v_f32_max_b(am01, am23));
@@ -509,8 +582,8 @@ static inline void moe_quant_or_swiglu(tensor t0,
           float64 v1;
           if (is_swiglu) {
             const int vi = (c << 2) + (p << 1);
-            v0 = g_sw_buf[vi];
-            v1 = g_sw_buf[vi + 1];
+            v0 = (float64)g_vlm_buf[vi];
+            v1 = (float64)g_vlm_buf[vi + 1];
           } else {
             const float128 xf = v_convert_bf16_to_f32_all_b(
                 v_bf16_ld_tnsr_b((int5){col + (p << 7), src_row, 0, 0, 0}, t0, 0));
@@ -673,6 +746,7 @@ static inline void moe_mode2_partial_accum(tensor partials,
   const int per_col = (flags & 2) != 0;
   const int res_add = (flags & 4) != 0;
   const int skip_xsc = (flags & 8) != 0;
+  const int skip_inv_store = (flags & 16) != 0;
 
   if ((int)get_dim_size(partials, 0) < n_dim ||
       (int)get_dim_size(partials, 2) < num_kb ||
@@ -692,6 +766,69 @@ static inline void moe_mode2_partial_accum(tensor partials,
     me = s_i32_min(me, (int)get_dim_size(slot_xsc, 0));
   }
   const float64 zf = (float64)0.0f;
+
+  // Fast path for single-shot BF16 per-column post-MME rescale (num_kb == 1, per_col, !f32_in, !res_add):
+  // - Uses SW_L0CS on full-256B `partials` loads so L0-cached `w_scales` stay 100% resident across rows.
+  // - Pairs adjacent rows of the same expert (`e0 == e1`) to halve `w_scales` L0 loads and overlap 2 HBM streams.
+  // - Optionally skips unused pad rows (`e < 0 || e >= num_e`) completely when `flags & 16` is set.
+  if (num_kb == 1 && per_col && !f32_in && !res_add) {
+    const bfloat128 zbf = (bfloat128)(bf16)0.0f;
+    #pragma clang loop unroll(disable)
+    for (int m = mb; m < me; ++m) {
+      const int e0 = (m < sexp_max) ? s_i32_ld_g(gen_addr((int5){m, 0, 0, 0, 0}, slot_exp)) : 0;
+      if (e0 < 0 || e0 >= num_e) {
+        if (!skip_inv_store) {
+          #pragma clang loop unroll(disable)
+          for (int nb = nb_beg; nb < nb_end; ++nb) {
+            v_bf16_st_tnsr((int5){nb << 7, m, 0, 0, 0}, out_bf16, zbf, 0);
+          }
+        }
+        continue;
+      }
+      const float xs0 = skip_xsc ? 1.0f : s_f32_ld_g(gen_addr((int5){m, 0, 0, 0, 0}, slot_xsc));
+      const float64 xv0 = (float64)xs0;
+      if (m + 1 < me) {
+        const int e1 = (m + 1 < sexp_max) ? s_i32_ld_g(gen_addr((int5){m + 1, 0, 0, 0, 0}, slot_exp)) : 0;
+        if (e1 == e0) {
+          const float xs1 = skip_xsc ? 1.0f : s_f32_ld_g(gen_addr((int5){m + 1, 0, 0, 0, 0}, slot_xsc));
+          const float64 xv1 = (float64)xs1;
+          #pragma clang loop unroll(disable)
+          for (int nb = nb_beg; nb < nb_end; ++nb) {
+            const int col = nb << 7;
+            const bfloat128 b0 = v_bf16_ld_tnsr_b((int5){col, m, 0, 0, 0}, partials, SW_L0CS);
+            const bfloat128 b1 = v_bf16_ld_tnsr_b((int5){col, m + 1, 0, 0, 0}, partials, SW_L0CS);
+            const float64 s0 = v_f32_ld_tnsr_b((int5){col, 0, e0, 0, 0}, w_scales, 0);
+            const float64 s1 = v_f32_ld_tnsr_b((int5){col + 64, 0, e0, 0, 0}, w_scales, 0);
+            const float128 p0 = convert_bfloat128_to_float128(b0, SW_LINEAR);
+            const float128 p1 = convert_bfloat128_to_float128(b1, SW_LINEAR);
+            const float64 y00 = (p0.v1 * s0) * xv0;
+            const float64 y01 = (p0.v2 * s1) * xv0;
+            const float64 y10 = (p1.v1 * s0) * xv1;
+            const float64 y11 = (p1.v2 * s1) * xv1;
+            v_bf16_st_tnsr((int5){col, m, 0, 0, 0}, out_bf16,
+                           convert_float128_to_bfloat128((float128){y00, y01}, SW_LINEAR | SW_RHNE), 0);
+            v_bf16_st_tnsr((int5){col, m + 1, 0, 0, 0}, out_bf16,
+                           convert_float128_to_bfloat128((float128){y10, y11}, SW_LINEAR | SW_RHNE), 0);
+          }
+          ++m;
+          continue;
+        }
+      }
+      #pragma clang loop unroll(disable)
+      for (int nb = nb_beg; nb < nb_end; ++nb) {
+        const int col = nb << 7;
+        const bfloat128 b0 = v_bf16_ld_tnsr_b((int5){col, m, 0, 0, 0}, partials, SW_L0CS);
+        const float64 s0 = v_f32_ld_tnsr_b((int5){col, 0, e0, 0, 0}, w_scales, 0);
+        const float64 s1 = v_f32_ld_tnsr_b((int5){col + 64, 0, e0, 0, 0}, w_scales, 0);
+        const float128 p0 = convert_bfloat128_to_float128(b0, SW_LINEAR);
+        v_bf16_st_tnsr((int5){col, m, 0, 0, 0}, out_bf16,
+                       convert_float128_to_bfloat128((float128){(p0.v1 * s0) * xv0, (p0.v2 * s1) * xv0},
+                                                     SW_LINEAR | SW_RHNE),
+                       0);
+      }
+    }
+    return;
+  }
 
   #pragma clang loop unroll(disable)
   for (int m = mb; m < me; ++m) {
@@ -892,6 +1029,228 @@ static inline void moe_repair(tensor x, tensor w, tensor ws, tensor gu,
 }
 #endif
 
+// Unified Modes 6 & 7: single-read 12 KiB VLM exact FP8_143 row-quantizer.
+//   is_fused_mid == 1 (Mode 6): Fused Up-Rescale + Clamped SwiGLU * route_w + UE8M0 Q32 + FP8_143 quant.
+//   is_fused_mid == 0 (Mode 7): Fused BF16 Gather + exact per-row FP8_143 quant.
+// Sharing one emission tail keeps .text well under 64 KiB with 0 spills and 0-ULP parity.
+static inline void moe_mode67_fused_f8(tensor t0,
+                                       tensor t1,
+                                       tensor t2,
+                                       tensor t3,
+                                       tensor t4,
+                                       tensor t5,
+                                       int is_fused_mid,
+                                       int width,
+                                       int m_tot,
+                                       int m_exp,
+                                       int flags,
+                                       float limit,
+                                       int5 beg,
+                                       int5 end) {
+  if (width <= 0 || (width & 255) != 0 || width > 6144 || m_tot <= 0 ||
+      (int)get_dim_size(t3, 0) < width) {
+    return;
+  }
+  const int single_exp     = is_fused_mid && ((flags & 1) != 0);
+  const int fixed_bkt      = is_fused_mid && (!single_exp) && ((flags & 2) != 0);
+  const int skip_rw        = is_fused_mid && ((flags & 4) != 0);
+  const int skip_inv_store = (flags & 8) != 0;
+  const int blk8_cyclic    = (!fixed_bkt) && ((flags & 16) != 0) && (m_exp > 0);
+  const int req_t0_w       = is_fused_mid ? (width << 1) : width;
+  if ((int)get_dim_size(t0, 0) < req_t0_w) {
+    return;
+  }
+  int num_e = 1;
+  if (is_fused_mid) {
+    if (fixed_bkt && m_exp <= 0) {
+      return;
+    }
+    num_e = (int)get_dim_size(t1, 1);
+    if ((int)get_dim_size(t1, 0) < req_t0_w || num_e <= 0) {
+      return;
+    }
+  }
+  const int out_sc_row = (is_fused_mid && (int)get_dim_size(t4, 1) > 1) ? 1 : 0;
+  int m_lim = s_i32_min(m_tot, s_i32_min((int)get_dim_size(t3, 1),
+                                         (int)get_dim_size(t4, 0)));
+  if (is_fused_mid) {
+    m_lim = s_i32_min(m_lim, (int)get_dim_size(t0, 1));
+    if (!single_exp && !fixed_bkt) {
+      m_lim = s_i32_min(m_lim, (int)get_dim_size(t2, 0));
+    }
+    if (!skip_rw) {
+      m_lim = s_i32_min(m_lim, (int)get_dim_size(t5, 0));
+    }
+  } else {
+    m_lim = s_i32_min(m_lim, (int)get_dim_size(t1, 0));
+  }
+  const int t_start = s_i32_max(beg[0], 0);
+  const int t_stop  = blk8_cyclic ? end[0] : (t_start + 1);
+  if (m_lim <= 0 || t_start >= t_stop) {
+    return;
+  }
+  if (!blk8_cyclic && t_start >= s_i32_min(end[0], m_lim)) {
+    return;
+  }
+
+  const int t_max      = (int)get_dim_size(t0, 1);
+  const int do_clamp   = (limit > 0.0f) ? 1 : 0;
+  const float neg_lim  = -limit;
+  const int chunks256  = width >> 8;
+  const uchar256 zu    = (uchar256)(unsigned char)0u;
+  const bfloat128 zbf  = (bfloat128)(bf16)0.0f;
+  const float64 min_sc = (float64)(1.0e-30f * (1.0f / 240.0f));
+
+  int e_cur  = 0;
+  int e_next = m_exp;
+  if (fixed_bkt) {
+    #pragma clang loop unroll(disable)
+    while (e_next <= t_start) {
+      e_next += m_exp;
+      ++e_cur;
+    }
+  }
+
+  #pragma clang loop unroll(disable)
+  for (int t = t_start; t < t_stop; ++t) {
+    int blk = blk8_cyclic ? t : 0;
+    #pragma clang loop unroll(disable)
+    for (;;) {
+      const int mb = blk8_cyclic ? (blk << 3) : t_start;
+      const int me = blk8_cyclic ? s_i32_min(mb + 8, m_lim) : s_i32_min(end[0], m_lim);
+      if (mb >= me) {
+        break;
+      }
+      #pragma clang loop unroll(disable)
+      for (int m = mb; m < me; ++m) {
+        if (fixed_bkt && m == e_next) {
+          ++e_cur;
+          e_next += m_exp;
+        }
+        int is_pad_row = 0;
+        int skip_row = 0;
+        int e = 0;
+        int tok = m;
+        float w = 1.0f;
+        if (is_fused_mid) {
+          e = single_exp ? 0 : (fixed_bkt ? e_cur : s_i32_ld_g(gen_addr((int5){m, 0, 0, 0, 0}, t2)));
+          is_pad_row = (e < 0 || e >= num_e);
+          if (!is_pad_row && !skip_rw) {
+            w = s_f32_ld_g(gen_addr((int5){m, 0, 0, 0, 0}, t5));
+          }
+          skip_row = (is_pad_row || (!skip_rw && w == 0.0f));
+        } else {
+          tok = s_i32_ld_g(gen_addr((int5){m, 0, 0, 0, 0}, t1));
+          is_pad_row = (tok < 0 || tok >= t_max);
+          skip_row = is_pad_row;
+        }
+
+        if (skip_row) {
+          if (!(skip_inv_store && is_pad_row)) {
+            v_f32_st_tnsr_partial((int5){m, out_sc_row, 0, 0, 0}, t4, min_sc, 0, 0, 0);
+            #pragma clang loop unroll(disable)
+            for (int c = 0; c < chunks256; ++c) {
+              v_u8_st_tnsr((int5){c << 8, m, 0, 0, 0}, t3, zu, 0);
+            }
+          }
+          continue;
+        }
+
+    bfloat128 vmax_bf = zbf;
+    if (is_fused_mid) {
+      const float xs = s_f32_ld_g(gen_addr((int5){m, 0, 0, 0, 0}, t4));
+      #pragma clang loop unroll(disable)
+      for (int c = 0; c < chunks256; ++c) {
+        const int col0 = c << 8;
+        const int col1 = col0 + 128;
+
+        const bfloat128 g0_raw = v_bf16_ld_tnsr_b((int5){col0, m, 0, 0, 0}, t0, SW_L0CS);
+        const bfloat128 g1_raw = v_bf16_ld_tnsr_b((int5){col1, m, 0, 0, 0}, t0, SW_L0CS);
+        const float64 cg00 = v_f32_ld_tnsr_b((int5){col0, e, 0, 0, 0}, t1, 0);
+        const float64 cg01 = v_f32_ld_tnsr_b((int5){col0 + 64, e, 0, 0, 0}, t1, 0);
+        const float64 cg10 = v_f32_ld_tnsr_b((int5){col1, e, 0, 0, 0}, t1, 0);
+        const float64 cg11 = v_f32_ld_tnsr_b((int5){col1 + 64, e, 0, 0, 0}, t1, 0);
+
+        const float128 gl0 = convert_bfloat128_to_float128(g0_raw, SW_LINEAR);
+        const float128 gl1 = convert_bfloat128_to_float128(g1_raw, SW_LINEAR);
+        const bfloat128 g0_rs = convert_float128_to_bfloat128(
+            (float128){v_f32_mul_b(gl0.v1 * cg00, xs), v_f32_mul_b(gl0.v2 * cg01, xs)},
+            SW_LINEAR | SW_RHNE);
+        const bfloat128 g1_rs = convert_float128_to_bfloat128(
+            (float128){v_f32_mul_b(gl1.v1 * cg10, xs), v_f32_mul_b(gl1.v2 * cg11, xs)},
+            SW_LINEAR | SW_RHNE);
+
+        float128 g0 = convert_bfloat128_to_float128(g0_rs, 0);
+        float128 g1 = convert_bfloat128_to_float128(g1_rs, 0);
+        if (do_clamp) {
+          g0.v1 = v_f32_min_b(g0.v1, limit);
+          g0.v2 = v_f32_min_b(g0.v2, limit);
+          g1.v1 = v_f32_min_b(g1.v1, limit);
+          g1.v2 = v_f32_min_b(g1.v2, limit);
+        }
+
+        float64 s00, s01, s10, s11;
+        TPC_SIGMOID_F32_QUAD(g0.v1, g0.v2, g1.v1, g1.v2, s00, s01, s10, s11);
+        const float64 silu00 = g0.v1 * s00;
+        const float64 silu01 = g0.v2 * s01;
+        const float64 silu10 = g1.v1 * s10;
+        const float64 silu11 = g1.v2 * s11;
+
+        const int vi = c << 1;
+        #pragma clang loop unroll(disable)
+        for (int p = 0; p < 2; ++p) {
+          const int ucol = width + col0 + (p << 7);
+          const bfloat128 u_raw = v_bf16_ld_tnsr_b((int5){ucol, m, 0, 0, 0}, t0, SW_L0CS);
+          const float64 cu0 = v_f32_ld_tnsr_b((int5){ucol, e, 0, 0, 0}, t1, 0);
+          const float64 cu1 = v_f32_ld_tnsr_b((int5){ucol + 64, e, 0, 0, 0}, t1, 0);
+          const float128 ul = convert_bfloat128_to_float128(u_raw, SW_LINEAR);
+          const bfloat128 u_rs = convert_float128_to_bfloat128(
+              (float128){v_f32_mul_b(ul.v1 * cu0, xs), v_f32_mul_b(ul.v2 * cu1, xs)},
+              SW_LINEAR | SW_RHNE);
+          float128 up = convert_bfloat128_to_float128(u_rs, 0);
+          if (do_clamp) {
+            up.v1 = v_f32_min_b(v_f32_max_b(up.v1, neg_lim), limit);
+            up.v2 = v_f32_min_b(v_f32_max_b(up.v2, neg_lim), limit);
+          }
+          const float64 slo = (p == 0) ? silu00 : silu10;
+          const float64 shi = (p == 0) ? silu01 : silu11;
+          g_vlm_buf[vi + p] = convert_float128_to_bfloat128(
+              (float128){v_f32_mul_b(slo * up.v1, w), v_f32_mul_b(shi * up.v2, w)}, SW_RHNE);
+        }
+      }
+
+      // Separate VLM-only Q32 fake-quant + absmax pass (zero sigmoid VRF pressure -> 0 spills).
+      const int chunks128 = chunks256 << 1;
+      #pragma clang loop unroll(disable)
+      for (int vi = 0; vi < chunks128; ++vi) {
+        const float128 hb = convert_bfloat128_to_float128(g_vlm_buf[vi], 0);
+        const bfloat128 q = moe_sanitize_bf16(convert_float128_to_bfloat128(dsv4_q32_chunk(hb), SW_RHNE));
+        g_vlm_buf[vi] = q;
+        vmax_bf = v_bf16_max_b(vmax_bf, v_bf16_abs_b(q));
+      }
+    } else {
+      #pragma clang loop unroll(disable)
+      for (int c = 0; c < chunks256; ++c) {
+        const int col0 = c << 8;
+        const bfloat128 x0 = moe_sanitize_bf16(v_bf16_ld_tnsr_b((int5){col0, tok, 0, 0, 0}, t0, SW_L0CS));
+        const bfloat128 x1 = moe_sanitize_bf16(v_bf16_ld_tnsr_b((int5){col0 + 128, tok, 0, 0, 0}, t0, SW_L0CS));
+        const int vi = c << 1;
+        g_vlm_buf[vi]     = x0;
+        g_vlm_buf[vi + 1] = x1;
+        vmax_bf = v_bf16_max_b(vmax_bf, v_bf16_max_b(v_bf16_abs_b(x0), v_bf16_abs_b(x1)));
+      }
+    }
+
+        moe_f8_emit_vlm_row(t3, t4, m, out_sc_row, chunks256, vmax_bf);
+      }
+      if (!blk8_cyclic) {
+        break;
+      }
+      blk += m_exp;
+    }
+  }
+}
+
 void main(tensor t0,
           tensor t1,
           tensor t2,
@@ -922,6 +1281,8 @@ void main(tensor t0,
     moe_mode2_partial_accum(t0, t1, t2, t3, t4, dim0, dim1, dim2, flags, beg, end);
   } else if (mode == 4) {
     moe_mode4_scatter_add(t0, t1, t2, t3, t4, dim0, dim1, dim2, flags, beg, end);
+  } else if (mode == 6 || mode == 7) {
+    moe_mode67_fused_f8(t0, t1, t2, t3, t4, t5, mode == 6, dim0, dim1, dim2, flags, fparam, beg, end);
   } else if (mode == 0 && (flags & 2) == 0) {
     moe_gather_u8(t0, t1, t2, t3, t4, t5, dim0, dim1, flags, beg, end);
   } else if (mode == 3 || (mode == 0 && (flags & 2) != 0)) {

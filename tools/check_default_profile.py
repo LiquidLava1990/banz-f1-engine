@@ -101,7 +101,7 @@ GLM53_EXPECTED_LEVERS: tuple[tuple[str, str, object, str, bool], ...] = (
     ("fused_kvq_scatter", "fused_kvq_scatter", True, "p2_p3_turbo_17", True),
     ("fused_kda_onorm", "fused_kda_onorm", True, "p2_p3_turbo_17", True),
     ("mla_attn_box1", "mla_attn_box1", True, "p2_p3_turbo_17", True),
-    # internal Deep Audit #1 A2 / P1-2: GLM runner never reads JSON `runner_levers`; `sync_from_registry`
+    # Opus Deep Audit #1 A2 / P1-2: GLM runner never reads JSON `runner_levers`; `sync_from_registry`
     # loads `prmoe_f8mac_grp = reg.prmoe_grp8_decode` (`false` in glm53_flash.json:406).
     ("prmoe_f8mac_grp", "prmoe_f8mac_grp", False, "p2_p3_turbo_17", True),
     ("split_half_ar", "split_half_ar", True, "p2_p3_turbo_17", True),
@@ -115,7 +115,7 @@ GLM53_EXPECTED_LEVERS: tuple[tuple[str, str, object, str, bool], ...] = (
     ("mme_prefill_flash_attn", "mme_prefill_flash_attn", True, "canonical_prod", True),
     ("slim_decode_swiglu_elf", "slim_swiglu", True, "pass5_safe", True),
     ("slim_decode_splitkv_short", "slim_splitkv_short", True, "pass5_safe", True),
-    # internal Deep Audit #1 A1 / P1-2: live GLM disables adaptive_spec_depth (off in
+    # Opus Deep Audit #1 A1 / P1-2: live GLM disables adaptive_spec_depth (off in
     # deploy/glm53_nodeb_runner_wrap.sh:16,:39 and start_champions.sh:105; 540 vs 289 t/s at C=16).
     ("adaptive_spec_depth", "adaptive_spec_depth", False, "pass5_safe", True),
     ("prompt_lookup_spec", "prompt_lookup_spec", True, "pass5_safe", True),
@@ -161,7 +161,7 @@ BINARY_LEVER_ALIASES: dict[str, tuple[str, ...]] = {
 # Levers that only exist on multi-card TP binaries (skipped if absent on TP1-only binary).
 TP_ONLY_BINARY_LEVERS = frozenset({"roce_deterministic"})
 
-# Canonical `spec["levers"]` aliases for model-specific expected lever names (internal Audit #1 P1-2).
+# Canonical `spec["levers"]` aliases for model-specific expected lever names (Opus Audit #1 P1-2).
 SPEC_LEVER_ALIASES: dict[tuple[str, str], tuple[str, ...]] = {
     ("glm53_flash", "prmoe_f8mac_grp"): ("prmoe_grp8_decode",),
 }
@@ -192,7 +192,7 @@ MODEL_RUNNER_HELPER_SOURCES: dict[str, tuple[str, ...]] = {
     ),
 }
 
-# Derived BF16 KV dequant shadow adds 16.0 b/e on top of 4.0 b/e INT4 KV (internal Audit #1 P1-4).
+# Derived BF16 KV dequant shadow adds 16.0 b/e on top of 4.0 b/e INT4 KV (Opus Audit #1 P1-4).
 DERIVED_BF16_DEQUANT_EXTRA_BITS = 16.0
 
 ENV_BOOL_RE = re.compile(r'read_bool_env_flag\s*\(\s*"[^"]+"\s*,\s*(true|false)\s*\)')
@@ -398,7 +398,7 @@ def _check_policy_locks(
         )
     )
 
-    # 2) Per-model spec JSON and runner struct locks (internal Audit #1 P2-3: strictly fail-closed
+    # 2) Per-model spec JSON and runner struct locks (Opus Audit #1 P2-3: strictly fail-closed
     #    whenever any required policy-lock key is absent, null, or malformed!).
     for mkey in models:
         spec = specs[mkey]
@@ -745,7 +745,7 @@ def parse_list_levers_output(stdout_text: str) -> tuple[dict[str, object], dict[
             table_keys.add(name)
             continue
         ls = line.lstrip()
-        # internal #44d P2-6 + #44d-2 P2-N4: canonical table rows always take priority, and
+        # Opus #44d P2-6 + #44d-2 P2-N4: canonical table rows always take priority, and
         # extension `k=v` levers are ONLY read after `extensions:` on non-bracketed lines
         # so stray stdout log lines cannot spoof extension-only levers (e.g. `prmoe_f8mac`).
         if "=" in line and not ls.startswith("===") and not ls.startswith("["):
@@ -790,7 +790,7 @@ def _expand_shell_token(token: str, env_defaults: dict[str, str]) -> str:
 def parse_deploy_wrapper(wrapper_path: Path) -> DeployWrapperConfig:
     """Parse a bash deploy wrapper (`deploy/*_runner_wrap.sh`) for live `--lever` & CLI flags.
 
-    Closes internal Deep Audit #1 P1-3 so Gate A verifies the actual production launch line
+    Closes Opus Deep Audit #1 P1-3 so Gate A verifies the actual production launch line
     (including default `${ENV:-val}` variable expansions) instead of stopping at JSON/C++.
     """
     text = wrapper_path.read_text(encoding="utf-8", errors="replace")
@@ -1167,7 +1167,7 @@ def _evaluate_deploy_wrapper(
             )
         )
 
-    # Prerequisite checks caught in internal Deep Audit #1 A1 + updated after internal P0-1
+    # Prerequisite checks caught in Opus Deep Audit #1 A1 + updated after Opus 3A P0-1
     # (kv_token_major_h2 makes c5_shared_m64_verify live both with and without --no-kv-deq-buf;
     # banz_mme_attn_tile_bf16.o is auto-loaded from --tpc-dir).
     no_kv_deq = bool(wrapper_cfg.cli_flags.get("no_kv_deq_buf", False))
@@ -1201,7 +1201,7 @@ def _evaluate_deploy_wrapper(
             )
         )
 
-    # 4) internal Deep Audit #1 P1-4: surface derived BF16 KV dequant buffers visibly!
+    # 4) Opus Deep Audit #1 P1-4: surface derived BF16 KV dequant buffers visibly!
     incr_kv_deq = wrapper_cfg.levers.get(
         "incr_kv_deq",
         runner_levers.get("incr_kv_deq", spec_levers.get("incr_kv_deq", False)),
@@ -1241,7 +1241,7 @@ def _evaluate_deploy_wrapper(
             )
         )
 
-    # 5) High-signal deploy audit warnings (internal Audit #1 P2-1, P2-6, A3).
+    # 5) High-signal deploy audit warnings (Opus Audit #1 P2-1, P2-6, A3).
     if wrapper_cfg.cli_flags.get("allow_experimental"):
         warnings.append(
             AuditWarning(
@@ -1317,7 +1317,7 @@ def verify_runner_binary_levers(
 ) -> list[BinaryCheck]:
     """Run `<binary> --list-levers --model-spec <spec> [extra_cli_args...]` CPU-only.
 
-    Closes the internal P0-2 and internal Deep Audit #1 P1-3 test gaps by validating effective
+    Closes the Opus #43 P0-2 and Opus Deep Audit #1 P1-3 test gaps by validating effective
     loaded levers including live deploy-wrapper `--lever` overrides when passed.
     """
     bname = binary_path.name
@@ -1520,7 +1520,7 @@ def _parse_binary_cli_specs(raw_specs: list[str], norm_models: list[str]) -> dic
                 raise ValueError(
                     f"ambiguous --binary {item!r} with multiple --models; use <model>=<path>"
                 )
-        # internal #44d P2-5: fail closed instead of silently ignoring unknown/unselected --binary keys.
+        # Opus #44d P2-5: fail closed instead of silently ignoring unknown/unselected --binary keys.
         if mkey not in selected:
             raise ValueError(
                 f"--binary model {mkey!r} (from {item!r}) is not in selected --models {norm_models}"
@@ -1574,7 +1574,7 @@ def run_default_profile_check(
             raise ValueError(f"unknown model {raw_m!r}; known: {sorted(model_files)}")
         norm_models.append(k)
 
-    # internal #44d P2-5: also reject unknown/unselected binary keys when called via Python API.
+    # Opus #44d P2-5: also reject unknown/unselected binary keys when called via Python API.
     if binaries:
         selected = set(norm_models)
         unknown_bins = [bk for bk in binaries if bk not in selected]
@@ -1604,7 +1604,7 @@ def run_default_profile_check(
         runner_levers = (
             spec.get("runner_levers", {}) if isinstance(spec.get("runner_levers"), dict) else {}
         )
-        # internal Deep Audit #1 A2 / P1-2: flag non-empty `runner_levers` blocks whose C++ runner
+        # Opus Deep Audit #1 A2 / P1-2: flag non-empty `runner_levers` blocks whose C++ runner
         # never parses `"runner_levers"` (so editing the block silently has zero runtime effect).
         active_rlever_keys = [k for k in runner_levers if k not in ("opt_in_notes", "notes")]
         if active_rlever_keys:
@@ -1677,7 +1677,7 @@ def run_default_profile_check(
                 )
             )
 
-        # Resolve and inspect deploy wrapper (internal Deep Audit #1 P1-3 & P1-4).
+        # Resolve and inspect deploy wrapper (Opus Deep Audit #1 P1-3 & P1-4).
         # Auto-runs whenever the default deploy wrapper exists unless check_deploy_wrappers=False.
         wcfg: DeployWrapperConfig | None = None
         should_check_wrapper = check_deploy_wrappers is not False

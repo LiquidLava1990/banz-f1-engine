@@ -7,15 +7,22 @@
 #pragma once
 
 #include "banz_dsv41_batch_sched.hpp"
+#include "banz_dsv41_vision.hpp"
 #include "banz_dsv41_mtp.hpp"
 #include "banz_glm53_p3_helpers.hpp"
 #include "banz_topk_sampler.hpp"
+#include "banz/spec_goodput.hpp"
+#include "banz/suffix_draft.hpp"
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
+#include <cstdlib>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <mutex>
@@ -24,6 +31,8 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #if defined(__AVX2__)
@@ -76,13 +85,22 @@ struct TopkRow {
 inline std::vector<int32_t> best_ids(const std::vector<float>& logits, size_t k);
 
 struct BatchRow {
-    uint32_t slot_id     = 0u;
-    int32_t  position    = 0;
-    int32_t  token       = 0;
-    bool     want_logits = false;
-    bool     want_greedy = false;
-    bool     want_topk   = false;
-    bool     want_tap    = true;
+    uint32_t slot_id       = 0u;
+    int32_t  position      = 0;
+    int32_t  token         = 0;
+    bool     want_logits   = false;
+    bool     want_greedy   = false;
+    bool     want_topk     = false;
+    bool     want_tap      = true;
+    int32_t  rope_position = -1;  // < 0: equals `position`; >= 0: tree logical depth position P + depth
+    uint32_t tree_meta     = 0u;  // 0: linear causal; non-zero: ((node_idx & 7u) << 8u) | tree_mask8
+    const uint16_t* embed  = nullptr; // optional BF16 [hidden] vision token override
+};
+
+struct RollbackReq {
+    uint32_t                 slot_id   = 0u;
+    std::span<const int32_t> tail{};
+    uint64_t                 committed = 0u;
 };
 
 // Multi-row step interface consumed by BatchLoop (protocol v2).
@@ -162,6 +180,23 @@ public:
         (void)committed;
         return (err = "this stepper takes no speculative verify", false);
     }
+    // Batched multi-slot rollback (defaults to serial rollback_slot for fake/unit-test steppers).
+    virtual bool rollback_slots_batch(std::span<const RollbackReq> reqs, std::string& err) {
+        for (const RollbackReq& r : reqs) {
+            if (!rollback_slot(r.slot_id, r.tail, r.committed, err)) return false;
+        }
+        return true;
+    }
+    // Compacts winning speculative tree branch KV rows from physical slots [root_pos + src_node] into
+    // contiguous slots [root_pos + dst_slot]. Never called when Branch A wins (already contiguous: zero copy).
+    virtual bool compact_tree_kv(uint32_t slot_id, int32_t root_pos,
+                                 std::span<const mtp::KvCompactMove> moves, std::string& err) {
+        (void)slot_id;
+        (void)root_pos;
+        (void)moves;
+        (void)err;
+        return true;
+    }
     // Maximum safe truncation depth (ring - window) for bit-exact in-HBM prefix reuse; 0 disables reuse.
     virtual uint32_t max_prefix_truncate_room() const { return 0u; }
     // Resumes an idle slot at `committed` positions for in-HBM prefix reuse; restores n-gram state and
@@ -170,6 +205,11 @@ public:
                              bool clear_mtp, std::string& err) {
         (void)clear_mtp;
         return rollback_slot(slot_id, tail, committed, err);
+    }
+    // Optional cross-tick lookahead hint for the next prefill chunk's Engram prefetch.
+    virtual void set_next_prefill_hint(std::span<const BatchRow> next_rows, uint32_t next_bucket) {
+        (void)next_rows;
+        (void)next_bucket;
     }
 };
 
@@ -285,26 +325,36 @@ inline std::vector<int32_t> best_ids(const std::vector<float>& logits, size_t k)
     return ids;
 }
 
-// Batched multi-slot draft / commit descriptors (w74A batched MTP + w74B lossless sampled MTP).
+// Batched multi-slot draft / commit descriptors (w74A batched MTP + w74B lossless sampled MTP + W23B tree/conf-gate).
 struct DraftReq {
-    uint32_t                slot     = 0u;
-    int32_t                 p        = 0;
-    int32_t                 anchor   = 0;
-    uint32_t                depth    = 0u;
+    uint32_t                slot            = 0u;
+    int32_t                 p               = 0;
+    int32_t                 anchor          = 0;
+    uint32_t                depth           = 0u;
     banz::spec::SampleShape shape{};
     banz::spec::DrawKey     key{};
-    uint64_t                base_pos = 0u;
+    uint64_t                base_pos        = 0u;
+    uint64_t                chat_id         = 0u;
+    uint32_t                suffix_depth    = 0u;
+    bool                    allow_tree      = false;
+    uint32_t                max_tree_drafts = 0u;
+    uint32_t                max_depth       = 0u;  // room-bounded cap (up to block_size=5) for conf-gate promotion
+    uint32_t                draft_cap       = 0u;  // verify-bucket headroom cap for MtpDraft rows (0 => use depth)
 };
 
 struct DraftOut {
-    std::vector<int32_t>                tokens;
-    std::vector<banz::spec::SparseDist> q_rows;
+    std::vector<int32_t>                tokens{};
+    std::vector<banz::spec::SparseDist> q_rows{};
+    std::vector<float>                  cum_probs{};
+    mtp::DraftTree                      tree{};
 };
 
 struct CommitReq {
-    uint32_t slot = 0u;
-    int32_t  p    = 0;
-    uint32_t kept = 0u;
+    uint32_t                         slot        = 0u;
+    int32_t                          p           = 0;
+    uint32_t                         kept        = 0u;
+    bool                             from_suffix = false;
+    std::vector<mtp::KvCompactMove>  kv_copies{};
 };
 
 // Where drafts come from: the on-card DSpark stages (Wave 13) or a test's fake.
@@ -337,27 +387,70 @@ public:
 };
 
 struct SpecStats {
-    uint64_t drafted  = 0u;
-    uint64_t accepted = 0u;
-    uint64_t verifies = 0u;
+    uint64_t drafted            = 0u;
+    uint64_t accepted           = 0u;
+    uint64_t verifies           = 0u;
+    uint64_t suffix_hits        = 0u;
+    uint64_t suffix_drafted     = 0u;
+    uint64_t suffix_accepted    = 0u;
+    uint64_t tree_verifies      = 0u;
+    uint64_t tree_branch_b_wins = 0u;
+    uint64_t conf_pruned_rows   = 0u;
+    uint64_t conf_promoted_rows = 0u;
 };
 
 inline std::string format_mtp_stats(const SpecStats& s) {
-    return "[STATS] mtp accepted=" + std::to_string(s.accepted) + " drafted=" + std::to_string(s.drafted) +
-           " verifies=" + std::to_string(s.verifies);
+    std::string out = "[STATS] mtp accepted=" + std::to_string(s.accepted) +
+                      " drafted=" + std::to_string(s.drafted) +
+                      " verifies=" + std::to_string(s.verifies);
+    if (s.suffix_hits > 0u || s.suffix_drafted > 0u) {
+        out += " suffix_hits=" + std::to_string(s.suffix_hits) +
+               " suffix_accepted=" + std::to_string(s.suffix_accepted) +
+               " suffix_drafted=" + std::to_string(s.suffix_drafted);
+    }
+    if (s.tree_verifies > 0u) {
+        out += " tree_verifies=" + std::to_string(s.tree_verifies) +
+               " tree_branch_b_wins=" + std::to_string(s.tree_branch_b_wins);
+    }
+    if (s.conf_pruned_rows > 0u || s.conf_promoted_rows > 0u) {
+        out += " conf_pruned=" + std::to_string(s.conf_pruned_rows) +
+               " conf_promoted=" + std::to_string(s.conf_promoted_rows);
+    }
+    return out;
+}
+
+inline bool env_flag_enabled(const char* name, bool default_val) noexcept {
+    const char* v = std::getenv(name);
+    if (v == nullptr || v[0] == '\0') return default_val;
+    if (std::strcmp(v, "0") == 0 || std::strcmp(v, "false") == 0 || std::strcmp(v, "off") == 0 ||
+        std::strcmp(v, "OFF") == 0) {
+        return false;
+    }
+    if (std::strcmp(v, "1") == 0 || std::strcmp(v, "true") == 0 || std::strcmp(v, "on") == 0 ||
+        std::strcmp(v, "ON") == 0) {
+        return true;
+    }
+    return default_val;
 }
 
 // One slot's verify in a step: its anchor at `position`, the drafts after it (rows first_row .. first_row + drafts)
 // and, once verified, how many drafts the target kept.
 struct SpecLane {
-    uint32_t                            slot      = 0u;
-    int32_t                             position  = 0;
-    int32_t                             anchor    = 0;
-    std::vector<int32_t>                drafts;
-    size_t                              first_row = 0u;
-    uint32_t                            accepted  = 0u;
-    std::vector<banz::spec::SparseDist> q_rows;
-    std::vector<Pick>                   sampled_picks;
+    uint32_t                            slot             = 0u;
+    int32_t                             position         = 0;
+    int32_t                             anchor           = 0;
+    std::vector<int32_t>                drafts{};
+    size_t                              first_row        = 0u;
+    uint32_t                            accepted         = 0u;
+    std::vector<banz::spec::SparseDist> q_rows{};
+    std::vector<Pick>                   sampled_picks{};
+    uint64_t                            chat_id          = 0u;
+    bool                                from_suffix      = false;
+    mtp::DraftTree                      tree{};
+    std::vector<uint32_t>               win_nodes{};
+    std::vector<int32_t>                accepted_tokens{};
+    std::vector<mtp::KvCompactMove>     kv_copies{};
+    int32_t                             tree_bonus_token = -1;
 };
 
 // Helper: SamplingParams -> banz::spec::SampleShape.
@@ -376,14 +469,200 @@ inline banz::spec::DrawKey make_draw_key(uint64_t req_id, const p3::SamplingPara
     return k;
 }
 
-// The greedy and lossless-sampled verify of DSpark drafts over a BatchStepper.
+// The greedy and lossless-sampled verify of DSpark + cross-chat suffix drafts over a BatchStepper.
 class SpecDecoder {
 public:
+    static constexpr size_t   kSuffixTailCap      = 24u;
+    static constexpr uint32_t kSuffixMinDrafts    = 4u;
+    static constexpr double   kSuffixMinExpected  = 3.2;
+    static constexpr uint32_t kSuffixMaxDraft     = 7u;
+    static constexpr size_t   kMaxSeen4Grams      = 262144u;
+    static constexpr uint32_t kGoodputProbeEvery  = 32u;
+
     SpecDecoder(BatchStepper& stepper, DraftSource& draft, mtp::MtpConfig cfg)
-        : stepper_(stepper), draft_(draft), cfg_(cfg) {}
+        : stepper_(stepper),
+          draft_(draft),
+          cfg_(cfg),
+          suffix_enabled_(env_flag_enabled("BANZ_DSV41_SUFFIX_DRAFT", true)),
+          suffix_per_chat_(env_flag_enabled("BANZ_DSV41_SUFFIX_PER_CHAT", false)),
+          suffix_min_drafts_(parse_suffix_min_drafts_env()),
+          suffix_min_expected_(parse_suffix_min_expected_env()),
+          goodput_enabled_(env_flag_enabled("BANZ_DSV41_GOODPUT_K", false)),
+          decode_buckets_(parse_decode_buckets_env()),
+          goodput_(banz::spec::GoodputConfig{
+              std::max<uint32_t>(cfg.block_size, 1u), sched::kMaxSlots, 0.2, kGoodputProbeEvery}) {
+        const auto pts = banz::spec::parse_step_curve(std::getenv("BANZ_SPEC_STEP_CURVE"));
+        has_custom_step_curve_ = !pts.empty();
+        goodput_.seed_curve(pts);
+    }
 
     bool             on() const noexcept { return cfg_.mode != mtp::MtpMode::Off; }
+    uint32_t         block_size() const noexcept { return cfg_.block_size; }
+    const mtp::MtpConfig& config() const noexcept { return cfg_; }
+    bool             tree_enabled() const noexcept { return cfg_.tree_enabled; }
+    void             set_tree_enabled(bool en) noexcept { cfg_.tree_enabled = en; }
+    bool             conf_gate_enabled() const noexcept { return cfg_.conf_gate; }
+    void             set_conf_gate_enabled(bool en) noexcept { cfg_.conf_gate = en; }
     const SpecStats& stats() const noexcept { return stats_; }
+    bool             suffix_enabled() const noexcept { return suffix_enabled_; }
+    void             set_suffix_enabled(bool en) noexcept { suffix_enabled_ = en; }
+    bool             goodput_enabled() const noexcept { return goodput_enabled_; }
+    void             set_goodput_enabled(bool en) noexcept { goodput_enabled_ = en; }
+    banz::spec::GoodputController&       goodput() noexcept { return goodput_; }
+    const banz::spec::GoodputController& goodput() const noexcept { return goodput_; }
+
+    uint32_t decode_bucket_for(uint32_t rows) const noexcept {
+        for (const uint32_t b : decode_buckets_) {
+            if (b >= rows) return b;
+        }
+        return rows;
+    }
+
+    // Feeds committed prompt or reply tokens of `chat_id` into the suffix trie, 4-gram continuation
+    // index (filters out 2/3-gram false positives on prose), and bounded tail.
+    void observe_chat(uint64_t chat_id, std::span<const int32_t> tokens) {
+        if (!suffix_enabled_ || tokens.empty()) return;
+        if (suffix_per_chat_) {
+            chat_suffix_drafters_[chat_id].observe(chat_id, tokens);
+        } else {
+            suffix_drafter_.observe(chat_id, tokens);
+        }
+        std::vector<int32_t>&         tail  = chat_tails_[chat_id];
+        std::unordered_set<uint64_t>& grams = suffix_per_chat_ ? chat_4grams_[chat_id] : seen_4grams_;
+        std::array<int32_t, 4>        win{};
+        size_t                        wlen = std::min<size_t>(tail.size(), 4u);
+        for (size_t i = 0u; i < wlen; ++i) win[i] = tail[tail.size() - wlen + i];
+        for (const int32_t tok : tokens) {
+            if (wlen == 4u) {
+                if (grams.size() >= kMaxSeen4Grams) grams.clear();
+                grams.insert(hash4(win[0], win[1], win[2], win[3]));
+                win[0] = win[1];
+                win[1] = win[2];
+                win[2] = win[3];
+                win[3] = tok;
+            } else {
+                win[wlen++] = tok;
+            }
+        }
+        if (tokens.size() >= kSuffixTailCap) {
+            const size_t skip = tokens.size() - kSuffixTailCap;
+            tail.assign(tokens.begin() + std::ptrdiff_t(skip), tokens.end());
+        } else {
+            tail.insert(tail.end(), tokens.begin(), tokens.end());
+            if (tail.size() > kSuffixTailCap) {
+                tail.erase(tail.begin(), tail.begin() + std::ptrdiff_t(tail.size() - kSuffixTailCap));
+            }
+        }
+    }
+
+    void observe_token(uint64_t chat_id, int32_t token) {
+        if (!suffix_enabled_ || token < 0) return;
+        const int32_t one[1] = {token};
+        observe_chat(chat_id, one);
+    }
+
+    // Fast path for warm prefix-reuse hits: when using the shared cross-chat suffix trie
+    // (`!suffix_per_chat_`), the cached prefix was already indexed on cold prefill, so only the
+    // trailing `kSuffixTailCap` tokens need seeding to restore open suffix paths and boundary 4-grams.
+    void observe_warm_prefix(uint64_t chat_id, std::span<const int32_t> tokens) {
+        if (!suffix_enabled_ || tokens.empty()) return;
+        const size_t cap = suffix_per_chat_ ? 256u : kSuffixTailCap;
+        if (tokens.size() <= cap) {
+            observe_chat(chat_id, tokens);
+            return;
+        }
+        const size_t skip = tokens.size() - cap;
+        observe_chat(chat_id, tokens.subspan(skip));
+    }
+
+    // Releases open suffix paths, tail cache, suffix gate, and acceptance tracker for a finished or cancelled chat.
+    void forget_chat(uint64_t chat_id) {
+        if (suffix_per_chat_) {
+            chat_suffix_drafters_.erase(chat_id);
+            chat_4grams_.erase(chat_id);
+        } else {
+            suffix_drafter_.forget(chat_id);
+        }
+        chat_tails_.erase(chat_id);
+        suffix_gates_.erase(chat_id);
+        trackers_.erase(chat_id);
+        conf_priors_.erase(chat_id);
+    }
+
+    double slot_accept_rate(uint64_t chat_id, uint32_t slot = 0u) const noexcept {
+        const auto it = trackers_.find(tracker_key(chat_id, slot));
+        return it != trackers_.end() ? it->second.accept() : 0.5;
+    }
+
+    double slot_conf_prior(uint64_t chat_id, uint32_t slot = 0u) const noexcept {
+        const uint64_t key = tracker_key(chat_id, slot);
+        const auto     cit = conf_priors_.find(key);
+        const double   acc = slot_accept_rate(chat_id, slot);
+        if (cit == conf_priors_.end()) return acc;
+        // A low-confidence slot pruned to k=1 can still have high 1-token accept rate; taking min with the
+        // observed step-2 cumulative draft probability keeps low-confidence slots from hogging MtpDraft rows.
+        return std::min(acc, cit->second);
+    }
+
+    void observe_step_time(uint32_t decode_lanes, uint32_t extra_verify_rows, double step_ms) noexcept {
+        if (decode_lanes == 0u || !(step_ms > 0.0)) return;
+        goodput_.observe_rows(decode_lanes, extra_verify_rows, step_ms);
+    }
+
+    // Chooses per-lane verify depths via GoodputController when BANZ_DSV41_GOODPUT_K=1, clamped to `caps` and
+    // aligned to already-paid decode buckets (so step-function MtpDraft + bucket costs never throw away free
+    // verify slots inside the same bucket on B=1 prose/code or multi-slot batches).
+    std::vector<uint32_t> plan_depths(const std::vector<uint64_t>& chat_ids,
+                                      const std::vector<uint32_t>& slots,
+                                      const std::vector<uint32_t>& caps) noexcept {
+        if (!goodput_enabled_ || caps.empty()) return caps;
+        const size_t        n = caps.size();
+        std::vector<double> accepts(n, 0.5);
+        for (size_t i = 0u; i < n; ++i) {
+            const uint64_t cid = i < chat_ids.size() ? chat_ids[i] : 0u;
+            const uint32_t sid = i < slots.size() ? slots[i] : static_cast<uint32_t>(i);
+            accepts[i]         = slot_accept_rate(cid, sid);
+        }
+        ++goodput_calls_;
+        const bool            is_probe = (goodput_calls_ % kGoodputProbeEvery) == 0u;
+        std::vector<uint32_t> ks       = goodput_.next_lane_ks(accepts);
+        if (ks.size() != n) return caps;
+        for (size_t i = 0u; i < n; ++i) {
+            if (ks[i] > caps[i]) ks[i] = caps[i];
+        }
+        if (is_probe) return ks;
+        if (n == 1u) {
+            if (ks[0] > 0u && ks[0] < caps[0] &&
+                decode_bucket_for(1u + caps[0]) == decode_bucket_for(1u + ks[0])) {
+                ks[0] = caps[0];
+            } else if (ks[0] == 0u && caps[0] > 0u && !has_custom_step_curve_) {
+                const auto& ln = goodput_.line(1u);
+                if (ln.known()) {
+                    const double r0 = 1.0 / ln.predict(0.0);
+                    const double rk = banz::spec::expected_tokens(accepts[0], caps[0]) /
+                                      ln.predict(double(caps[0]));
+                    if (rk > r0 * (1.0 + 1e-9)) ks[0] = caps[0];
+                }
+            }
+            return ks;
+        }
+        uint32_t used_rows = static_cast<uint32_t>(n);
+        for (const uint32_t k : ks) used_rows += k;
+        const uint32_t target_bucket = decode_bucket_for(used_rows);
+        if (target_bucket > used_rows) {
+            std::vector<uint32_t> active_caps(n, 0u);
+            for (size_t i = 0u; i < n; ++i) {
+                if (ks[i] > 0u) active_caps[i] = caps[i];
+            }
+            while (used_rows < target_bucket) {
+                const size_t pick = banz::spec::likeliest_lane(ks, accepts, active_caps);
+                if (pick >= n) break;
+                ++ks[pick];
+                ++used_rows;
+            }
+        }
+        return ks;
+    }
 
     // Drafts for a request (greedy or lossless sampled when penalties are off) among `active` decoding slots.
     uint32_t depth(uint32_t active, uint32_t room, const p3::SamplingParams& sp) const {
@@ -400,12 +679,20 @@ public:
     }
 
     // `lane`'s drafts (at most `depth`) and its rows appended to `rows`: the anchor, then every draft, all wanting
-    // logits at consecutive positions.
+    // logits at consecutive positions. Checks cross-chat SuffixDrafter before invoking neural MTP.
     bool propose(SpecLane& lane, uint32_t depth, std::vector<BatchRow>& rows, std::string& err) {
         lane.drafts.clear();
         lane.q_rows.clear();
         lane.sampled_picks.clear();
-        if (depth > 0u && !draft_.draft(lane.slot, lane.position, lane.anchor, depth, lane.drafts, err)) return false;
+        lane.from_suffix = false;
+        if (depth > 0u) {
+            if (try_suffix_draft(lane.chat_id, lane.anchor, depth, nullptr, 0u, lane.drafts, lane.q_rows)) {
+                lane.from_suffix = true;
+                stats_.suffix_hits += 1u;
+            } else if (!draft_.draft(lane.slot, lane.position, lane.anchor, depth, lane.drafts, err)) {
+                return false;
+            }
+        }
         if (lane.drafts.size() > depth) lane.drafts.resize(depth);
         lane.first_row = rows.size();
         rows.push_back(BatchRow{lane.slot, lane.position, lane.anchor, true});
@@ -415,12 +702,80 @@ public:
         return true;
     }
 
-    // Batched multi-slot propose: runs all requesting lanes in one DraftSource::draft_batch call.
+    // Batched multi-slot propose: checks SuffixDrafter per lane first, runs neural DraftSource::draft_batch
+    // only for lanes without a high-confidence suffix hit, applies confidence-gated budget redistribution
+    // when BANZ_DSV41_MTP_CONF_GATE=1 on multi-slot batches (B >= 4), and emits tree verify rows when
+    // BANZ_DSV41_MTP_TREE=1 produces a branched single-user tree.
     bool propose_batch(std::vector<SpecLane>& lanes, const std::vector<size_t>& draft_indices,
-                       const std::vector<DraftReq>& reqs, std::vector<BatchRow>& rows, std::string& err) {
-        std::vector<DraftOut> outs;
-        if (!reqs.empty() && !draft_.draft_batch(reqs, outs, err)) return false;
-        if (outs.size() != reqs.size()) return (err = "draft_batch returned mismatched output count", false);
+                       const std::vector<DraftReq>& reqs, std::vector<BatchRow>& rows, std::string& err,
+                       uint32_t target_bucket = 0u) {
+        std::vector<DraftOut> outs(reqs.size());
+        std::vector<uint8_t>  from_suffix(reqs.size(), 0u);
+        std::vector<size_t>   neural_req_pos;
+        std::vector<DraftReq> neural_reqs;
+        neural_req_pos.reserve(reqs.size());
+        neural_reqs.reserve(reqs.size());
+        for (size_t i = 0u; i < reqs.size(); ++i) {
+            const DraftReq&            r       = reqs[i];
+            const banz::spec::DrawKey* key_ptr = r.shape.greedy() ? nullptr : &r.key;
+            const uint32_t             scap    = (r.suffix_depth > r.depth) ? r.suffix_depth : r.depth;
+            if (r.depth > 0u &&
+                try_suffix_draft(r.chat_id, r.anchor, scap, key_ptr, r.base_pos, outs[i].tokens, outs[i].q_rows)) {
+                from_suffix[i] = 1u;
+                stats_.suffix_hits += 1u;
+            } else {
+                neural_req_pos.push_back(i);
+                neural_reqs.push_back(r);
+            }
+        }
+        if (!neural_reqs.empty()) {
+            std::vector<DraftOut> neural_outs;
+            if (!draft_.draft_batch(neural_reqs, neural_outs, err)) return false;
+            if (neural_outs.size() != neural_reqs.size()) {
+                return (err = "draft_batch returned mismatched output count", false);
+            }
+            for (size_t k = 0u; k < neural_reqs.size(); ++k) {
+                outs[neural_req_pos[k]] = std::move(neural_outs[k]);
+            }
+        }
+        // Update per-slot confidence priors from observed cumulative probabilities.
+        for (size_t i = 0u; i < reqs.size(); ++i) {
+            if (outs[i].cum_probs.empty()) continue;
+            const uint64_t tk = tracker_key(reqs[i].chat_id, reqs[i].slot);
+            const size_t   mi = std::min<size_t>(outs[i].cum_probs.size() - 1u, 1u);
+            const double   cp = std::clamp(static_cast<double>(outs[i].cum_probs[mi]), 0.0, 1.0);
+            auto           it = conf_priors_.find(tk);
+            conf_priors_[tk]  = (it == conf_priors_.end()) ? cp : (0.65 * it->second + 0.35 * cp);
+        }
+        // Confidence-gated adaptive budget redistribution for multi-slot batches (B >= 4).
+        std::vector<uint32_t> gated_caps;
+        if (cfg_.conf_gate && reqs.size() >= 4u) {
+            uint32_t eff_bucket = target_bucket;
+            if (eff_bucket == 0u) {
+                uint32_t base_rows = static_cast<uint32_t>(lanes.size());
+                for (const DraftReq& r : reqs) base_rows += r.depth;
+                eff_bucket = decode_bucket_for(base_rows);
+            }
+            const uint32_t non_draft_lanes =
+                lanes.size() > reqs.size() ? static_cast<uint32_t>(lanes.size() - reqs.size()) : 0u;
+            const uint32_t draft_bucket = eff_bucket > non_draft_lanes ? (eff_bucket - non_draft_lanes) : 0u;
+            std::vector<mtp::SlotConfBudgetInput> binputs(reqs.size());
+            for (size_t i = 0u; i < reqs.size(); ++i) {
+                const uint32_t cap_hi = (reqs[i].max_depth > 0u) ? reqs[i].max_depth : reqs[i].depth;
+                const uint32_t walked = static_cast<uint32_t>(outs[i].tokens.size());
+                binputs[i].base_depth = std::min(reqs[i].depth, walked);
+                binputs[i].max_depth  = std::min(cap_hi, walked);
+                binputs[i].cum_probs  = outs[i].cum_probs;
+            }
+            gated_caps = mtp::redistribute_conf_gated_depths(binputs, draft_bucket, cfg_.conf_min_p, cfg_.conf_high_p);
+            for (size_t i = 0u; i < reqs.size(); ++i) {
+                if (gated_caps[i] < binputs[i].base_depth) {
+                    stats_.conf_pruned_rows += (binputs[i].base_depth - gated_caps[i]);
+                } else if (gated_caps[i] > binputs[i].base_depth) {
+                    stats_.conf_promoted_rows += (gated_caps[i] - binputs[i].base_depth);
+                }
+            }
+        }
         std::vector<int32_t> lane_to_req(lanes.size(), -1);
         for (size_t i = 0u; i < draft_indices.size(); ++i) {
             lane_to_req[draft_indices[i]] = static_cast<int32_t>(i);
@@ -430,18 +785,44 @@ public:
             lane.drafts.clear();
             lane.q_rows.clear();
             lane.sampled_picks.clear();
-            const int32_t ri = lane_to_req[li];
+            lane.tree = mtp::DraftTree{};
+            lane.win_nodes.clear();
+            lane.accepted_tokens.clear();
+            lane.kv_copies.clear();
+            lane.tree_bonus_token = -1;
+            lane.from_suffix      = false;
+            const int32_t ri      = lane_to_req[li];
             if (ri >= 0) {
-                DraftOut& o = outs[size_t(ri)];
-                const uint32_t cap = reqs[size_t(ri)].depth;
+                const size_t   ridx      = static_cast<size_t>(ri);
+                DraftOut&      o         = outs[ridx];
+                const bool     sfx       = (from_suffix[ridx] != 0u);
+                const bool     is_greedy = reqs[ridx].shape.greedy();
+                lane.from_suffix         = sfx;
+                lane.first_row           = rows.size();
+                if (!sfx && o.tree.branched()) {
+                    lane.tree = std::move(o.tree);
+                    const uint32_t nn = lane.tree.num_nodes();
+                    lane.drafts.reserve(nn > 0u ? nn - 1u : 0u);
+                    for (uint32_t j = 1u; j < nn; ++j) lane.drafts.push_back(lane.tree.nodes[j].token);
+                    for (uint32_t j = 0u; j < nn; ++j) {
+                        const mtp::TreeNode& nd = lane.tree.nodes[j];
+                        const uint32_t       tm = j < lane.tree.meta_words.size()
+                                                      ? lane.tree.meta_words[j]
+                                                      : mtp::pack_tree_meta(j, nd.tree_mask);
+                        rows.push_back(BatchRow{lane.slot, lane.position + int32_t(j), nd.token, false, is_greedy,
+                                                !is_greedy, true, lane.position + int32_t(nd.depth), tm});
+                    }
+                    continue;
+                }
+                uint32_t cap = (sfx && reqs[ridx].suffix_depth > reqs[ridx].depth) ? reqs[ridx].suffix_depth
+                                                                                   : reqs[ridx].depth;
+                if (!gated_caps.empty() && ridx < gated_caps.size()) cap = gated_caps[ridx];
                 if (o.tokens.size() > cap) {
                     o.tokens.resize(cap);
                     if (o.q_rows.size() > cap) o.q_rows.resize(cap);
                 }
                 lane.drafts = std::move(o.tokens);
                 lane.q_rows = std::move(o.q_rows);
-                const bool is_greedy = reqs[size_t(ri)].shape.greedy();
-                lane.first_row = rows.size();
                 rows.push_back(BatchRow{lane.slot, lane.position, lane.anchor, false, is_greedy, !is_greedy});
                 for (size_t j = 0u; j < lane.drafts.size(); ++j) {
                     rows.push_back(BatchRow{lane.slot, lane.position + int32_t(j + 1u), lane.drafts[j],
@@ -462,12 +843,19 @@ public:
         for (size_t i = 0; i < rows; ++i) {
             if (logits[lane.first_row + i].size() != vocab) return (err = "verify rows of unequal vocab", false);
         }
+        if (lane.tree.branched()) {
+            const mtp::TreeVerifyResult tv =
+                mtp::verify_draft_tree_greedy_rows(lane.tree, logits, lane.first_row, uint32_t(vocab));
+            if (tv.bonus_token < 0) {
+                return (err = "tree verify of slot " + std::to_string(lane.slot) + ": non-finite logits", false);
+            }
+            apply_tree_verify_result(lane, tv);
+            return true;
+        }
         const mtp::VerifyResult v = mtp::verify_draft_greedy_rows(lane.drafts, logits, lane.first_row, uint32_t(vocab));
         if (v.bonus_token < 0) return (err = "verify of slot " + std::to_string(lane.slot) + ": non-finite logits", false);
         lane.accepted = v.num_accepted;
-        stats_.drafted += lane.drafts.size();
-        stats_.accepted += v.num_accepted;
-        stats_.verifies += 1u;
+        record_accept(lane, v.num_accepted);
         return true;
     }
 
@@ -476,6 +864,15 @@ public:
         const size_t rows = lane.drafts.size() + 1u;
         if (lane.first_row + rows > greedy_tokens.size()) {
             return (err = "verify of slot " + std::to_string(lane.slot) + ": rows past the step's greedy tokens", false);
+        }
+        if (lane.tree.branched()) {
+            const std::span<const int32_t> slice(greedy_tokens.data() + lane.first_row, rows);
+            const mtp::TreeVerifyResult    tv = mtp::verify_draft_tree_greedy_tokens(lane.tree, slice);
+            if (tv.bonus_token < 0) {
+                return (err = "tree verify of slot " + std::to_string(lane.slot) + ": non-finite logits", false);
+            }
+            apply_tree_verify_result(lane, tv);
+            return true;
         }
         uint32_t accepted = 0u;
         while (accepted < lane.drafts.size()) {
@@ -488,9 +885,7 @@ public:
             return (err = "verify of slot " + std::to_string(lane.slot) + ": non-finite logits", false);
         }
         lane.accepted = accepted;
-        stats_.drafted += lane.drafts.size();
-        stats_.accepted += accepted;
-        stats_.verifies += 1u;
+        record_accept(lane, accepted);
         return true;
     }
 
@@ -532,6 +927,25 @@ public:
             p_rows[r].ids.assign(dist_ids.begin(), dist_ids.begin() + std::ptrdiff_t(n));
             p_rows[r].probs.assign(dist_probs.begin(), dist_probs.begin() + std::ptrdiff_t(n));
         }
+        auto make_pick = [](int32_t tok, const banz::spec::SparseDist& p) noexcept {
+            const double pr = p.prob_of(tok);
+            const double lp = pr > 0.0 ? std::log(pr) : -std::numeric_limits<double>::infinity();
+            return Pick{tok, pr, lp};
+        };
+        if (lane.tree.branched()) {
+            const mtp::TreeVerifyResult tv = mtp::verify_draft_tree_sampled(lane.tree, p_rows, key, base_pos);
+            if (tv.bonus_token < 0) {
+                return (err = "sampled tree verify of slot " + std::to_string(lane.slot) + ": failed", false);
+            }
+            lane.sampled_picks.clear();
+            lane.sampled_picks.reserve(size_t(tv.num_accepted) + 1u);
+            for (uint32_t i = 0u; i < tv.num_accepted; ++i) {
+                lane.sampled_picks.push_back(make_pick(tv.accepted_tokens[i], p_rows[tv.win_nodes[i]]));
+            }
+            lane.sampled_picks.push_back(make_pick(tv.bonus_token, p_rows[tv.win_nodes[tv.num_accepted]]));
+            apply_tree_verify_result(lane, tv);
+            return true;
+        }
         const std::span<const banz::spec::SparseDist> q_span =
             (lane.q_rows.size() == lane.drafts.size()) ? std::span<const banz::spec::SparseDist>(lane.q_rows)
                                                        : std::span<const banz::spec::SparseDist>{};
@@ -542,18 +956,11 @@ public:
         lane.accepted = res.kept;
         lane.sampled_picks.clear();
         lane.sampled_picks.reserve(size_t(res.kept) + 1u);
-        auto make_pick = [](int32_t tok, const banz::spec::SparseDist& p) noexcept {
-            const double pr = p.prob_of(tok);
-            const double lp = pr > 0.0 ? std::log(pr) : -std::numeric_limits<double>::infinity();
-            return Pick{tok, pr, lp};
-        };
         for (uint32_t i = 0u; i < res.kept; ++i) {
             lane.sampled_picks.push_back(make_pick(lane.drafts[i], p_rows[i]));
         }
         lane.sampled_picks.push_back(make_pick(res.next, p_rows[res.kept]));
-        stats_.drafted += lane.drafts.size();
-        stats_.accepted += res.kept;
-        stats_.verifies += 1u;
+        record_accept(lane, res.kept);
         return true;
     }
 
@@ -590,6 +997,25 @@ public:
             p_rows[r].ids.assign(dist_ids.begin(), dist_ids.begin() + std::ptrdiff_t(n));
             p_rows[r].probs.assign(dist_probs.begin(), dist_probs.begin() + std::ptrdiff_t(n));
         }
+        auto make_pick = [](int32_t tok, const banz::spec::SparseDist& p) noexcept {
+            const double pr = p.prob_of(tok);
+            const double lp = pr > 0.0 ? std::log(pr) : -std::numeric_limits<double>::infinity();
+            return Pick{tok, pr, lp};
+        };
+        if (lane.tree.branched()) {
+            const mtp::TreeVerifyResult tv = mtp::verify_draft_tree_sampled(lane.tree, p_rows, key, base_pos);
+            if (tv.bonus_token < 0) {
+                return (err = "sampled tree verify of slot " + std::to_string(lane.slot) + ": failed", false);
+            }
+            lane.sampled_picks.clear();
+            lane.sampled_picks.reserve(size_t(tv.num_accepted) + 1u);
+            for (uint32_t i = 0u; i < tv.num_accepted; ++i) {
+                lane.sampled_picks.push_back(make_pick(tv.accepted_tokens[i], p_rows[tv.win_nodes[i]]));
+            }
+            lane.sampled_picks.push_back(make_pick(tv.bonus_token, p_rows[tv.win_nodes[tv.num_accepted]]));
+            apply_tree_verify_result(lane, tv);
+            return true;
+        }
         const std::span<const banz::spec::SparseDist> q_span =
             (lane.q_rows.size() == lane.drafts.size()) ? std::span<const banz::spec::SparseDist>(lane.q_rows)
                                                        : std::span<const banz::spec::SparseDist>{};
@@ -600,39 +1026,51 @@ public:
         lane.accepted = res.kept;
         lane.sampled_picks.clear();
         lane.sampled_picks.reserve(size_t(res.kept) + 1u);
-        auto make_pick = [](int32_t tok, const banz::spec::SparseDist& p) noexcept {
-            const double pr = p.prob_of(tok);
-            const double lp = pr > 0.0 ? std::log(pr) : -std::numeric_limits<double>::infinity();
-            return Pick{tok, pr, lp};
-        };
         for (uint32_t i = 0u; i < res.kept; ++i) {
             lane.sampled_picks.push_back(make_pick(lane.drafts[i], p_rows[i]));
         }
         lane.sampled_picks.push_back(make_pick(res.next, p_rows[res.kept]));
-        stats_.drafted += lane.drafts.size();
-        stats_.accepted += res.kept;
-        stats_.verifies += 1u;
+        record_accept(lane, res.kept);
         return true;
     }
 
-    // After the lane's tokens were emitted and `tail` holds its kept fed tokens: the rejected rows taken back, then
-    // the kept rows committed to the drafter.
+    // After the lane's tokens were emitted and `tail` holds its kept fed tokens: compacts non-contiguous winning
+    // tree KV rows (zero copy when Branch A wins), takes back rejected rows, then commits kept rows to the drafter.
     bool settle(const SpecLane& lane, const FedTail& tail, std::string& err) {
+        if (!lane.kv_copies.empty() && !stepper_.compact_tree_kv(lane.slot, lane.position, lane.kv_copies, err)) {
+            return false;
+        }
         const bool rejected = lane.accepted < lane.drafts.size();
         if (rejected && !stepper_.rollback_slot(lane.slot, tail.tokens, tail.fed, err)) return false;
+        if (!lane.kv_copies.empty()) {
+            const std::vector<CommitReq> creqs = {
+                CommitReq{lane.slot, lane.position, lane.accepted + 1u, lane.from_suffix, lane.kv_copies}};
+            return draft_.commit_batch(creqs, err);
+        }
         return draft_.commit(lane.slot, lane.position, lane.accepted + 1u, err);
     }
 
-    // Batched multi-slot settle: rolls back rejected slots and runs ONE DraftSource::commit_batch call.
+    // Batched multi-slot settle: compacts any Branch-B tree KV rows, rolls back rejected slots in ONE
+    // rollback_slots_batch call, and runs ONE commit_batch.
     bool settle_batch(const std::vector<std::pair<const SpecLane*, const FedTail*>>& settled, std::string& err) {
         if (settled.empty()) return true;
-        std::vector<CommitReq> creqs;
+        std::vector<RollbackReq> rreqs;
+        std::vector<CommitReq>   creqs;
+        rreqs.reserve(settled.size());
         creqs.reserve(settled.size());
         for (const auto& [lane, tail] : settled) {
+            if (!lane->kv_copies.empty() &&
+                !stepper_.compact_tree_kv(lane->slot, lane->position, lane->kv_copies, err)) {
+                return false;
+            }
             const bool rejected = lane->accepted < lane->drafts.size();
-            if (rejected && !stepper_.rollback_slot(lane->slot, tail->tokens, tail->fed, err)) return false;
-            creqs.push_back(CommitReq{lane->slot, lane->position, lane->accepted + 1u});
+            if (rejected) {
+                rreqs.push_back(RollbackReq{lane->slot, tail->tokens, tail->fed});
+            }
+            creqs.push_back(
+                CommitReq{lane->slot, lane->position, lane->accepted + 1u, lane->from_suffix, lane->kv_copies});
         }
+        if (!rreqs.empty() && !stepper_.rollback_slots_batch(rreqs, err)) return false;
         return draft_.commit_batch(creqs, err);
     }
 
@@ -641,12 +1079,38 @@ public:
     bool verify(SpecLane& lane, uint32_t depth, FedTail& tail, std::vector<std::vector<float>>& logits,
                 std::string& err) {
         std::vector<BatchRow> rows;
-        if (!propose(lane, depth, rows, err) || !stepper_.step_batch(rows, 0u, false, logits, err) ||
-            !accept(lane, logits, err)) {
-            return false;
+        const uint32_t cfg_tree_d = cfg_.tree_max_rows > 1u ? (cfg_.tree_max_rows - 1u) : 0u;
+        if (cfg_.tree_enabled && cfg_tree_d >= 2u && depth >= 2u && stepper_.max_verify_depth() >= 2u) {
+            std::vector<SpecLane> lanes{lane};
+            DraftReq              dr{};
+            dr.slot            = lane.slot;
+            dr.p               = lane.position;
+            dr.anchor          = lane.anchor;
+            dr.depth           = depth;
+            dr.chat_id         = lane.chat_id;
+            dr.allow_tree      = true;
+            dr.max_tree_drafts = std::min<uint32_t>({cfg_tree_d, mtp::kMaxTreeDrafts, stepper_.max_verify_depth()});
+            dr.max_depth       = depth;
+            dr.draft_cap       = depth;
+            if (!propose_batch(lanes, {0u}, {dr}, rows, err)) return false;
+            lane = std::move(lanes[0]);
+            for (BatchRow& r : rows) {
+                r.want_logits = true;
+                r.want_greedy = false;
+                r.want_topk   = false;
+            }
+            const uint32_t bkt = lane.tree.branched() ? decode_bucket_for(uint32_t(rows.size())) : 0u;
+            if (!stepper_.step_batch(rows, bkt, false, logits, err) || !accept(lane, logits, err)) return false;
+        } else {
+            if (!propose(lane, depth, rows, err) || !stepper_.step_batch(rows, 0u, false, logits, err) ||
+                !accept(lane, logits, err)) {
+                return false;
+            }
         }
         tail.push(lane.anchor);
-        for (uint32_t i = 0; i < lane.accepted; ++i) tail.push(lane.drafts[i]);
+        for (uint32_t i = 0; i < lane.accepted; ++i) {
+            tail.push(lane.tree.branched() ? lane.accepted_tokens[i] : lane.drafts[i]);
+        }
         return settle(lane, tail, err);
     }
 
@@ -654,14 +1118,32 @@ public:
     bool verify_sampled(SpecLane& lane, uint32_t depth, const p3::SamplingParams& sp,
                         const banz::spec::DrawKey& key, uint64_t base_pos, FedTail& tail,
                         std::vector<std::vector<float>>& logits, std::string& err) {
-        std::vector<SpecLane>       lanes{lane};
-        std::vector<BatchRow>       brows;
-        const std::vector<DraftReq> dreqs = {
-            DraftReq{lane.slot, lane.position, lane.anchor, depth, to_sample_shape(sp), key, base_pos}};
-        if (!propose_batch(lanes, {0u}, dreqs, brows, err) ||
-            !stepper_.step_batch(brows, 0u, false, logits, err)) {
-            return false;
+        std::vector<SpecLane> lanes{lane};
+        std::vector<BatchRow> brows;
+        DraftReq              dr{};
+        dr.slot            = lane.slot;
+        dr.p               = lane.position;
+        dr.anchor          = lane.anchor;
+        dr.depth           = depth;
+        dr.shape           = to_sample_shape(sp);
+        dr.key             = key;
+        dr.base_pos        = base_pos;
+        dr.chat_id         = lane.chat_id;
+        const uint32_t cfg_tree_d = cfg_.tree_max_rows > 1u ? (cfg_.tree_max_rows - 1u) : 0u;
+        dr.allow_tree      = (cfg_.tree_enabled && cfg_tree_d >= 2u && depth >= 2u && stepper_.max_verify_depth() >= 2u);
+        dr.max_tree_drafts = dr.allow_tree
+                                 ? std::min<uint32_t>({cfg_tree_d, mtp::kMaxTreeDrafts, stepper_.max_verify_depth()})
+                                 : 0u;
+        dr.max_depth       = depth;
+        dr.draft_cap       = depth;
+        if (!propose_batch(lanes, {0u}, {dr}, brows, err)) return false;
+        for (BatchRow& r : brows) {
+            r.want_logits = true;
+            r.want_greedy = false;
+            r.want_topk   = false;
         }
+        const uint32_t bkt = lanes[0].tree.branched() ? decode_bucket_for(uint32_t(brows.size())) : 0u;
+        if (!stepper_.step_batch(brows, bkt, false, logits, err)) return false;
         lane = std::move(lanes[0]);
         if (lane.drafts.empty()) {
             tail.push(lane.anchor);
@@ -669,15 +1151,185 @@ public:
         }
         if (!accept_sampled(lane, logits, sp, key, base_pos, err)) return false;
         tail.push(lane.anchor);
-        for (uint32_t i = 0; i < lane.accepted; ++i) tail.push(lane.drafts[i]);
+        for (uint32_t i = 0; i < lane.accepted; ++i) {
+            tail.push(lane.tree.branched() ? lane.accepted_tokens[i] : lane.drafts[i]);
+        }
         return settle(lane, tail, err);
     }
 
 private:
-    BatchStepper&      stepper_;
-    DraftSource&       draft_;
-    mtp::MtpConfig     cfg_;
-    SpecStats          stats_{};
+    struct SuffixGate {
+        uint32_t cooldown      = 0u;
+        uint32_t streak_misses = 0u;
+    };
+
+    static uint32_t parse_suffix_min_drafts_env() noexcept {
+        const char* raw = std::getenv("BANZ_DSV41_SUFFIX_MIN_DRAFTS");
+        if (raw == nullptr || raw[0] == '\0') return kSuffixMinDrafts;
+        char*               end = nullptr;
+        const unsigned long v   = std::strtoul(raw, &end, 10);
+        if (end == raw || *end != '\0' || v < 1ul || v > kSuffixMaxDraft) return kSuffixMinDrafts;
+        return static_cast<uint32_t>(v);
+    }
+
+    static double parse_suffix_min_expected_env() noexcept {
+        const char* raw = std::getenv("BANZ_DSV41_SUFFIX_MIN_EXPECTED");
+        if (raw == nullptr || raw[0] == '\0') return kSuffixMinExpected;
+        char*        end = nullptr;
+        const double v   = std::strtod(raw, &end);
+        if (end == raw || *end != '\0' || !std::isfinite(v) || v <= 0.0) return kSuffixMinExpected;
+        return v;
+    }
+
+    static uint64_t hash4(int32_t a, int32_t b, int32_t c, int32_t d) noexcept {
+        uint64_t h = 0x9E3779B97F4A7C15ULL;
+        auto mix = [&](uint32_t v) noexcept {
+            h ^= static_cast<uint64_t>(v) + 0x9E3779B97F4A7C15ULL + (h << 6u) + (h >> 2u);
+        };
+        mix(static_cast<uint32_t>(a));
+        mix(static_cast<uint32_t>(b));
+        mix(static_cast<uint32_t>(c));
+        mix(static_cast<uint32_t>(d));
+        return h;
+    }
+
+    static std::vector<uint32_t> parse_decode_buckets_env() {
+        const char* raw = std::getenv("BANZ_DSV41_BUCKETS");
+        std::vector<uint32_t> out;
+        if (raw != nullptr && raw[0] != '\0') {
+            const char* cur = raw;
+            while (*cur != '\0') {
+                while (*cur == ' ' || *cur == '\t' || *cur == ',') ++cur;
+                if (*cur == '\0') break;
+                char* end = nullptr;
+                const unsigned long v = std::strtoul(cur, &end, 10);
+                if (end == cur) {
+                    ++cur;
+                    continue;
+                }
+                if (v > 0ul && v <= 2048ul) out.push_back(static_cast<uint32_t>(v));
+                cur = end;
+            }
+        }
+        if (out.empty()) out = {1u, 6u, 8u, 16u, 24u, 32u, 48u, 64u, 96u, 128u};
+        std::sort(out.begin(), out.end());
+        out.erase(std::unique(out.begin(), out.end()), out.end());
+        return out;
+    }
+
+    static uint64_t tracker_key(uint64_t chat_id, uint32_t slot) noexcept {
+        return chat_id != 0u ? chat_id : (static_cast<uint64_t>(slot) | (1ull << 63u));
+    }
+
+    void apply_tree_verify_result(SpecLane& lane, const mtp::TreeVerifyResult& tv) noexcept {
+        lane.accepted         = tv.num_accepted;
+        lane.win_nodes        = tv.win_nodes;
+        lane.accepted_tokens  = tv.accepted_tokens;
+        lane.kv_copies        = tv.kv_copies;
+        lane.tree_bonus_token = tv.bonus_token;
+        stats_.tree_verifies += 1u;
+        if (tv.needs_kv_copy) stats_.tree_branch_b_wins += 1u;
+        record_accept(lane, tv.num_accepted);
+    }
+
+    void record_accept(const SpecLane& lane, uint32_t accepted) noexcept {
+        stats_.drafted += lane.drafts.size();
+        stats_.accepted += accepted;
+        stats_.verifies += 1u;
+        if (lane.from_suffix) {
+            stats_.suffix_drafted += lane.drafts.size();
+            stats_.suffix_accepted += accepted;
+            SuffixGate& g = suffix_gates_[lane.chat_id];
+            if (accepted < 2u) {
+                ++g.streak_misses;
+                const uint32_t shift = std::min<uint32_t>(g.streak_misses - 1u, 3u);
+                g.cooldown           = std::min<uint32_t>(32u, 4u << shift);
+            } else {
+                g.streak_misses = 0u;
+                g.cooldown      = 0u;
+            }
+        }
+        if (!lane.drafts.empty() && (!lane.from_suffix || accepted >= 2u)) {
+            trackers_[tracker_key(lane.chat_id, lane.slot)].observe(
+                static_cast<uint32_t>(lane.drafts.size()), accepted);
+        }
+    }
+
+    bool try_suffix_draft(uint64_t chat_id, int32_t anchor, uint32_t cap, const banz::spec::DrawKey* key,
+                          uint64_t base_pos, std::vector<int32_t>& drafts_out,
+                          std::vector<banz::spec::SparseDist>& q_out) {
+        if (!suffix_enabled_ || cap < 2u) return false;
+        const uint32_t eff_min_drafts = std::min(suffix_min_drafts_, cap);
+        const double   eff_min_expected =
+            (cap < suffix_min_drafts_) ? std::min(suffix_min_expected_, static_cast<double>(cap) - 0.1)
+                                       : suffix_min_expected_;
+        if (const auto git = suffix_gates_.find(chat_id); git != suffix_gates_.end() && git->second.cooldown > 0u) {
+            --git->second.cooldown;
+            return false;
+        }
+        const auto it = chat_tails_.find(chat_id);
+        if (it == chat_tails_.end() || it->second.empty()) return false;
+        std::vector<int32_t>     tmp_tail;
+        std::span<const int32_t> tail_span(it->second);
+        if (it->second.back() != anchor) {
+            tmp_tail = it->second;
+            tmp_tail.push_back(anchor);
+            if (tmp_tail.size() > kSuffixTailCap) {
+                tmp_tail.erase(tmp_tail.begin(), tmp_tail.begin() + std::ptrdiff_t(tmp_tail.size() - kSuffixTailCap));
+            }
+            tail_span = tmp_tail;
+        }
+        const banz::spec::SuffixDrafter* drafter_ptr = &suffix_drafter_;
+        const std::unordered_set<uint64_t>* grams_ptr = &seen_4grams_;
+        if (suffix_per_chat_) {
+            const auto dit = chat_suffix_drafters_.find(chat_id);
+            if (dit == chat_suffix_drafters_.end()) return false;
+            drafter_ptr = &dit->second;
+            const auto g4it = chat_4grams_.find(chat_id);
+            grams_ptr       = (g4it != chat_4grams_.end()) ? &g4it->second : nullptr;
+        }
+        // Require a >= 4-token suffix continuation match whenever the chat tail has >= 4 tokens so common
+        // 2/3-token prose bigrams never falsely hijack the 3-layer neural DSpark drafter.
+        if (tail_span.size() >= 4u) {
+            if (grams_ptr == nullptr) return false;
+            const size_t n = tail_span.size();
+            if (!grams_ptr->contains(hash4(tail_span[n - 4u], tail_span[n - 3u], tail_span[n - 2u],
+                                           tail_span[n - 1u]))) {
+                return false;
+            }
+        }
+        banz::spec::SuffixProposal prop = drafter_ptr->propose(tail_span, key, base_pos);
+        if (prop.drafts.size() < eff_min_drafts || prop.expected_kept < eff_min_expected) return false;
+        if (prop.drafts.size() > cap) {
+            prop.drafts.resize(cap);
+            if (prop.q_rows.size() > cap) prop.q_rows.resize(cap);
+        }
+        drafts_out = std::move(prop.drafts);
+        q_out      = std::move(prop.q_rows);
+        return true;
+    }
+
+    BatchStepper&                                              stepper_;
+    DraftSource&                                               draft_;
+    mtp::MtpConfig                                             cfg_;
+    SpecStats                                                  stats_{};
+    bool                                                       suffix_enabled_        = true;
+    bool                                                       suffix_per_chat_       = false;
+    uint32_t                                                   suffix_min_drafts_     = kSuffixMinDrafts;
+    double                                                     suffix_min_expected_   = kSuffixMinExpected;
+    bool                                                       goodput_enabled_       = false;
+    bool                                                       has_custom_step_curve_ = false;
+    uint64_t                                                   goodput_calls_         = 0u;
+    std::vector<uint32_t>                                      decode_buckets_;
+    banz::spec::SuffixDrafter                                  suffix_drafter_{};
+    std::unordered_set<uint64_t>                               seen_4grams_;
+    std::unordered_map<uint64_t, banz::spec::SuffixDrafter>    chat_suffix_drafters_;
+    std::unordered_map<uint64_t, std::unordered_set<uint64_t>> chat_4grams_;
+    std::unordered_map<uint64_t, SuffixGate>                   suffix_gates_;
+    std::unordered_map<uint64_t, std::vector<int32_t>>         chat_tails_;
+    std::unordered_map<uint64_t, banz::spec::AcceptanceTracker> trackers_;
+    std::unordered_map<uint64_t, double>                       conf_priors_;
+    banz::spec::GoodputController                              goodput_;
 };
 
 // Sequential adapter over a single-row Stepper until the multi-row driver step is wired.
@@ -726,9 +1378,18 @@ private:
     std::mutex mu_;
 };
 
+// Opt-in flag enabling server-managed v2 radix prefix checkpoints (`prefix_checkpoints: true`).
+// Default OFF until silicon-verified so existing deployments see zero behavior change.
+inline bool radix_checkpoints_env_enabled() noexcept {
+    return env_flag_enabled("BANZ_DSV41_RADIX_CHECKPOINTS", false);
+}
+
 // The runner's ready line: exact protocol v1 frame when `max_slots == 1 && !proto_v2`,
 // otherwise protocol v2 announcing `max_slots` and continuous-batching capabilities.
-inline std::string format_ready(uint32_t tp, uint32_t max_slots = 1u, bool proto_v2 = false) {
+inline std::string format_ready(uint32_t tp,
+                                uint32_t max_slots = 1u,
+                                bool proto_v2 = false,
+                                std::optional<bool> prefix_checkpoints = std::nullopt) {
     const uint32_t slots = sched::clamp_slots(max_slots);
     const bool     v2    = proto_v2 || slots > 1u;
     std::string    out   = std::string("{\"event\":\"ready\",\"model\":\"") + kModelName +
@@ -736,11 +1397,62 @@ inline std::string format_ready(uint32_t tp, uint32_t max_slots = 1u, bool proto
                       ",\"max_slots\":" + std::to_string(slots);
     if (v2) {
         const char* cb = slots > 1u ? "true" : "false";
+        const bool  ck = (slots > 1u) && prefix_checkpoints.value_or(radix_checkpoints_env_enabled());
         out += std::string(",\"continuous_batching\":") + cb +
-               ",\"chunked_prefill\":true,\"prefix_checkpoints\":false,\"queued_progress\":" + cb;
+               ",\"chunked_prefill\":true,\"prefix_checkpoints\":" + (ck ? "true" : "false") +
+               ",\"queued_progress\":" + cb;
     }
     out += "}";
     return out;
+}
+
+// Extracts an optional top-level `parent_checkpoint_id` (u64 or numeric string; null => absent).
+// Returns false only when the field is present with a malformed value (sets `err`).
+inline bool parse_parent_checkpoint_id(std::string_view raw,
+                                       uint64_t& out_id,
+                                       bool& has_parent,
+                                       std::string& err) {
+    out_id     = 0ULL;
+    has_parent = false;
+    if (raw.find("\"parent_checkpoint_id\"") == std::string_view::npos) return true;
+    p3::detail::JsonCursor cur(raw);
+    if (!cur.consume('{')) return true;
+    if (cur.consume('}')) return true;
+    for (;;) {
+        std::string k;
+        if (!cur.parse_string(k) || !cur.consume(':')) return true;
+        if (k == "parent_checkpoint_id") {
+            if (!cur.parse_null()) {
+                const char pk = cur.peek();
+                if (pk == '\"') {
+                    std::string cs;
+                    if (!cur.parse_string(cs) || cs.empty() || cs.size() > 20u ||
+                        !std::isdigit(static_cast<unsigned char>(cs[0]))) {
+                        err = "Invalid 'parent_checkpoint_id' string";
+                        return false;
+                    }
+                    char* ep = nullptr;
+                    errno    = 0;
+                    const unsigned long long v = std::strtoull(cs.c_str(), &ep, 10);
+                    if (errno == ERANGE || ep == nullptr || *ep != '\0') {
+                        err = "Invalid or overflowing 'parent_checkpoint_id' string";
+                        return false;
+                    }
+                    out_id     = static_cast<uint64_t>(v);
+                    has_parent = true;
+                } else if (cur.parse_u64(out_id)) {
+                    has_parent = true;
+                } else {
+                    err = "Invalid 'parent_checkpoint_id' uint64";
+                    return false;
+                }
+            }
+        } else {
+            if (!cur.skip_value()) return true;
+        }
+        if (cur.consume('}')) return true;
+        if (!cur.consume(',')) return true;
+    }
 }
 
 // `raw` with every reasoning_effort string value as null. The 1214's effort lives in its rendered prompt and its
@@ -759,17 +1471,181 @@ inline std::string without_effort(std::string_view raw) {
     return line;
 }
 
-// Commands from the server: pings answered at once, cancels recorded in a bounded set,
-// generate (and enqueue when allow_v2 is true) queued in order, shutdown or EOF closing it.
+// Zero-allocation fast extractor for a top-level non-empty unsigned integer `prompt_ids` array.
+// Returns true and sets `[arr_open, arr_close]` (`'['` and `']'` byte indices) only on clean,
+// valid, non-duplicated top-level arrays; returns false on any edge case so the caller falls
+// back cleanly to `p3::parse_stdio_jsonl_line`.
+inline bool extract_fast_prompt_ids(std::string_view raw,
+                                    std::vector<int32_t>& out_ids,
+                                    size_t& arr_open,
+                                    size_t& arr_close) {
+    const size_t n = raw.size();
+    auto skip_ws = [&](size_t& p) noexcept {
+        while (p < n && (raw[p] == ' ' || raw[p] == '\t' || raw[p] == '\r' || raw[p] == '\n')) ++p;
+    };
+    auto skip_string = [&](size_t& p) noexcept -> bool {
+        if (p >= n || raw[p] != '\"') return false;
+        ++p;
+        while (p < n) {
+            const char c = raw[p++];
+            if (c == '\"') return true;
+            if (c == '\\') {
+                if (p >= n) return false;
+                ++p;
+            }
+        }
+        return false;
+    };
+    auto skip_json_value = [&](size_t& p) noexcept -> bool {
+        skip_ws(p);
+        if (p >= n) return false;
+        const char c = raw[p];
+        if (c == '\"') return skip_string(p);
+        if (c == '{' || c == '[') {
+            int depth = 0;
+            while (p < n) {
+                const char ch = raw[p];
+                if (ch == '\"') {
+                    if (!skip_string(p)) return false;
+                    continue;
+                }
+                if (ch == '{' || ch == '[') {
+                    ++depth;
+                } else if (ch == '}' || ch == ']') {
+                    --depth;
+                    if (depth == 0) {
+                        ++p;
+                        return true;
+                    }
+                    if (depth < 0) return false;
+                }
+                ++p;
+            }
+            return false;
+        }
+        while (p < n && raw[p] != ',' && raw[p] != '}' && raw[p] != ' ' &&
+               raw[p] != '\t' && raw[p] != '\r' && raw[p] != '\n') {
+            ++p;
+        }
+        return true;
+    };
+
+    size_t pos = 0u;
+    skip_ws(pos);
+    if (pos >= n || raw[pos] != '{') return false;
+    ++pos;
+    for (;;) {
+        skip_ws(pos);
+        if (pos >= n || raw[pos] == '}') return false;
+        if (raw[pos] != '\"') return false;
+        const size_t k_start = pos + 1u;
+        if (!skip_string(pos)) return false;
+        const size_t k_end = pos - 1u;
+        const std::string_view key = raw.substr(k_start, k_end - k_start);
+        skip_ws(pos);
+        if (pos >= n || raw[pos] != ':') return false;
+        ++pos;
+        skip_ws(pos);
+        if (key == "prompt_ids") {
+            if (pos >= n || raw[pos] != '[') return false;
+            arr_open = pos++;
+            skip_ws(pos);
+            if (pos >= n || raw[pos] == ']') return false;
+            out_ids.clear();
+            const size_t est = std::min<size_t>((n - pos) / 5u + 16u, 262144u);
+            out_ids.reserve(est);
+            for (;;) {
+                skip_ws(pos);
+                if (pos >= n) return false;
+                const unsigned char first = static_cast<unsigned char>(raw[pos]);
+                if (first < '0' || first > '9') return false;
+                uint64_t val = static_cast<uint64_t>(first - '0');
+                ++pos;
+                while (pos < n) {
+                    const unsigned char ch = static_cast<unsigned char>(raw[pos]);
+                    if (ch < '0' || ch > '9') break;
+                    val = val * 10ULL + static_cast<uint64_t>(ch - '0');
+                    if (val >= static_cast<uint64_t>(p3::kGlm53VocabGlobal)) return false;
+                    ++pos;
+                }
+                if (val >= static_cast<uint64_t>(p3::kGlm53VocabGlobal)) return false;
+                out_ids.push_back(static_cast<int32_t>(val));
+                skip_ws(pos);
+                if (pos >= n) return false;
+                if (raw[pos] == ',') {
+                    ++pos;
+                    continue;
+                }
+                if (raw[pos] == ']') {
+                    arr_close = pos;
+                    break;
+                }
+                return false;
+            }
+            if (out_ids.empty()) return false;
+            if (raw.find("\"prompt_ids\"", arr_close + 1u) != std::string_view::npos) return false;
+            return true;
+        }
+        if (!skip_json_value(pos)) return false;
+        skip_ws(pos);
+        if (pos >= n) return false;
+        if (raw[pos] == ',') {
+            ++pos;
+            continue;
+        }
+        return false;
+    }
+}
+
+// Commands from the server: pings answered at once, cancels and evictions recorded in bounded
+// queues, generate (and enqueue when allow_v2 is true) queued in order, shutdown or EOF closing it.
 class Inbox {
 public:
-    explicit Inbox(Wire& wire, bool allow_v2 = false) : wire_(wire), allow_v2_(allow_v2) {}
+    struct PendingEvict {
+        bool     is_idle       = false;
+        bool     offload_ddr   = false;
+        bool     has_cmd_seq   = false;
+        uint64_t cmd_seq       = 0ULL;
+        uint64_t checkpoint_id = 0ULL;
+        int32_t  slot_affinity = -1;
+    };
+
+    explicit Inbox(Wire& wire,
+                   bool allow_v2 = false,
+                   std::optional<bool> allow_radix_checkpoints = std::nullopt)
+        : wire_(wire),
+          allow_v2_(allow_v2),
+          allow_checkpoints_(allow_v2 && allow_radix_checkpoints.value_or(radix_checkpoints_env_enabled())) {}
+
+    bool checkpoints_enabled() const noexcept { return allow_checkpoints_; }
 
     void line(std::string_view raw) {
         if (raw.find_first_not_of(" \t\r\n") == std::string_view::npos) return;
+        std::vector<int32_t> fast_ids;
+        size_t               arr_open  = 0u;
+        size_t               arr_close = 0u;
+        const bool           used_fast =
+            (raw.size() >= 128u) && extract_fast_prompt_ids(raw, fast_ids, arr_open, arr_close);
+
+        std::string      scratch;
+        std::string_view parse_src = raw;
+        if (used_fast) {
+            scratch.reserve((arr_open + 2u) + (raw.size() - arr_close));
+            scratch.append(raw.data(), arr_open + 1u);
+            scratch.push_back('0');
+            scratch.append(raw.data() + arr_close, raw.size() - arr_close);
+            if (scratch.find("\"reasoning_effort\"") != std::string::npos) {
+                scratch = without_effort(scratch);
+            }
+            parse_src = scratch;
+        } else if (raw.find("\"reasoning_effort\"") != std::string_view::npos) {
+            scratch   = without_effort(raw);
+            parse_src = scratch;
+        }
+
         p3::StdioCmd cmd{};
         std::string  err;
-        if (!p3::parse_stdio_jsonl_line(without_effort(raw), cmd, &err)) {
+        if (!p3::parse_stdio_jsonl_line(parse_src, cmd, &err)) {
             if (cmd.id != 0ULL) {
                 wire_.put(p3::format_error_jsonl(cmd.id, err, cmd.gen.is_v2_enqueue));
             } else {
@@ -777,7 +1653,24 @@ public:
             }
             return;
         }
-        take(cmd);
+        if (used_fast && (cmd.kind == p3::StdioCmdKind::Generate || cmd.kind == p3::StdioCmdKind::Enqueue)) {
+            cmd.gen.prompt_ids = std::move(fast_ids);
+        }
+        uint64_t    parent_ck    = 0ULL;
+        bool        has_parent   = false;
+        std::string vision_stage;
+        if (cmd.kind == p3::StdioCmdKind::Generate || cmd.kind == p3::StdioCmdKind::Enqueue) {
+            std::string perr;
+            if (!parse_parent_checkpoint_id(parse_src, parent_ck, has_parent, perr)) {
+                wire_.put(p3::format_error_jsonl(cmd.id, perr, cmd.gen.is_v2_enqueue));
+                return;
+            }
+            if (!banz::dsv41::vision_cpu::stage_path_from_request(parse_src, &vision_stage, &perr)) {
+                wire_.put(p3::format_error_jsonl(cmd.id, perr, cmd.gen.is_v2_enqueue));
+                return;
+            }
+        }
+        take(cmd, parent_ck, has_parent, std::move(vision_stage));
     }
 
     void close() {
@@ -793,15 +1686,21 @@ public:
         std::unique_lock<std::mutex> lock(mu_);
         cv_.wait(lock, [this] { return closed_.load() || !queue_.empty(); });
         if (closed_.load()) return false;
-        out = std::move(queue_.front());
+        out = std::move(queue_.front().req);
         queue_.pop_front();
         return true;
     }
 
-    bool try_next(p3::StdioGenerateReq& out) {
+    bool try_next(p3::StdioGenerateReq& out,
+                  uint64_t* parent_checkpoint_id = nullptr,
+                  bool* has_parent_checkpoint = nullptr,
+                  std::string* vision_stage = nullptr) {
         const std::lock_guard<std::mutex> lock(mu_);
         if (closed_.load() || queue_.empty()) return false;
-        out = std::move(queue_.front());
+        out = std::move(queue_.front().req);
+        if (parent_checkpoint_id != nullptr) *parent_checkpoint_id = queue_.front().parent_checkpoint_id;
+        if (has_parent_checkpoint != nullptr) *has_parent_checkpoint = queue_.front().has_parent_checkpoint;
+        if (vision_stage != nullptr) *vision_stage = std::move(queue_.front().vision_stage);
         queue_.pop_front();
         return true;
     }
@@ -810,7 +1709,9 @@ public:
     bool wait_activity(bool has_active) {
         if (has_active) return !closed_.load();
         std::unique_lock<std::mutex> lock(mu_);
-        cv_.wait(lock, [this] { return closed_.load() || !queue_.empty() || !cancel_events_.empty(); });
+        cv_.wait(lock, [this] {
+            return closed_.load() || !queue_.empty() || !cancel_events_.empty() || !evict_events_.empty();
+        });
         return !closed_.load();
     }
 
@@ -827,13 +1728,28 @@ public:
         return out;
     }
 
+    std::vector<PendingEvict> drain_evicts() {
+        const std::lock_guard<std::mutex> lock(mu_);
+        std::vector<PendingEvict>         out(evict_events_.begin(), evict_events_.end());
+        evict_events_.clear();
+        return out;
+    }
+
     void clear_cancel(uint64_t id) {
         const std::lock_guard<std::mutex> lock(mu_);
         cancels_.erase(id);
     }
 
 private:
-    void take(p3::StdioCmd& cmd) {
+    struct QueuedItem {
+        p3::StdioGenerateReq req{};
+        uint64_t             parent_checkpoint_id  = 0ULL;
+        bool                 has_parent_checkpoint = false;
+        std::string          vision_stage;
+    };
+
+    void take(p3::StdioCmd& cmd, uint64_t parent_checkpoint_id, bool has_parent_checkpoint,
+              std::string vision_stage = {}) {
         using K = p3::StdioCmdKind;
         if (cmd.kind == K::Ping) return wire_.put(p3::format_pong_jsonl(cmd.seq));
         if (cmd.kind == K::Shutdown) return close();
@@ -845,7 +1761,20 @@ private:
             return;
         }
         if (cmd.kind == K::EvictSlot || cmd.kind == K::EvictIdleSlot) {
-            return wire_.put(p3::format_cmd_error_jsonl("prefix checkpoints not enabled", cmd.cmd_seq, cmd.has_cmd_seq));
+            if (!allow_checkpoints_) {
+                return wire_.put(p3::format_cmd_error_jsonl("prefix checkpoints not enabled", cmd.cmd_seq, cmd.has_cmd_seq));
+            }
+            PendingEvict pe{};
+            pe.is_idle       = (cmd.kind == K::EvictIdleSlot);
+            pe.offload_ddr   = cmd.offload_to_ddr;
+            pe.has_cmd_seq   = cmd.has_cmd_seq;
+            pe.cmd_seq       = cmd.cmd_seq;
+            pe.checkpoint_id = cmd.checkpoint_id;
+            pe.slot_affinity = cmd.slot_affinity;
+            const std::lock_guard<std::mutex> lock(mu_);
+            evict_events_.push_back(pe);
+            cv_.notify_all();
+            return;
         }
         if (cmd.kind == K::Enqueue && !allow_v2_) {
             return wire_.put(p3::format_cmd_error_jsonl("the 1214 runner serves protocol v1", cmd.cmd_seq, cmd.has_cmd_seq));
@@ -855,18 +1784,21 @@ private:
             return wire_.put(p3::format_cmd_error_jsonl(msg, cmd.cmd_seq, cmd.has_cmd_seq));
         }
         const std::lock_guard<std::mutex> lock(mu_);
-        queue_.push_back(std::move(cmd.gen));
+        queue_.push_back(QueuedItem{std::move(cmd.gen), parent_checkpoint_id, has_parent_checkpoint,
+                                    std::move(vision_stage)});
         cv_.notify_all();
     }
 
-    Wire&                            wire_;
-    bool                             allow_v2_ = false;
-    mutable std::mutex               mu_;
-    std::condition_variable          cv_;
-    std::deque<p3::StdioGenerateReq> queue_;
-    p3::BoundedCancelSet             cancels_{4096u};
-    std::deque<uint64_t>             cancel_events_;
-    std::atomic<bool>                closed_{false};
+    Wire&                     wire_;
+    bool                      allow_v2_          = false;
+    bool                      allow_checkpoints_ = false;
+    mutable std::mutex        mu_;
+    std::condition_variable   cv_;
+    std::deque<QueuedItem>    queue_;
+    p3::BoundedCancelSet      cancels_{4096u};
+    std::deque<uint64_t>      cancel_events_;
+    std::deque<PendingEvict>  evict_events_;
+    std::atomic<bool>         closed_{false};
 };
 
 // Greedy: the first maximum (model.py argmax). Runner does not emit per-token logprobs, so skip the 129K exp() loop.
@@ -1006,6 +1938,7 @@ private:
     // the token's frame sent.
     Next emit(const p3::StdioGenerateReq& req, const Pick& k, int32_t p, bool& thinking) {
         if (k.token < 0) return ended(fail(req, "non-finite logits at position " + std::to_string(p)));
+        if (spec_ != nullptr && spec_->on() && k.token != kEosId) spec_->observe_token(req.id, k.token);
         record_token_timing(stats_, start_);
         const bool was = thinking;
         thinking       = k.token == kThinkOpen || (thinking && k.token != kThinkClose);
@@ -1039,6 +1972,14 @@ private:
         FedTail           tail;
         std::vector<Pick> picks{sample(logits, req.sampling, stats_.output_tokens)};
         tail.reset(req.prompt_ids);
+        spec_->observe_chat(req.id, req.prompt_ids);
+        struct ChatGuard {
+            SpecDecoder* s;
+            uint64_t     id;
+            ~ChatGuard() {
+                if (s != nullptr) s->forget_chat(id);
+            }
+        } chat_guard{spec_, req.id};
         for (;;) {
             for (size_t i = 0; i < picks.size(); ++i) {
                 const Next n = emit(req, picks[i], row + int32_t(i), thinking);
@@ -1054,22 +1995,32 @@ private:
     // kept row.
     bool advance(const p3::StdioGenerateReq& req, int32_t q, FedTail& tail, std::vector<float>& logits,
                  std::vector<Pick>& picks, std::string& err) {
-        const int32_t  anchor = picks.back().token;
-        const uint32_t depth  = spec_->depth(1u, draft_room(req, q), req.sampling);
+        const int32_t anchor = picks.back().token;
+        uint32_t      depth  = spec_->depth(1u, draft_room(req, q), req.sampling);
+        if (depth > 0u && spec_->goodput_enabled()) {
+            depth = spec_->plan_depths({req.id}, {0u}, {depth})[0];
+        }
         picks.clear();
+        const auto step_t0 = Clock::now();
         if (depth == 0u) {
             if (!stepper_.step(q, anchor, true, logits, err)) return false;
+            spec_->observe_step_time(1u, 0u, elapsed_ms(step_t0, Clock::now()));
             tail.push(anchor);
             picks.push_back(sample(logits, req.sampling, stats_.output_tokens));
             return true;
         }
-        SpecLane                        lane{0u, q, anchor, {}, 0u, 0u, {}, {}};
+        SpecLane lane{};
+        lane.slot     = 0u;
+        lane.position = q;
+        lane.anchor   = anchor;
+        lane.chat_id  = req.id;
         std::vector<std::vector<float>> rows;
         if (req.sampling.temperature > 1e-6f) {
             const banz::spec::DrawKey key = make_draw_key(req.id, req.sampling);
             if (!spec_->verify_sampled(lane, depth, req.sampling, key, stats_.output_tokens, tail, rows, err)) {
                 return false;
             }
+            spec_->observe_step_time(1u, static_cast<uint32_t>(lane.drafts.size()), elapsed_ms(step_t0, Clock::now()));
             if (lane.drafts.empty()) {
                 picks.push_back(sample(rows[0], req.sampling, stats_.output_tokens));
             } else {
@@ -1078,8 +2029,10 @@ private:
             return true;
         }
         if (!spec_->verify(lane, depth, tail, rows, err)) return false;
+        spec_->observe_step_time(1u, static_cast<uint32_t>(lane.drafts.size()), elapsed_ms(step_t0, Clock::now()));
         for (uint32_t i = 0; i <= lane.accepted; ++i) {
-            picks.push_back(sample(rows[i], req.sampling, stats_.output_tokens + i));
+            const uint32_t row_off = (lane.tree.branched() && i < lane.win_nodes.size()) ? lane.win_nodes[i] : i;
+            picks.push_back(sample(rows[row_off], req.sampling, stats_.output_tokens + i));
         }
         return true;
     }
@@ -1121,6 +2074,46 @@ private:
     SpecDecoder*      spec_ = nullptr;
 };
 
+// Opt-in concurrent short-tail warm-prefix batch prefill configuration:
+// - BANZ_SHORT_TAIL_BATCH_PREFILL ("0" default fail-closed OFF; "1" enables)
+// - BANZ_SHORT_TAIL_MAX_TOKENS    (default 256, clamped [8 .. 1024])
+// - BANZ_SHORT_TAIL_COALESCE_US   (default 500, clamped [0 .. 5000])
+struct ShortTailBatchConfig {
+    static constexpr uint32_t kDefaultMaxTokens  = 256u;
+    static constexpr uint32_t kMinMaxTokens      = 8u;
+    static constexpr uint32_t kMaxMaxTokens      = 1024u;
+    static constexpr uint32_t kDefaultCoalesceUs = 500u;
+    static constexpr uint32_t kMaxCoalesceUs     = 5000u;
+
+    bool     enabled         = false;
+    uint32_t max_tail_tokens = kDefaultMaxTokens;
+    uint32_t coalesce_us     = kDefaultCoalesceUs;
+
+    void normalize() noexcept {
+        max_tail_tokens = std::clamp<uint32_t>(max_tail_tokens, kMinMaxTokens, kMaxMaxTokens);
+        coalesce_us     = std::min<uint32_t>(coalesce_us, kMaxCoalesceUs);
+    }
+
+    static ShortTailBatchConfig from_env() noexcept {
+        ShortTailBatchConfig cfg{};
+        cfg.enabled         = env_flag_enabled("BANZ_SHORT_TAIL_BATCH_PREFILL", false);
+        cfg.max_tail_tokens = parse_u32_env("BANZ_SHORT_TAIL_MAX_TOKENS", kDefaultMaxTokens);
+        cfg.coalesce_us     = parse_u32_env("BANZ_SHORT_TAIL_COALESCE_US", kDefaultCoalesceUs);
+        cfg.normalize();
+        return cfg;
+    }
+
+private:
+    static uint32_t parse_u32_env(const char* name, uint32_t fallback) noexcept {
+        const char* raw = std::getenv(name);
+        if (raw == nullptr || raw[0] == '\0') return fallback;
+        char*               end = nullptr;
+        const unsigned long v   = std::strtoul(raw, &end, 10);
+        if (end == raw || *end != '\0') return fallback;
+        return static_cast<uint32_t>(v);
+    }
+};
+
 // Protocol v2 continuous batching loop: interleaves decode and chunked prefill across up to 32 slots.
 class BatchLoop {
 public:
@@ -1136,6 +2129,9 @@ public:
           slot_resume_clear_mtp_(sched_.max_slots(), false),
           slot_cached_prompt_len_(sched_.max_slots(), 0u),
           slot_prompt_end_logits_(sched_.max_slots()),
+          slot_device_len_(sched_.max_slots(), 0u),
+          slot_ck_(sched_.max_slots()),
+          radix_checkpoints_(inbox.checkpoints_enabled()),
           last_hb_(Clock::now()) {}
 
     void     set_queued_heartbeat_ms(uint32_t ms) noexcept { hb_interval_ms_ = ms; }
@@ -1143,6 +2139,22 @@ public:
     uint32_t prefill_batch_size() const noexcept { return prefill_batch_size_; }
     void     set_max_batch_rows(uint32_t max_rows) noexcept { max_batch_rows_ = max_rows; }
     uint32_t max_batch_rows() const noexcept { return max_batch_rows_; }
+    void     set_short_tail_batch_config(ShortTailBatchConfig cfg) noexcept {
+        cfg.normalize();
+        short_tail_cfg_ = cfg;
+    }
+    void     set_vision(banz::dsv41::vision_cpu::Dsv41VisionTower* v) noexcept { vision_ = v; }
+    const ShortTailBatchConfig& short_tail_batch_config() const noexcept { return short_tail_cfg_; }
+    uint64_t                    short_tail_coalesced_steps() const noexcept { return short_tail_coalesced_steps_; }
+    uint64_t                    short_tail_coalesced_slots() const noexcept { return short_tail_coalesced_slots_; }
+    void     set_radix_checkpoints(bool en) noexcept { radix_checkpoints_ = en; }
+    bool     radix_checkpoints_enabled() const noexcept { return radix_checkpoints_; }
+    void     set_min_checkpoint_tokens(uint32_t n) noexcept { min_checkpoint_tokens_ = std::max<uint32_t>(n, 2u); }
+    uint64_t prefix_reuse_hits() const noexcept { return prefix_reuse_hits_; }
+    uint64_t prefix_reuse_tokens() const noexcept { return prefix_reuse_tokens_; }
+    uint64_t slot_checkpoint_id(uint32_t sid) const noexcept {
+        return sid < slot_ck_.size() ? slot_ck_[sid].checkpoint_id : 0ULL;
+    }
     void set_on_complete(std::function<void()> cb) { on_complete_ = std::move(cb); }
     // DSpark verify for greedy decode slots (nullptr: off, every step exactly as before).
     void set_speculation(SpecDecoder* spec) noexcept { spec_ = spec; }
@@ -1155,8 +2167,9 @@ public:
         return true;
     }
 
-    // Executes one scheduler iteration (cancel handling, admission, one interleaved batch step).
+    // Executes one scheduler iteration (evict/cancel handling, admission, one interleaved batch step).
     bool tick() {
+        process_evicts();
         process_cancels();
         if (!admit_pending()) return false;
         uint32_t reserved_dec = 0u;
@@ -1182,21 +2195,54 @@ public:
                 }
             }
         }
-        const sched::StepPlan plan = sched_.plan_step(reserved_dec, max_batch_rows_);
-        last_plan_                 = plan;
+        sched::StepPlan plan = sched_.plan_step(reserved_dec, max_batch_rows_);
+        if (short_tail_cfg_.enabled && plan.active_prefill_count > 0u) {
+            pack_short_tail_prefills(plan);
+        }
+        last_plan_ = plan;
         if (plan.empty()) {
             emit_queued_heartbeats(false);
             return true;
         }
         std::string err;
         if (!reset_new_prefills(plan, err)) return fail_all(err);
+        const bool measure_decode_step = (spec_ != nullptr && plan.prefills.empty() && !plan.decodes.empty());
+        const auto decode_t0           = measure_decode_step ? Clock::now() : Clock::time_point{};
         std::vector<BatchRow>           rows;
         std::vector<size_t>             pf_logit_idx;
         if (!build_rows(plan, rows, pf_logit_idx, err)) return fail_all(err);
+        next_pf_hint_rows_.clear();
+        if (plan.prefills.size() == 1u && !plan.prefills[0].is_final_chunk &&
+            (prefill_batch_size_ == 0u || plan.scheduled_prefill_tokens <= prefill_batch_size_)) {
+            const sched::ScheduledPrefill& pf = plan.prefills[0];
+            const ActiveReq&               ar = active_[pf.slot_id];
+            const uint32_t next_start = pf.start_offset + pf.chunk_len;
+            const uint32_t plen       = static_cast<uint32_t>(ar.req.prompt_ids.size());
+            if (next_start < plen) {
+                uint32_t next_len = std::min<uint32_t>(pf.chunk_len, plen - next_start);
+                if (max_batch_rows_ > 0u) next_len = std::min<uint32_t>(next_len, max_batch_rows_);
+                if (next_len >= 4u) {
+                    next_pf_hint_rows_.reserve(next_len);
+                    for (uint32_t k = 0u; k < next_len; ++k) {
+                        const uint32_t off = next_start + k;
+                        BatchRow hr{pf.slot_id, int32_t(off), ar.req.prompt_ids[off], false, false, false, false};
+                        hr.embed = ar.vision.find(off);
+                        next_pf_hint_rows_.push_back(hr);
+                    }
+                }
+            }
+        }
+        stepper_.set_next_prefill_hint(next_pf_hint_rows_, 0u);
         std::vector<std::vector<float>> logits;
         std::vector<int32_t>            greedy_tokens;
         std::vector<TopkRow>            topk_rows;
         if (!dispatch_batch(plan, rows, logits, greedy_tokens, topk_rows, err)) return fail_all(err);
+        if (measure_decode_step && !lanes_.empty()) {
+            uint32_t extra_rows = 0u;
+            for (const SpecLane& l : lanes_) extra_rows += static_cast<uint32_t>(l.drafts.size());
+            spec_->observe_step_time(static_cast<uint32_t>(lanes_.size()), extra_rows,
+                                     elapsed_ms(decode_t0, Clock::now()));
+        }
         if (!apply_decode_outputs(rows, logits, greedy_tokens, topk_rows)) return false;
         if (!apply_prefill_outputs(plan, rows, logits, greedy_tokens, pf_logit_idx)) return false;
         emit_queued_heartbeats(false);
@@ -1216,16 +2262,107 @@ private:
         p3::StdioStats       stats{};
         Clock::time_point    start{};
         Clock::time_point    prefill_end{};
-        bool                 prefill_done  = false;
-        bool                 thinking      = false;
-        int32_t              pending_token = -1;
-        bool                 v2_frame      = false;
-        FedTail              tail{};  // kept only with speculation on
+        bool                 prefill_done                = false;
+        bool                 thinking                    = false;
+        int32_t              pending_token               = -1;
+        bool                 v2_frame                    = false;
+        uint64_t                               explicit_save_checkpoint_id = 0ULL;
+        FedTail                                tail{};  // kept only with speculation on
+        banz::dsv41::vision_cpu::OverrideRows  vision{};
+        std::vector<int32_t>                   match_ids{};
     };
+
+    struct PendingReq {
+        p3::StdioGenerateReq req{};
+        uint64_t             parent_checkpoint_id  = 0ULL;
+        bool                 has_parent_checkpoint = false;
+        std::string          vision_stage;
+    };
+
+    struct SlotCheckpoint {
+        uint64_t checkpoint_id    = 0ULL;
+        uint32_t prompt_tokens    = 0u;
+        uint64_t checkpoint_bytes = 0ULL;
+        uint64_t last_used_seq    = 0ULL;
+        bool     offloaded        = false;
+    };
+
+    void clear_slot_prefix_state(uint32_t sid) {
+        slot_tokens_[sid].clear();
+        slot_needs_resume_[sid]      = false;
+        slot_resume_clear_mtp_[sid]  = false;
+        slot_cached_prompt_len_[sid] = 0u;
+        slot_prompt_end_logits_[sid].clear();
+        slot_device_len_[sid]        = 0u;
+        slot_ck_[sid]                = SlotCheckpoint{};
+    }
+
+    void evict_slot_checkpoint_internal(uint32_t sid, const char* reason) {
+        const uint64_t old_ck = slot_ck_[sid].checkpoint_id;
+        slot_ck_[sid]         = SlotCheckpoint{};
+        if (old_ck == 0ULL) return;
+        evicted_ck_tombstones_.insert(old_ck);
+        const std::string frame = p3::format_checkpoint_evicted_jsonl({old_ck}, reason);
+        if (!frame.empty()) wire_.put(frame);
+    }
+
+    bool checkpoint_id_in_use(uint64_t ck_id) const noexcept {
+        if (ck_id == 0ULL) return false;
+        for (const SlotCheckpoint& sc : slot_ck_) {
+            if (sc.checkpoint_id == ck_id) return true;
+        }
+        return false;
+    }
+
+    void process_evicts() {
+        for (const Inbox::PendingEvict& pe : inbox_.drain_evicts()) {
+            if (!radix_checkpoints_) {
+                wire_.put(p3::format_cmd_error_jsonl(
+                    "prefix checkpoints not enabled", pe.cmd_seq, pe.has_cmd_seq, false));
+                continue;
+            }
+            if (pe.checkpoint_id == 0ULL) {
+                wire_.put(p3::format_cmd_error_jsonl(
+                    "invalid checkpoint_id 0 (refusing wildcard eviction)",
+                    pe.cmd_seq, pe.has_cmd_seq, false));
+                continue;
+            }
+            int32_t found_sid = -1;
+            for (uint32_t sid = 0u; sid < sched_.max_slots(); ++sid) {
+                if (slot_ck_[sid].checkpoint_id == pe.checkpoint_id) {
+                    found_sid = static_cast<int32_t>(sid);
+                    break;
+                }
+            }
+            if (found_sid >= 0) {
+                const uint32_t sid = static_cast<uint32_t>(found_sid);
+                if (pe.is_idle && pe.offload_ddr) {
+                    const uint64_t bytes = slot_ck_[sid].checkpoint_bytes;
+                    slot_ck_[sid].offloaded = true;
+                    wire_.put(p3::format_slot_offloaded_jsonl(pe.checkpoint_id, bytes, pe.cmd_seq, pe.has_cmd_seq));
+                } else {
+                    if (sched_.slot(sid).state == sched::SlotState::kFree) {
+                        clear_slot_prefix_state(sid);
+                    } else {
+                        slot_ck_[sid] = SlotCheckpoint{};
+                    }
+                    evicted_ck_tombstones_.erase(pe.checkpoint_id);
+                    wire_.put(p3::format_slot_evicted_jsonl(pe.checkpoint_id, pe.cmd_seq, pe.has_cmd_seq));
+                }
+            } else if (evicted_ck_tombstones_.contains(pe.checkpoint_id)) {
+                evicted_ck_tombstones_.erase(pe.checkpoint_id);
+                wire_.put(p3::format_slot_evicted_jsonl(pe.checkpoint_id, pe.cmd_seq, pe.has_cmd_seq));
+            } else {
+                wire_.put(p3::format_cmd_error_jsonl(
+                    "unknown checkpoint_id " + std::to_string(pe.checkpoint_id),
+                    pe.cmd_seq, pe.has_cmd_seq, false));
+            }
+        }
+    }
 
     void emit_cancel(uint64_t id, bool v2, bool thinking, const p3::StdioStats& st) {
         if (v2) {
-            wire_.put(p3::format_cancelled_jsonl(id));
+            wire_.put(p3::format_cancelled_jsonl(id, st.checkpoint_id));
         } else {
             wire_.put(p3::format_terminal_jsonl(id, std::nullopt, thinking, "cancelled", st, "", false));
         }
@@ -1239,10 +2376,10 @@ private:
 
     bool cancel_pending(uint64_t id) {
         for (auto it = pending_.begin(); it != pending_.end(); ++it) {
-            if (it->id != id) continue;
+            if (it->req.id != id) continue;
             p3::StdioStats st{};
-            st.prompt_tokens = it->prompt_ids.size();
-            emit_cancel(it->id, it->is_v2_enqueue, false, st);
+            st.prompt_tokens = it->req.prompt_ids.size();
+            emit_cancel(it->req.id, it->req.is_v2_enqueue, false, st);
             pending_.erase(it);
             return true;
         }
@@ -1254,10 +2391,8 @@ private:
         if (!sched_.cancel(id, &sid)) return false;
         const ActiveReq& ar = active_[sid];
         emit_cancel(ar.req.id, ar.v2_frame, ar.thinking, ar.stats);
-        slot_tokens_[sid].clear();
-        slot_needs_resume_[sid] = false;
-        slot_cached_prompt_len_[sid] = 0u;
-        slot_prompt_end_logits_[sid].clear();
+        if (spec_ != nullptr) spec_->forget_chat(ar.req.id);
+        clear_slot_prefix_state(sid);
         active_[sid] = ActiveReq{};
         sched_.release(sid);
         return true;
@@ -1265,14 +2400,18 @@ private:
 
     bool admit_pending() {
         p3::StdioGenerateReq incoming;
+        uint64_t             parent_ck  = 0ULL;
+        bool                 has_parent = false;
+        std::string          vis_stage;
         bool                 had_incoming = false;
-        while (inbox_.try_next(incoming)) {
-            pending_.push_back(std::move(incoming));
+        while (inbox_.try_next(incoming, &parent_ck, &has_parent, &vis_stage)) {
+            pending_.push_back(PendingReq{std::move(incoming), parent_ck, has_parent, std::move(vis_stage)});
+            vis_stage.clear();
             had_incoming = true;
         }
         bool blocked_new = false;
         while (!pending_.empty()) {
-            p3::StdioGenerateReq& r = pending_.front();
+            p3::StdioGenerateReq& r = pending_.front().req;
             if (inbox_.cancelled(r.id)) {
                 p3::StdioStats st{};
                 st.prompt_tokens = r.prompt_ids.size();
@@ -1291,7 +2430,7 @@ private:
                 blocked_new = had_incoming;
                 break;
             }
-            p3::StdioGenerateReq moved = std::move(r);
+            PendingReq moved = std::move(pending_.front());
             pending_.pop_front();
             if (!admit_one(std::move(moved))) return false;
         }
@@ -1310,48 +2449,172 @@ private:
     static uint32_t common_prefix_len(const std::vector<int32_t>& a, const std::vector<int32_t>& b) noexcept {
         const size_t lim = std::min(a.size(), b.size());
         size_t i = 0u;
+        constexpr size_t kBlock = 256u;
+        while (i + kBlock <= lim && std::memcmp(a.data() + i, b.data() + i, kBlock * sizeof(int32_t)) == 0) {
+            i += kBlock;
+        }
         while (i < lim && a[i] == b[i]) ++i;
         return static_cast<uint32_t>(i);
     }
 
-    bool admit_one(p3::StdioGenerateReq req) {
+    bool try_match_slot(uint32_t sid,
+                        const std::vector<int32_t>& prompt,
+                        uint32_t trunc_room,
+                        uint32_t min_lcp,
+                        uint32_t& out_lcp,
+                        uint32_t& out_trunc,
+                        bool& out_exact) const noexcept {
+        if (sid >= sched_.max_slots() || sched_.slot(sid).state != sched::SlotState::kFree) return false;
+        const std::vector<int32_t>& cached = slot_tokens_[sid];
+        if (cached.size() < min_lcp || trunc_room == 0u) return false;
+        const uint32_t plen    = static_cast<uint32_t>(prompt.size());
+        const uint32_t dev_n   = std::max<uint32_t>(slot_device_len_[sid], static_cast<uint32_t>(cached.size()));
+        const uint32_t raw_lcp = common_prefix_len(cached, prompt);
+        if (raw_lcp >= plen && slot_cached_prompt_len_[sid] == plen && !slot_prompt_end_logits_[sid].empty()) {
+            if (dev_n >= plen && (dev_n - plen) <= trunc_room) {
+                out_lcp   = plen;
+                out_trunc = dev_n - plen;
+                out_exact = true;
+                return true;
+            }
+        }
+        if (plen <= 1u) return false;
+        uint32_t lcp = raw_lcp > (plen - 1u) ? (plen - 1u) : raw_lcp;
+        lcp &= ~1u; // align even for ratio=2 compressor groups (bit-exact tails)
+        if (lcp < min_lcp) return false;
+        if (dev_n < lcp || (dev_n - lcp) > trunc_room) return false;
+        out_lcp   = lcp;
+        out_trunc = dev_n - lcp;
+        out_exact = false;
+        return true;
+    }
+
+    int32_t pick_cold_slot_affinity(int32_t requested_affinity) const noexcept {
+        if (requested_affinity >= 0 && static_cast<uint32_t>(requested_affinity) < sched_.max_slots()) {
+            const uint32_t idx = static_cast<uint32_t>(requested_affinity);
+            if (sched_.slot(idx).state == sched::SlotState::kFree && slot_ck_[idx].checkpoint_id == 0ULL) {
+                return requested_affinity;
+            }
+        }
+        for (uint32_t i = 0u; i < sched_.max_slots(); ++i) {
+            if (sched_.slot(i).state == sched::SlotState::kFree && slot_ck_[i].checkpoint_id == 0ULL) {
+                return static_cast<int32_t>(i);
+            }
+        }
+        // All free slots currently hold pinned checkpoints: choose LRU victim (offloaded preferred first).
+        int32_t  victim_sid       = -1;
+        bool     victim_offloaded = false;
+        uint64_t victim_seq       = std::numeric_limits<uint64_t>::max();
+        for (uint32_t i = 0u; i < sched_.max_slots(); ++i) {
+            if (sched_.slot(i).state != sched::SlotState::kFree) continue;
+            const SlotCheckpoint& sc = slot_ck_[i];
+            if (victim_sid < 0 ||
+                (sc.offloaded && !victim_offloaded) ||
+                (sc.offloaded == victim_offloaded && sc.last_used_seq < victim_seq)) {
+                victim_sid       = static_cast<int32_t>(i);
+                victim_offloaded = sc.offloaded;
+                victim_seq       = sc.last_used_seq;
+            }
+        }
+        return victim_sid;
+    }
+
+    void save_slot_checkpoint_on_done(uint32_t sid, ActiveReq& ar) {
+        if (!radix_checkpoints_) return;
+        const uint32_t trunc_room = stepper_.max_prefix_truncate_room();
+        if (trunc_room == 0u) return;
+        const uint32_t plen = static_cast<uint32_t>(ar.req.prompt_ids.size());
+        if (plen < min_checkpoint_tokens_ || slot_tokens_[sid].size() < plen) return;
+        const uint32_t dev_n = std::max<uint32_t>(slot_device_len_[sid], static_cast<uint32_t>(slot_tokens_[sid].size()));
+        if (dev_n < plen || (dev_n - plen) > trunc_room) return;
+        uint64_t ck_id = 0ULL;
+        if (ar.explicit_save_checkpoint_id != 0ULL && !checkpoint_id_in_use(ar.explicit_save_checkpoint_id)) {
+            ck_id = ar.explicit_save_checkpoint_id;
+            if (ck_id >= next_checkpoint_id_) next_checkpoint_id_ = ck_id + 1ULL;
+        } else {
+            ck_id = next_checkpoint_id_++;
+            while (ck_id == 0ULL || checkpoint_id_in_use(ck_id)) {
+                ck_id = next_checkpoint_id_++;
+            }
+        }
+        evicted_ck_tombstones_.erase(ck_id);
+        slot_ck_[sid]              = SlotCheckpoint{ck_id, plen, 0ULL, ++ck_lru_seq_, false};
+        ar.stats.checkpoint_id     = ck_id;
+        ar.stats.checkpoint_tokens = plen;
+        ar.stats.checkpoint_bytes  = 0ULL;
+        ar.stats.spec_compatible   = true;
+    }
+
+    bool admit_one(PendingReq pending_req) {
+        p3::StdioGenerateReq req       = std::move(pending_req.req);
+        banz::dsv41::vision_cpu::OverrideRows vis_rows{};
+        if (!pending_req.vision_stage.empty()) {
+            std::vector<int8_t> vtypes;
+            std::string         verr;
+            if (vision_ == nullptr) {
+                wire_.put(p3::format_error_jsonl(req.id, "vision tower not enabled on runner", req.is_v2_enqueue));
+                return true;
+            }
+            if (!vision_->encode_stage_file(pending_req.vision_stage, &vis_rows, &vtypes, &verr)) {
+                wire_.put(p3::format_error_jsonl(req.id, "vision encode: " + verr, req.is_v2_enqueue));
+                return true;
+            }
+            if (vis_rows.n_tokens != req.prompt_ids.size()) {
+                wire_.put(p3::format_error_jsonl(req.id, "vision stage token count mismatch", req.is_v2_enqueue));
+                return true;
+            }
+        }
+        const std::vector<int32_t> match_ids =
+            vis_rows.n_tokens == 0u ? req.prompt_ids : vis_rows.match_ids(req.prompt_ids);
+        const uint64_t       hint_ck   = pending_req.has_parent_checkpoint ? pending_req.parent_checkpoint_id
+                                                                           : req.checkpoint_id;
+        const uint64_t explicit_save_ck = (pending_req.has_parent_checkpoint && req.has_checkpoint_id &&
+                                           req.checkpoint_id != 0ULL && req.checkpoint_id != pending_req.parent_checkpoint_id)
+                                              ? req.checkpoint_id
+                                              : 0ULL;
         int32_t  affinity   = req.slot_affinity;
         uint32_t resume_pos = 0u;
         uint32_t best_trunc = 0u;
         bool     exact_hit  = false;
         const uint32_t trunc_room = stepper_.max_prefix_truncate_room();
         const uint32_t plen       = static_cast<uint32_t>(req.prompt_ids.size());
-        if (prefix_reuse_on() && trunc_room > 0u && plen > 64u) {
-            constexpr uint32_t kMinPrefixReuse = 64u;
-            int32_t  best_sid = -1;
-            uint32_t best_lcp = 0u;
-            bool     best_exact = false;
-            const uint32_t max_lcp = plen - 1u;
+        if (radix_checkpoints_ && hint_ck != 0ULL && trunc_room > 0u && plen >= min_checkpoint_tokens_) {
             for (uint32_t i = 0u; i < sched_.max_slots(); ++i) {
                 if (sched_.slot(i).state != sched::SlotState::kFree) continue;
-                const std::vector<int32_t>& cached = slot_tokens_[i];
-                if (cached.size() < kMinPrefixReuse) continue;
-                const uint32_t prev_n  = static_cast<uint32_t>(cached.size());
-                const uint32_t raw_lcp = common_prefix_len(cached, req.prompt_ids);
-                if (raw_lcp >= plen && slot_cached_prompt_len_[i] == plen && !slot_prompt_end_logits_[i].empty()) {
-                    const uint32_t trunc = prev_n - plen;
-                    if (trunc <= trunc_room) {
-                        if (!best_exact || plen > best_lcp ||
-                            (plen == best_lcp && static_cast<int32_t>(i) == req.slot_affinity)) {
-                            best_exact = true;
-                            best_lcp   = plen;
-                            best_sid   = static_cast<int32_t>(i);
-                            best_trunc = trunc;
-                        }
-                        continue;
+                if (slot_ck_[i].checkpoint_id != hint_ck) continue;
+                uint32_t lcp   = 0u;
+                uint32_t trunc = 0u;
+                bool     exact = false;
+                if (try_match_slot(i, match_ids, trunc_room, min_checkpoint_tokens_, lcp, trunc, exact)) {
+                    affinity   = static_cast<int32_t>(i);
+                    resume_pos = lcp;
+                    best_trunc = trunc;
+                    exact_hit  = exact;
+                }
+                break;
+            }
+        }
+        if (resume_pos == 0u && prefix_reuse_on() && trunc_room > 0u && plen > 64u) {
+            constexpr uint32_t kMinPrefixReuse = 64u;
+            int32_t  best_sid   = -1;
+            uint32_t best_lcp   = 0u;
+            bool     best_exact = false;
+            for (uint32_t i = 0u; i < sched_.max_slots(); ++i) {
+                uint32_t lcp   = 0u;
+                uint32_t trunc = 0u;
+                bool     exact = false;
+                if (!try_match_slot(i, match_ids, trunc_room, kMinPrefixReuse, lcp, trunc, exact)) continue;
+                if (exact) {
+                    if (!best_exact || lcp > best_lcp ||
+                        (lcp == best_lcp && static_cast<int32_t>(i) == req.slot_affinity)) {
+                        best_exact = true;
+                        best_lcp   = lcp;
+                        best_sid   = static_cast<int32_t>(i);
+                        best_trunc = trunc;
                     }
+                    continue;
                 }
                 if (best_exact) continue;
-                uint32_t lcp = raw_lcp > max_lcp ? max_lcp : raw_lcp;
-                lcp &= ~1u; // align even for ratio=2 compressor groups (bit-exact tails)
-                if (lcp < kMinPrefixReuse) continue;
-                const uint32_t trunc = prev_n - lcp;
-                if (trunc > trunc_room) continue;
                 if (lcp > best_lcp || (lcp == best_lcp && static_cast<int32_t>(i) == req.slot_affinity)) {
                     best_lcp   = lcp;
                     best_sid   = static_cast<int32_t>(i);
@@ -1364,6 +2627,9 @@ private:
                 exact_hit  = best_exact;
             }
         }
+        if (radix_checkpoints_ && resume_pos == 0u) {
+            affinity = pick_cold_slot_affinity(req.slot_affinity);
+        }
         uint32_t                 sid = 0u;
         const sched::AdmitStatus st  = sched_.admit(req.id, plen, req.max_tokens,
                                                    req.prefill_budget_tokens, affinity, &sid, resume_pos);
@@ -1371,8 +2637,12 @@ private:
             wire_.put(p3::format_error_jsonl(req.id, "request admission rejected", req.is_v2_enqueue));
             return true;
         }
+        if (radix_checkpoints_ && slot_ck_[sid].checkpoint_id != 0ULL) {
+            evict_slot_checkpoint_internal(sid, resume_pos > 0u ? "reused" : "lru");
+        }
         if (resume_pos > 0u) {
-            const bool truncated        = resume_pos < slot_tokens_[sid].size();
+            const uint32_t dev_n        = std::max<uint32_t>(slot_device_len_[sid], static_cast<uint32_t>(slot_tokens_[sid].size()));
+            const bool     truncated    = resume_pos < dev_n;
             slot_resume_clear_mtp_[sid] = truncated;
             slot_tokens_[sid].resize(resume_pos);
             slot_needs_resume_[sid] = true;
@@ -1391,17 +2661,29 @@ private:
             slot_resume_clear_mtp_[sid]  = false;
             slot_cached_prompt_len_[sid] = 0u;
             slot_prompt_end_logits_[sid].clear();
+            slot_device_len_[sid]        = 0u;
         }
         ActiveReq ar{};
-        ar.v2_frame             = req.is_v2_enqueue;
-        ar.start                = Clock::now();
-        ar.stats.prompt_tokens  = req.prompt_ids.size();
+        ar.v2_frame                    = req.is_v2_enqueue;
+        ar.explicit_save_checkpoint_id = explicit_save_ck;
+        ar.start                       = Clock::now();
+        ar.stats.prompt_tokens         = req.prompt_ids.size();
+        if (resume_pos > 0u) {
+            ar.stats.cached_tokens          = resume_pos;
+            ar.stats.prefix_prefill_skipped = true;
+        }
         ar.stats.free_hbm_bytes = stepper_.free_hbm_bytes();
         ar.stats.free_hbm_gib   = double(ar.stats.free_hbm_bytes) / double(1ull << 30);
         ar.stats.slot_id        = int32_t(sid);
         ar.thinking             = req.prompt_ids.back() == kThinkOpen;
+        ar.vision               = std::move(vis_rows);
+        ar.match_ids            = std::move(match_ids);
         ar.req                  = std::move(req);
         active_[sid]            = std::move(ar);
+        if (resume_pos > 0u && spec_ != nullptr) {
+            const ActiveReq& cur = active_[sid];
+            spec_->observe_warm_prefix(cur.req.id, std::span<const int32_t>(cur.req.prompt_ids.data(), resume_pos));
+        }
         if (exact_hit) {
             ActiveReq& cur = active_[sid];
             cur.prefill_end  = Clock::now();
@@ -1417,6 +2699,99 @@ private:
         return true;
     }
 
+    // Packs ALL ready short-tail prefill slots (remaining_prefill <= short_tail_cfg_.max_tail_tokens,
+    // including resumed Radix / guided-decoding slots) into ONE StepPlan up to the effective prefill
+    // budget / max_batch_rows / prefill_batch_size so concurrent warm-turn tails execute in ONE
+    // batched GPU step instead of serializing behind long cold prefills.
+    void pack_short_tail_prefills(sched::StepPlan& plan) {
+        uint32_t budget = plan.effective_prefill_budget;
+        if (max_batch_rows_ > 0u && plan.decodes.empty()) {
+            budget = std::min<uint32_t>(budget, max_batch_rows_);
+        }
+        if (prefill_batch_size_ > 0u) {
+            budget = std::min<uint32_t>(budget, prefill_batch_size_);
+        }
+        if (budget == 0u) return;
+
+        std::vector<uint32_t> short_sids;
+        short_sids.reserve(plan.active_prefill_count);
+        for (uint32_t sid = 0u; sid < sched_.max_slots(); ++sid) {
+            const sched::SlotInfo& s = sched_.slot(sid);
+            if (s.state != sched::SlotState::kPrefill || s.cancelled || s.prefilled >= s.prompt_len) continue;
+            const uint32_t rem = s.prompt_len - s.prefilled;
+            if (rem <= short_tail_cfg_.max_tail_tokens) {
+                short_sids.push_back(sid);
+            }
+        }
+        if (short_sids.empty()) return;
+
+        // Prioritize resumed warm-prefix slots first, then shortest remaining tail, then slot_id.
+        std::sort(short_sids.begin(), short_sids.end(), [this](uint32_t a, uint32_t b) noexcept {
+            const sched::SlotInfo& sa = sched_.slot(a);
+            const sched::SlotInfo& sb = sched_.slot(b);
+            const bool warm_a = sa.prefilled > 0u;
+            const bool warm_b = sb.prefilled > 0u;
+            if (warm_a != warm_b) return warm_a;
+            const uint32_t ra = sa.prompt_len - sa.prefilled;
+            const uint32_t rb = sb.prompt_len - sb.prefilled;
+            return ra != rb ? ra < rb : a < b;
+        });
+
+        const uint32_t                       max_slot_chunk = sched_.config().max_slot_prefill_chunk;
+        std::vector<uint8_t>                 scheduled(sched_.max_slots(), 0u);
+        std::vector<sched::ScheduledPrefill> packed;
+        packed.reserve(plan.active_prefill_count);
+        uint32_t remaining        = budget;
+        uint32_t total_scheduled  = 0u;
+        uint32_t packed_short_cnt = 0u;
+
+        auto try_schedule_slot = [&](uint32_t sid, bool whole_only, bool count_short) {
+            if (remaining == 0u || scheduled[sid] != 0u) return;
+            const sched::SlotInfo& s = sched_.slot(sid);
+            if (s.state != sched::SlotState::kPrefill || s.cancelled || s.prefilled >= s.prompt_len) return;
+            const uint32_t prompt_rem = s.prompt_len - s.prefilled;
+            uint32_t       slot_cap   = remaining;
+            if (max_slot_chunk > 0u) slot_cap = std::min<uint32_t>(slot_cap, max_slot_chunk);
+            if (s.prefill_budget_hint > 0u) slot_cap = std::min<uint32_t>(slot_cap, s.prefill_budget_hint);
+            if (slot_cap == 0u) return;
+            if (whole_only && prompt_rem > slot_cap) return;
+            const uint32_t chunk = std::min<uint32_t>(prompt_rem, slot_cap);
+            if (chunk == 0u) return;
+            const bool is_final = (s.prefilled + chunk == s.prompt_len);
+            packed.push_back(sched::ScheduledPrefill{s.slot_id, s.req_id, s.prefilled, chunk, is_final, s.needs_reset});
+            scheduled[sid] = 1u;
+            remaining -= chunk;
+            total_scheduled += chunk;
+            if (count_short) ++packed_short_cnt;
+        };
+
+        // Pass 1: Pack every short-tail slot whose full uncached tail fits in this single step.
+        for (const uint32_t sid : short_sids) {
+            try_schedule_slot(sid, true, true);
+        }
+        // Pass 2: If budget remains, advance any short-tail slot larger than remaining budget.
+        for (const uint32_t sid : short_sids) {
+            try_schedule_slot(sid, false, true);
+        }
+        // Pass 3: Fill any leftover budget with existing planned prefills (preserving round-robin
+        // order for long cold prefills so zero GPU rows are wasted and long prompts never starve).
+        for (const sched::ScheduledPrefill& orig : plan.prefills) {
+            try_schedule_slot(orig.slot_id, false, false);
+        }
+        for (uint32_t sid = 0u; sid < sched_.max_slots() && remaining > 0u; ++sid) {
+            try_schedule_slot(sid, false, false);
+        }
+
+        if (packed.empty()) return;
+        plan.prefills                 = std::move(packed);
+        plan.scheduled_prefill_tokens = total_scheduled;
+        plan.effective_prefill_budget = budget;
+        if (packed_short_cnt >= 2u) {
+            ++short_tail_coalesced_steps_;
+            short_tail_coalesced_slots_ += packed_short_cnt;
+        }
+    }
+
     bool reset_new_prefills(const sched::StepPlan& plan, std::string& err) {
         for (const sched::ScheduledPrefill& pf : plan.prefills) {
             if (pf.needs_reset) {
@@ -1424,6 +2799,7 @@ private:
                 slot_needs_resume_[pf.slot_id]      = false;
                 slot_cached_prompt_len_[pf.slot_id] = 0u;
                 slot_prompt_end_logits_[pf.slot_id].clear();
+                slot_device_len_[pf.slot_id]        = 0u;
                 if (!stepper_.reset_slot(pf.slot_id, err)) return false;
             } else if (slot_needs_resume_[pf.slot_id]) {
                 const std::vector<int32_t>& toks = slot_tokens_[pf.slot_id];
@@ -1432,6 +2808,7 @@ private:
                 if (!stepper_.resume_slot(pf.slot_id, tail, toks.size(), slot_resume_clear_mtp_[pf.slot_id], err)) {
                     return false;
                 }
+                slot_device_len_[pf.slot_id]       = static_cast<uint32_t>(toks.size());
                 slot_needs_resume_[pf.slot_id]     = false;
                 slot_resume_clear_mtp_[pf.slot_id] = false;
             }
@@ -1444,6 +2821,7 @@ private:
                 if (!stepper_.resume_slot(dec.slot_id, tail, toks.size(), slot_resume_clear_mtp_[dec.slot_id], err)) {
                     return false;
                 }
+                slot_device_len_[dec.slot_id]       = static_cast<uint32_t>(toks.size());
                 slot_needs_resume_[dec.slot_id]     = false;
                 slot_resume_clear_mtp_[dec.slot_id] = false;
             }
@@ -1479,31 +2857,127 @@ private:
         const uint32_t active  = uint32_t(plan.decodes.size());
         const uint32_t pf_gate = mtp_prefill_gate();
         const bool     skip_mtp_for_prefill = (pf_gate > 0u && plan.scheduled_prefill_tokens >= pf_gate);
+        std::vector<uint32_t> depths(active, 0u);
+        std::vector<uint32_t> max_caps(active, 0u);
+        std::vector<uint32_t> draft_caps(active, 0u);
+        uint32_t              target_bucket = 0u;
+        if (spec_ != nullptr && !skip_mtp_for_prefill && active > 0u) {
+            std::vector<uint64_t> chat_ids(active, 0u);
+            std::vector<uint32_t> slot_ids(active, 0u);
+            std::vector<uint32_t> rooms(active, 0u);
+            std::vector<double>   priors(active, 0.5);
+            const uint32_t        max_ver = stepper_.max_verify_depth();
+            const uint32_t        blk     = spec_->block_size();
+            for (size_t i = 0u; i < active; ++i) {
+                const sched::ScheduledDecode& d  = plan.decodes[i];
+                const ActiveReq&              ar = active_[d.slot_id];
+                chat_ids[i]                      = ar.req.id;
+                slot_ids[i]                      = d.slot_id;
+                rooms[i]                         = draft_room(d.slot_id, d.position);
+                depths[i]                        = spec_->depth(active, rooms[i], ar.req.sampling);
+                max_caps[i]                      = (depths[i] > 0u) ? std::min({blk, max_ver, rooms[i]}) : 0u;
+                priors[i]                        = spec_->slot_conf_prior(chat_ids[i], slot_ids[i]);
+            }
+            if (spec_->goodput_enabled()) {
+                depths = spec_->plan_depths(chat_ids, slot_ids, depths);
+            } else if (active > 1u && active <= 24u && plan.prefills.empty()) {
+                // Fill already-paid decode bucket slack (e.g. B=9..11 in b=48, B=13..15 in b=64,
+                // B=17..23 in b=96) up to block_size=5 without crossing into a larger bucket.
+                uint32_t used_rows = active;
+                for (const uint32_t k : depths) used_rows += k;
+                const uint32_t tb = spec_->decode_bucket_for(used_rows);
+                target_bucket     = tb;
+                if (tb > used_rows && tb <= 96u) {
+                    std::vector<double> accepts(active, 0.5);
+                    for (size_t i = 0u; i < active; ++i) {
+                        accepts[i] = spec_->slot_accept_rate(chat_ids[i], slot_ids[i]);
+                    }
+                    while (used_rows < tb) {
+                        const size_t pick = banz::spec::likeliest_lane(depths, accepts, max_caps);
+                        if (pick >= active) break;
+                        ++depths[pick];
+                        ++used_rows;
+                    }
+                }
+            }
+            if (plan.prefills.empty() && active > 1u) {
+                if (target_bucket == 0u) {
+                    uint32_t used_rows = active;
+                    for (const uint32_t k : depths) used_rows += k;
+                    target_bucket = spec_->decode_bucket_for(used_rows);
+                }
+                // Cap per-slot MtpDraft rows to actual verify-bucket headroom (e.g. B=24 -> <=72 rows instead of 120;
+                // B=16 in b=64 -> <=48 instead of 80), shifting budget to high-confidence slots when CONF_GATE=1.
+                draft_caps = mtp::plan_bucket_capped_draft_depths(depths, max_caps, priors, target_bucket,
+                                                                  spec_->conf_gate_enabled());
+            } else {
+                draft_caps = depths;
+            }
+        }
         std::vector<size_t>   draft_indices;
         std::vector<DraftReq> draft_reqs;
         lanes_.reserve(active);
         draft_indices.reserve(active);
         draft_reqs.reserve(active);
-        for (const sched::ScheduledDecode& d : plan.decodes) {
-            const ActiveReq& ar = active_[d.slot_id];
-            SpecLane         lane{d.slot_id, d.position, ar.pending_token, {}, rows.size(), 0u, {}, {}};
-            const uint32_t   room = (spec_ == nullptr || skip_mtp_for_prefill) ? 0u : draft_room(d.slot_id, d.position);
-            const uint32_t   depth =
-                (spec_ == nullptr || skip_mtp_for_prefill) ? 0u : spec_->depth(active, room, ar.req.sampling);
-            const bool       is_greedy = !(ar.req.sampling.temperature > 1e-6f);
-            const size_t     li        = lanes_.size();
+        for (size_t i = 0u; i < active; ++i) {
+            const sched::ScheduledDecode& d     = plan.decodes[i];
+            const ActiveReq&              ar    = active_[d.slot_id];
+            const uint32_t                depth = depths[i];
+            SpecLane                      lane{};
+            lane.slot      = d.slot_id;
+            lane.position  = d.position;
+            lane.anchor    = ar.pending_token;
+            lane.first_row = rows.size();
+            lane.chat_id   = ar.req.id;
+            const bool   is_greedy = !(ar.req.sampling.temperature > 1e-6f);
+            const size_t li        = lanes_.size();
             lanes_.push_back(std::move(lane));
             if (depth == 0u) {
                 lanes_[li].first_row = rows.size();
                 rows.push_back(BatchRow{d.slot_id, d.position, ar.pending_token, false, is_greedy, !is_greedy});
             } else {
+                uint32_t suffix_cap = depth;
+                bool     allow_tree = false;
+                uint32_t tree_cap   = 0u;
+                if (active == 1u && plan.prefills.empty()) {
+                    const uint32_t room_i = draft_room(d.slot_id, d.position);
+                    // Stay inside the already-paid decode bucket (e.g. b=6 -> <=5 drafts) so a suffix hit
+                    // never triggers a b=6 -> b=8 bucket latency jump on B=1.
+                    const uint32_t paid_bkt = spec_->decode_bucket_for(1u + depth);
+                    const uint32_t bkt_cap  = paid_bkt > 1u ? (paid_bkt - 1u) : depth;
+                    const uint32_t sroom =
+                        std::min({SpecDecoder::kSuffixMaxDraft, bkt_cap, stepper_.max_verify_depth(), room_i});
+                    if (sroom > suffix_cap) suffix_cap = sroom;
+                    const uint32_t cfg_tree_d =
+                        spec_->config().tree_max_rows > 1u ? (spec_->config().tree_max_rows - 1u) : 0u;
+                    if (spec_->tree_enabled() && cfg_tree_d >= 2u && stepper_.max_verify_depth() >= 2u &&
+                        room_i >= 2u) {
+                        allow_tree = true;
+                        tree_cap   = std::min<uint32_t>({cfg_tree_d, mtp::kMaxTreeDrafts, stepper_.max_verify_depth()});
+                    }
+                }
                 draft_indices.push_back(li);
-                draft_reqs.push_back(DraftReq{d.slot_id, d.position, ar.pending_token, depth,
-                                              to_sample_shape(ar.req.sampling),
-                                              make_draw_key(ar.req.id, ar.req.sampling), ar.stats.output_tokens});
+                DraftReq dr{};
+                dr.slot            = d.slot_id;
+                dr.p               = d.position;
+                dr.anchor          = ar.pending_token;
+                dr.depth           = depth;
+                dr.shape           = to_sample_shape(ar.req.sampling);
+                dr.key             = make_draw_key(ar.req.id, ar.req.sampling);
+                dr.base_pos        = ar.stats.output_tokens;
+                dr.chat_id         = ar.req.id;
+                dr.suffix_depth    = suffix_cap;
+                dr.allow_tree      = allow_tree;
+                dr.max_tree_drafts = tree_cap;
+                dr.max_depth       = max_caps[i];
+                dr.draft_cap       = draft_caps[i] > 0u ? draft_caps[i] : depth;
+                draft_reqs.push_back(dr);
             }
         }
-        if (!draft_reqs.empty() && !spec_->propose_batch(lanes_, draft_indices, draft_reqs, rows, err)) return false;
+        if (!draft_reqs.empty() &&
+            !spec_->propose_batch(lanes_, draft_indices, draft_reqs, rows, err, target_bucket)) {
+            return false;
+        }
         return true;
     }
 
@@ -1515,18 +2989,19 @@ private:
         for (size_t i = 0u; i < plan.prefills.size(); ++i) {
             const sched::ScheduledPrefill& pf = plan.prefills[i];
             const ActiveReq&               ar = active_[pf.slot_id];
-            const bool need_full_if_want      = (ar.req.sampling.temperature > 1e-6f) || prefix_reuse_on();
+            const bool need_full_if_want      = (ar.req.sampling.temperature > 1e-6f) || prefix_reuse_on() || radix_checkpoints_;
             const uint64_t prompt_len         = static_cast<uint64_t>(ar.req.prompt_ids.size());
-            constexpr uint64_t kMtpTapKeep    = 160ULL;
+            constexpr uint64_t kMtpTapKeep    = static_cast<uint64_t>(mtp::kDefaultWindow);
             for (uint32_t k = 0u; k < pf.chunk_len; ++k) {
                 const uint32_t off         = pf.start_offset + k;
                 const bool     want        = pf.is_final_chunk && (k + 1u == pf.chunk_len);
                 const bool     need_full   = want && need_full_if_want;
                 const bool     need_greedy = want && !need_full;
-                const bool     need_tap    = (uint64_t(off) + kMtpTapKeep >= prompt_len);
+                const bool     need_tap    = (spec_ != nullptr) && (uint64_t(off) + kMtpTapKeep >= prompt_len);
                 if (want) pf_logit_idx[i] = rows.size();
-                rows.push_back(
-                    BatchRow{pf.slot_id, int32_t(off), ar.req.prompt_ids[off], need_full, need_greedy, false, need_tap});
+                BatchRow pr{pf.slot_id, int32_t(off), ar.req.prompt_ids[off], need_full, need_greedy, false, need_tap};
+                pr.embed = ar.vision.find(off);
+                rows.push_back(pr);
             }
         }
         return true;
@@ -1540,9 +3015,12 @@ private:
                         std::string& err) {
         size_t n_dec = 0u;  // the decode rows: every lane's anchor and drafts
         for (const SpecLane& l : lanes_) n_dec += 1u + l.drafts.size();
-        const size_t n_pf = rows.size() - n_dec;
+        const size_t   n_pf       = rows.size() - n_dec;
+        const uint32_t eff_bucket = (n_pf == 0u && spec_ != nullptr && n_dec > plan.padded_decode_bucket)
+                                        ? spec_->decode_bucket_for(static_cast<uint32_t>(n_dec))
+                                        : plan.padded_decode_bucket;
         if (prefill_batch_size_ == 0u || n_pf <= size_t(prefill_batch_size_)) {
-            return stepper_.step_batch_reduced(rows, plan.padded_decode_bucket, plan.zos.zero_overhead_sync,
+            return stepper_.step_batch_reduced(rows, eff_bucket, plan.zos.zero_overhead_sync,
                                                logits, greedy_tokens, topk_rows, err);
         }
         logits.assign(rows.size(), {});
@@ -1621,19 +3099,24 @@ private:
             if (!ok) return fail_all(err);
         }
         for (uint32_t i = 0; i <= lane.accepted; ++i) {
-            const int32_t tok = i == 0u ? lane.anchor : lane.drafts[i - 1u];
+            const bool     is_tree = lane.tree.branched();
+            const uint32_t row_off = (is_tree && i < lane.win_nodes.size()) ? lane.win_nodes[i] : i;
+            const int32_t  tok     = (i == 0u)
+                                         ? lane.anchor
+                                         : (is_tree ? lane.accepted_tokens[i - 1u] : lane.drafts[i - 1u]);
             sched_.commit_decode(sid);
             slot_tokens_[sid].push_back(tok);
+            slot_device_len_[sid] = static_cast<uint32_t>(slot_tokens_[sid].size());
             if (spec_ != nullptr) active_[sid].tail.push(tok);
             bool ok = false;
             if (use_greedy) {
-                ok = handle_sampled_greedy(sid, greedy_tokens[lane.first_row + i]);
+                ok = handle_sampled_greedy(sid, greedy_tokens[lane.first_row + row_off]);
             } else if (!lane.sampled_picks.empty()) {
                 ok = handle_sampled_pick(sid, lane.sampled_picks[i]);
             } else if (use_topk) {
-                ok = handle_sampled_topk(sid, topk_rows[lane.first_row + i]);
+                ok = handle_sampled_topk(sid, topk_rows[lane.first_row + row_off]);
             } else {
-                ok = handle_sampled(sid, logits[lane.first_row + i]);
+                ok = handle_sampled(sid, logits[lane.first_row + row_off]);
             }
             if (!ok) return false;
             if (!live(sid, id)) return true;
@@ -1653,10 +3136,16 @@ private:
             ActiveReq&   ar   = active_[pf.slot_id];
             const size_t done = size_t(pf.start_offset + pf.chunk_len);
             if (slot_tokens_[pf.slot_id].size() == pf.start_offset) {
+                const auto& ids_src = ar.match_ids.empty() ? ar.req.prompt_ids : ar.match_ids;
                 slot_tokens_[pf.slot_id].insert(
                     slot_tokens_[pf.slot_id].end(),
-                    ar.req.prompt_ids.begin() + std::ptrdiff_t(pf.start_offset),
-                    ar.req.prompt_ids.begin() + std::ptrdiff_t(done));
+                    ids_src.begin() + std::ptrdiff_t(pf.start_offset),
+                    ids_src.begin() + std::ptrdiff_t(done));
+            }
+            slot_device_len_[pf.slot_id] = static_cast<uint32_t>(done);
+            if (spec_ != nullptr && pf.chunk_len > 0u) {
+                spec_->observe_chat(ar.req.id,
+                                    std::span<const int32_t>(ar.req.prompt_ids.data() + pf.start_offset, pf.chunk_len));
             }
             if (ar.v2_frame) {
                 wire_.put(p3::format_progress_v2_jsonl(ar.req.id, done, false));
@@ -1685,16 +3174,19 @@ private:
         ActiveReq&    ar  = active_[sid];
         const int32_t pos = sched_.slot(sid).last_pos;
         if (k.token < 0) return fail_all("non-finite logits at position " + std::to_string(pos));
+        if (spec_ != nullptr && k.token != kEosId) spec_->observe_token(ar.req.id, k.token);
         record_token_timing(ar.stats, ar.start);
         const bool was = ar.thinking;
         ar.thinking    = k.token == kThinkOpen || (ar.thinking && k.token != kThinkClose);
         const sched::FinishKind fk = sched_.record_token(sid, k.token == kEosId);
         if (fk == sched::FinishKind::kStop) {
+            save_slot_checkpoint_on_done(sid, ar);
             wire_.put(p3::format_terminal_jsonl(ar.req.id, std::nullopt, was, "stop", ar.stats, "", ar.v2_frame));
             release_slot(sid, true);
             return true;
         }
         if (fk == sched::FinishKind::kLength) {
+            save_slot_checkpoint_on_done(sid, ar);
             wire_.put(p3::format_terminal_jsonl(ar.req.id, k.token, was, "length", ar.stats, "", ar.v2_frame));
             release_slot(sid, true);
             return true;
@@ -1709,9 +3201,7 @@ private:
         if (inbox_.cancelled(ar.req.id)) {
             emit_cancel(ar.req.id, ar.v2_frame, ar.thinking, ar.stats);
             inbox_.clear_cancel(ar.req.id);
-            slot_tokens_[sid].clear();
-            slot_cached_prompt_len_[sid] = 0u;
-            slot_prompt_end_logits_[sid].clear();
+            clear_slot_prefix_state(sid);
             release_slot(sid, false);
             return true;
         }
@@ -1723,9 +3213,7 @@ private:
         if (inbox_.cancelled(ar.req.id)) {
             emit_cancel(ar.req.id, ar.v2_frame, ar.thinking, ar.stats);
             inbox_.clear_cancel(ar.req.id);
-            slot_tokens_[sid].clear();
-            slot_cached_prompt_len_[sid] = 0u;
-            slot_prompt_end_logits_[sid].clear();
+            clear_slot_prefix_state(sid);
             release_slot(sid, false);
             return true;
         }
@@ -1737,9 +3225,7 @@ private:
         if (inbox_.cancelled(ar.req.id)) {
             emit_cancel(ar.req.id, ar.v2_frame, ar.thinking, ar.stats);
             inbox_.clear_cancel(ar.req.id);
-            slot_tokens_[sid].clear();
-            slot_cached_prompt_len_[sid] = 0u;
-            slot_prompt_end_logits_[sid].clear();
+            clear_slot_prefix_state(sid);
             release_slot(sid, false);
             return true;
         }
@@ -1752,9 +3238,7 @@ private:
         if (inbox_.cancelled(ar.req.id)) {
             emit_cancel(ar.req.id, ar.v2_frame, ar.thinking, ar.stats);
             inbox_.clear_cancel(ar.req.id);
-            slot_tokens_[sid].clear();
-            slot_cached_prompt_len_[sid] = 0u;
-            slot_prompt_end_logits_[sid].clear();
+            clear_slot_prefix_state(sid);
             release_slot(sid, false);
             return true;
         }
@@ -1763,6 +3247,7 @@ private:
     }
 
     void release_slot(uint32_t sid, bool count_done) {
+        if (spec_ != nullptr && active_[sid].req.id != 0u) spec_->forget_chat(active_[sid].req.id);
         if (count_done && on_timing_) {
             const ActiveReq& ar  = active_[sid];
             const auto       now = Clock::now();
@@ -1805,54 +3290,72 @@ private:
                 wire_.put(p3::format_progress_v2_jsonl(active_[sid].req.id, sl.prefilled, true));
             }
         }
-        for (const p3::StdioGenerateReq& r : pending_) {
-            if (r.is_v2_enqueue) wire_.put(p3::format_progress_v2_jsonl(r.id, 0u, true));
+        for (const PendingReq& pr : pending_) {
+            if (pr.req.is_v2_enqueue) wire_.put(p3::format_progress_v2_jsonl(pr.req.id, 0u, true));
         }
     }
 
     bool fail_all(const std::string& err) {
         const std::string msg = "the 1214 runner's step failed: " + err;
+        std::vector<uint64_t> evicted_ids;
         for (uint32_t sid = 0u; sid < sched_.max_slots(); ++sid) {
-            slot_tokens_[sid].clear();
-            slot_needs_resume_[sid]      = false;
-            slot_cached_prompt_len_[sid] = 0u;
-            slot_prompt_end_logits_[sid].clear();
+            if (radix_checkpoints_ && slot_ck_[sid].checkpoint_id != 0ULL) {
+                evicted_ids.push_back(slot_ck_[sid].checkpoint_id);
+                evicted_ck_tombstones_.insert(slot_ck_[sid].checkpoint_id);
+            }
+            clear_slot_prefix_state(sid);
             if (sched_.slot(sid).state == sched::SlotState::kFree) continue;
             wire_.put(p3::format_error_jsonl(active_[sid].req.id, msg, active_[sid].v2_frame));
             release_slot(sid, false);
         }
+        if (!evicted_ids.empty()) {
+            const std::string frame = p3::format_checkpoint_evicted_jsonl(evicted_ids, "error");
+            if (!frame.empty()) wire_.put(frame);
+        }
         while (!pending_.empty()) {
-            wire_.put(p3::format_error_jsonl(pending_.front().id, msg, pending_.front().is_v2_enqueue));
+            wire_.put(p3::format_error_jsonl(pending_.front().req.id, msg, pending_.front().req.is_v2_enqueue));
             pending_.pop_front();
         }
         return false;
     }
 
-    BatchStepper&                    stepper_;
-    Wire&                            wire_;
-    Inbox&                           inbox_;
-    size_t                           vocab_;
-    sched::BatchScheduler            sched_;
-    std::vector<ActiveReq>           active_;
+    BatchStepper&                     stepper_;
+    Wire&                             wire_;
+    Inbox&                            inbox_;
+    size_t                            vocab_;
+    sched::BatchScheduler             sched_;
+    std::vector<ActiveReq>            active_;
     std::vector<std::vector<int32_t>> slot_tokens_;
-    std::vector<bool>                slot_needs_resume_;
-    std::vector<bool>                slot_resume_clear_mtp_;
-    std::vector<uint32_t>            slot_cached_prompt_len_;
-    std::vector<std::vector<float>>  slot_prompt_end_logits_;
-    uint64_t                         prefix_reuse_hits_   = 0u;
-    uint64_t                         prefix_reuse_tokens_ = 0u;
-    std::deque<p3::StdioGenerateReq> pending_;
+    std::vector<bool>                 slot_needs_resume_;
+    std::vector<bool>                 slot_resume_clear_mtp_;
+    std::vector<uint32_t>             slot_cached_prompt_len_;
+    std::vector<std::vector<float>>   slot_prompt_end_logits_;
+    std::vector<uint32_t>             slot_device_len_;
+    std::vector<SlotCheckpoint>       slot_ck_;
+    bool                              radix_checkpoints_     = false;
+    uint32_t                          min_checkpoint_tokens_ = 2u;
+    uint64_t                          next_checkpoint_id_    = 1ULL;
+    uint64_t                          ck_lru_seq_            = 0ULL;
+    p3::BoundedCancelSet              evicted_ck_tombstones_{8192u};
+    uint64_t                          prefix_reuse_hits_   = 0u;
+    uint64_t                          prefix_reuse_tokens_ = 0u;
+    std::deque<PendingReq>            pending_;
     sched::StepPlan                  last_plan_{};
     Clock::time_point                last_hb_{};
     uint32_t                         hb_interval_ms_     = 2000u;
     uint32_t                         prefill_batch_size_ = 0u;
     uint32_t                         max_batch_rows_     = 0u;
+    ShortTailBatchConfig             short_tail_cfg_     = ShortTailBatchConfig::from_env();
+    uint64_t                         short_tail_coalesced_steps_ = 0u;
+    uint64_t                         short_tail_coalesced_slots_ = 0u;
     uint64_t                         steps_          = 0u;
     uint64_t                         completed_      = 0u;
     std::function<void()>                         on_complete_;
     std::function<void(const RequestTiming&)>     on_timing_;
     SpecDecoder*                                  spec_ = nullptr;
+    banz::dsv41::vision_cpu::Dsv41VisionTower*    vision_ = nullptr;
     std::vector<SpecLane>                         lanes_;  // this step's decode slots (decode_rows)
+    std::vector<BatchRow>                         next_pf_hint_rows_;
 };
 
 } // namespace banz::dsv41::serve

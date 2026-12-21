@@ -42,7 +42,7 @@ pub fn is_dsv41_spec(spec: &ModelSpec) -> bool {
 pub const FULL_BUDGET_TOKENS: u64 = 32_000;
 
 /// Top of the `budget_tokens` curve ("high"): effort 100 only comes from an explicit "max", "ultra"
-/// or integer, so internal Code's near 32K budgets land at 75.
+/// or integer, so Claude Code's near 32K budgets land at 75.
 pub const BUDGET_CURVE_TOP: u64 = 75;
 
 /// Normal prompt limit of the 1214 serve (owner ruling 12-17).

@@ -889,7 +889,7 @@ int test_error_and_fail_closed_cases(const fs::path& tmp_dir) {
               "non-contiguous gate+up must fail closed for GLM-5.3 fused repack");
     }
 
-    // 4i. Corrupted source MoE expert byte -> repacker MUST fail closed on source CRC32 (internal W22 P1-1!)
+    // 4i. Corrupted source MoE expert byte -> repacker MUST fail closed on source CRC32 (Opus W22 P1-1!)
     {
         std::vector<SynthTensor> src_t;
         const std::string ep = "model.language_model.layers.0.mlp.experts.0.";

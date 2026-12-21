@@ -106,8 +106,8 @@ def test_prefix_hash_openai_and_anthropic_multiturn_stability():
 
 
 def test_p1_1_large_20kb_claude_code_system_prompt_distinct_sessions_and_affinity():
-    """internal P1-1: 20 KB identical system prompt + different first user turns MUST NOT collide."""
-    sys_20k = ("You are client running on Banz F1 Gaudi 2. " * 500)[:20480]
+    """Opus #44d P1-1: 20 KB identical system prompt + different first user turns MUST NOT collide."""
+    sys_20k = ("You are Claude Code running on Banz F1 Gaudi 2. " * 450)[:20480]
     assert len(sys_20k) == 20480
     tools = [{"name": "Bash"}, {"name": "Read"}, {"name": "Edit"}, {"name": "Grep"}]
 
@@ -190,11 +190,11 @@ def test_p1_1_large_20kb_claude_code_system_prompt_distinct_sessions_and_affinit
 
 
 def test_p1_3_claude_code_20kb_system_reminder_block_in_first_user_turn():
-    """internal P1-3: 20 KB `<system-reminder>` block 0 in first user turn MUST NOT collide."""
-    sys_20k = ("You are client on Intel Gaudi 2 Banz F1. " * 460)[:20480]
+    """Opus #44d-2 P1-3: 20 KB `<system-reminder>` block 0 in first user turn MUST NOT collide."""
+    sys_20k = ("You are Claude Code on Intel Gaudi 2 Banz F1. " * 460)[:20480]
     reminder_20k = (
         "<system-reminder>\n"
-        + ("internal.md + MEMORY.md + skills shared project context line.\n" * 350)
+        + ("CLAUDE.md + MEMORY.md + skills shared project context line.\n" * 350)
         + "</system-reminder>"
     )
     assert len(reminder_20k.encode("utf-8")) > 20000
@@ -322,8 +322,8 @@ def test_p1_3_claude_code_20kb_system_reminder_block_in_first_user_turn():
 
 
 def test_p1_4_and_p2_n6_responses_api_and_multi_user_leading_turn():
-    """internal P1-4 + P2-N6: `/v1/responses` (`instructions` + `input`) and multi-message leading turns."""
-    instr_20k = ("You are internal CLI running on Intel Gaudi 2 Banz F1. " * 430)[:20480]
+    """Opus #44d-3 P1-4 + P2-N6: `/v1/responses` (`instructions` + `input`) and multi-message leading turns."""
+    instr_20k = ("You are Codex CLI running on Intel Gaudi 2 Banz F1. " * 430)[:20480]
     assert len(instr_20k) == 20480
     env_ctx = (
         "<environment_context>\n"
@@ -569,7 +569,7 @@ def test_scheduler_prefix_sticky_slack_least_busy_rr_and_lru_ttl():
     b_a1, hit1 = st.acquire_backend("alpha")
     assert b_a1.index == 2 and hit1 is True  # inflight[2]=1, others=0
 
-    # 2) Fable Q4 fix + internal P2-1 / P2-8: warm card busy (inflight=1) while idle healthy cards
+    # 2) Fable Q4 fix + Opus P2-1 / P2-8: warm card busy (inflight=1) while idle healthy cards
     #    exist (min_inflight=0) -> MUST spill to idle cards so every concurrent burst keeps B=1
     #    DFlash2 speed, AND calling `record_prefix(..., preserve_existing_healthy=q4_spill)` on
     #    2xx completion MUST NOT overwrite the original live warm card (backend 2)!
@@ -676,7 +676,7 @@ def test_q4_sticky_does_not_colocate_over_idle_unless_overridden():
     for ox in (o1, o2, o3):
         st_ovr.release_backend(ox)
 
-    # internal P2-1 failover check: if original warm card becomes unhealthy before the Q4 spill
+    # Opus P2-1 failover check: if original warm card becomes unhealthy before the Q4 spill
     # responds 2xx, `preserve_existing_healthy=True` MUST remap to the new healthy card!
     st_fo = dp4.Dp4RouterState(dp4.RouterConfig(backends=backends, initial_healthy=True))
     st_fo.record_prefix("long_sess", 2)
@@ -1258,7 +1258,7 @@ def test_live_dp4_router_sse_sticky_failover_abort_and_metrics():
                     sname = line.split("{", 1)[0].split(" ", 1)[0]
                     assert sname == current_family, f"sample {sname} under family {current_family}"
 
-            # 10b) internal #44d P2-12: admin /v1/engine/* blocked with 403, unknown routes 404.
+            # 10b) Opus #44d P2-12: admin /v1/engine/* blocked with 403, unknown routes 404.
             st_adm, _, _ = await _raw_http_request(router.bound_port, "GET", "/v1/engine/levers")
             assert st_adm == 403
             st_adm2, _, _ = await _raw_http_request(router.bound_port, "GET", "/v1/engine/status")
@@ -1266,7 +1266,7 @@ def test_live_dp4_router_sse_sticky_failover_abort_and_metrics():
             st_unk, _, _ = await _raw_http_request(router.bound_port, "GET", "/secret/admin")
             assert st_unk == 404
 
-            # 10c) internal #44d P2-8 & P2-15: Latin-1 superscript CL, whitespace before ':', non-final TE.
+            # 10c) Opus #44d P2-8 & P2-15: Latin-1 superscript CL, whitespace before ':', non-final TE.
             for bad_raw in (
                 b"POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Length: \xb2\r\n\r\n",
                 b"GET /v1/models HTTP/1.1\r\nHost: x\r\nX-Bad : 1\r\n\r\n",
@@ -1281,7 +1281,7 @@ def test_live_dp4_router_sse_sticky_failover_abort_and_metrics():
                 with contextlib.suppress(Exception):
                     await bw.wait_closed()
 
-            # 10d) internal #44d P2-10: Expect: 100-continue stripped upstream + interim 1xx skipped!
+            # 10d) Opus #44d P2-10: Expect: 100-continue stripped upstream + interim 1xx skipped!
             exp_body = json.dumps(
                 {
                     "model": "qwen4-35b-a3b",
@@ -1319,7 +1319,7 @@ def test_live_dp4_router_sse_sticky_failover_abort_and_metrics():
                 with contextlib.suppress(Exception):
                     await ew.wait_closed()
 
-            # 10e) internal #44d P2-15: upstream dual TE+CL strips Content-Length before forwarding.
+            # 10e) Opus #44d P2-15: upstream dual TE+CL strips Content-Length before forwarding.
             st_d, hdr_d, raw_d = await _raw_http_request(
                 router.bound_port,
                 "POST",
@@ -1329,7 +1329,7 @@ def test_live_dp4_router_sse_sticky_failover_abort_and_metrics():
             )
             assert st_d == 200 and "content-length" not in hdr_d and json.loads(raw_d) == {"ok": True}
 
-            # 10f) internal #44d P2-16: pre-first-byte retry on backend 503 when sibling card is healthy.
+            # 10f) Opus #44d P2-16: pre-first-byte retry on backend 503 when sibling card is healthy.
             fo_before = router.state.failovers_total
             st_503_retry, _, _ = await _raw_http_request(
                 router.bound_port,
@@ -1466,7 +1466,7 @@ print("Qwen4 TP1 Pass-3 extensions: prmoe_f8mac=off enable_epoch_snapshot=off")
     roce_chk = next(c for c in bad_checks if c.lever == "roce_deterministic")
     assert roce_chk.ok is True and roce_chk.observed == "skipped_tp1_only"
 
-    # 3) Crashing binary (rc=139, internal #43 P0-2 segfault) fails closed!
+    # 3) Crashing binary (rc=139, Opus #43 P0-2 segfault) fails closed!
     crash_exe = _write_fake_runner_exe(
         tmp_path, "banz_qwen4_runner_crash", "import sys; sys.stderr.write('[FATAL] bad\\n'); sys.exit(139)\n"
     )
@@ -1475,7 +1475,7 @@ print("Qwen4 TP1 Pass-3 extensions: prmoe_f8mac=off enable_epoch_snapshot=off")
     )
     assert len(crash_checks) == 1 and not crash_checks[0].ok and crash_checks[0].observed == 139
 
-    # 4) JSON parsing & internal #44d P2-6 table-row priority over stray k=v log lines!
+    # 4) JSON parsing & Opus #44d P2-6 table-row priority over stray k=v log lines!
     assert cdp.parse_list_levers_output('{"levers":{"prmoe_swz_f8":false},"runner_levers":{"prmoe_f8mac":true}}')[0] == {
         "prmoe_swz_f8": False,
         "prmoe_f8mac": True,
@@ -1496,7 +1496,7 @@ print("Qwen4 TP1 Pass-3 extensions: prmoe_f8mac=off enable_epoch_snapshot=off")
     assert "roce_deterministic" not in pv, "stray log must not spoof roce_deterministic"
     assert pv["enable_epoch_snapshot"] is True
 
-    # 5) internal #44d P2-5: unknown or unselected --binary model key MUST fail closed (rc=2 / ValueError)!
+    # 5) Opus #44d P2-5: unknown or unselected --binary model key MUST fail closed (rc=2 / ValueError)!
     with pytest.raises(ValueError, match="not in selected"):
         cdp._parse_binary_cli_specs(["qwen=/tmp/fake"], ["qwen4_35b_a3b"])
     with pytest.raises(ValueError, match="not in selected"):
@@ -1518,7 +1518,7 @@ print("Qwen4 TP1 Pass-3 extensions: prmoe_f8mac=off enable_epoch_snapshot=off")
 
 
 def test_p2_n3_and_p2_n5_hardening_coverage():
-    """internal P2-N3 + P2-N5 + NITs 1-6: full regression coverage for edge paths."""
+    """Opus #44d-2 P2-N3 + P2-N5 + NITs 1-6: full regression coverage for edge paths."""
     # CLI numeric validation (NIT 4) and help text accuracy (NIT 1, NIT 2).
     assert dp4.main(["--max-connections", "0"]) == 2
     assert dp4.main(["--client-drain-timeout", "0"]) == 2
@@ -1585,7 +1585,7 @@ def test_p2_n3_and_p2_n5_hardening_coverage():
         res_hdr_431 = await dp4._read_headers_block(tiny_reader2, timeout_s=1.0)
         assert isinstance(res_hdr_431[0], int) and res_hdr_431[0] == 431
 
-        # 1b) internal #44d-3 NIT 6: > 256 chunk trailer lines without blank line returns 400!
+        # 1b) Opus #44d-3 NIT 6: > 256 chunk trailer lines without blank line returns 400!
         trailer_reader = asyncio.StreamReader()
         trailer_reader.feed_data(b"0\r\n" + (b"X-T: 1\r\n" * (dp4.MAX_HEADER_LINES + 4)))
         trailer_reader.feed_eof()
@@ -1938,7 +1938,7 @@ def test_p2_n3_and_p2_n5_hardening_coverage():
 
 
 def test_p0_2_api_key_auth_bearer_x_api_key_probes_and_bind_warning(monkeypatch):
-    """internal Deep Audit #1 P0-2: optional constant-time API key auth + non-loopback warning."""
+    """Opus Deep Audit #1 P0-2: optional constant-time API key auth + non-loopback warning."""
     secret = "banz-audit1-secret-token-99"
 
     # 1) Env / CLI resolution & control-char fail-closed validation.
@@ -2174,10 +2174,10 @@ def test_deep_audit_dp4_router_fixes(monkeypatch: pytest.MonkeyPatch):
     P2-6 dedicated --first-byte-timeout with zero retry after timeout
     """
     # --- P0-1: billing header with rotating cch= produces identical prefix hash ---
-    sys_body = "You are client, an interactive coding assistant. " * 400
+    sys_body = "You are Claude Code, an interactive coding assistant. " * 400
     u_turn = [{"role": "user", "content": "Inspect the router prefix hash behavior."}]
 
-    # (a) list-of-text-blocks system (internal Code format)
+    # (a) list-of-text-blocks system (Claude Code format)
     b_list_1 = json.dumps({
         "system": [
             {"type": "text", "text": "x-anthropic-billing-header: cc_version=2.1; cc_entrypoint=cli; cch=AAAA1111"},
@@ -2518,7 +2518,7 @@ def test_w7_system_prefix_affinity():
 
     # 3) Long system+tools (>= 512 B) with rotating billing header and DIFFERENT user turns:
     #    full_hash differs, system_hash is IDENTICAL across both turns AND across cch= rotation.
-    big_sys = "You are client running on Intel Gaudi 2 with deterministic FP8 weights. " * 20
+    big_sys = "You are Claude Code running on Intel Gaudi 2 with deterministic FP8 weights. " * 20
     assert len(big_sys.encode("utf-8")) > 512
     tools = [{"name": "Bash"}, {"name": "Read"}, {"name": "Edit"}]
     sess_a = json.dumps({
@@ -3868,11 +3868,11 @@ def test_v110_new_chat_with_only_the_system_prompt_cached_spreads_to_an_idle_car
         "http://127.0.0.1:18287",
     )
     st = dp4.Dp4RouterState(dp4.RouterConfig(backends=backends, initial_healthy=True))
-    st.record_system_prefix("internal-code-system", 1)
+    st.record_system_prefix("claude-code-system", 1)
     st.backends[1].inflight = 1  # card 1 is reading another chat; cards 0, 2 and 3 are idle
 
     for name in ("lane-a", "lane-b"):
-        pick = st.acquire_backend(name, system_key="internal-code-system", body_bytes=400 * 1024)
+        pick = st.acquire_backend(name, system_key="claude-code-system", body_bytes=400 * 1024)
         assert pick is not None and pick[0].index != 1, "a new long chat waited on the busy card while cards were idle"
         assert pick[0].inflight == 1
     st.backends[1].inflight = 1
@@ -3880,14 +3880,14 @@ def test_v110_new_chat_with_only_the_system_prompt_cached_spreads_to_an_idle_car
     # Every card busy: the shared system prompt keeps a new chat on the warm card within sticky_slack.
     for b in st.backends:
         b.inflight = max(b.inflight, 1)
-    busy_pick = st.acquire_backend("lane-c", system_key="internal-code-system", body_bytes=400 * 1024)
+    busy_pick = st.acquire_backend("lane-c", system_key="claude-code-system", body_bytes=400 * 1024)
     assert busy_pick is not None and busy_pick[0].index == 1
 
     # A follow-up of a chat already on card 3 sticks there even with long bodies and spare cards.
     st2 = dp4.Dp4RouterState(dp4.RouterConfig(backends=backends, initial_healthy=True))
     st2.record_prefix("lane-d-session", 3)
     st2.backends[3].inflight = 2
-    follow = st2.acquire_backend("lane-d-session", system_key="internal-code-system", body_bytes=400 * 1024)
+    follow = st2.acquire_backend("lane-d-session", system_key="claude-code-system", body_bytes=400 * 1024)
     assert follow is not None and follow[0].index == 3 and st2.last_acquire_hit_kind == "full"
 
 
@@ -3919,13 +3919,13 @@ def test_v110_card_without_a_free_slot_is_passed_over():
 def test_v110_warm_system_prompt_only_breaks_ties_on_the_read_queue():
     st = _v110_state()
     b0, b1, b2 = st.backends
-    st.record_system_prefix("internal-code-system", 1)
+    st.record_system_prefix("claude-code-system", 1)
     b0.inflight, b1.inflight, b2.inflight = 1, 1, 2
     b1.reading_bytes, b1.reads_open = 512 * 1024, 1
-    cold = st.acquire_backend("chat-x", system_key="internal-code-system", body_bytes=300 * 1024)
+    cold = st.acquire_backend("chat-x", system_key="claude-code-system", body_bytes=300 * 1024)
     assert cold is not None and cold[0].index == 0 and st.last_acquire_hit_kind == "miss"
     b1.reading_bytes, b1.reads_open = 0, 0
-    warm = st.acquire_backend("chat-y", system_key="internal-code-system", body_bytes=300 * 1024)
+    warm = st.acquire_backend("chat-y", system_key="claude-code-system", body_bytes=300 * 1024)
     assert warm is not None and warm[0].index == 1 and st.last_acquire_hit_kind == "system"
 
 
@@ -4097,14 +4097,14 @@ def test_v111_copy_that_restarted_forgets_its_chats():
     st = _dp2_state()
     copy_a, copy_b = st.backends
     st.record_prefix("chat-1", 1)
-    st.record_system_prefix("internal-code-system", 1)
+    st.record_system_prefix("claude-code-system", 1)
     st.note_body_bytes("chat-1", 400_000)
     copy_b.kv_epoch, copy_b.kv_epoch_now = (0, 0, 50), (0, 0, 61)
     assert v110.apply_kv_epochs(st.backends, st.forget_backend_kv) == []
     copy_b.kv_epoch_now = (0, 1, 3)
     assert v110.apply_kv_epochs(st.backends, st.forget_backend_kv) == [1]
     copy_b.inflight = 2
-    pick = st.acquire_backend("chat-1", system_key="internal-code-system", body_bytes=410 * 1024)
+    pick = st.acquire_backend("chat-1", system_key="claude-code-system", body_bytes=410 * 1024)
     assert pick is not None and pick[0].index == 0 and st.last_acquire_hit_kind == "miss"
     assert st.read_bytes_for("miss", "chat-1", 410 * 1024) == 410 * 1024
     assert st.status_payload()["kv_memory_losses_total"] == 1
@@ -4272,3 +4272,25 @@ def test_v111_kv_poll_reads_every_copys_kv_and_epoch():
 
     cards = asyncio.run(scenario())
     assert all(c.kv is not None and c.kv.capacity_bytes == 0 and c.kv_epoch == (0, 0, 0) for c in cards)
+
+
+def test_v111_answer_check_normalizes_whitespace_and_ignores_truncated_thinking():
+    import banz_router_v110 as v110
+
+    # Reasoning-only truncated replies must be treated as inconclusive (None), never a mismatch strike.
+    r_one_nl = {"content": [{"type": "thinking", "thinking": "Thinking Process:\n"}]}
+    r_two_nl = {"content": [{"type": "thinking", "thinking": "Thinking Process:\n\n"}]}
+    assert v110.reply_text(r_one_nl) is None
+    assert v110.reply_text(r_two_nl) is None
+
+    # Final text answers ignore thinking prefix and normalize whitespace differences.
+    r_text_a = {"content": [{"type": "thinking", "thinking": "Step 1\n"}, {"type": "text", "text": "  ready \n"}]}
+    r_text_b = {"content": [{"type": "thinking", "thinking": "Different\n\n"}, {"type": "text", "text": "ready"}]}
+    assert v110.reply_text(r_text_a) == "ready"
+    assert v110.reply_text(r_text_b) == "ready"
+    assert v110.reply_text({"content": []}) == ""
+
+    cards = _v110_state().backends
+    for _ in range(4):
+        v110.apply_answer_results(cards, {0: "ready\n", 1: "ready\n\n", 2: None}, 3)
+    assert all(c.healthy and not c.answer_down and c.answer_failures == 0 for c in cards)

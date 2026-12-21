@@ -32,6 +32,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 
+use crate::short_tail_batch::{CoalesceDecision, ShortTailBatchPolicy, ShortTailRequestMeta};
 use crate::vocab_bitmask::VocabBitmaskMetadata;
 
 /// Default `--max-repeat-window` guarding against degenerate infinite repetition loops (`0` disables).
@@ -93,6 +94,17 @@ pub fn compute_prefill_budget_tokens(
 /// Default burst-admission coalescing window in microseconds (`1500 us` = `1.5 ms`; `0` disables).
 /// Configurable at runtime via `BANZ_ADMIT_COALESCE_US`.
 pub const DEFAULT_ADMIT_COALESCE_US: u64 = 1500;
+
+fn solo_bypass_enabled(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(str::trim).map(str::to_ascii_lowercase).as_deref(),
+        Some("0" | "false" | "off" | "no")
+    )
+}
+
+fn solo_admit(batch: usize, inflight: usize, queued: usize) -> bool {
+    batch == 1 && inflight == 1 && queued == 0
+}
 
 /// Resolves the burst-admission coalesce window from `BANZ_ADMIT_COALESCE_US` (`0` disables).
 pub fn default_admit_coalesce_us() -> u64 {
@@ -354,6 +366,9 @@ pub struct RunnerBridgeConfig {
     /// Burst-coalescing window in microseconds when flushing v2 `enqueue` frames (`0` disables;
     /// defaults to `BANZ_ADMIT_COALESCE_US` or `1500` us).
     pub admit_coalesce_us: u64,
+    /// Opt-in concurrent short-tail warm-prefix batch prefill policy (`BANZ_SHORT_TAIL_*`,
+    /// fail-closed OFF by default).
+    pub short_tail_policy: ShortTailBatchPolicy,
 }
 
 impl RunnerBridgeConfig {
@@ -375,6 +390,7 @@ impl RunnerBridgeConfig {
             shutdown_grace: Duration::from_secs(2),
             slot_wait_timeout: Duration::from_secs(DEFAULT_RUNNER_STARTUP_TIMEOUT_SECS),
             admit_coalesce_us: default_admit_coalesce_us(),
+            short_tail_policy: ShortTailBatchPolicy::from_env(),
         }
     }
 }
@@ -500,6 +516,195 @@ fn is_empty_levers_value(v: &Value) -> bool {
         Value::Object(map) => map.is_empty(),
         _ => false,
     }
+}
+
+const DEC_DIGITS_LUT: &[u8; 200] = b"0001020304050607080910111213141516171819\
+2021222324252627282930313233343536373839\
+4041424344454647484950515253545556575859\
+6061626364656667686970717273747576777879\
+8081828384858687888990919293949596979899";
+
+#[inline]
+fn push_u64_ascii(buf: &mut Vec<u8>, mut n: u64) {
+    if n < 10 {
+        buf.push(b'0' + n as u8);
+        return;
+    }
+    if n < 100 {
+        let idx = (n as usize) * 2;
+        buf.push(DEC_DIGITS_LUT[idx]);
+        buf.push(DEC_DIGITS_LUT[idx + 1]);
+        return;
+    }
+    let mut tmp = [0u8; 20];
+    let mut pos = tmp.len();
+    while n >= 100 {
+        let rem = (n % 100) as usize * 2;
+        n /= 100;
+        pos -= 2;
+        tmp[pos] = DEC_DIGITS_LUT[rem];
+        tmp[pos + 1] = DEC_DIGITS_LUT[rem + 1];
+    }
+    if n < 10 {
+        pos -= 1;
+        tmp[pos] = b'0' + n as u8;
+    } else {
+        let idx = (n as usize) * 2;
+        pos -= 2;
+        tmp[pos] = DEC_DIGITS_LUT[idx];
+        tmp[pos + 1] = DEC_DIGITS_LUT[idx + 1];
+    }
+    buf.extend_from_slice(&tmp[pos..]);
+}
+
+#[inline]
+fn push_i8_ascii(buf: &mut Vec<u8>, v: i8) {
+    if v < 0 {
+        buf.push(b'-');
+        push_u64_ascii(buf, u64::from(v.unsigned_abs()));
+    } else {
+        push_u64_ascii(buf, v as u64);
+    }
+}
+
+/// Fast, pre-sized NDJSON serializer for [`RunnerGenerateRequest`].
+///
+/// Produces JSON semantically identical to `serde_json::to_string(req)` while avoiding
+/// repeated buffer reallocations and per-element `serde` dispatch across large `prompt_ids`
+/// arrays (8K-128K+ tokens).
+pub(crate) fn serialize_generate_request_fast(
+    req: &RunnerGenerateRequest,
+) -> Result<String, String> {
+    let est_cap = 512usize
+        .saturating_add(req.prompt_ids.len().saturating_mul(7))
+        .saturating_add(req.token_types.len().saturating_mul(3))
+        .saturating_add(req.prefix_block_hashes.len().saturating_mul(36))
+        .saturating_add(req.stop.len().saturating_mul(16));
+    let mut buf = Vec::with_capacity(est_cap);
+
+    buf.extend_from_slice(b"{\"cmd\":");
+    serde_json::to_writer(&mut buf, &req.cmd).map_err(|e| e.to_string())?;
+    buf.extend_from_slice(b",\"id\":");
+    push_u64_ascii(&mut buf, req.id);
+    if let Some(rid) = req.req_id {
+        buf.extend_from_slice(b",\"req_id\":");
+        push_u64_ascii(&mut buf, rid);
+    }
+
+    buf.extend_from_slice(b",\"prompt_ids\":[");
+    for (idx, &tid) in req.prompt_ids.iter().enumerate() {
+        if idx > 0 {
+            buf.push(b',');
+        }
+        push_u64_ascii(&mut buf, u64::from(tid));
+    }
+    buf.push(b']');
+
+    buf.extend_from_slice(b",\"max_tokens\":");
+    push_u64_ascii(&mut buf, req.max_tokens as u64);
+    buf.extend_from_slice(b",\"temperature\":");
+    serde_json::to_writer(&mut buf, &req.temperature).map_err(|e| e.to_string())?;
+    buf.extend_from_slice(b",\"top_k\":");
+    push_u64_ascii(&mut buf, u64::from(req.top_k));
+    buf.extend_from_slice(b",\"top_p\":");
+    serde_json::to_writer(&mut buf, &req.top_p).map_err(|e| e.to_string())?;
+    buf.extend_from_slice(b",\"min_p\":");
+    serde_json::to_writer(&mut buf, &req.min_p).map_err(|e| e.to_string())?;
+
+    if let Some(seed) = req.seed {
+        buf.extend_from_slice(b",\"seed\":");
+        push_u64_ascii(&mut buf, seed);
+    }
+    if !req.stop.is_empty() {
+        buf.extend_from_slice(b",\"stop\":");
+        serde_json::to_writer(&mut buf, &req.stop).map_err(|e| e.to_string())?;
+    }
+    if let Some(rp) = req.repetition_penalty {
+        buf.extend_from_slice(b",\"repetition_penalty\":");
+        serde_json::to_writer(&mut buf, &rp).map_err(|e| e.to_string())?;
+    }
+    if let Some(pp) = req.presence_penalty {
+        buf.extend_from_slice(b",\"presence_penalty\":");
+        serde_json::to_writer(&mut buf, &pp).map_err(|e| e.to_string())?;
+    }
+    if let Some(fp) = req.frequency_penalty {
+        buf.extend_from_slice(b",\"frequency_penalty\":");
+        serde_json::to_writer(&mut buf, &fp).map_err(|e| e.to_string())?;
+    }
+
+    buf.extend_from_slice(b",\"reasoning_effort\":");
+    serde_json::to_writer(&mut buf, &req.reasoning_effort).map_err(|e| e.to_string())?;
+
+    if req.cached_prefix_tokens != 0 {
+        buf.extend_from_slice(b",\"cached_prefix_tokens\":");
+        push_u64_ascii(&mut buf, req.cached_prefix_tokens as u64);
+    }
+    if !req.prefix_block_hashes.is_empty() {
+        buf.extend_from_slice(b",\"prefix_block_hashes\":");
+        serde_json::to_writer(&mut buf, &req.prefix_block_hashes).map_err(|e| e.to_string())?;
+    }
+    if let Some(ck_id) = req.checkpoint_id {
+        buf.extend_from_slice(b",\"checkpoint_id\":");
+        push_u64_ascii(&mut buf, ck_id);
+    }
+    if let Some(ck_toks) = req.checkpoint_tokens {
+        buf.extend_from_slice(b",\"checkpoint_tokens\":");
+        push_u64_ascii(&mut buf, ck_toks as u64);
+    }
+    if let Some(slot) = req.slot_affinity {
+        buf.extend_from_slice(b",\"slot_affinity\":");
+        push_u64_ascii(&mut buf, slot as u64);
+    }
+    if let Some(budget) = req.prefill_budget_tokens {
+        buf.extend_from_slice(b",\"prefill_budget_tokens\":");
+        push_u64_ascii(&mut buf, budget as u64);
+    }
+    if !req.sys_ckpt_ends.is_empty() {
+        buf.extend_from_slice(b",\"sys_ckpt_ends\":[");
+        for (idx, &end_off) in req.sys_ckpt_ends.iter().enumerate() {
+            if idx > 0 {
+                buf.push(b',');
+            }
+            push_u64_ascii(&mut buf, end_off as u64);
+        }
+        buf.push(b']');
+    }
+    if let Some(ref bm) = req.vocab_bitmask {
+        buf.extend_from_slice(b",\"vocab_bitmask\":");
+        serde_json::to_writer(&mut buf, bm).map_err(|e| e.to_string())?;
+    }
+    if !is_empty_levers_value(&req.levers) {
+        buf.extend_from_slice(b",\"levers\":");
+        serde_json::to_writer(&mut buf, &req.levers).map_err(|e| e.to_string())?;
+    }
+    if let Some(steer) = req.steer {
+        buf.extend_from_slice(if steer {
+            b",\"steer\":true"
+        } else {
+            b",\"steer\":false"
+        });
+    }
+    if let Some(ref patch) = req.patch {
+        buf.extend_from_slice(b",\"patch\":");
+        serde_json::to_writer(&mut buf, patch).map_err(|e| e.to_string())?;
+    }
+    if let Some(ref stage) = req.vision_stage {
+        buf.extend_from_slice(b",\"vision_stage\":");
+        serde_json::to_writer(&mut buf, stage).map_err(|e| e.to_string())?;
+    }
+    if !req.token_types.is_empty() {
+        buf.extend_from_slice(b",\"token_types\":[");
+        for (idx, &tt) in req.token_types.iter().enumerate() {
+            if idx > 0 {
+                buf.push(b',');
+            }
+            push_i8_ascii(&mut buf, tt);
+        }
+        buf.push(b']');
+    }
+    buf.push(b'}');
+
+    String::from_utf8(buf).map_err(|e| e.to_string())
 }
 
 /// Optional structured tool-call delta emitted natively by a runner.
@@ -726,6 +931,8 @@ struct RunnerMetrics {
     pongs_received: AtomicU64,
     stdin_coalesced_batches: AtomicU64,
     stdin_coalesced_enqueues: AtomicU64,
+    stdin_short_tail_batches: AtomicU64,
+    stdin_short_tail_enqueues: AtomicU64,
     last_activity_ms: AtomicU64,
     /// Last actual request compute event (token/progress/done/error); NEVER refreshed by pong (P1-1).
     last_compute_progress_ms: AtomicU64,
@@ -774,6 +981,8 @@ impl RunnerMetrics {
             pongs_received: AtomicU64::new(0),
             stdin_coalesced_batches: AtomicU64::new(0),
             stdin_coalesced_enqueues: AtomicU64::new(0),
+            stdin_short_tail_batches: AtomicU64::new(0),
+            stdin_short_tail_enqueues: AtomicU64::new(0),
             last_activity_ms: AtomicU64::new(now),
             last_compute_progress_ms: AtomicU64::new(now),
             ready_at_ms: AtomicU64::new(0),
@@ -933,6 +1142,9 @@ fn now_epoch_ms() -> u64 {
 struct StdinCommand {
     line: String,
     coalesce_enqueue: bool,
+    coalesce_window_us_override: Option<u64>,
+    short_tail_tokens: usize,
+    is_short_tail: bool,
 }
 
 struct ChildSlot {
@@ -1114,9 +1326,8 @@ impl SharedState {
     /// Uses non-blocking `try_send` after dropping the lock.
     fn send_cmd_for_gen(
         &self,
-        line: String,
+        cmd: StdinCommand,
         expected_gen: u64,
-        coalesce_enqueue: bool,
     ) -> Result<bool, String> {
         let tx = {
             let guard = self
@@ -1137,10 +1348,7 @@ impl SharedState {
                 .unwrap_or_else(|| "runner process is not running".to_owned());
             return Err(detail);
         };
-        tx.try_send(StdinCommand {
-            line,
-            coalesce_enqueue,
-        })
+        tx.try_send(cmd)
         .map(|()| true)
         .map_err(|e| match e {
             std::sync::mpsc::TrySendError::Full(_) => {
@@ -1153,7 +1361,16 @@ impl SharedState {
     }
 
     fn send_line_for_gen(&self, line: String, expected_gen: u64) -> Result<bool, String> {
-        self.send_cmd_for_gen(line, expected_gen, false)
+        self.send_cmd_for_gen(
+            StdinCommand {
+                line,
+                coalesce_enqueue: false,
+                coalesce_window_us_override: None,
+                short_tail_tokens: 0,
+                is_short_tail: false,
+            },
+            expected_gen,
+        )
     }
 
     fn record_runner_checkpoint_evicted(&self, checkpoint_id: u64, generation: u64) {
@@ -1232,6 +1449,9 @@ impl SharedState {
         tx.try_send(StdinCommand {
             line,
             coalesce_enqueue: false,
+            coalesce_window_us_override: None,
+            short_tail_tokens: 0,
+            is_short_tail: false,
         })
         .map_err(|e| match e {
             std::sync::mpsc::TrySendError::Full(_) => {
@@ -1565,6 +1785,21 @@ impl RunnerBridge {
         )
     }
 
+    /// Returns `(short_tail_batches, short_tail_enqueues)` flushed via short-tail warm-prefix
+    /// coalesced stdin admission (`BANZ_SHORT_TAIL_BATCH_PREFILL=1`).
+    pub fn stdin_short_tail_stats(&self) -> (u64, u64) {
+        (
+            self.shared
+                .metrics
+                .stdin_short_tail_batches
+                .load(Ordering::Relaxed),
+            self.shared
+                .metrics
+                .stdin_short_tail_enqueues
+                .load(Ordering::Relaxed),
+        )
+    }
+
     /// Registers a non-blocking callback invoked whenever the runner proactively drops a prefix
     /// checkpoint via `{"event":"checkpoint_evicted","checkpoint_id":N}` (or `"checkpoint_ids":[...]`).
     /// Must never block or perform I/O because it runs on the stdout reader thread.
@@ -1816,7 +2051,15 @@ impl RunnerBridge {
         let queue_deadline = (!self.shared.cfg.slot_wait_timeout.is_zero())
             .then(|| tokio::time::Instant::now() + self.shared.cfg.slot_wait_timeout);
 
-        let (negotiated_caps, active_decode_at_admit, admitted_gen, coalesce_enqueue) = loop {
+        let (
+            negotiated_caps,
+            active_decode_at_admit,
+            admitted_gen,
+            coalesce_enqueue,
+            coalesce_window_us_override,
+            short_tail_tokens,
+            is_short_tail,
+        ) = loop {
             let notified = self.shared.slot_freed_notify.notified();
             tokio::pin!(notified);
             // Register waiter BEFORE inspecting state so zero wakeups can be missed.
@@ -1885,15 +2128,53 @@ impl RunnerBridge {
                             }
                         }
                     }
-                    // Coalesce burst window when the first request lands on an idle runner OR
-                    // when the pending prefill queue is actively growing.
-                    let should_coalesce = caps.continuous_batching
-                        && self.shared.cfg.admit_coalesce_us > 0
-                        && (was_empty || awaiting_before >= 1 || !table.wait_queue.is_empty());
+                    // Coalesce burst window:
+                    // - When `BANZ_SHORT_TAIL_BATCH_PREFILL=1` (`short_tail_policy.enabled`),
+                    //   classify warm-prefix short-tail requests (including guided-decoding):
+                    //   * Solo `B=1` (`peer_queue_depth == 0`) gets `SoloFastBypass` (0 us delay!).
+                    //   * Concurrent `ShortTail` (`peer_queue_depth >= 1`) uses `coalesce_window_us`.
+                    //   * Cold/long prefills bypass short-tail coalescing cleanly (0 us delay).
+                    // - Otherwise the writer checks for a solo admit after draining ready lines.
+                    let st_policy = self.shared.cfg.short_tail_policy;
+                    let (should_coalesce, win_override, st_tail_tokens, is_st) =
+                        if caps.continuous_batching && st_policy.enabled {
+                            let st_meta = ShortTailRequestMeta {
+                                prompt_tokens: req.prompt_ids.len(),
+                                cached_prefix_tokens: req.cached_prefix_tokens,
+                                resume_pos: req.checkpoint_tokens.unwrap_or(0),
+                                has_guided_decoding: req.vocab_bitmask.is_some(),
+                            };
+                            let peer_depth = awaiting_before
+                                .saturating_add(table.wait_queue.len())
+                                .saturating_add(decode_now);
+                            match st_policy.coalesce_decision(&st_meta, peer_depth) {
+                                CoalesceDecision::Coalesce {
+                                    window_us,
+                                    uncached_tail_tokens,
+                                    ..
+                                } => (window_us > 0, Some(window_us), uncached_tail_tokens, true),
+                                CoalesceDecision::SoloFastBypass
+                                | CoalesceDecision::BypassNonShortTail
+                                | CoalesceDecision::Disabled => (false, None, 0, false),
+                            }
+                        } else {
+                            let legacy = caps.continuous_batching
+                                && self.shared.cfg.admit_coalesce_us > 0
+                                && (was_empty || awaiting_before >= 1 || !table.wait_queue.is_empty());
+                            (legacy, None, 0, false)
+                        };
                     drop(table);
                     // Wake next FIFO waiter in case >1 slot is open simultaneously.
                     self.shared.slot_freed_notify.notify_waiters();
-                    break (caps, decode_now, cur_gen, should_coalesce);
+                    break (
+                        caps,
+                        decode_now,
+                        cur_gen,
+                        should_coalesce,
+                        win_override,
+                        st_tail_tokens,
+                        is_st,
+                    );
                 }
             }
             if let Some(dl) = queue_deadline {
@@ -1958,7 +2239,7 @@ impl RunnerBridge {
             *bm = VocabBitmaskMetadata::all_allowed(bm.active_cols, bm.constraint.clone())
                 .with_defer_until_think_close(defer);
         }
-        let line = match serde_json::to_string(&req) {
+        let line = match serialize_generate_request_fast(&req) {
             Ok(s) => s,
             Err(e) => {
                 if let Ok(mut table) = self.shared.inflight_map.write() {
@@ -1974,10 +2255,16 @@ impl RunnerBridge {
             .requests_started
             .fetch_add(1, Ordering::Relaxed);
 
-        match self
-            .shared
-            .send_cmd_for_gen(line, admitted_gen, coalesce_enqueue)
-        {
+        match self.shared.send_cmd_for_gen(
+            StdinCommand {
+                line,
+                coalesce_enqueue,
+                coalesce_window_us_override,
+                short_tail_tokens,
+                is_short_tail,
+            },
+            admitted_gen,
+        ) {
             Ok(true) => {}
             Ok(false) => {
                 if let Ok(mut table) = self.shared.inflight_map.write() {
@@ -2161,8 +2448,11 @@ fn spawn_child_once(
     let _ = thread::Builder::new()
         .name("banz-runner-stdin".to_owned())
         .spawn(move || {
-            let mut writer = BufWriter::with_capacity(64 * 1024, stdin);
+            let mut writer = BufWriter::with_capacity(256 * 1024, stdin);
             let coalesce_dur = Duration::from_micros(stdin_shared.cfg.admit_coalesce_us);
+            let bypass_solo =
+                solo_bypass_enabled(std::env::var("BANZ_ADMIT_SOLO_BYPASS").ok().as_deref());
+            let st_policy = stdin_shared.cfg.short_tail_policy.clamped();
             while let Ok(first) = stdin_rx.recv() {
                 if writer.write_all(first.line.as_bytes()).is_err()
                     || writer.write_all(b"\n").is_err()
@@ -2170,8 +2460,30 @@ fn spawn_child_once(
                     break;
                 }
                 let mut batch_enqueues = usize::from(first.coalesce_enqueue);
+                let mut short_tail_enqueues = usize::from(first.is_short_tail);
+                let mut batch_tail_tokens = if first.is_short_tail {
+                    first.short_tail_tokens.max(1)
+                } else {
+                    0
+                };
                 let mut hit_control = !first.coalesce_enqueue;
                 let mut write_err = false;
+                let eff_coalesce_dur = first
+                    .coalesce_window_us_override
+                    .map(Duration::from_micros)
+                    .unwrap_or(coalesce_dur);
+                let max_batch = {
+                    let runner_slots = stdin_shared
+                        .metrics
+                        .runner_max_slots
+                        .load(Ordering::Acquire)
+                        .max(2);
+                    if first.is_short_tail {
+                        runner_slots.min(st_policy.max_slots).max(2)
+                    } else {
+                        runner_slots
+                    }
+                };
                 // Drain any already-queued lines immediately with zero wait.
                 while let Ok(next) = stdin_rx.try_recv() {
                     if writer.write_all(next.line.as_bytes()).is_err()
@@ -2182,6 +2494,19 @@ fn spawn_child_once(
                     }
                     if next.coalesce_enqueue {
                         batch_enqueues += 1;
+                        if next.is_short_tail {
+                            short_tail_enqueues += 1;
+                            batch_tail_tokens = batch_tail_tokens
+                                .saturating_add(next.short_tail_tokens.max(1));
+                        }
+                        if first.is_short_tail
+                            && (!next.is_short_tail
+                                || batch_enqueues >= max_batch
+                                || batch_tail_tokens >= st_policy.max_batch_tokens)
+                        {
+                            hit_control = true;
+                            break;
+                        }
                     } else {
                         hit_control = true;
                         break;
@@ -2190,16 +2515,25 @@ fn spawn_child_once(
                 if write_err {
                     break;
                 }
-                // Optional burst-coalesce window (`BANZ_ADMIT_COALESCE_US`, default 1500 us):
-                // packs simultaneous B=8/B=16 HTTP bursts into ONE batched stdin flush!
-                if !hit_control && first.coalesce_enqueue && !coalesce_dur.is_zero() {
-                    let max_batch = stdin_shared
-                        .metrics
-                        .runner_max_slots
-                        .load(Ordering::Acquire)
-                        .max(2);
-                    let deadline = Instant::now() + coalesce_dur;
-                    while batch_enqueues < max_batch {
+                // Optional burst-coalesce window (`BANZ_ADMIT_COALESCE_US` or
+                // `BANZ_SHORT_TAIL_COALESCE_US`): packs simultaneous bursts into ONE stdin flush!
+                if !hit_control
+                    && first.coalesce_enqueue
+                    && !eff_coalesce_dur.is_zero()
+                    && batch_enqueues < max_batch
+                    && (!first.is_short_tail || batch_tail_tokens < st_policy.max_batch_tokens)
+                    // Keep the full window on contention or if a peer arrived during serialization.
+                    && !(bypass_solo
+                        && batch_enqueues == 1
+                        && stdin_shared.inflight_map.try_read().is_ok_and(|table| {
+                            table.zombies.is_empty()
+                                && solo_admit(batch_enqueues, table.entries.len(), table.wait_queue.len())
+                        }))
+                {
+                    let deadline = Instant::now() + eff_coalesce_dur;
+                    while batch_enqueues < max_batch
+                        && (!first.is_short_tail || batch_tail_tokens < st_policy.max_batch_tokens)
+                    {
                         let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                             break;
                         };
@@ -2216,8 +2550,16 @@ fn spawn_child_once(
                                 }
                                 if next.coalesce_enqueue {
                                     batch_enqueues += 1;
+                                    if next.is_short_tail {
+                                        short_tail_enqueues += 1;
+                                        batch_tail_tokens = batch_tail_tokens
+                                            .saturating_add(next.short_tail_tokens.max(1));
+                                    } else if first.is_short_tail {
+                                        // Non-short-tail request arrived during short-tail window: flush now!
+                                        break;
+                                    }
                                 } else {
-                                    // Control frame (`ping`, `cancel`, `shutdown`): flush now!
+                                    // Control frame (`ping`, `cancel`, `shutdown`) or bypass: flush now!
                                     break;
                                 }
                             }
@@ -2243,6 +2585,16 @@ fn spawn_child_once(
                         .metrics
                         .stdin_coalesced_enqueues
                         .fetch_add(batch_enqueues as u64, Ordering::Relaxed);
+                }
+                if short_tail_enqueues > 1 {
+                    stdin_shared
+                        .metrics
+                        .stdin_short_tail_batches
+                        .fetch_add(1, Ordering::Relaxed);
+                    stdin_shared
+                        .metrics
+                        .stdin_short_tail_enqueues
+                        .fetch_add(short_tail_enqueues as u64, Ordering::Relaxed);
                 }
             }
         });
@@ -4708,6 +5060,19 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn solo_admit_bypasses_only_an_idle_window() {
+        assert!(solo_bypass_enabled(None));
+        assert!(solo_bypass_enabled(Some("1")));
+        assert!(!solo_bypass_enabled(Some("0")));
+        assert!(!solo_bypass_enabled(Some(" OFF ")));
+        assert!(solo_admit(1, 1, 0));
+        assert!(!solo_admit(2, 1, 0));
+        assert!(!solo_admit(1, 2, 0));
+        assert!(!solo_admit(1, 1, 1));
+        assert!(!solo_admit(1, 0, 0));
+    }
+
     fn collect_tools(deltas: &[ParsedStreamDelta]) -> Vec<(usize, String, String, String)> {
         let mut out: Vec<(usize, String, String, String)> = Vec::new();
         for d in deltas {
@@ -7086,6 +7451,31 @@ while True:
         );
         bridge.shutdown();
 
+        // Make the configured delay much larger than the timeout to prove the idle
+        // writer actually flushes a single enqueue before its window expires.
+        if solo_bypass_enabled(std::env::var("BANZ_ADMIT_SOLO_BYPASS").ok().as_deref()) {
+            let mut solo_cfg =
+                RunnerBridgeConfig::new("python3", vec!["-u".into(), "-c".into(), script.into()]);
+            solo_cfg.heartbeat_interval = Duration::ZERO;
+            solo_cfg.admit_coalesce_us = 5_000_000;
+            solo_cfg.short_tail_policy.enabled = false;
+            let solo = RunnerBridge::spawn(solo_cfg).unwrap();
+            let mut stream = solo
+                .submit(RunnerGenerateRequest {
+                    prompt_ids: vec![1, 2, 3],
+                    max_tokens: 2,
+                    ..RunnerGenerateRequest::default()
+                })
+                .await
+                .unwrap();
+            let event = tokio::time::timeout(Duration::from_secs(1), stream.recv())
+                .await
+                .expect("idle enqueue waited for coalescing")
+                .unwrap();
+            assert!(event.text.is_some());
+            solo.shutdown();
+        }
+
         // Verify `admit_coalesce_us = 0` cleanly disables coalescing wait without breaking requests.
         let mut cfg0 = RunnerBridgeConfig::new("python3", vec!["-u".into(), "-c".into(), script.into()]);
         cfg0.heartbeat_interval = Duration::ZERO;
@@ -7219,6 +7609,199 @@ for raw in sys.stdin:
         assert_eq!(snap.tokens_streamed, 6);
         assert_eq!(snap.requests_completed, 2);
         assert!(snap.pongs_received >= 1);
+        bridge.shutdown();
+    }
+
+    #[test]
+    fn fast_generate_request_serializer_matches_serde_json_exact() {
+        // Minimal request (all optional fields omitted).
+        let req_min = RunnerGenerateRequest {
+            cmd: "generate".to_owned(),
+            id: 7,
+            prompt_ids: vec![0, 1, 9, 10, 99, 100, 128_821, 154_822],
+            max_tokens: 16,
+            ..RunnerGenerateRequest::default()
+        };
+        let fast_min = serialize_generate_request_fast(&req_min).expect("fast min");
+        let ref_min = serde_json::to_string(&req_min).expect("serde min");
+        assert_eq!(
+            serde_json::from_str::<Value>(&fast_min).unwrap(),
+            serde_json::from_str::<Value>(&ref_min).unwrap()
+        );
+        assert_eq!(fast_min, ref_min);
+
+        // Maximal 8,238-token warm request with every optional field populated.
+        let prompt_8k: Vec<u32> = (0..8238u32).map(|i| (i * 31 + 7) % 129_280).collect();
+        let req_full = RunnerGenerateRequest {
+            cmd: "enqueue".to_owned(),
+            id: 42,
+            req_id: Some(42),
+            prompt_ids: prompt_8k,
+            max_tokens: 128,
+            temperature: 0.65,
+            top_k: 40,
+            top_p: 0.95,
+            min_p: 0.05,
+            seed: Some(9876543210),
+            stop: vec!["\n\"end\"".to_owned(), "<|eos|>".to_owned()],
+            repetition_penalty: Some(1.05),
+            presence_penalty: Some(0.1),
+            frequency_penalty: Some(0.2),
+            reasoning_effort: "high".to_owned(),
+            cached_prefix_tokens: 8228,
+            prefix_block_hashes: vec!["0123456789abcdef0123456789abcdef".to_owned(); 64],
+            checkpoint_id: Some(99),
+            checkpoint_tokens: Some(8228),
+            slot_affinity: Some(3),
+            prefill_budget_tokens: Some(2048),
+            sys_ckpt_ends: vec![512, 2048],
+            fence_generation: Some(2),
+            prefill_budget_config: Some(0),
+            vocab_bitmask: None,
+            levers: json!({"warm_tpc_icache": true, "mode": "fast"}),
+            steer: Some(false),
+            patch: Some("alpha\"beta".to_owned()),
+            vision_stage: Some("/mnt/data/stage_0.bin".to_owned()),
+            token_types: vec![-1, 0, 1, 2, 3, -128, 127],
+        };
+        let fast_full = serialize_generate_request_fast(&req_full).expect("fast full");
+        let ref_full = serde_json::to_string(&req_full).expect("serde full");
+        assert_eq!(
+            serde_json::from_str::<Value>(&fast_full).unwrap(),
+            serde_json::from_str::<Value>(&ref_full).unwrap()
+        );
+        assert_eq!(fast_full, ref_full);
+    }
+
+    #[tokio::test]
+    async fn short_tail_warm_prefix_coalescing_and_solo_fast_bypass() {
+        let script = r#"
+import json, os, sys
+sys.stdout.write(json.dumps({
+    "event": "ready",
+    "protocol_version": 2,
+    "max_slots": 16,
+    "continuous_batching": True,
+    "prefix_checkpoints": True,
+    "per_step_vocab_bitmask": True,
+}) + "\n")
+sys.stdout.flush()
+
+fd = sys.stdin.fileno()
+buf = b""
+while True:
+    chunk = os.read(fd, 65536)
+    if not chunk:
+        break
+    buf += chunk
+    lines = buf.split(b"\n")
+    buf = lines.pop()
+    enq = []
+    shutdown = False
+    for raw in lines:
+        raw = raw.strip()
+        if not raw:
+            continue
+        m = json.loads(raw.decode("utf-8"))
+        cmd = m.get("cmd")
+        if cmd == "shutdown":
+            shutdown = True
+        elif cmd == "enqueue":
+            enq.append(m)
+    if shutdown:
+        break
+    for m in enq:
+        rid = m["req_id"]
+        sys.stdout.write(json.dumps({
+            "event": "token",
+            "req_id": rid,
+            "tok": int(rid),
+            "text": json.dumps({"chunk": len(enq), "cached": m.get("cached_prefix_tokens", 0)}),
+        }) + "\n")
+        sys.stdout.write(json.dumps({"event": "done", "req_id": rid, "finish_reason": "stop"}) + "\n")
+    sys.stdout.flush()
+"#;
+        let mut cfg = RunnerBridgeConfig::new("python3", vec!["-u".into(), "-c".into(), script.into()]);
+        cfg.max_inflight = 16;
+        cfg.heartbeat_interval = Duration::ZERO;
+        cfg.admit_coalesce_us = 0; // prove short-tail coalescing works even when generic admit_coalesce_us=0
+        cfg.short_tail_policy = ShortTailBatchPolicy::from_raw(true, 256, 5000, 2048, 16);
+        let bridge = RunnerBridge::spawn(cfg).expect("spawn short-tail runner");
+        for _ in 0..100 {
+            if bridge.is_ready() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(bridge.is_ready());
+
+        // 1) Solo B=1 warm-prefix short-tail: zero-delay SoloFastBypass!
+        let mut solo = bridge
+            .submit(RunnerGenerateRequest {
+                prompt_ids: vec![7u32; 300],
+                cached_prefix_tokens: 256,
+                max_tokens: 2,
+                ..RunnerGenerateRequest::default()
+            })
+            .await
+            .expect("submit solo warm req");
+        while let Some(ev) = solo.recv().await {
+            if ev.done {
+                break;
+            }
+        }
+        assert_eq!(
+            bridge.stdin_short_tail_stats(),
+            (0, 0),
+            "solo B=1 warm-prefix request must fast-bypass with 0 coalescing"
+        );
+
+        // 2) Concurrent warm-prefix + guided-decoding short-tail burst (B=6): coalesced!
+        let mut tasks = Vec::new();
+        for i in 0..6usize {
+            let b = bridge.clone();
+            tasks.push(tokio::spawn(async move {
+                let bm = if i % 2 == 1 {
+                    Some(VocabBitmaskMetadata::all_allowed(
+                        64,
+                        crate::vocab_bitmask::StructuredOutputConstraint::JsonObject,
+                    ))
+                } else {
+                    None
+                };
+                let mut stream = b
+                    .submit(RunnerGenerateRequest {
+                        prompt_ids: vec![11 + i as u32; 320],
+                        cached_prefix_tokens: 256,
+                        checkpoint_tokens: Some(256),
+                        vocab_bitmask: bm,
+                        max_tokens: 2,
+                        ..RunnerGenerateRequest::default()
+                    })
+                    .await
+                    .expect("submit concurrent warm short-tail");
+                let mut text = String::new();
+                while let Some(ev) = stream.recv().await {
+                    if let Some(t) = ev.text {
+                        text.push_str(&t);
+                    }
+                    if ev.done {
+                        break;
+                    }
+                }
+                text
+            }));
+        }
+        for t in tasks {
+            let txt = t.await.unwrap();
+            let v: Value = serde_json::from_str(&txt).expect("valid json payload");
+            assert_eq!(v["cached"].as_u64(), Some(256));
+        }
+        let (st_batches, st_enq) = bridge.stdin_short_tail_stats();
+        assert!(
+            st_batches >= 1 && st_enq >= 2,
+            "expected concurrent warm short-tail burst to coalesce (batches={st_batches}, enq={st_enq})"
+        );
         bridge.shutdown();
     }
 }

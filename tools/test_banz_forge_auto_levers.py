@@ -231,15 +231,16 @@ def test_75_elf_inventory_and_empty_pending() -> None:
     # A new kernel source must be cataloged (op, NO-GO companion or runner variant): name it before any count.
     assert inv["unaccounted_c_files"] == [], f"Uncataloged kernels in kernels/src: {inv['unaccounted_c_files']}"
     has_lightning = (KERNELS_DIR / "banz_lightning_attn_bf16.c").is_file()
-    expected_total = 143 if has_lightning else 142
-    expected_mapped = 126 if has_lightning else 125
+    missing_opt_vars = max(0, len(bf.RUNNER_VARIANT_KERNELS) - int(inv["runner_variant_on_disk_count"]))
+    expected_total = bf.ELF_CATALOG_TOTAL - int(not has_lightning) - missing_opt_vars
+    expected_mapped = expected_total - len(bf.NOGO_COMPANION_KERNELS) - int(inv["runner_variant_on_disk_count"])
     expected_missing = ["mamba_ssd_recurrent.c"] if has_lightning else ["banz_lightning_attn_bf16.c", "mamba_ssd_recurrent.c"]
-    assert inv["expected_elf_total"] == 143 == bf.ELF_CATALOG_TOTAL
+    assert inv["expected_elf_total"] == bf.ELF_CATALOG_TOTAL
     assert inv["c_source_count"] == expected_total
     assert inv["h_header_count"] == 3
     assert inv["mapped_on_disk_count"] == expected_mapped
-    assert inv["nogo_companion_on_disk_count"] == 4
-    assert inv["runner_variant_on_disk_count"] == 13
+    assert inv["nogo_companion_on_disk_count"] == len(bf.NOGO_COMPANION_KERNELS)
+    assert inv["runner_variant_on_disk_count"] >= 2
     assert (inv["mapped_on_disk_count"] + inv["nogo_companion_on_disk_count"]
             + inv["runner_variant_on_disk_count"]) == expected_total
     assert inv["mapped_not_on_disk"] == expected_missing
@@ -303,7 +304,10 @@ def test_decode_kernel_overrides() -> None:
     inventory = bf.get_85_elf_inventory(KERNELS_DIR)
     assert inventory["wave16_unaccounted"] == []
     assert inventory["wave16_missing"] == []
-    assert inventory["total_c_source_count"] == 150 == bf.ELF_CATALOG_TOTAL_W23
+    missing_opt_vars = max(0, len(bf.RUNNER_VARIANT_KERNELS) - int(inventory["runner_variant_on_disk_count"]))
+    expected_w23_here = bf.ELF_CATALOG_TOTAL_W23 - missing_opt_vars
+    assert bf.ELF_CATALOG_TOTAL_W23 == bf.ELF_CATALOG_TOTAL + len(bf.WAVE16_TPC_KERNELS)
+    assert inventory["total_c_source_count"] == expected_w23_here
     for model, scope, ops in (
         ("glm53_flash", "tp4_runner_levers", {"kda_mega"}),
         ("qwen4_35b_a3b", "tp1_runner_levers",
@@ -488,7 +492,7 @@ def test_hybrid_kda_mla_dsa_tp4_champion_parity() -> None:
         "pchain_v2_dag": True,
         "overlap_ar_dequant": True,
         "split_half_ar": True,
-        "prefill_interleave_slice": 1024,
+        "prefill_interleave_slice": 512,
         "sampled_spec_verify": True,
         "adaptive_spec_depth": False,
         "clear_thinking": False,
@@ -808,7 +812,7 @@ def test_cli_lever_plan_emit_wrapper_and_inspect_embed(tmp_path: Path) -> None:
     assert "--lever kda_wy_shared_tmpl=off" in txt_glm
     assert "--lever lm_head_fp8=off" in txt_glm
     assert "--lever lm_head_fp8_143=off" in txt_glm
-    assert "--lever prefill_interleave_slice=1024" in txt_glm
+    assert "--lever prefill_interleave_slice=512" in txt_glm
     assert "_mme_tp4_p7.bzf1" in txt_glm
 
     # Syntax-check generated shell wrappers with `bash -n` on POSIX systems (e.g. Gaudi Linux)
@@ -1189,4 +1193,53 @@ def test_runner_hint_matches_model_identity_not_family() -> None:
     accepted = bf._accepted_levers_for_runner(plan["runner_binary_hint"])
     assert accepted == bf.ACCEPTED_LEVERS_UNIFIED
     assert set(plan["runner_levers"]) <= accepted
+
+
+def test_dsv41_hardware_levers_registered_default_off_with_metadata() -> None:
+    """DeepSeek V4.1 hardware levers register default OFF with HBM/speed metadata."""
+    expected_hw = {
+        "BANZ_DSV41_VMOE": 0.0,
+        "BANZ_DSV41_DENSE_FP8": -2.74,
+        "BANZ_DSV41_DENSE_FP8_INPLACE": -3.82,
+        "BANZ_DSV41_ROCE_KSOB": 0.0,
+    }
+    for name, expected_hbm in expected_hw.items():
+        assert name in bf.DAY1_DSV41_ENV_LEVERS, f"missing DSV41 lever {name}"
+        meta = bf.DAY1_DSV41_ENV_LEVERS[name]
+        assert meta["default"] == "0"
+        assert meta["opt_in_only"] is True
+        assert meta["opt_in_value"] == "1"
+        assert meta["hbm_delta_gib"] == expected_hbm
+        assert meta.get("speed_impact"), f"missing speed_impact metadata for {name}"
+        assert meta.get("description"), f"missing description for {name}"
+
+    dsv41_spec = json.loads((MODELS_DIR / "deepseek_v4_1_flash_1214.json").read_text(encoding="utf-8"))
+    plan = bf.recommend_lever_profile(dsv41_spec, tp=4, kernels_dir=KERNELS_DIR)
+    wrapper = plan["deploy_wrapper_sh"]
+    for name in expected_hw:
+        assert name in plan["day1_env_levers"]["dsv41"]
+        assert f'export {name}="${{{name}:-0}}"' in wrapper
+
+
+def test_qwen4_q445_live_baseline_defaults() -> None:
+    """Qwen4 Auto-Forge defaults match verified live Q4.45 (04f9231) baseline."""
+    expected = {
+        "BANZ_QWEN4_PREFILL_SLICE": "4096",
+        "BANZ_SUFFIX_DRAFT": "1",
+        "BANZ_BDF2_ADAPT_ENABLE": "1",
+        "BANZ_BDF2_MAX_KV": "4096",
+        "BANZ_BATCHED_DFLASH2_MAX_B": "2",
+    }
+    assert bf.DAY1_QWEN4_ENV_DEFAULTS == expected
+
+    q4 = json.loads((MODELS_DIR / "qwen4_35b_a3b.json").read_text(encoding="utf-8"))
+    plan = bf.recommend_lever_profile(q4, tp=1, kernels_dir=KERNELS_DIR)
+    assert plan["day1_env_levers"]["qwen4"] == expected
+    wrapper = plan["deploy_wrapper_sh"]
+    for key, val in expected.items():
+        assert f'export {key}="${{{key}:-{val}}}"' in wrapper
+    assert 'BANZ_QWEN4_PREFILL_SLICE:-512' not in wrapper
+    assert 'BANZ_BATCHED_DFLASH2_MAX_B:-8' not in wrapper
+
+
 

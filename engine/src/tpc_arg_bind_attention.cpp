@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <initializer_list>
 #include <string>
 
@@ -109,7 +110,14 @@ void rule_mla_dsa_attn_decode(Rule& r) {
                                                             : ap->block_diffusion_size));
     r.i32("num_kv_heads", static_cast<int32_t>(std::max(1u, ap->num_kv_heads_local)));
     r.i32_fixed("emit_unnormalized", unnorm ? 1 : 0); // the output binding above follows the same value
-    r.i32("flags", 0);
+    constexpr int32_t kMlaFlagTreeMask = 1 << 19;
+    const int32_t     base_flags       = static_cast<int32_t>(r.fact_u32("flags", 0u));
+    static const bool env_tree_on      = []() noexcept {
+        const char* v = std::getenv("BANZ_DSV41_MTP_TREE");
+        return v != nullptr && (v[0] == '1' || v[0] == 't' || v[0] == 'T' || v[0] == 'y' || v[0] == 'Y');
+    }();
+    const bool tree_mask_on = (r.fact_u32("tree_mask_enabled", 0u) != 0u) || (env_tree_on && mb <= 8u);
+    r.i32_fixed("flags", tree_mask_on ? (base_flags | kMlaFlagTreeMask) : base_flags);
     r.f32("softcap", 0.0f);
     const bool quad = heads >= 4u && heads % 4u == 0u && uint64_t(mb) * (heads / 4u) >= 24u;
     r.space({heads, mb, 1u}, {quad ? 4u : 1u, 1u, 1u});
@@ -147,6 +155,58 @@ void bind_read_split(Rule& r, const ge::OpAttentionPayload& ap) {
     r.i32_fixed("sliding_window", static_cast<int32_t>(ap.list_window));
 }
 
+// Wave-optimal (box_h, box_t) tiling for mla_dsa_attn_decode_sink_bf16 on 24 TPCs.
+// Each BF16 D=512 head occupies 1,024 B (4 full 256B cache lines) in out [512, H, T], so any
+// box_h >= 1 writes disjoint 256B cache lines. For D=512, the sink kernel handles n_h in [1..8]
+// (1-token) and multi-token shared-KV streaming up to box_t=6 with box_h * box_t <= 12 slots/WG
+// (reusing the 16-key VLM cache across tokens: 0 HBM loads on exact-match blocks, 1/16 HBM loads
+// Wave-optimal (box_h, box_t) tiling for mla_dsa_attn_decode_sink_bf16 on 24 TPCs.
+// Each BF16 D=512 head occupies 1,024 B (4 full 256B cache lines) in out [512, H, T], so any
+// box_h >= 1 writes disjoint 256B cache lines. For D=512, the sink kernel handles any n_grp in
+// [1..8] directly in VRF/VLM and supports 2-token shared-KV (box_t=2) when n_h <= 4 (<= 8 slots/WG).
+// Picking (box_h, box_t) to minimize waves * (3 + 2 * box_h * box_t) gives 100% 24/24 TPC
+// utilization in 1 wave on heads=16 for mb=3 (2,1), mb=4 (3,1), mb=6 (4,1), mb=8 (6,1), mb=12 (8,1),
+// 2 full waves on mb=16 (6,1), and automatically enables box_t=2 shared-KV when GQA caps box_h <= 4.
+struct SinkDecodeBox {
+    uint32_t box_h = 1u;
+    uint32_t box_t = 1u;
+};
+
+SinkDecodeBox sink_decode_box(uint32_t heads, uint32_t h_kv, uint32_t mb, uint32_t d_qk, uint32_t d_v) noexcept {
+    if (heads == 0u || mb == 0u) return {1u, 1u};
+    const uint32_t gqa    = (heads >= h_kv && h_kv > 0u) ? (heads / h_kv) : 1u;
+    const bool     is_512 = (d_qk == 512u && d_v == 512u);
+    if (!is_512) {
+        if (heads >= 4u && (heads % 4u) == 0u && (gqa % 4u) == 0u && uint64_t(mb) * (heads / 4u) >= 16u) {
+            return {4u, 1u};
+        }
+        return {1u, 1u};
+    }
+    const uint32_t cand_h[6] = {1u, 2u, 3u, 4u, 6u, 8u};
+    SinkDecodeBox  best{1u, 1u};
+    uint64_t       best_cost = ~uint64_t{0};
+    uint64_t       best_wgs  = ~uint64_t{0};
+    for (uint32_t bh : cand_h) {
+        if (bh > heads) continue;
+        if (h_kv > 1u && (gqa % bh) != 0u) continue;
+        const uint64_t wg_h = (uint64_t(heads) + bh - 1u) / bh;
+        for (uint32_t bt = 1u; bt <= 2u; ++bt) {
+            if (bt == 2u && (mb < 2u || bh > 4u || (h_kv == 1u && heads > 4u))) continue;
+            const uint64_t wg_t  = (uint64_t(mb) + bt - 1u) / bt;
+            const uint64_t wgs   = wg_h * wg_t;
+            const uint64_t waves = (wgs + 23u) / 24u;
+            const uint64_t slots = uint64_t(bh) * bt;
+            const uint64_t cost  = waves * (3u + 2u * slots);
+            if (cost < best_cost || (cost == best_cost && (wgs < best_wgs || (wgs == best_wgs && bt < best.box_t)))) {
+                best_cost = cost;
+                best_wgs  = wgs;
+                best      = {bh, bt};
+            }
+        }
+    }
+    return best;
+}
+
 // DeepSeek V4.1 1214 sparse attention with its per-head sink (kernels/src/mla_dsa_attn_decode_sink_bf16.c): the
 // decode binding plus the layer's attn_sink weight, FP32 [local heads] (model.py:640), as tensor 8, and the read
 // split's win_cache and row_slots as tensors 9 and 10 (bind_read_split).
@@ -155,6 +215,14 @@ void rule_mla_dsa_attn_decode_sink(Rule& r) {
     if (const auto* ap = r.payload<ge::OpAttentionPayload>()) {
         r.t("attn_sink", tensor_1d(0, kF32, ap->num_q_heads_local));
         bind_read_split(r, *ap);
+        const TensorArg* kc = r.peek("k_cache");
+        const TensorArg* vc = r.peek("v_cache");
+        const uint32_t heads = ap->num_q_heads_local, mb = r.in.seqs;
+        const uint32_t h_kv  = std::max(1u, ap->num_kv_heads_local);
+        const uint32_t d_qk  = kc ? kc->size[0] : ap->head_dim;
+        const uint32_t d_v   = vc ? vc->size[0] : ap->head_dim;
+        const SinkDecodeBox box = sink_decode_box(heads, h_kv, mb, d_qk, d_v);
+        r.space({heads, mb, 1u}, {box.box_h, box.box_t, 1u});
     }
 }
 
@@ -208,10 +276,16 @@ void rule_moe_router_topk(Rule& r) {
 }
 
 // MXFP4 expert unpack into SRAM (kernels/src/banz_mxfp4_weight_unpack_sram.c:35): K/256 tiles x N cols.
+// The kernel unpacks whole 256 wide tiles only. K = n x 256 + 64 (the w2 of a TP-sharded MoE pack, 576) binds its
+// true shapes so the step plan sizes and an overlay can read the tile's addresses, with num_tiles_k the whole tiles:
+// launched as bound it would leave the 64 wide tail unwritten, so the dsv41 driver refuses that live launch by name
+// (RankDriver::base_buffers, dense_tail_blocker) and CompactMoE FP8 or Direct Decode run those experts instead.
 void rule_mxfp4_unpack(Rule& r) {
     uint32_t k = 0u, n = 0u;
     weight_kn_for(r, "out_sram_bf16", k, n);
-    if (k == 0u || n == 0u || k % 256u) return r.fail("weight K x N unknown or K not a multiple of 256");
+    if (k == 0u || n == 0u || (k % 256u != 0u && k % 256u != 64u)) {
+        return r.fail("weight K x N unknown or K not n x 256 (or n x 256 + 64, sizing only)");
+    }
     r.t("in_packed_w", tensor_2d(0, kU8, k / 2u, n));
     r.t("in_scales", tensor_2d(0, kU8, k / 32u, n));
     r.t("out_sram_bf16", tensor_2d(0, kBf16, k, n));
@@ -263,14 +337,39 @@ void rule_mhc_ms_post(Rule& r) {
     r.t("h_res", tensor_2d(0, kF32, t, hc * hc));
     r.t("h_vec", tensor_2d(0, kF32, t, hc));
     r.t("y_streams", tensor_3d(0, kBf16, h, hc, t));
-    if (mode == 3) {
+    const int32_t base_mode = mode & 0x0F;
+    const int32_t n_peers   = (mode >> 4) & 0x03;
+    if (base_mode == 3) {
         r.t("ms_out", tensor_1d(0, kF32, t));
-    } else {
+    } else if (n_peers > 0) {
+        r.t("ms_out", tensor_1d(0, kF32, 1u));
+    }
+    if (n_peers >= 1) r.t("rx0", tensor_2d(0, kBf16, h, t));
+    if (n_peers >= 2) r.t("rx1", tensor_2d(0, kBf16, h, t));
+    if (n_peers >= 3) r.t("rx2", tensor_2d(0, kBf16, h, t));
+    if (n_peers == 0 && base_mode != 3) {
         r.max_tensors(5u);
+    } else if (n_peers == 0 && base_mode == 3) {
+        r.max_tensors(6u);
+    } else {
+        r.max_tensors(static_cast<uint32_t>(6 + n_peers));
     }
     r.i32_fixed("mode", mode);
     r.i32("also_mix_streams", 0);
-    r.space2(ceil_div(h, 128u), t);
+    if (base_mode == 4) {
+        r.f32("norm_eps", 1e-6f);
+    } else {
+        r.max_scalars(2u);
+    }
+    const uint32_t g0 = ceil_div(h, 128u);
+    if (base_mode != 3 && t <= 8u) {
+        const uint32_t b0 = ceil_div(g0, std::max(1u, 24u / std::max(1u, t)));
+        r.space({g0, t, 1u}, {b0, 1u, 1u});
+    } else if (base_mode == 3) {
+        r.space({g0, t, 1u}, {g0, row_box(t), 1u});
+    } else {
+        r.space2(g0, t);
+    }
 }
 
 } // namespace

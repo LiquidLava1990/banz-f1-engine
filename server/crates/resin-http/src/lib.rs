@@ -24,6 +24,7 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
+    serve::ListenerExt,
 };
 use resin_core::logprobs::DEFAULT_MAX_TOP_LOGPROBS;
 use serde_json::Value;
@@ -288,6 +289,28 @@ pub fn router(
         .with_state(state)
 }
 
+fn low_latency_listener(
+    listener: tokio::net::TcpListener,
+) -> impl axum::serve::Listener<Io = tokio::net::TcpStream, Addr = std::net::SocketAddr> {
+    listener.tap_io(|stream| {
+        if let Err(error) = stream.set_nodelay(true) {
+            eprintln!("failed to enable TCP_NODELAY on HTTP connection: {error}");
+        }
+    })
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn accepted_http_socket_has_nodelay() {
+    use axum::serve::Listener;
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = socket.local_addr().unwrap();
+    let mut listener = low_latency_listener(socket);
+    let _client = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let (stream, _) = listener.accept().await;
+    assert!(stream.nodelay().unwrap());
+}
+
 /// Stop accepting connections when requested and bound the time spent draining
 /// existing HTTP connections. The hosting runtime may then be dropped even if
 /// a client has stopped reading its response.
@@ -297,7 +320,7 @@ pub async fn serve_router_with_shutdown(
     shutdown: impl Future<Output = ()>,
 ) -> std::io::Result<()> {
     let (stop, stopped) = oneshot::channel::<()>();
-    let server = axum::serve(listener, app)
+    let server = axum::serve(low_latency_listener(listener), app)
         .with_graceful_shutdown(async {
             let _ = stopped.await;
         })

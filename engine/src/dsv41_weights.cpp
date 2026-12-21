@@ -25,6 +25,10 @@ struct Dims {
     int64_t hidden = 0, hc = 1, streams = 0, mixes = 0, q_lora = 0, kv_lora = 0, heads = 0, experts = 0, vocab = 0;
     int64_t index_hd = 0; // the indexer head dim (k_norm width)
     int64_t world = 1, rank = 0, local = 0; // local: the routed experts this rank holds
+    bool    tp_sharded_moe    = false;      // every rank holds a slice of every routed expert (MoeRankShard)
+    int64_t moe_local_inter   = 0;          // intermediate width this rank holds of an expert
+    int64_t moe_local_experts = 0;          // == local
+    MoeRankShard shard;                     // the three fields above with the expert id mapping
 };
 
 Dims dims_of(const ge::LayerGraph& g) {
@@ -41,7 +45,11 @@ Dims dims_of(const ge::LayerGraph& g) {
     d.kv_lora = s.attention.kv_lora_rank;
     d.heads   = s.attention.num_attention_heads / d.world;
     d.experts = s.ffn.moe.n_routed_experts;
-    d.local   = d.experts / d.world;
+    d.shard   = moe_rank_shard(g);
+    d.tp_sharded_moe    = d.shard.tp_sharded_moe;
+    d.moe_local_inter   = d.shard.moe_local_inter;
+    d.moe_local_experts = d.shard.moe_local_experts;
+    d.local   = d.shard.moe_local_experts;
     d.vocab   = s.vocab_size;
     d.index_hd = s.attention.sparse_indexer.head_dim;
     return d;
@@ -107,13 +115,15 @@ std::vector<BPiece> shared_pieces(bool up, const std::string& pfx, const Dims& d
     return out;
 }
 
-// This rank's experts e = world * l + rank in l order, n / local rows each: up is the expert's w1 rows then its w3
-// rows (the SwiGLU's gate rows then up rows), down its w2.
+// This rank's experts in l order, n / local rows each: up is the expert's w1 rows then its w3 rows (the SwiGLU's gate
+// rows then up rows), down its w2. EP: l = 0..95 is expert world * l + rank at the whole intermediate (w1 [2304, 5120],
+// w2 [5120, 2304]). TP-sharded: l = 0..383 is expert l at this rank's slice (w1 [576, 5120], w2 [5120, 576]). The
+// GEMM's n and k carry the width either way, so the pieces follow the graph.
 std::vector<BPiece> expert_pieces(bool up, const std::string& pfx, const Dims& d, int64_t n, int64_t k) {
     const int64_t       per = n / std::max<int64_t>(1, d.local);
     std::vector<BPiece> out;
     for (int64_t l = 0; l < d.local; ++l) {
-        const std::string e = pfx + "ffn.experts." + std::to_string(d.world * l + d.rank) + ".";
+        const std::string e = pfx + "ffn.experts." + std::to_string(d.shard.expert_id(l)) + ".";
         if (!up) {
             out.push_back(stored(e + "w2", -1, l * per, 0, per, k));
             continue;
@@ -291,6 +301,21 @@ std::unordered_map<std::string, uint64_t>& addrs_for(WeightAddrs& a, SlotUse use
 }  // namespace
 
 std::string engram_qk_name(uint32_t layer) { return "layers." + std::to_string(layer) + ".engram.qk_w"; }
+
+MoeRankShard moe_rank_shard(const ge::ModelGraphSpec& spec, uint32_t world, uint32_t rank) {
+    const bool tp_sharded = spec.sharding.ep_mode == kTpShardedExperts && world > 1u;
+    return MoeRankShard::make(tp_sharded, std::max<uint32_t>(1u, world), rank, spec.ffn.moe.n_routed_experts,
+                              spec.ffn.moe.moe_intermediate_size);
+}
+
+MoeRankShard moe_rank_shard(const ge::LayerGraph& graph) {
+    return moe_rank_shard(graph.spec(), graph.world_size(), graph.options().rank);
+}
+
+MoeModelDims moe_model_dims(const ge::ModelGraphSpec& spec, uint32_t world) {
+    return MoeModelDims{std::max<uint32_t>(1u, world), spec.ffn.moe.n_routed_experts,
+                        spec.ffn.moe.moe_intermediate_size, spec.hidden_size};
+}
 
 bool derive_engram_qk(const ge::LayerGraph& graph, weights::DmaOps& ops, ge::BnzwWeightMap& map,
                       std::vector<uint64_t>& made, std::string* err) {

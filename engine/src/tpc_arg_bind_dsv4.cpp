@@ -102,6 +102,8 @@ void rule_dsv4_hc_norm_q32(Rule& r) {
     checked(r, "out_q", tensor_2d(0, kBf16, dim, t));
     r.f32("eps", 1e-20f);
     r.i32_fixed("flags", static_cast<int32_t>(flags));
+    r.max_tensors(5u);
+    r.max_scalars(2u);
     row_space(r, t);
 }
 
@@ -169,6 +171,14 @@ void rule_dsv4_moe_combine(Rule& r) {
     checked(r, "y", tensor_2d(0, kF32, dim, t));
     checked(r, "shared", tensor_2d(0, kBf16, dim, t));
     checked(r, "out", tensor_2d(0, kBf16, dim, t));
+    const int32_t mode = static_cast<int32_t>(r.fact_u32("mode", 0u));
+    if ((mode & 16) != 0) {
+        checked(r, "rx0", tensor_2d(0, kF32, dim, t));
+        checked(r, "rx1", tensor_2d(0, kF32, dim, t));
+        checked(r, "rx2", tensor_2d(0, kF32, dim, t));
+    } else {
+        r.max_tensors(6u);
+    }
     r.i32("mode", 0);
     r.i32_fixed("top_k", static_cast<int32_t>(k));
     const uint32_t g0 = ceil_div(dim, 128u);
@@ -250,14 +260,19 @@ int slots_shift(const ge::OpMoeDispatchPayload& m) {
     return -1;
 }
 
+// banz_dsv4_moe_slots_f32 writes route_w in 64 lane chunks up to this many local experts: 96 on an EP4 rank, all 384
+// on a TP-sharded one (one owner world, ep_shift 0, local expert l is expert l).
+constexpr uint32_t kMoeSlotsMaxLocal = 384u;
+
 // This rank's dense local route weights and combine slot rows (banz_dsv4_moe_slots_f32).
 void rule_dsv4_moe_slots(Rule& r) {
     const auto*    moe   = r.payload<ge::OpMoeDispatchPayload>();
     const int      shift = moe ? slots_shift(*moe) : -1;
     const uint32_t k = moe ? moe->top_k : 0u, local = moe ? moe->n_local_experts : 0u, t = r.in.rows;
-    if (shift < 0 || k == 0u || k > 16u || local > 128u) {
-        return r.fail("moe slots need a MoE payload with top_k 1..16, at most 128 local experts, and 1, 2, 4 or 8 "
-                      "ranks that own expert e as e % world");
+    if (shift < 0 || k == 0u || k > 16u || local > kMoeSlotsMaxLocal) {
+        return r.fail("moe slots need a MoE payload with top_k 1..16, at most " + std::to_string(kMoeSlotsMaxLocal) +
+                      " local experts (got " + std::to_string(local) + "), and 1, 2, 4 or 8 ranks that own expert e "
+                      "as e % world");
     }
     checked(r, "topk_ids", tensor_2d(0, kI32, k, t));
     checked(r, "topk_w", tensor_2d(0, kF32, k, t));

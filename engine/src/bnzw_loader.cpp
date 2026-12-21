@@ -1447,6 +1447,7 @@ bool BnzwLoader::open(const std::string& path, bool sequential_hint, std::string
         manifest_.rank          = header_.rank;
         manifest_.world_size    = header_.world_size;
         manifest_.ep            = root.get("ep") ? root.get("ep")->as_bool(false) : false;
+        manifest_.moe_layout    = root.get("moe_layout") ? root.get("moe_layout")->as_str() : "";
         manifest_.align_bytes   = header_.align_bytes;
         manifest_.data_offset   = header_.data_offset;
         manifest_.data_bytes    = header_.data_bytes;
