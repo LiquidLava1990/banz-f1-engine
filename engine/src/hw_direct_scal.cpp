@@ -2081,10 +2081,17 @@ bool DirectScalCard::prepare_tpc_launch(const TpcLaunchParams& params,
 
     auto fn_buf_info  = reinterpret_cast<FnScalBufInfo>(scal_api_.scal_buffer_get_info);
     auto fn_free_buf  = reinterpret_cast<FnScalFreeBuf>(scal_api_.scal_free_buffer);
-    void* target_pool = hbm_shared_pool_ ? hbm_shared_pool_ : host_pool_;
-    const bool use_hbm = (hbm_shared_pool_ != nullptr);
+    auto fn_alloc_buf = reinterpret_cast<FnScalAllocBuf>(scal_api_.scal_allocate_buffer);
+    bool use_hbm      = (hbm_shared_pool_ != nullptr);
 
-    void* buf = alloc_launch_buffer(target_pool, img.size());
+    void* buf = use_hbm ? alloc_launch_buffer(hbm_shared_pool_, img.size()) : nullptr;
+    if (!buf && host_pool_ != nullptr && fn_alloc_buf != nullptr) {
+        if (fn_alloc_buf(host_pool_, LaunchBufferPool::class_bytes(img.size()), &buf) == 0 && buf) {
+            use_hbm = false;
+        } else {
+            buf = nullptr;
+        }
+    }
     if (!buf) {
         if (err_msg) *err_msg = "scal_allocate_buffer(PreparedLaunch TPC) failed";
         return false;
@@ -2128,6 +2135,7 @@ bool DirectScalCard::prepare_tpc_launch(const TpcLaunchParams& params,
     out.single_static           = single_static;
     out.single_dynamic          = true;
     out.has_cold_icache_variant = invalidate_icache;
+    out.in_host_pool            = !use_hbm;
     out.kernel_epoch            = kernel_epoch_;
     out.code_hash               = params.code_hash;
     out.tpc_kernel_va           = params.kernel_text_hbm_va;
@@ -2161,10 +2169,17 @@ bool DirectScalCard::prepare_mme_launch(const MmeDescriptorTemplate& tmpl,
 
     auto fn_buf_info  = reinterpret_cast<FnScalBufInfo>(scal_api_.scal_buffer_get_info);
     auto fn_free_buf  = reinterpret_cast<FnScalFreeBuf>(scal_api_.scal_free_buffer);
-    void* target_pool = hbm_shared_pool_ ? hbm_shared_pool_ : host_pool_;
-    const bool use_hbm = (hbm_shared_pool_ != nullptr);
+    auto fn_alloc_buf = reinterpret_cast<FnScalAllocBuf>(scal_api_.scal_allocate_buffer);
+    bool use_hbm      = (hbm_shared_pool_ != nullptr);
 
-    void* buf = alloc_launch_buffer(target_pool, img.size());
+    void* buf = use_hbm ? alloc_launch_buffer(hbm_shared_pool_, img.size()) : nullptr;
+    if (!buf && host_pool_ != nullptr && fn_alloc_buf != nullptr) {
+        if (fn_alloc_buf(host_pool_, LaunchBufferPool::class_bytes(img.size()), &buf) == 0 && buf) {
+            use_hbm = false;
+        } else {
+            buf = nullptr;
+        }
+    }
     if (!buf) {
         if (err_msg) *err_msg = "scal_allocate_buffer(PreparedLaunch MME) failed";
         return false;
@@ -2206,6 +2221,7 @@ bool DirectScalCard::prepare_mme_launch(const MmeDescriptorTemplate& tmpl,
     out.single_static           = single_static;
     out.single_dynamic          = true;
     out.has_cold_icache_variant = true;
+    out.in_host_pool            = !use_hbm;
     out.kernel_epoch            = kernel_epoch_;
     out.code_hash               = fnv1a_64_bytes(img.data(), img.size());
     out.tpc_kernel_va           = 0ULL;
@@ -2236,7 +2252,7 @@ void DirectScalCard::free_prepared_launch(PreparedLaunch& pl) noexcept {
     if (pl.hbm_scal_buf && scal_api_.scal_free_buffer &&
         pl.owner_scal != nullptr && pl.owner_scal == scal_ &&
         pl.owner_instance_id != 0ULL && pl.owner_instance_id == scal_instance_id_) {
-        if (!launch_pool_.put(pl.hbm_scal_buf, pl.image_bytes)) {
+        if (pl.in_host_pool || !launch_pool_.put(pl.hbm_scal_buf, pl.image_bytes)) {
             reinterpret_cast<FnScalFreeBuf>(scal_api_.scal_free_buffer)(pl.hbm_scal_buf);
         }
     }

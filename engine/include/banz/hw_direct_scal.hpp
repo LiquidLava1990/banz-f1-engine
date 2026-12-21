@@ -79,6 +79,7 @@ struct PreparedLaunch {
     bool     single_static           = true;
     bool     single_dynamic          = true;
     bool     has_cold_icache_variant = true;    // False when TPC image was prepared with `invalidate_icache=false`
+    bool     in_host_pool            = false;   // True when allocated from `host_shared` fallback (never cached in HBM launch_pool_)
     uint64_t kernel_epoch            = 0ULL;    // Must match `DirectScalCard::kernel_epoch()` at launch!
     uint64_t code_hash               = 0ULL;    // Optional kernel binary content hash (FNV-1a-64)
     uint64_t tpc_kernel_va           = 0ULL;    // TPC `.text` HBM VA (for I-cache tracking)

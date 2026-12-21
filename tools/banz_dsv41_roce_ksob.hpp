@@ -79,7 +79,7 @@ inline constexpr uint32_t kKsobPchainTopSobs          = 24u;  // DirectScalCard:
 inline constexpr uint32_t kKsobPchainTopMons          = 26u;  // DirectScalCard::ChainSyncState top 26 monitors
 inline constexpr uint8_t  kKsobFenceId                = 60u;  // Disjoint from kChainFenceId(63), Wave(62), Compute1Wave(61)
 inline constexpr uint32_t kKsobForbiddenSobLbw        = 0xFC107FE0u;
-inline constexpr size_t   kKsobMaxCachedCcbs          = 4096u; // Covers multi-bucket x 16-bank shapes without LRU eviction thrashing
+inline constexpr size_t   kKsobMaxCachedCcbs          = 1024u; // Covers 64 active shapes x 16 banks without exhausting SCAL shared pools
 inline constexpr std::chrono::seconds kKsobMeshWait{60};
 
 static_assert((kKsobNumBanks >= 2u) && ((kKsobNumBanks & (kKsobNumBanks - 1u)) == 0u),
