@@ -2520,6 +2520,9 @@ struct StepExecutor::LiveReadiness {
     void check_tpc(const OpDispatchRecord& op);
     void check_mme(const OpDispatchRecord& op);
     void check_edma(const OpDispatchRecord& op);
+    bool is_skipped(const OpDispatchRecord& op) const {
+        return bufs.op_hooks.skip && bufs.op_hooks.skip(op);
+    }
 
     const StepExecutor&             ex;
     const LiveStepBuffers&          bufs;
@@ -2547,9 +2550,6 @@ void StepExecutor::LiveReadiness::check_step() {
 }
 
 void StepExecutor::LiveReadiness::check_op(const OpDispatchRecord& op) {
-    if (bufs.op_hooks.skip && bufs.op_hooks.skip(op)) {
-        return;
-    }
     if (bufs.op_hooks.replace_pred && bufs.op_hooks.replace_fn && bufs.op_hooks.replace_pred(op)) {
         return;
     }
@@ -2562,17 +2562,18 @@ void StepExecutor::LiveReadiness::check_op(const OpDispatchRecord& op) {
         case StepOpKind::MME: check_mme(op); return;
         case StepOpKind::EDMA_SRAM: check_edma(op); return;
         case StepOpKind::PDMA_ENGRAM:
-            if (op.est_hbm_bytes > 0ull && (bufs.engram_host_dev_va == 0ull || bufs.engram_dst_hbm_va == 0ull)) {
+            if (op.est_hbm_bytes > 0ull && (bufs.engram_host_dev_va == 0ull || bufs.engram_dst_hbm_va == 0ull) &&
+                !is_skipped(op)) {
                 errors.push_back("Missing Engram PDMA VA(s) for " + op.op_name);
             }
             return;
         case StepOpKind::ALLREDUCE_SHM:
-            if (!bufs.collective_cb) {
+            if (!bufs.collective_cb && !is_skipped(op)) {
                 errors.push_back("Missing collective_cb for ALLREDUCE_SHM op: " + op.op_name);
             }
             return;
         case StepOpKind::ALLREDUCE_NIC:
-            if (!bufs.collective_cb && !ex.hybrid_ar_.has_live_hccl()) {
+            if (!bufs.collective_cb && !ex.hybrid_ar_.has_live_hccl() && !is_skipped(op)) {
                 errors.push_back("Missing collective_cb or attached HcclApi for ALLREDUCE_NIC op: " + op.op_name);
             }
             return;
@@ -2581,11 +2582,12 @@ void StepExecutor::LiveReadiness::check_op(const OpDispatchRecord& op) {
 
 void StepExecutor::LiveReadiness::check_tpc(const OpDispatchRecord& op) {
     const ::ge::TpcKernelSlot* slot = ex.tpc_registry_.find(op.tpc_kernel_name);
-    if ((slot == nullptr || !slot->loaded || slot->hbm_va == 0ull) && missing_kernels.insert(op.tpc_kernel_name).second) {
+    if ((slot == nullptr || !slot->loaded || slot->hbm_va == 0ull) && !is_skipped(op) &&
+        missing_kernels.insert(op.tpc_kernel_name).second) {
         errors.push_back("Missing or unloaded TPC kernel: " + op.tpc_kernel_name);
     }
     // A kernel launched without its binder's tensors reads and writes the wrong buffers (Sol recheck g3).
-    if (!bufs.tpc_params_cb && unbound_kernels.insert(op.tpc_kernel_name).second) {
+    if (!bufs.tpc_params_cb && !is_skipped(op) && unbound_kernels.insert(op.tpc_kernel_name).second) {
         errors.push_back("Unbound TPC kernel (set LiveStepBuffers::tpc_params_cb to a kernel binder): " +
                          op.tpc_kernel_name);
     }
@@ -2593,34 +2595,39 @@ void StepExecutor::LiveReadiness::check_tpc(const OpDispatchRecord& op) {
         return;
     }
     if (bufs.mtp_state_hbm_va == 0ull) {
-        errors.push_back("Missing 128B-aligned mtp_state_hbm_va for MTP_VERIFY");
+        if (!is_skipped(op)) {
+            errors.push_back("Missing 128B-aligned mtp_state_hbm_va for MTP_VERIFY");
+        }
     } else if ((bufs.mtp_state_hbm_va % kMtpStateBytes) != 0ull) {
-        errors.push_back("mtp_state_hbm_va must be 128-byte aligned for MtpState ABI");
+        if (!is_skipped(op)) {
+            errors.push_back("mtp_state_hbm_va must be 128-byte aligned for MtpState ABI");
+        }
     }
 }
 
 void StepExecutor::LiveReadiness::check_mme(const OpDispatchRecord& op) {
-    if (!ex.mme_cache_.lookup(op.mme_shape).has_value() && missing_shapes.insert(op.mme_shape_name).second) {
+    if (!ex.mme_cache_.lookup(op.mme_shape).has_value() && !is_skipped(op) &&
+        missing_shapes.insert(op.mme_shape_name).second) {
         errors.push_back("Missing cached MME descriptor template: " + op.mme_shape_name);
     }
-    if (resolve_weight_va(op, bufs) == 0ull) {
+    if (resolve_weight_va(op, bufs) == 0ull && !is_skipped(op)) {
         errors.push_back("Missing weight HBM VA for MME op: " + op.op_name + " (layer " + std::to_string(op.layer_idx) +
                          ")");
     }
-    if (op.rmw_fused && bufs.residual_va == 0ull) {
+    if (op.rmw_fused && bufs.residual_va == 0ull && !is_skipped(op)) {
         errors.push_back("RMW-fused MME op requires non-zero residual_va: " + op.op_name + " (layer " +
                          std::to_string(op.layer_idx) + ")");
     }
 }
 
 void StepExecutor::LiveReadiness::check_edma(const OpDispatchRecord& op) {
-    if (!::ge::kEdmaPingPongSiliconValidated) {
+    if (!::ge::kEdmaPingPongSiliconValidated && !is_skipped(op)) {
         errors.push_back("EDMA_SRAM op refused on live path until ge::kEdmaPingPongSiliconValidated is true: " +
                          op.op_name);
     }
     const SramArena& sram = ex.sram_arena_;
-    if (op.sram_va < sram.usable_base() || op.sram_va >= sram.end_addr() ||
-        (op.sram_va % ::ge::kSramAlignBytes) != 0ull) {
+    if ((op.sram_va < sram.usable_base() || op.sram_va >= sram.end_addr() ||
+         (op.sram_va % ::ge::kSramAlignBytes) != 0ull) && !is_skipped(op)) {
         errors.push_back("EDMA SRAM VA violates 64 KiB guard or 128B alignment: " + op.op_name);
     }
 }

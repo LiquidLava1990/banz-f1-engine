@@ -1147,10 +1147,10 @@ impl PagedKvBlockAllocator {
         let target_tokens = total_capacity_tokens.max(prompt_tokens.len()).max(1);
         let total_needed_blocks = target_tokens.div_ceil(KV_GRAIN_TOKENS).max(1);
 
+        type HostHitEntry = (PrefixDigest128, Vec<u32>, Option<Vec<u8>>, Option<Vec<u8>>);
         let mut matched_hbm: Vec<u32> = Vec::new();
         let mut matched_set: HashSet<u32> = HashSet::new();
-        let mut host_hits: Vec<(PrefixDigest128, Vec<u32>, Option<Vec<u8>>, Option<Vec<u8>>)> =
-            Vec::new();
+        let mut host_hits: Vec<HostHitEntry> = Vec::new();
 
         if enable_prefix_sharing && prompt_tokens.len() >= KV_GRAIN_TOKENS {
             let digests = compute_rolling_block_hashes(prompt_tokens);

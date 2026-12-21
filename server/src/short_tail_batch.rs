@@ -15,8 +15,6 @@
 //!   into short-tail groups.
 //! - Deterministic arrival ordering with strict `max_batch_tokens` and `max_slots` caps.
 
-#![forbid(unsafe_code)]
-
 use std::collections::VecDeque;
 
 /// Opt-in feature flag (`"0"` = disabled / fail-closed default, `"1"` = enabled).

@@ -189,6 +189,7 @@ void test_packer_tail_drop() {
         .tensor("y_streams", kb::tensor_3d(0x50000ull, ge::kTpcDtBf16, 4096u, 4u, 2u))
         .u32("mode", 1u)
         .u32("also_mix_streams", 0u)
+        .f32("norm_eps", 1e-6f)
         .max_tensors(5u);
     check(kb::bind_named("mhc_ms_post_bf16", t, img, p, &err) && p.tensors.size() == 5u,
           "tail: mhc_ms_post mode 1 binds 5 of 6 tensors (" + err + ")");
