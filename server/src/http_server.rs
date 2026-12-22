@@ -4091,13 +4091,16 @@ async fn handle_runner_job(
     let rolling_hashes = compute_rolling_block_hashes(&prompt_tokens);
     let session_id = derive_session_id(&job.request, &prompt_tokens);
     let dp_affinity_key = rolling_hashes.first().map(|d| d.derive_u64_key());
-    let routed_dp = match dp_router
-        .lock()
-        .map_err(|_| "dp_router mutex poisoned".to_owned())
-        .and_then(|mut r| {
+    let dp_route_res = {
+        let guard = dp_router
+            .lock()
+            .map_err(|_| "dp_router mutex poisoned".to_owned());
+        guard.and_then(|mut r| {
             r.route(dp_affinity_key, job.request.routed_dp_rank)
                 .map_err(|e| e.to_string())
-        }) {
+        })
+    };
+    let routed_dp = match dp_route_res {
         Ok(dp) => dp,
         Err(message) => {
             let _ = job.events.send(GenerationEvent::Error { message }).await;
@@ -5516,14 +5519,17 @@ impl BanzEngineWorker {
         let dp_affinity_key = rolling_hashes.first().map(|d| d.derive_u64_key());
 
         // Route via DpPrefixRouter (affinity on rolling 128-token prefix hash or explicit DP rank)
-        let routed_dp = match self
-            .dp_router
-            .lock()
-            .map_err(|_| "dp_router mutex poisoned".to_owned())
-            .and_then(|mut r| {
+        let dp_route_res = {
+            let guard = self
+                .dp_router
+                .lock()
+                .map_err(|_| "dp_router mutex poisoned".to_owned());
+            guard.and_then(|mut r| {
                 r.route(dp_affinity_key, job.request.routed_dp_rank)
                     .map_err(|e| e.to_string())
-            }) {
+            })
+        };
+        let routed_dp = match dp_route_res {
             Ok(dp) => dp,
             Err(message) => {
                 let _ = job.events.send(GenerationEvent::Error { message }).await;
@@ -5876,7 +5882,9 @@ impl BanzEngineWorker {
             let guard = eng
                 .lock()
                 .map_err(|_| "engine mutex poisoned".to_string())?;
-            Ok(guard.select_draft_k(active_decode_seqs))
+            let draft_k = guard.select_draft_k(active_decode_seqs);
+            drop(guard);
+            Ok(draft_k)
         })
         .await
         .map_err(|e| format!("engine blocking task failed: {e}"))?
@@ -11906,13 +11914,11 @@ for raw in sys.stdin:
         assert_eq!(s1["min_p"], json!(0.0));
         assert!(s1["rep"].is_null() && s1["pres"].is_null() && s1["freq"].is_null());
         assert_eq!(s1["mask"], json!(false));
-        assert!(
-            app.telemetry
-                .radix_prefix
-                .lock()
-                .unwrap()
-                .contains_checkpoint_for_gen(9223372036854775821, cur_gen)
-        );
+        let has_5821 = {
+            let rt = app.telemetry.radix_prefix.lock().unwrap();
+            rt.contains_checkpoint_for_gen(9223372036854775821, cur_gen)
+        };
+        assert!(has_5821);
 
         // Verify trailing-done spec stats surfaced in BOTH /v1/engine/status and /metrics!
         let (st_stat, body_stat) = send_request(
@@ -11967,21 +11973,17 @@ for raw in sys.stdin:
         assert!(s2["seed"].is_null());
 
         // Checkpoint ...5821 MUST now be pruned from radix_prefix; evict_slot_for_gen must skip it!
-        assert!(
-            !app.telemetry
-                .radix_prefix
-                .lock()
-                .unwrap()
-                .contains_checkpoint_for_gen(9223372036854775821, cur_gen)
-        );
+        let still_has_5821 = {
+            let rt = app.telemetry.radix_prefix.lock().unwrap();
+            rt.contains_checkpoint_for_gen(9223372036854775821, cur_gen)
+        };
+        assert!(!still_has_5821);
         assert_eq!(bridge.evict_slot_for_gen(9223372036854775821, cur_gen), Ok(false));
-        assert!(
-            app.telemetry
-                .radix_prefix
-                .lock()
-                .unwrap()
-                .contains_checkpoint_for_gen(9223372036854775822, cur_gen)
-        );
+        let has_5822 = {
+            let rt = app.telemetry.radix_prefix.lock().unwrap();
+            rt.contains_checkpoint_for_gen(9223372036854775822, cur_gen)
+        };
+        assert!(has_5822);
 
         // 3) Re-send first prefix (with omitted temperature -> retains spec default 1.0):
         //    MUST have ck_hint == null (zero phantom radix hit!), and batch-evicts ...5822 & ...5823!

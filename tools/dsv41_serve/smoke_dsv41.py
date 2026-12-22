@@ -5,13 +5,17 @@ with thinking on) must all pass the strict SSE checker. Prints TTFT and decode t
 Exit 0 only when every stream of every round passes.
 """
 
+import http.client
+import json
 import os
 import sys
 import threading
 import time
+import urllib.error
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dsv41_client import stream
+from sse_check import StreamError
 
 PROMPTS = ["Write four sentences about the history of the transistor.",
            "Explain what a hash map is, in about 80 words.",
@@ -25,7 +29,17 @@ def one(base, model, lane, out):
         res, ttft, total = stream(base, shape, model, PROMPTS[lane % len(PROMPTS)], thinking=lane % 4 == 3,
                                   max_tokens=384)
         out[lane] = ("ok", shape, ttft, total, res.output_tokens)
-    except Exception as exc:  # every failure is reported per lane, never swallowed
+    except (
+        StreamError,
+        urllib.error.URLError,
+        http.client.HTTPException,
+        json.JSONDecodeError,
+        OSError,
+        TimeoutError,
+        ValueError,
+        KeyError,
+        RuntimeError,
+    ) as exc:  # every failure is reported per lane, never swallowed
         out[lane] = ("FAIL", shape, 0.0, 0.0, "%s: %s" % (type(exc).__name__, exc))
 
 

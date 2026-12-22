@@ -910,19 +910,21 @@ def atomic_write_json(path: str | Path, payload: Dict[str, Any]) -> None:
     tmp_name = f".{target.name}.{os.getpid()}.{threading.get_ident()}.tmp"
     tmp_path = target.parent / tmp_name
     serialized = json.dumps(payload, indent=2, sort_keys=False) + "\n"
+    replaced = False
     try:
         with tmp_path.open("w", encoding="utf-8", newline="\n") as fh:
             fh.write(serialized)
             fh.flush()
             os.fsync(fh.fileno())
         os.replace(tmp_path, target)
-    except Exception:
-        try:
-            if tmp_path.exists():
-                tmp_path.unlink()
-        except OSError:
-            pass
-        raise
+        replaced = True
+    finally:
+        if not replaced:
+            try:
+                if tmp_path.exists():
+                    tmp_path.unlink()
+            except OSError:
+                pass
 
 
 # ---------------------------------------------------------------------------

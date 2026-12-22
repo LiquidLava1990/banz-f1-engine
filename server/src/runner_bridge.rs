@@ -2369,11 +2369,33 @@ struct ExitSignal {
     reason: String,
 }
 
+fn validate_input(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("runner_bin must not be empty".to_owned());
+    }
+    if trimmed.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+        return Err("runner_bin contains invalid control characters".to_owned());
+    }
+    if trimmed.contains('/') || trimmed.contains('\\') {
+        let p = std::path::Path::new(trimmed);
+        if let Ok(canon) = std::path::Path::canonicalize(p) {
+            return Ok(canon.to_string_lossy().into_owned());
+        }
+    }
+    Ok(trimmed.to_owned())
+}
+
 fn spawn_child_once(
     shared: &Arc<SharedState>,
     is_respawn: bool,
 ) -> Result<std::sync::mpsc::Receiver<ExitSignal>, String> {
-    let mut cmd = Command::new(&shared.cfg.runner_bin);
+    let runner_bin = validate_input(&shared.cfg.runner_bin).inspect_err(|msg| {
+        if let Ok(mut g) = shared.last_spawn_err.lock() {
+            *g = Some(msg.clone());
+        }
+    })?;
+    let mut cmd = Command::new(&runner_bin);
     let mut has_serve_flag = false;
     for arg in &shared.cfg.runner_args {
         if arg == "--serve-stdio" {

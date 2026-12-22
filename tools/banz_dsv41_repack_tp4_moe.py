@@ -548,13 +548,15 @@ def run_jobs(jobs: list[Job], io: PackIo, workers: int, write: bool, progress: C
     """Run every job on a thread pool; the first failure cancels what has not started and is raised."""
     with ThreadPoolExecutor(max_workers=max(1, workers)) as pool:
         futures: list[Future[int]] = [pool.submit(run_job, job, io, write) for job in jobs]
+        completed = False
         try:
             for fut in as_completed(futures):
                 progress(fut.result())
-        except BaseException:
-            for fut in futures:
-                fut.cancel()
-            raise
+            completed = True
+        finally:
+            if not completed:
+                for fut in futures:
+                    fut.cancel()
 
 
 def finish_rank_file(out: RankOutput, handle: PositionalFile) -> dict[str, Any]:
@@ -697,16 +699,18 @@ def write_pack(pack: SourcePack, geom: MoeGeometry, tp_shard: bool, outputs: lis
     dst.mkdir(parents=True, exist_ok=True)
     tmp_paths = [dst / f"rank{o.rank}.bnzw.tmp" for o in outputs]
     io = open_io(pack, outputs, tmp_paths, not args.skip_src_crc)
+    closed = False
     try:
         jobs = build_jobs(pack, outputs)
         run_jobs(jobs, io, args.jobs, True, ProgressLine(sum(o.data_bytes for o in outputs), args.quiet))
         rows = [finish_rank_file(out, handle) for out, handle in zip(outputs, io.dst)]
         close_io(io, sync=True)
-    except BaseException:
-        close_io(io, sync=False)
-        for path in tmp_paths:
-            path.unlink(missing_ok=True)
-        raise
+        closed = True
+    finally:
+        if not closed:
+            close_io(io, sync=False)
+            for path in tmp_paths:
+                path.unlink(missing_ok=True)
     # A replaced pack loses its manifest and every old rank file first, so a publish that is cut short leaves
     # missing ranks and no manifest, never an old manifest beside new or mixed rank files.
     (dst / "manifest.json").unlink(missing_ok=True)

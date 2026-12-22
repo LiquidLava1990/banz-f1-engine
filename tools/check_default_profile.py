@@ -1338,12 +1338,10 @@ def verify_runner_binary_levers(
     # CPU-only environment: never touch /dev/accel* or GPU cards during --list-levers probe.
     env = dict(os.environ)
     env["HABANA_VISIBLE_MODULES"] = ""
-    cmd = [str(binary_path), "--list-levers", "--model-spec", str(spec_path)]
-    if extra_cli_args:
-        cmd.extend(str(a) for a in extra_cli_args)
+    extra = [str(a) for a in extra_cli_args] if extra_cli_args else []
     try:
         proc = subprocess.run(
-            cmd,
+            [str(binary_path), "--list-levers", "--model-spec", str(spec_path), *extra],
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,

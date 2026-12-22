@@ -5044,9 +5044,6 @@ bool RoceOrShmCollective::invoke_copy_safe(uint32_t rank,
     } catch (const std::exception& e) {
         if (err_msg) *err_msg = std::string("DeterministicDeviceCopyFn threw: ") + e.what();
         return false;
-    } catch (...) {
-        if (err_msg) *err_msg = "DeterministicDeviceCopyFn threw unknown exception";
-        return false;
     }
 }
 
@@ -5057,9 +5054,6 @@ bool RoceOrShmCollective::invoke_reduce_safe(const DeterministicDeviceReduceFn& 
         return fn(desc, err_msg);
     } catch (const std::exception& e) {
         if (err_msg) *err_msg = std::string("DeterministicDeviceReduceFn threw: ") + e.what();
-        return false;
-    } catch (...) {
-        if (err_msg) *err_msg = "DeterministicDeviceReduceFn threw unknown exception";
         return false;
     }
 }
@@ -5085,9 +5079,6 @@ bool RoceOrShmCollective::invoke_wait_safe_with_contract(
         return (*wait_fn)(rank, remaining_phase_ms(phase_deadline), err_msg);
     } catch (const std::exception& e) {
         if (err_msg) *err_msg = std::string("DeterministicDeviceWaitFn threw: ") + e.what();
-        return false;
-    } catch (...) {
-        if (err_msg) *err_msg = "DeterministicDeviceWaitFn threw unknown exception";
         return false;
     }
 }

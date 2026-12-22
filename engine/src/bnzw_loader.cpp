@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <iomanip>
 #include <map>
@@ -1065,7 +1066,7 @@ uint32_t bnzw_crc32_parallel(uint32_t crc,
             acc = bnzw_crc32_combine(acc, partials[t], static_cast<uint64_t>(lens[t]));
         }
         return acc;
-    } catch (...) {
+    } catch (const std::exception&) {
         return bnzw_crc32_update(crc, data, len);
     }
 }

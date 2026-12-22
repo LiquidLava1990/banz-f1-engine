@@ -29,7 +29,9 @@ def run(command):
         watches[wd] = path
     if not watches:
         raise RuntimeError("no firmware files found")
-    status = subprocess.run(command, check=False).returncode
+    if not command:
+        raise ValueError("runner command must not be empty")
+    status = subprocess.run([command[0], *command[1:]], check=False).returncode
     seen = {}
     while True:
         try:

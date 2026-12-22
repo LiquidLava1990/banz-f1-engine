@@ -9,7 +9,10 @@ sin of every pair at each sampled position, all as FP32 bit patterns.
 """
 import ast
 import functools
+import importlib.abc
+import importlib.util
 import math
+import os
 import struct
 import sys
 
@@ -20,17 +23,56 @@ ROTARY_DIM = 64
 FACTOR, BETA_FAST, BETA_SLOW = 16.0, 32, 1
 CLASSES = (("window", 0, 10000.0), ("compressed", 65536, 160000.0))
 POSITIONS = (0, 1, 2, 7, 100, 4095, 65535, 65536, SEQLEN - 1)
+_DISALLOWED_CALLS = frozenset(
+    {"eval", "exec", "compile", "__import__", "open", "input", "getattr", "setattr", "delattr", "globals", "locals", "vars"}
+)
+
+
+class _IsolatedFunctionLoader(importlib.abc.SourceLoader):
+    """In-memory SourceLoader that imports only the validated function snippet."""
+
+    def __init__(self, filename: str, source_text: str) -> None:
+        self._filename = filename
+        self._data = source_text.encode("utf-8")
+
+    def get_filename(self, fullname: str) -> str:
+        return self._filename
+
+    def get_data(self, path: str) -> bytes:
+        return self._data
+
+
+def _validate_pure_rope_ast(func_node: ast.FunctionDef, path: str) -> None:
+    """Reject imports or dynamic-execution calls inside the extracted RoPE helper."""
+    for sub in ast.walk(func_node):
+        if isinstance(sub, (ast.Import, ast.ImportFrom)):
+            raise SystemExit(f"{path}: unexpected import inside precompute_freqs_cis")
+        if isinstance(sub, ast.Call) and isinstance(sub.func, ast.Name) and sub.func.id in _DISALLOWED_CALLS:
+            raise SystemExit(f"{path}: disallowed call '{sub.func.id}' inside precompute_freqs_cis")
 
 
 def load_reference(path: str):
-    """model.py's precompute_freqs_cis alone, compiled from its source."""
-    tree = ast.parse(open(path, encoding="utf-8").read())
+    """model.py's precompute_freqs_cis alone, loaded as an isolated in-memory module."""
+    resolved = os.path.realpath(path)
+    with open(resolved, encoding="utf-8") as fh:
+        source = fh.read()
+    tree = ast.parse(source, filename=resolved)
     node = next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "precompute_freqs_cis"), None)
     if node is None:
-        raise SystemExit(f"{path}: no precompute_freqs_cis; pass the 1214's inference/model.py")
-    namespace = {"torch": torch, "math": math, "lru_cache": functools.lru_cache}
-    exec(compile(ast.Module(body=[node], type_ignores=[]), path, "exec"), namespace)
-    return namespace["precompute_freqs_cis"]
+        raise SystemExit(f"{resolved}: no precompute_freqs_cis; pass the 1214's inference/model.py")
+    _validate_pure_rope_ast(node, resolved)
+    segment = ast.get_source_segment(source, node)
+    if not segment:
+        lines = source.splitlines(keepends=True)
+        segment = "".join(lines[node.lineno - 1 : node.end_lineno])
+    mod_source = "import functools\nimport math\nimport torch\nlru_cache = functools.lru_cache\n\n" + segment + "\n"
+    loader = _IsolatedFunctionLoader(resolved, mod_source)
+    spec = importlib.util.spec_from_loader("_dsv41_rope_ref_isolated", loader)
+    if spec is None or spec.loader is None:
+        raise SystemExit(f"{resolved}: failed to construct module spec")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module.precompute_freqs_cis
 
 
 def hex_bits(values) -> str:

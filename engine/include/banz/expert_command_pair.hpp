@@ -41,7 +41,7 @@ class ExpertCommandPair {
                 }
                 if(state.load(std::memory_order_acquire)==stop)return;
                 try { ok=job(); }
-                catch(...) { failure=std::current_exception(); ok=false; }
+                catch(const std::exception&) { failure=std::current_exception(); ok=false; }
                 state.store(idle,std::memory_order_release);
             }
         }
@@ -80,9 +80,19 @@ public:
         down.bind(d);
         down.start();
         gate.start();
-        bool published=false;
-        try { published=upload(); }
-        catch(...) { gate.finish(); down.finish(); throw; }
+        struct FinishGuard {
+            Worker& gate;
+            Worker& down;
+            bool    finished = false;
+            ~FinishGuard() {
+                if (!finished) {
+                    gate.finish();
+                    down.finish();
+                }
+            }
+        } guard{gate, down, false};
+        const bool published = upload();
+        guard.finished = true;
         const bool a=gate.finish();
         const bool b=down.finish();
         gate.check();

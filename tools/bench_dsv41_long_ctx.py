@@ -366,8 +366,11 @@ class StdioRunnerClient:
         env: Mapping[str, str],
         echo_stderr: bool = False,
     ) -> None:
+        cmd = [str(a) for a in argv]
+        if not cmd:
+            raise ValueError("runner argv must not be empty")
         self._proc = subprocess.Popen(
-            list(argv),
+            [cmd[0], *cmd[1:]],
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,

@@ -1907,6 +1907,7 @@ def pack_engram_host_table(
     first_2d_row_bytes = 0
 
     open_files: dict[Path, Any] = {}
+    replaced = False
     try:
         with tmp_path.open("wb") as dst_f:
             cw = CrcWriter(dst_f)
@@ -1982,16 +1983,15 @@ def pack_engram_host_table(
             verify_cursor[stem] = expected_off + int(tm["shape"][0])
 
         os.replace(tmp_path, table_path)
-    except BaseException:
-        if tmp_path.exists():
+        replaced = True
+    finally:
+        for f in open_files.values():
+            f.close()
+        if not replaced and tmp_path.exists():
             try:
                 tmp_path.unlink()
             except OSError:
                 pass
-        raise
-    finally:
-        for f in open_files.values():
-            f.close()
 
     storage_dtype = str(engram_cfg.get("storage_dtype") or first_2d_dtype or "BF16")
     packed_row_bytes = int(engram_cfg.get("packed_row_bytes") or first_2d_row_bytes or 0)
@@ -2170,6 +2170,7 @@ def pack_single_rank(
     quant_worst_cos = 1.0
     quant_ran = False
     toc_crc32 = 0
+    replaced = False
     try:
         with tmp_path.open("wb") as dst_f:
             # Reserve exact header + v2 ext + TOC bytes, filled with real CRC32s after single streaming pass.
@@ -2344,16 +2345,15 @@ def pack_single_rank(
 
         # P1-7: Atomic publish
         os.replace(tmp_path, out_path)
-    except BaseException:
-        if tmp_path.exists():
+        replaced = True
+    finally:
+        for f in open_files.values():
+            f.close()
+        if not replaced and tmp_path.exists():
             try:
                 tmp_path.unlink()
             except OSError:
                 pass
-        raise
-    finally:
-        for f in open_files.values():
-            f.close()
 
     # Count 0-gap contiguous `gate_proj.weight -> up_proj.weight` pairs on this rank.
     zero_gap_gate_up = 0

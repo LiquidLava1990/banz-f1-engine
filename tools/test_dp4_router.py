@@ -1720,7 +1720,7 @@ def test_p2_n3_and_p2_n5_hardening_coverage():
                 w_ch.close()
                 try:
                     await asyncio.wait_for(w_ch.wait_closed(), timeout=0.25)
-                except BaseException:
+                except (asyncio.TimeoutError, ConnectionError, OSError, RuntimeError, asyncio.CancelledError):
                     pass
             dt_ch = time.monotonic() - t0
             assert dt_ch < 1.5, f"slow-drip chunked body took too long: {dt_ch:.2f}s"
@@ -1752,7 +1752,7 @@ def test_p2_n3_and_p2_n5_hardening_coverage():
                 w_sl.close()
                 try:
                     await asyncio.wait_for(w_sl.wait_closed(), timeout=0.25)
-                except BaseException:
+                except (asyncio.TimeoutError, ConnectionError, OSError, RuntimeError, asyncio.CancelledError):
                     pass
             assert (time.monotonic() - t0) < 1.5
             await _wait_idle()
@@ -1774,7 +1774,7 @@ def test_p2_n3_and_p2_n5_hardening_coverage():
                 w_431.close()
                 try:
                     await asyncio.wait_for(w_431.wait_closed(), timeout=0.25)
-                except BaseException:
+                except (asyncio.TimeoutError, ConnectionError, OSError, RuntimeError, asyncio.CancelledError):
                     pass
             await _wait_idle()
 
@@ -1898,7 +1898,7 @@ def test_p2_n3_and_p2_n5_hardening_coverage():
                     w_cap.close()
                     try:
                         await asyncio.wait_for(w_cap.wait_closed(), timeout=0.25)
-                    except BaseException:
+                    except (asyncio.TimeoutError, ConnectionError, OSError, RuntimeError, asyncio.CancelledError):
                         pass
                 assert cap_head.startswith(b"HTTP/1.1 503 ")
                 assert b"connection limit" in cap_body
@@ -1906,7 +1906,7 @@ def test_p2_n3_and_p2_n5_hardening_coverage():
                 w_hold.close()
                 try:
                     await asyncio.wait_for(w_hold.wait_closed(), timeout=0.25)
-                except BaseException:
+                except (asyncio.TimeoutError, ConnectionError, OSError, RuntimeError, asyncio.CancelledError):
                     pass
             for _ in range(50):
                 if cap_router._active_connections == 0:

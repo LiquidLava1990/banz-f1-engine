@@ -375,7 +375,11 @@ def parse_runner_stdout(stdout: str) -> Dict[str, Any]:
 
 def run_runner(cmd: List[str]) -> Dict[str, Any]:
     """Runs one runner entry point: exit 0 pass, 1 gate fail (JSON still printed), 2 refused, 3 card error."""
-    proc = subprocess.run(cmd, capture_output=True, text=True, timeout=RUN_TIMEOUT_S, check=False)
+    if not cmd:
+        raise ValueError("runner command must not be empty")
+    proc = subprocess.run(
+        [cmd[0], *cmd[1:]], capture_output=True, text=True, timeout=RUN_TIMEOUT_S, check=False
+    )
     return {"exit": proc.returncode, "stderr_tail": proc.stderr[-TAIL_CHARS:], "cmd": cmd} | parse_runner_stdout(
         proc.stdout)
 

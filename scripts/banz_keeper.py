@@ -183,7 +183,7 @@ def main(argv: list[str]) -> int:
         if restarts > 1:
             stop.wait(backoff)
         if not stop.is_set():
-            child = subprocess.Popen(start_argv, shell=False)
+            child = subprocess.Popen([start_argv[0], *start_argv[1:]])
 
     def _fence(spikes: list[tuple[int, int, int]]) -> None:
         _kill_child()

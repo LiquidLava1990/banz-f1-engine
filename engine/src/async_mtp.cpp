@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <limits>
 #include <utility>
@@ -693,7 +694,7 @@ bool HybridSpecStateBank::init(uint32_t max_seqs,
 
     try {
         seqs_.assign(static_cast<size_t>(max_seqs), SeqEntry{});
-    } catch (...) {
+    } catch (const std::exception&) {
         return false;
     }
 

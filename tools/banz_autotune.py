@@ -443,11 +443,13 @@ def autotune(
 
 def make_shell_runner(cmd_template: str, timeout_s: int) -> Callable[[dict[str, object]], TrialMetrics]:
     def _run(cfg: dict[str, object]) -> TrialMetrics:
-        cmd = cmd_template.replace("{levers}", shlex.quote(format_levers_arg(cfg)))
-        argv = shlex.split(cmd)
+        levers_arg = format_levers_arg(cfg)
+        argv = [tok.replace("{levers}", levers_arg) for tok in shlex.split(cmd_template)]
+        if not argv:
+            return TrialMetrics(0.0, ok=False, note="empty_cmd")
         try:
             proc = subprocess.run(
-                argv, shell=False, capture_output=True, text=True, timeout=timeout_s, check=False
+                [argv[0], *argv[1:]], capture_output=True, text=True, timeout=timeout_s, check=False
             )
         except subprocess.TimeoutExpired:
             return TrialMetrics(0.0, ok=False, note="timeout")

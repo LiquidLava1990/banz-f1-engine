@@ -40,6 +40,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -433,7 +434,7 @@ private:
         }
         try {
             return JsonVal{static_cast<int64_t>(std::stoll(num_str))};
-        } catch (...) {
+        } catch (const std::exception&) {
             return JsonVal{std::stod(num_str)};
         }
     }

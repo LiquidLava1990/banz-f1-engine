@@ -2282,7 +2282,7 @@ int banz_levers_get_info(size_t index, BanzLeverInfoC* out_info) {
         out_info->safety = static_cast<uint8_t>(d.safety);
         out_info->reserved = 0u;
         return 1;
-    } catch (...) {
+    } catch (const std::exception&) {
         return 0;
     }
 }
@@ -2294,7 +2294,7 @@ void banz_levers_init_defaults(BanzSpeedLeversC* out_levers) {
         }
         banz::SpeedLevers defaults;
         *out_levers = defaults.to_c_abi();
-    } catch (...) {
+    } catch (const std::exception&) {
         /* Never allow C++ exceptions to cross FFI boundary. */
     }
 }
@@ -2333,9 +2333,6 @@ BanzLeverStatus banz_levers_set(BanzSpeedLeversC* levers,
     } catch (const std::exception& ex) {
         banz::write_c_error(err_buf, err_buf_len, ex.what());
         return BANZ_LEVER_ERR_INVALID_ARG;
-    } catch (...) {
-        banz::write_c_error(err_buf, err_buf_len, "unexpected internal C++ exception");
-        return BANZ_LEVER_ERR_INVALID_ARG;
     }
 }
 
@@ -2373,9 +2370,6 @@ BanzLeverStatus banz_levers_parse_overrides(BanzSpeedLeversC* levers,
     } catch (const std::exception& ex) {
         banz::write_c_error(err_buf, err_buf_len, ex.what());
         return BANZ_LEVER_ERR_INVALID_ARG;
-    } catch (...) {
-        banz::write_c_error(err_buf, err_buf_len, "unexpected internal C++ exception");
-        return BANZ_LEVER_ERR_INVALID_ARG;
     }
 }
 
@@ -2411,9 +2405,6 @@ BanzLeverStatus banz_levers_apply_env(BanzSpeedLeversC* levers,
         return BANZ_LEVER_OK;
     } catch (const std::exception& ex) {
         banz::write_c_error(err_buf, err_buf_len, ex.what());
-        return BANZ_LEVER_ERR_INVALID_ARG;
-    } catch (...) {
-        banz::write_c_error(err_buf, err_buf_len, "unexpected internal C++ exception");
         return BANZ_LEVER_ERR_INVALID_ARG;
     }
 }
@@ -2453,9 +2444,6 @@ BanzLeverStatus banz_levers_merge_model_spec_json(BanzSpeedLeversC* levers,
     } catch (const std::exception& ex) {
         banz::write_c_error(err_buf, err_buf_len, ex.what());
         return BANZ_LEVER_ERR_INVALID_ARG;
-    } catch (...) {
-        banz::write_c_error(err_buf, err_buf_len, "unexpected internal C++ exception");
-        return BANZ_LEVER_ERR_INVALID_ARG;
     }
 }
 
@@ -2486,9 +2474,6 @@ BanzLeverStatus banz_levers_validate(const BanzSpeedLeversC* levers,
     } catch (const std::exception& ex) {
         banz::write_c_error(err_buf, err_buf_len, ex.what());
         return BANZ_LEVER_ERR_INVALID_ARG;
-    } catch (...) {
-        banz::write_c_error(err_buf, err_buf_len, "unexpected internal C++ exception");
-        return BANZ_LEVER_ERR_INVALID_ARG;
     }
 }
 
@@ -2505,7 +2490,7 @@ const char* banz_levers_resolved_reasoning_effort(const BanzSpeedLeversC* levers
         const std::string_view ov =
             model_id_override ? std::string_view(model_id_override) : std::string_view{};
         return cpp->resolved_reasoning_effort_str(ov).data();
-    } catch (...) {
+    } catch (const std::exception&) {
         return "high";
     }
 }
@@ -2539,7 +2524,7 @@ BanzLeverStatus banz_levers_to_json(const BanzSpeedLeversC* levers,
             *out_written = json.size();
         }
         return BANZ_LEVER_OK;
-    } catch (...) {
+    } catch (const std::exception&) {
         if (out_written) {
             *out_written = 0;
         }

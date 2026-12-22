@@ -571,8 +571,10 @@ def eval_stdio_candidate(
 ) -> TrialResult:
     """Launch a --serve-stdio runner for one candidate and evaluate all gates."""
     env = build_candidate_env(cfg, cand, base_env)
+    if not cfg.runner_cmd:
+        raise ValueError("runner_cmd must not be empty")
     proc = subprocess.Popen(
-        cfg.runner_cmd,
+        [cfg.runner_cmd[0], *cfg.runner_cmd[1:]],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -720,8 +722,14 @@ def _run_http_restart(
     cfg: TuneConfig, env: dict[str, str]
 ) -> tuple[bool, int, str]:
     """Run optional --restart-cmd and wait for HTTP readiness."""
+    if not cfg.restart_cmd:
+        return False, 1, "restart_cmd must not be empty"
     proc = subprocess.run(
-        cfg.restart_cmd, env=env, capture_output=True, text=True, timeout=cfg.startup_timeout_s
+        [cfg.restart_cmd[0], *cfg.restart_cmd[1:]],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=cfg.startup_timeout_s,
     )
     if proc.returncode != 0:
         return False, proc.returncode, f"restart failed: {proc.stderr[-300:]}"

@@ -5,6 +5,7 @@
 #include "banz/kv_ring_window.hpp"
 
 #include <algorithm>
+#include <exception>
 #include <limits>
 
 namespace banz {
@@ -84,7 +85,7 @@ bool SlidingWindowRingPool::init(uint64_t base_hbm_va,
 
     try {
         seqs_.assign(static_cast<size_t>(max_seqs), KvRingSeqState{});
-    } catch (...) {
+    } catch (const std::exception&) {
         return false;
     }
 

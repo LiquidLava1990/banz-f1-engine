@@ -2,6 +2,7 @@
 #pragma once
 
 #include <cstdint>
+#include <exception>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
@@ -46,7 +47,7 @@ public:
         if (buf == nullptr || size == 0ULL || held_bytes_ + size > max_bytes_) return false;
         try {
             free_[size].push_back(buf);
-        } catch (...) {
+        } catch (const std::exception&) {
             return false;
         }
         held_bytes_ += size;

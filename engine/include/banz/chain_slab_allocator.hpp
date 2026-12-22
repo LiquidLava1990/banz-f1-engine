@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstdint>
+#include <exception>
 #include <iterator>
 #include <map>
 #include <mutex>
@@ -58,7 +59,7 @@ public:
             slabs_.push_back(slab);
             free_.emplace_back();
             insert_free_locked(idx, 0ULL, slab.bytes & ~(kAlignBytes - 1ULL));
-        } catch (...) {
+        } catch (const std::exception&) {
             slabs_.resize(idx);
             if (free_.size() > idx) free_.resize(idx);
             return false;
@@ -79,7 +80,7 @@ public:
         try {
             erase_free_locked(slab, offset, size);
             if (size > need) insert_free_locked(slab, offset + need, size - need);
-        } catch (...) {
+        } catch (const std::exception&) {
             ++misses_;
             return Block{};
         }
@@ -98,7 +99,7 @@ public:
         try {
             merge_neighbours_locked(block.slab, offset, size);
             insert_free_locked(block.slab, offset, size);
-        } catch (...) {
+        } catch (const std::exception&) {
             return false;
         }
         used_ -= block.bytes;
@@ -135,7 +136,7 @@ public:
         std::vector<void*> bufs;
         try {
             for (const Slab& slab : slabs_) bufs.push_back(slab.scal_buf);
-        } catch (...) {
+        } catch (const std::exception&) {
             bufs.clear();
         }
         slabs_.clear();

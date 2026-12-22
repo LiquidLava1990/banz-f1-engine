@@ -2084,10 +2084,10 @@ class BanzDp4Router:
                 client_writer.close()
                 try:
                     await asyncio.wait_for(client_writer.wait_closed(), timeout=0.25)
-                except Exception:
+                except (asyncio.TimeoutError, ConnectionError, OSError, RuntimeError):
                     transport = getattr(client_writer, "transport", None)
                     if transport is not None:
-                        with contextlib.suppress(Exception):
+                        with contextlib.suppress(OSError, RuntimeError):
                             transport.abort()
             return
 
@@ -2333,11 +2333,11 @@ class BanzDp4Router:
             client_writer.close()
             try:
                 await asyncio.wait_for(client_writer.wait_closed(), timeout=0.25)
-            except Exception:
-                # Opus #44d-2 NIT 6: abort any lingering buffered transport on close timeout.
+            except (asyncio.TimeoutError, ConnectionError, OSError, RuntimeError):
+                # Abort any lingering buffered transport on close timeout.
                 transport = getattr(client_writer, "transport", None)
                 if transport is not None:
-                    with contextlib.suppress(Exception):
+                    with contextlib.suppress(OSError, RuntimeError):
                         transport.abort()
 
     async def _proxy_request(

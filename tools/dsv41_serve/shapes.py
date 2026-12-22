@@ -14,7 +14,9 @@ def p_single(i):
 
 
 def p_system(i):
-    return [{"role": "system", "content": "You are terse. Case %d." % i}, {"role": "user", "content": t(i + 1)}], []
+    sys_msg = {"role": "system", "content": "You are terse. Case %d." % i}
+    user_msg = {"role": "user", "content": t(i + 1)}
+    return [sys_msg, user_msg], []
 
 
 def p_history(i):
@@ -108,16 +110,16 @@ def anthropic_body(msgs, tools, kwargs):
     """None when the Messages API cannot express the case (a mid-chat system message)."""
     if any(m["role"] == "system" for m in msgs[1:]):
         return None
-    body = {"model": "deepseek-v4.1-flash", "max_tokens": 16, "messages": None}
+    payload = {"model": "deepseek-v4.1-flash", "max_tokens": 16, "messages": None}
     rest = msgs
     if msgs and msgs[0]["role"] == "system":
-        body["system"] = msgs[0]["content"]
+        payload["system"] = msgs[0]["content"]
         rest = msgs[1:]
-    body["messages"] = a_messages(rest)
+    payload["messages"] = a_messages(rest)
     if kwargs["thinking_mode"] == "thinking":
-        body["thinking"] = {"type": "enabled", "budget_tokens": 32000}
+        payload["thinking"] = {"type": "enabled", "budget_tokens": 32000}
     else:
-        body["thinking"] = {"type": "disabled"}
+        payload["thinking"] = {"type": "disabled"}
     if tools:
-        body["tools"] = [anthropic_tool(x) for x in tools]
-    return body
+        payload["tools"] = [anthropic_tool(x) for x in tools]
+    return payload

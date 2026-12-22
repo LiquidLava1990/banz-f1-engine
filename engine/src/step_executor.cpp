@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <limits>
 #include <memory>
 #include <mutex>
@@ -1201,7 +1202,7 @@ void note_fallback(const char* site, const std::string& why) noexcept {
             std::fprintf(stderr, "[WARN] fallback %s: %s (fallback_count %llu)\n", site, why.c_str(),
                          static_cast<unsigned long long>(n));
         }
-    } catch (...) {
+    } catch (const std::exception&) {
         // The count above is what a harness asserts; a lost warning line is all an allocation failure costs.
     }
 }

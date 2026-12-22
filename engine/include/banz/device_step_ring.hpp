@@ -19,6 +19,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
 #include <mutex>
 #include <thread>
@@ -243,7 +244,7 @@ private:
                     bool ok = false;
                     try {
                         ok = sink_(item);
-                    } catch (...) {
+                    } catch (const std::exception&) {
                         ok = false;
                     }
                     if (!ok) {

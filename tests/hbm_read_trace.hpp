@@ -17,9 +17,15 @@ struct HbmReadTrace {
         entries=reads=0;
         per_controller.clear();
         if(fd<0 || hlthunk_profiler_start(fd))return false;
-        bool ok=false;
-        try {ok=submit();}
-        catch(...) {hlthunk_profiler_stop(fd);throw;}
+        struct StopGuard {
+            int  fd;
+            bool armed = true;
+            ~StopGuard() {
+                if (armed) hlthunk_profiler_stop(fd);
+            }
+        } stop_guard{fd, true};
+        const bool ok = submit();
+        stop_guard.armed = false;
         if(hlthunk_profiler_stop(fd) || !ok)return false;
         uint64_t bytes=0;
         if(hlthunk_profiler_get_trace(fd,nullptr,&bytes,&entries) ||
