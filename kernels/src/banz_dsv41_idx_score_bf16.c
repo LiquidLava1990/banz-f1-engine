@@ -16,6 +16,16 @@
 // Refused launches write nothing: q or keys not 128 wide, H outside 1..32, w narrower than H, B not a positive
 //   multiple of 8, S not a multiple of 128, ratio below 1, or candidates with MC not a multiple of 16.
 #include "banz_dsv4_lanes.h"
+#ifdef IDX_FP4
+#include "banz_dsv41_kv_fp4.h"
+#define IDX_KEY_DIM KVQ_LINE
+#define IDX_KEY_ROWS(keys) kvq_key_rows(keys)
+static __local__ float64 g_lk[16];     // the eight keys of one oct, even and odd values
+static __local__ bfloat128 g_ktab[1];  // the FP4 code table
+#else
+#define IDX_KEY_DIM 128
+#define IDX_KEY_ROWS(keys) (int)get_dim_size(keys, 1)
+#endif
 
 static __local__ float64 g_q1[32];
 static __local__ float64 g_q2[32];
@@ -73,6 +83,26 @@ static inline float64 idx_dot_part(float64 q1, float64 q2, float128 k) {
 }
 
 // The key of leaf a of oct (hb, off): slot 16 a + 2 o + T lies in 8 slot group 2 a + hb at offset off.
+#ifdef IDX_FP4
+// Over FP4 pages idx_stage_leaves unpacks the oct's eight keys into VLM at one site and the leaves read them there.
+static void idx_stage_leaves(int hb, int off, tensor keys) {
+  const int rows = kvq_key_rows(keys);
+#pragma clang loop unroll(disable)
+  for (int a = 0; a < 8; ++a) {
+    const int g = 2 * a + hb;
+    const int safe_off = 8 * g + off < g_nv ? off : 0;
+    const float128 k = v_convert_bf16_to_f32_all_b(kvq_ld_key(keys, g_row[g] + safe_off, g_blk[g], rows, g_ktab[0]), 0);
+    g_lk[2 * a] = k.v1;
+    g_lk[2 * a + 1] = k.v2;
+  }
+}
+static inline float128 idx_leaf(int a, int hb, int off, tensor keys) {
+  (void)hb;
+  (void)off;
+  (void)keys;
+  return (float128){g_lk[2 * a], g_lk[2 * a + 1]};
+}
+#else
 static inline float128 idx_leaf(int a, int hb, int off, tensor keys) {
   const int g = 2 * a + hb;
   const int safe_off = 8 * g + off < g_nv ? off : 0;
@@ -83,6 +113,7 @@ static inline float128 idx_leaf(int a, int hb, int off, tensor keys) {
   return v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(c, keys), 0);
 #endif
 }
+#endif
 
 // First compressed row of group g of tile t (-1: no candidate block).
 static inline int idx_group_row(int t, int g, int row, int use_cand, tensor cand) {
@@ -120,6 +151,9 @@ static void idx_oct_phase(int h0, int hn, tensor keys) {
     for (int o = 0; o < 8; ++o) {
       const int u = 8 * T + o;
       const int so = 2 * o + T, hb = so >> 3, off = so & 7;
+#ifdef IDX_FP4
+      idx_stage_leaves(hb, off, keys);
+#endif
       const float128 k0 = idx_leaf(0, hb, off, keys), k1 = idx_leaf(1, hb, off, keys);
       const float128 k2 = idx_leaf(2, hb, off, keys), k3 = idx_leaf(3, hb, off, keys);
       const float128 k4 = idx_leaf(4, hb, off, keys), k5 = idx_leaf(5, hb, off, keys);
@@ -184,7 +218,7 @@ static void idx_stage_row(int row, int H, float w_scale, tensor q, tensor w) {
 
 static void idx_score_tile_at(int t, int row, int base_h, int C, int H, int use_cand, tensor bt, tensor cand,
                               tensor keys, tensor scores) {
-  const int nv = idx_tile_groups(t, row, C, use_cand, bt, cand, (int)get_dim_size(keys, 1));
+  const int nv = idx_tile_groups(t, row, C, use_cand, bt, cand, IDX_KEY_ROWS(keys));
   g_nv = nv;
   float128 acc;
   acc.v1 = 0.0f;
@@ -227,6 +261,9 @@ static void idx_score_tile_4rows(int t, int r0, int H, tensor keys, tensor score
       else if (step == 6) { u_rev = 3; d_off = 64; }
       else if (step == 7) { u_rev = 7; mode = 3; s1_off = 32; s2_off = 64; }
       const int so = 2 * u_rev + T, hb = so >> 3, off = so & 7;
+#ifdef IDX_FP4
+      idx_stage_leaves(hb, off, keys);
+#endif
       const float128 k0 = idx_leaf(0, hb, off, keys), k1 = idx_leaf(1, hb, off, keys);
       const float128 k2 = idx_leaf(2, hb, off, keys), k3 = idx_leaf(3, hb, off, keys);
       const float128 k4 = idx_leaf(4, hb, off, keys), k5 = idx_leaf(5, hb, off, keys);
@@ -341,9 +378,9 @@ static int idx_tile_groups_4rows_cand(int t, int r0, int min_C, tensor bt, tenso
 }
 
 static int idx_launch_ok(tensor q, tensor w, tensor keys, tensor cand, tensor scores, int ratio, int use_cand) {
-  const int H = (int)get_dim_size(q, 1), B = (int)get_dim_size(keys, 1);
+  const int H = (int)get_dim_size(q, 1), B = IDX_KEY_ROWS(keys);
   if ((int)get_dim_size(q, 0) != 128 || H < 1 || H > 32 || (int)get_dim_size(w, 0) < H) return 0;
-  if ((int)get_dim_size(keys, 0) != 128 || B < 8 || B % 8 != 0) return 0;
+  if ((int)get_dim_size(keys, 0) != IDX_KEY_DIM || B < 8 || B % 8 != 0) return 0;
   if ((int)get_dim_size(scores, 0) % 128 != 0 || ratio < 1 || (use_cand != 0 && use_cand != 1)) return 0;
   return !use_cand || (int)get_dim_size(cand, 0) % 16 == 0;
 }
@@ -351,9 +388,12 @@ static int idx_launch_ok(tensor q, tensor w, tensor keys, tensor cand, tensor sc
 void main(tensor q, tensor w, tensor positions, tensor block_tables, tensor keys, tensor cand, tensor scores,
           int ratio, int use_cand, float w_scale) {
   if (!idx_launch_ok(q, w, keys, cand, scores, ratio, use_cand)) return;
+#ifdef IDX_FP4
+  g_ktab[0] = kvq_table(KVQ_KEY_HALF);
+#endif
   const int5 off = get_index_space_offset(), size = get_index_space_size();
   const int H = (int)get_dim_size(q, 1), mc = (int)get_dim_size(cand, 0), st = (int)get_dim_size(scores, 0) / 128;
-  const int bsz = (int)get_dim_size(keys, 1);
+  const int bsz = IDX_KEY_ROWS(keys);
   const int row_end = off[1] + size[1];
   const int t_end_cap = off[0] + size[0];
   int row = off[1];

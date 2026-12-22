@@ -143,6 +143,8 @@ forward_tuning_env() {
                BANZ_DSV41_PREFILL_DENSE_MOE BANZ_DSV41_PREFILL_DENSE_MIN_ROWS BANZ_DSV41_SCAL_CFG BANZ_DSV41_CHAIN_SLAB_MIB BANZ_DSV41_NEXTN \
                BANZ_DSV41_ROCE_FP32 BANZ_DSV41_ROCE_BF16 BANZ_DSV41_ACTIVE_IDX_SLOTS BANZ_DSV41_SKIP_SLOT_ZERO BANZ_DSV41_MERGE_ROUTED_RUNS BANZ_DSV41_SHARED_ENGRAM BANZ_DSV41_COMPACT_MOE_MME BANZ_DSV41_COMPACT_MOE_M BANZ_DSV41_MAX_BATCH_BUCKET BANZ_DSV41_BUCKETS \
                BANZ_CHAIN_DELTA_COMPACTION BANZ_DSV41_SPLIT_MOE_ROWS \
+               BANZ_UNIFIED_KV_POOL BANZ_DSV41_KV_POOL_TOKENS BANZ_DSV41_KV_QUANT BANZ_DSV41_KV_QUANT_ORACLE \
+               BANZ_DSV41_HOST_KV_GIB \
                BANZ_CHAIN_SINGLE_OP BANZ_CHAIN_TURBO BANZ_CHAIN_MME_B2B \
                BANZ_DSV41_CACHE_DENSE_BF16 BANZ_DSV41_PREFILL_CHUNK \
                BANZ_DSV41_ROCE_MIN_BYTES BANZ_DSV41_MTP_MAX_SLOTS KV_TOKENS MAX_SEQS RUNNER_EXTRA_ARGS ENGRAM_FLOOR_GIB; do
@@ -171,10 +173,13 @@ server_cmd() {
     forward_tuning_env
     [[ -z "$numa" ]] || CMD+=(--cpuset-mems "$numa")
     [[ -z "$cpus" ]] || CMD+=(--cpuset-cpus "$cpus")
+    # The runner's own host tier replaces the server's block cache, which holds no DeepSeek KV.
+    local server_kv_gib="${HOST_KV_GIB:-64}"
+    [[ "${BANZ_DSV41_HOST_KV_GIB:-0}" == "0" ]] || server_kv_gib=0
     CMD+=("$IMAGE" "$SERVER_BIN" --serve --live --backend runner --bind "0.0.0.0:$port"
           --model "$MODEL_NAME" --spec "$SPEC" --tokenizer "$TOKENIZER" --weights "$PACK"
           --tp "$TP" --rank 0 --runner-bin "$RUNNER_WRAP" --runner-startup-timeout-secs 900 --runner-watchdog-timeout-secs 180 --runner-prefill-timeout-secs 900
-          --max-context-tokens "$MAX_CONTEXT" --host-kv-gib "${HOST_KV_GIB:-64}"
+          --max-context-tokens "$MAX_CONTEXT" --host-kv-gib "$server_kv_gib"
           --prefill-budget-tokens "${PREFILL_BUDGET_TOKENS:-8192}"
           --enable-prefix-prefill-skip --preserve-thinking --reasoning-effort high)
 }

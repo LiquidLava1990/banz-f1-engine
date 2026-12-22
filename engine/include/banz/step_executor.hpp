@@ -283,6 +283,10 @@ struct StepOpHooks {
     std::function<bool(const OpDispatchRecord&)>               async_collective_pred;
     bool                                                       replace_is_async = false;
     std::function<bool(const OpDispatchRecord&)>               replace_async_pred;
+    // Optional half-open op index range [op_range_begin, op_range_end) within the compiled plan.
+    // When op_range_end == 0, runs to ops.size() (full plan, zero change for existing callers).
+    size_t                                                     op_range_begin = 0u;
+    size_t                                                     op_range_end   = 0u;
 };
 
 // Fixed padded decode row buckets of reused plans, prepared launches and chains: the smallest bucket in

@@ -102,6 +102,9 @@ inline constexpr uint8_t kChainOpExplicitTpcStart = 1u << 0; // Pin TPC box 0 to
 inline constexpr uint8_t kChainOpSameGroupAsPrev  = 1u << 1; // Explicit independent sibling in preceding barrier group (wait on group-entry SOB snapshot, preserve rotation cursor)
 inline constexpr uint8_t kChainOpExplicitSobSlots = 1u << 2; // Wave 23 v2: use explicit 24-SOB `signal_sob_slot` + `wait_sob_mask` (eliminates shared-SOB spoofing)
 inline constexpr uint8_t kChainOpSameTpcPartition = 1u << 3; // Wave 23 v2: optional hint that consecutive 24-TPC op shares exact per-TPC partition
+inline constexpr uint8_t kChainOpSkipDltCacheInv  = 1u << 4; // Opt-in (`enable_smart_cache_inv`): skip D/L/T cache invalidate on non-first ops reading only immutable/already-fresh data (I-cache rule intact)
+inline constexpr uint8_t kChainOpSkipDcacheInv    = 1u << 5; // Opt-in (`enable_smart_cache_inv`): skip D/L cache invalidate (keep T-cache 0x08 + I-cache rule) on non-first ops with no mutable scalar loads
+inline constexpr uint8_t kChainOpDynHbmTpcTrigger = 1u << 6; // Device-generated HBM QMAN execute/skip trigger via TPC `recipe_base[1]` (`addr_index=1`, single-box per active TPC)
 
 // Distinguishes standard TPC/MME ops, Custom MME ARC `op9` waves, and device-generated HBM QMAN
 // MME stages inside `PreparedChain`.
@@ -109,6 +112,37 @@ enum class ChainOpKind : uint8_t {
     kNormal        = 0u, // Standard TPC or MME op selected by `engine_group`
     kWaveMmeOp9    = 1u, // Dynamic MoE MME wave via Custom ARC `ECB_CMD_BANZ_MOE_EXEC` (op9)
     kDynHbmQmanMme = 2u, // Device-generated MME QMAN stage in device HBM via `recipe_base[1]` (`addr_index=1`)
+    kRoceInChainAr = 3u, // In-chain TPC0 QMAN MSG_LONG RoCEv2 NIC doorbells + SM1 kSob MON_ARM/FENCE3 wait + reset
+};
+
+// In-chain RoCEv2 AllReduce specification executed on TPC engine 0 inside a PreparedChain.
+// Eliminates chain-exit/entry and Scheduler-ARC roundtrips by emitting strictly ordered
+// 2x32-bit QMAN MSG_LONG NIC UMR doorbells, SM1 MON_ARM + QMAN FENCE(3) wait on an external
+// NIC kSob, causal SOB_RX=0 reset, and a compute SOB wake signal inside the unbroken chain.
+struct RoceInChainArOpSpec {
+    static constexpr uint32_t kMaxDoorbells       = 12u; // Up to 3 peers x 3 links (+ margin)
+    static constexpr uint32_t kDefaultDw0Sentinel = 0x5E7A0000u;
+
+    uint32_t ar_index       = 0u; // Caller logical AR index within the chain
+    uint32_t num_doorbells  = 0u; // Active (peer, link) endpoints in [1..kMaxDoorbells]
+    uint32_t sm_dcore       = 1u; // Sync Manager DCORE (must match ChainSyncConfig::sm_index)
+    uint16_t rx_sob_id      = 0u; // External NIC kSob ID on SM1 (same msb_sid, disjoint from compute SOBs)
+    uint16_t wait_target    = 0u; // Expected kSob count (num_doorbells RX-only or 2*num_doorbells TX+RX)
+    uint32_t dw0_sentinel   = kDefaultDw0Sentinel; // Upper 16b sentinel prefix stamped into dw0 for patching
+    std::array<uint64_t, kMaxDoorbells> db_fifo_lbw64{}; // 8B-aligned NIC UMR doorbell LBW addresses
+    std::array<uint32_t, kMaxDoorbells> db_dw1{};        // (hw_nic << 24) | qp_num
+};
+
+// Verified byte offsets inside `CompiledChainImages::tpc_img` for O(1) per-step patching of one
+// `ChainOpKind::kRoceInChainAr` op in CPU-writable Host-ECB memory.
+struct CompiledRoceInChainArBinding {
+    uint32_t ar_index              = 0u;
+    uint32_t num_doorbells         = 0u;
+    uint16_t wait_target           = 0u;
+    uint16_t initial_rx_sob_id     = 0u;
+    std::array<uint32_t, RoceInChainArOpSpec::kMaxDoorbells> dw0_value_offsets{};
+    uint32_t mon_arm_value_offset  = 0u; // Byte offset of MON_ARM QmanPacketMsgLong::value (32-bit)
+    uint32_t sob_reset_addr_offset = 0u; // Byte offset of SOB reset QmanPacketMsgLong::addr (64-bit)
 };
 
 // Gaudi 2 virtual address space bounds (habanalabs gaudi2.h / gaudi2P.h):
@@ -574,6 +608,15 @@ struct ChainOpSpec {
     uint32_t                mme_engine_mask = 0x3u;
     std::array<uint32_t, 2> dyn_qman_off    = {0u, 0u}; // 256B-aligned byte offset from recipe_base[1]
     std::array<uint32_t, 2> dyn_qman_size   = {0u, 0u}; // Stage byte size in [1..8191], 8B-aligned
+
+    // Dynamic HBM QMAN TPC execute/skip trigger fields (used when `(flags & kChainOpDynHbmTpcTrigger) != 0`):
+    // Shared across all active TPC engines via `EngCmdStaticDescV2(addr_index = 1)` relative to
+    // `recipe_base[1] = tpc_rw_qman_hbm_va`.
+    uint32_t                dyn_tpc_qman_off  = 0u;     // 256B-aligned byte offset from TPC recipe_base[1]
+    uint32_t                dyn_tpc_qman_size = 0u;     // Stage byte size in [8..8184], 8B-aligned
+
+    // In-chain RoCEv2 doorbell + kSob wait spec (used when kind == ChainOpKind::kRoceInChainAr):
+    const RoceInChainArOpSpec* roce_inchain_ar = nullptr;
 };
 
 namespace detail {
@@ -603,6 +646,9 @@ struct ChainOpSpecLayoutProbe {
     uint32_t                     mme_engine_mask;
     std::array<uint32_t, 2>      dyn_qman_off;
     std::array<uint32_t, 2>      dyn_qman_size;
+    uint32_t                     dyn_tpc_qman_off;
+    uint32_t                     dyn_tpc_qman_size;
+    const RoceInChainArOpSpec*   roce_inchain_ar;
 };
 static_assert(sizeof(ChainOpSpec) == sizeof(ChainOpSpecLayoutProbe),
               "ChainOpSpec layout must match ChainOpSpecLayoutProbe (signal_sob_slot in padding; wait_sob_mask appended)");
@@ -709,11 +755,15 @@ struct ChainBuildOptions {
     bool enable_qman_delta_compaction  = false; // Wave 24 T1-04: per-engine delta-register elision + shared broadcast TPC descriptors (2.5x-5x smaller ECB footprint)
     bool enable_mme_b2b_no_eb          = false; // Omit inter-op MME EB only for planner-verified disjoint VA footprints
     bool enable_tpc_icache_prefetch    = false; // Program unsecured ICACHE_BASE_ADDERESS + TPC_CMD prefetch bit on cold switch
+    bool enable_smart_cache_inv        = false; // Honor per-op `kChainOpSkipDltCacheInv` / `kChainOpSkipDcacheInv` (never skips I-cache or first-op invalidates)
     // Minimum free bytes to preserve in the HBM chain slab when staging this chain (0 = always try HBM slab first).
     uint64_t min_hbm_slab_free_bytes   = 0ULL;
     // Device HBM base VA bound to MME `recipe_base[1]` whenever `ChainOpKind::kDynHbmQmanMme` is present.
     // MUST reside in `hbm_shared` sharing exact hi32 with `mme_exec_dev_va` (never host_shared / HostEcbArena).
     uint64_t mme_rw_qman_hbm_va        = 0ULL;
+    // Device HBM base VA bound to TPC `recipe_base[1]` whenever `kChainOpDynHbmTpcTrigger` is present.
+    // MUST reside in `hbm_shared` sharing exact hi32 with `tpc_exec_dev_va` (never host_shared / HostEcbArena).
+    uint64_t tpc_rw_qman_hbm_va        = 0ULL;
 };
 
 // Deterministic TPC engine assignment result for a single `ChainOpSpec` (Fable Wave 2 #12).
@@ -751,6 +801,7 @@ struct PreparedChain {
     uint64_t kernel_epoch       = 0ULL;
 
     uint64_t tpc_exec_dev_va    = 0ULL;
+    uint64_t tpc_rw_qman_hbm_va = 0ULL; // HBM-only base VA bound to TPC recipe_base[1] (0 = unused)
     uint32_t tpc_dyn_core_addr  = 0u;
     uint16_t tpc_stat_chunks    = 0u;
     uint16_t tpc_eng_off_chunks = 0u;
@@ -770,6 +821,7 @@ struct PreparedChain {
     uint32_t mme_op_count       = 0u;
     uint32_t wave_op9_count     = 0u; // Number of ChainOpKind::kWaveMmeOp9 ops compiled into MME Static ECB
     uint32_t dyn_hbm_qman_count = 0u; // Number of ChainOpKind::kDynHbmQmanMme ops compiled into MME Static ECB
+    uint32_t dyn_hbm_tpc_count  = 0u; // Number of kChainOpDynHbmTpcTrigger ops compiled into TPC Static ECB
     uint32_t barrier_count      = 0u; // Direct QMAN SOB+MON+FENCE waits + op9 hardware SOB waits inside chain
     bool     in_chain_sob_reset = true;
     std::vector<uint16_t> used_sobs;
@@ -845,6 +897,8 @@ struct CompiledChainImages {
     uint32_t wave_op9_count     = 0u;
     uint32_t dyn_hbm_qman_count = 0u;
     uint64_t mme_rw_qman_hbm_va = 0ULL;
+    uint32_t dyn_hbm_tpc_count  = 0u;
+    uint64_t tpc_rw_qman_hbm_va = 0ULL;
     uint32_t barrier_count      = 0u;
     uint32_t tpc_sob_rollovers  = 0u;
     bool     in_chain_sob_reset = true;
@@ -854,6 +908,8 @@ struct CompiledChainImages {
     uint32_t mme_eb_emitted     = 0u; // MME QMAN control packets emitted with EB=1
     uint32_t mme_eb_elided      = 0u; // MME commits whose deferred EB was proven unnecessary
     uint32_t mme_eb_deferred    = 0u; // Non-signaling MME op ends deferred to the next commit
+    uint32_t roce_inchain_ar_count = 0u; // Number of ChainOpKind::kRoceInChainAr ops compiled on TPC0
+    std::vector<CompiledRoceInChainArBinding> roce_inchain_ar_bindings;
 };
 
 // Byte-level pre-flight verifier for any `PreparedChain` MME Static ECB image containing `op9`
@@ -974,6 +1030,7 @@ public:
     // (Pass-7 P0-1) and `submit_compute_ccb` clears these trackers automatically.
     void reset_recipe_base_trackers() noexcept {
         last_recipe_base0_tpc_ = 0ULL;
+        last_recipe_base1_tpc_ = 0ULL;
         last_recipe_base0_mme_ = 0ULL;
         last_recipe_base1_mme_ = 0ULL;
     }
@@ -1014,10 +1071,15 @@ public:
     bool submit_pdma_async(SchedPdmaDir dir, uint64_t dst_va, uint64_t src_va, uint64_t bytes,
                            uint64_t* out_target, std::string* err_msg = nullptr);
     bool wait_pdma_cg(SchedPdmaDir dir, uint64_t target, double timeout_ms = 5000.0, std::string* err_msg = nullptr);
+    // True once the PDMA stream of `dir` completed `target`. Never waits, and a miss does not poison the card, which a
+    // timed out wait_pdma_cg does. compute_busy: compute0 still runs something. Owner thread only.
+    bool pdma_cg_reached(SchedPdmaDir dir, uint64_t target) noexcept;
+    bool compute_busy() noexcept;
     bool wait_compute_cg(uint64_t target, double timeout_ms = 5000.0, std::string* err_msg = nullptr);
 
     // Low-level compute0 CCB submission accessors (used by PreparedChain and custom batch builders).
     uint32_t compute_cg_index() const noexcept { return compute_.cg_index; }
+    uint64_t compute_cg_target() const noexcept { return compute_.cg_target; }
     uint32_t compute_cmd_align() const noexcept { return compute_.cmd_align; }
     uint32_t compute_sub_align() const noexcept { return compute_.sub_align; }
     uint16_t compute_barrier_target_all() const noexcept { return compute_all_barrier_target(); }
@@ -1089,6 +1151,12 @@ public:
     bool     init_chain_sync(std::string* err_msg = nullptr);
     // Lazily initializes and exports the active `ChainSyncConfig` for clean Host-ECB compilers.
     bool     get_chain_sync_config(ChainSyncConfig& out, std::string* err_msg = nullptr);
+    // Compiles Static+Dynamic ECB images using this card's active `ChainSyncConfig` and scratch
+    // buffers, arming any active device timestamp probe around compilation.
+    bool     compile_chain_images(const std::vector<ChainOpSpec>& ops,
+                                  const ChainBuildOptions& opts,
+                                  CompiledChainImages& out,
+                                  std::string* err_msg = nullptr);
     // Exact SCAL `numEngines` used by `prepare_chain` (falls back to `*_completions_` before init).
     uint32_t chain_num_tpc() const noexcept {
         return chain_sync_.ready ? chain_sync_.num_tpc : tpc_completions_;
@@ -1113,6 +1181,11 @@ public:
     // Stages an MME chain image strictly in `hbm_shared` (host spill forbidden) so `mme_exec_dev_va`
     // shares exact hi32 with `mme_rw_qman_hbm_va` for `kDynHbmQmanMme` chains.
     bool stage_hbm_mme_chain_image(const std::vector<uint8_t>& mme_img,
+                                   PreparedChain& out,
+                                   std::string* err_msg = nullptr);
+    // Stages a TPC chain image strictly in `hbm_shared` (host spill forbidden) so `tpc_exec_dev_va`
+    // shares exact hi32 with `tpc_rw_qman_hbm_va` for `kChainOpDynHbmTpcTrigger` chains.
+    bool stage_hbm_tpc_chain_image(const std::vector<uint8_t>& tpc_img,
                                    PreparedChain& out,
                                    std::string* err_msg = nullptr);
     // Emits UPDATE_RECIPE_BASE_V2 + DISPATCH_COMPUTE_ECB_LIST_V3 (TPC and/or MME) into `ccb`.
@@ -1231,6 +1304,7 @@ private:
                            uint64_t* out_target, double* submit_us, std::string* err_msg,
                            uint64_t cg_inc = 1ULL);
     bool wait_stream_cg(StreamCtx& ctx, uint64_t target, double timeout_ms, std::string* err_msg);
+    bool cg_reached(const StreamCtx& ctx, uint64_t target) noexcept;
     bool try_poll_compute_cg(uint64_t target, uint64_t* out_cur_val = nullptr) noexcept;
 
     bool build_tpc_image(const TpcLaunchParams& params,
@@ -1343,6 +1417,7 @@ private:
     bool                chain_fold_box_          = false; // cached BANZ_INLINE_FIRST_BOX at open()
     uint64_t            last_tpc_isa_va_         = 0ULL;
     uint64_t            last_recipe_base0_tpc_   = 0ULL;
+    uint64_t            last_recipe_base1_tpc_   = 0ULL;
     uint64_t            last_recipe_base0_mme_   = 0ULL;
     uint64_t            last_recipe_base1_mme_   = 0ULL;
 

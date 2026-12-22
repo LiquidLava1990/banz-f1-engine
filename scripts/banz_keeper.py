@@ -79,6 +79,69 @@ def detect_ecc_spike(baseline: dict[int, int], current: dict[int, int]) -> list[
     return spikes
 
 
+class ChildServer:
+    """A server process this keeper starts and owns."""
+
+    def __init__(self, argv: list[str]) -> None:
+        self._argv = argv
+        self._proc: subprocess.Popen[bytes] | None = None
+
+    def alive(self) -> bool:
+        return self._proc is not None and self._proc.poll() is None
+
+    def hands_off(self) -> bool:
+        return False
+
+    def stop(self) -> None:
+        if self._proc is not None and self._proc.poll() is None:
+            self._proc.terminate()
+            try:
+                self._proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                self._proc.kill()
+        self._proc = None
+
+    def start(self) -> None:
+        self.stop()
+        if not self._argv or not self._argv[0]:
+            raise ValueError("ChildServer requires a non-empty command argv")
+        self._proc = subprocess.Popen([self._argv[0], *self._argv[1:]])
+
+
+class DockerServer:
+    """A container this keeper watches. A stopped or restarting one belongs to an operator or docker: hands off."""
+
+    def __init__(self, name: str) -> None:
+        self._name = name
+
+    def _docker(self, *args: str) -> str:
+        proc = subprocess.run(["docker", *args, self._name], capture_output=True, text=True, timeout=120, check=False)
+        if proc.returncode != 0:
+            print(json.dumps({"ts": time.time(), "event": "docker_error", "cmd": args[0],
+                              "error": proc.stderr.strip()[:200]}), flush=True)
+        return proc.stdout.strip()
+
+    def alive(self) -> bool:
+        return self._docker("inspect", "--format", "{{.State.Status}}") == "running"
+
+    def hands_off(self) -> bool:
+        return not self.alive()
+
+    def stop(self) -> None:
+        self._docker("stop", "-t", "20")
+
+    def start(self) -> None:
+        self._docker("restart", "-t", "20")
+
+
+def counts_as_ready(server: ChildServer | DockerServer, ready_fn: Callable[[], bool], now: float,
+                    boot_deadline: float) -> bool:
+    """Ready, still inside its boot time, or not ours to restart."""
+    if server.hands_off():
+        return True
+    return server.alive() and (now < boot_deadline or ready_fn())
+
+
 def keeper_step(
     baseline_ecc: dict[int, int],
     ecc_fn: Callable[[], dict[int, int]],
@@ -131,6 +194,9 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--self-test", action="store_true")
     ap.add_argument("--ready-url", default="http://127.0.0.1:18280/ready")
     ap.add_argument("--start-cmd", help="Command string launching banz-f1-server")
+    ap.add_argument("--container", help="Watch this running docker container instead of starting a command")
+    ap.add_argument("--boot-grace", type=float, default=240.0, help="Seconds a restarted server gets to become ready")
+    ap.add_argument("--forgive-after", type=float, default=600.0, help="Healthy seconds that reset the restart count")
     ap.add_argument("--modules", default="4,5,6,7", help="Allowed Gaudi module IDs (never 0,1,2,3 unless intended)")
     ap.add_argument("--interval", type=int, default=15)
     ap.add_argument("--max-misses", type=int, default=3)
@@ -139,12 +205,14 @@ def main(argv: list[str]) -> int:
     args = ap.parse_args(argv)
     if args.self_test:
         return self_test()
-    if not args.start_cmd:
-        ap.error("--start-cmd is required unless --self-test is set")
+    if bool(args.start_cmd) == bool(args.container):
+        ap.error("give exactly one of --start-cmd or --container (or --self-test)")
 
-    start_argv = shlex.split(args.start_cmd)
-    if not start_argv:
+    start_argv = shlex.split(args.start_cmd or "")
+    if not start_argv and not args.container:
         ap.error("--start-cmd parsed to an empty command")
+    if args.container and args.lock_file == default_lock:
+        args.lock_file = default_lock.with_name(f"keeper-{args.container}.lock")
 
     lock = acquire_lock(args.lock_file)
     if lock is None:
@@ -153,7 +221,8 @@ def main(argv: list[str]) -> int:
 
     allowed = {int(x.strip()) for x in args.modules.split(",") if x.strip()}
     baseline_ecc = query_uncorrected_ecc(allowed)
-    child: subprocess.Popen[bytes] | None = None
+    server = DockerServer(args.container) if args.container else ChildServer(start_argv)
+    boot_deadline = last_restart = 0.0
     restarts = 0
     misses = 0
     stop = threading.Event()
@@ -164,51 +233,46 @@ def main(argv: list[str]) -> int:
     for sig in (signal.SIGINT, signal.SIGTERM):
         signal.signal(sig, _stop)
 
-    def _kill_child() -> None:
-        nonlocal child
-        if child and child.poll() is None:
-            child.terminate()
-            try:
-                child.wait(timeout=10)
-            except subprocess.TimeoutExpired:
-                child.kill()
-        child = None
-
     def _restart() -> None:
-        nonlocal child, restarts
-        _kill_child()
+        nonlocal restarts, boot_deadline, last_restart
         restarts += 1
         backoff = min(60, 2 ** min(restarts, 6))
         print(json.dumps({"ts": time.time(), "event": "restart", "count": restarts, "backoff_s": backoff}), flush=True)
         if restarts > 1:
             stop.wait(backoff)
         if not stop.is_set():
-            child = subprocess.Popen([start_argv[0], *start_argv[1:]])
+            server.start()
+            last_restart = time.monotonic()
+            boot_deadline = last_restart + args.boot_grace
 
     def _fence(spikes: list[tuple[int, int, int]]) -> None:
-        _kill_child()
+        server.stop()
         print(json.dumps({"ts": time.time(), "event": "fence_ecc", "spikes": spikes}), flush=True)
         stop.set()
 
-    _restart()
+    if not args.container:
+        _restart()
     while not stop.wait(args.interval):
         st, misses = keeper_step(
             baseline_ecc,
             lambda: query_uncorrected_ecc(allowed),
-            lambda: (child is not None and child.poll() is None and check_ready(args.ready_url)),
+            lambda: counts_as_ready(server, lambda: check_ready(args.ready_url), time.monotonic(), boot_deadline),
             _restart,
             _fence,
             misses,
             args.max_misses,
         )
+        if st == "healthy" and time.monotonic() - last_restart > args.boot_grace + args.forgive_after:
+            restarts = 0
         print(json.dumps({"ts": time.time(), "event": st, "misses": misses, "restarts": restarts}), flush=True)
         if st == "fenced_ecc":
             return 2
         if restarts >= args.max_restarts and st == "restarted":
             print(json.dumps({"ts": time.time(), "event": "max_restarts_exceeded"}), flush=True)
-            _kill_child()
+            server.stop()
             return 3
-    _kill_child()
+    if not args.container:
+        server.stop()
     return 0
 
 

@@ -315,6 +315,12 @@ inline bool load_roce_kernel_file(::ge::DirectScalCard& card,
     out_kernel.code_hash  = detail::fnv1a64(src, img->text_bytes.size());
     out_kernel.raw_size   = img->raw_size;
     out_kernel.small_vlm  = img->small_vlm;
+#ifdef BANZ_DEVICE_TIMELINE
+    if (std::getenv("BANZ_DEVICE_PROBE") != nullptr) {
+        std::fprintf(stderr, "DEVICE_SYMBOL,%u,TPC_%llx,%s\n", card.module_id(),
+                     static_cast<unsigned long long>(alloc.dev_va), kernel_file);
+    }
+#endif
     return true;
 }
 

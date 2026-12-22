@@ -50,9 +50,13 @@ namespace banz::dsv41 {
 
 inline constexpr const char* kSharedMidFusedKernelFile = "banz_dsv4_shared_mid_f8.o";
 inline constexpr const char* kSharedMidFusedKernelName = "banz_dsv4_shared_mid_f8";
+inline constexpr const char* kCombineTp4KernelFile     = "banz_dsv4_moe_combine_tp4_f32.o";
+inline constexpr const char* kCombineTp4KernelName     = "banz_dsv4_moe_combine_tp4_f32";
 inline constexpr const char* kSharedUpOpName           = "dsv4_shared_up";
 inline constexpr const char* kSharedActOpName          = "moe_shared_act";
 inline constexpr const char* kSharedDownOpName         = "dsv4_shared_down";
+inline constexpr const char* kMoeCombineOpName         = "moe_combine";
+inline constexpr const char* kMoeCombineSharedOpName   = "moe_combine_shared";
 inline constexpr uint32_t    kSharedMidPreallocRows    = 2048u;
 
 inline bool shared_mid_fused_on() noexcept {
@@ -60,13 +64,39 @@ inline bool shared_mid_fused_on() noexcept {
     return v == nullptr || std::strcmp(v, "0") != 0;
 }
 
+// Opt-in Plan A: Schedule `shared_up -> shared_mid -> shared_down` asynchronously right after
+// `moe_route` (`async_after`), hiding CompactMoE's host CG wait + PDMA D2H + CPU route/ECB build
+// behind shared-expert device compute (`BANZ_DSV41_STEP_SHARED_OVERLAP=1`, default 0).
+inline bool step_shared_overlap_on() noexcept {
+    const char* v = std::getenv("BANZ_DSV41_STEP_SHARED_OVERLAP");
+    return v != nullptr && std::strcmp(v, "1") == 0;
+}
+
 enum class SharedMidActionKind : uint8_t {
     kNone = 0u,
-    kUpNoRescale,      // Mode 0 `dsv4_shared_up`: [up_quant, up_mme] (omits post-MME rescale)
-    kMidFused,         // Mode 0 `moe_shared_act`: [banz_dsv4_shared_mid_f8] (waits on prev_group)
-    kMidFusedWaitAll,  // VMOE shared_overlap=1 `dsv4_shared_up`: [banz_dsv4_shared_mid_f8] (waits kWaitAll)
-    kAbsorb,           // VMOE shared_overlap=1 `moe_shared_act`: 0 ops
-    kDownNoQuant,      // Mode 0 & Mode 1 `dsv4_shared_down`: [dn_mme, dn_rescale] (omits input quant)
+    kUpNoRescale,               // Mode 0 `dsv4_shared_up`: [up_quant, up_mme] (omits post-MME rescale)
+    kMidFused,                  // Mode 0 `moe_shared_act`: [banz_dsv4_shared_mid_f8] (waits on prev_group)
+    kMidFusedWaitAll,           // VMOE shared_overlap=1 `dsv4_shared_up`: [banz_dsv4_shared_mid_f8] (waits kWaitAll)
+    kAbsorb,                    // Absorbed op (0 ops emitted)
+    kDownNoQuant,               // Mode 0 & Mode 1 `dsv4_shared_down`: [dn_mme, dn_rescale] (omits input quant)
+    kPrependSharedAndFoldComb,  // Plan B (overlap=0): on `moe_combine`, emit [shared_full_ops, moe_combine(mode=32)]
+    kFoldCombineOnly,           // Plan A+B (overlap=1): on `moe_combine`, emit [moe_combine(mode=32)]
+    kCombineSharedTp4Post,      // Plan B (non-DirectRX): on `moe_combine_shared`, emit [moe_combine_tp4(mode=2)]
+};
+
+struct SharedLayerBundle {
+    bool                           valid       = false;
+    bool                           use_tp4     = false;
+    bool                           overlapped  = false;
+    int32_t                        layer_idx   = -1;
+    uint32_t                       inter       = 0u;
+    uint32_t                       hidden      = 0u;
+    uint32_t                       rows        = 0u;
+    uint64_t                       sh_out_va   = 0ULL;
+    uint64_t                       sh_rs_va    = 0ULL;
+    uint64_t                       sh_cs_va    = 0ULL;
+    std::vector<::ge::ChainOpSpec> full_ops; // [optional up_quant, up_mme, shared_mid_f8, dn_mme]
+    mutable ::ge::PreparedChain    full_chain{};
 };
 
 struct SharedMidAction {
@@ -75,24 +105,36 @@ struct SharedMidAction {
     uint64_t                       op_name_hash = 0ULL;
     uint64_t                       sig          = 0ULL;
     uint8_t                        last_group   = ::ge::kScalGroupTpc;
-    std::vector<::ge::ChainOpSpec> ops;       // For kUpNoRescale / kDownNoQuant (entry op wait patched dynamically)
-    ::ge::TpcLaunchParams          mid_tpc{}; // For kMidFused / kMidFusedWaitAll
+    std::vector<::ge::ChainOpSpec> ops;       // For kUpNoRescale / kDownNoQuant / kPrependSharedAndFoldComb
+    ::ge::TpcLaunchParams          mid_tpc{}; // For kMidFused / kMidFusedWaitAll / kFoldCombineOnly / kCombineSharedTp4Post
     mutable ::ge::PreparedChain    replace_chain{};
 };
 
 struct SharedMidFusedPlanIndex {
-    bool                         attempted      = false;
-    bool                         usable         = false;
-    uint64_t                     epoch          = 0ULL;
-    uint64_t                     df8_epoch      = 0ULL;
-    uint32_t                     rows           = 0u;
-    uint32_t                     mode0_layers    = 0u;
-    uint32_t                     overlap1_layers = 0u;
-    uint32_t                     skip_up_quant_layers = 0u;
+    bool                         attempted               = false;
+    bool                         usable                  = false;
+    bool                         tp4_active              = false;
+    bool                         overlap_active          = false;
+    uint64_t                     epoch                   = 0ULL;
+    uint64_t                     df8_epoch               = 0ULL;
+    uint32_t                     rows                    = 0u;
+    uint32_t                     mode0_layers            = 0u;
+    uint32_t                     overlap1_layers         = 0u;
+    uint32_t                     skip_up_quant_layers    = 0u;
+    uint32_t                     tp4_layers              = 0u;
+    uint32_t                     overlap_layers          = 0u;
+    uint64_t                     disjoint_sh_out_va      = 0ULL;
     bool                         shdown_rescale_deferred = false;
-    ::ge::DirectScalCard*        dev            = nullptr;
+    ::ge::DirectScalCard*        dev                     = nullptr;
     ::ge::ChainBuildOptions      chain_opts{};
     std::vector<SharedMidAction> actions;
+    std::unordered_map<int32_t, SharedLayerBundle> layer_bundles;
+    std::vector<uint8_t>                           overlap_layer_mask;
+
+    const SharedLayerBundle* find_bundle(int32_t lid) const noexcept {
+        const auto it = layer_bundles.find(lid);
+        return (it != layer_bundles.end() && it->second.valid) ? &it->second : nullptr;
+    }
 };
 
 namespace shared_mid_detail {
@@ -324,12 +366,29 @@ struct SharedMidFusedCache {
     bool           kern_tried     = false;
     bool           kern_ready     = false;
 
+    RoceFp32Kernel combine_tp4_kern{};
+    bool           combine_tp4_borrowed  = false;
+    uint64_t       combine_tp4_va        = 0ULL;
+    uint64_t       combine_tp4_hash      = 0ULL;
+    bool           combine_tp4_small_vlm = false;
+    bool           combine_tp4_tried     = false;
+    bool           combine_tp4_ready     = false;
+
     // Dedicated 256B-aligned output row_scale[T] HBM buffer strictly disjoint from
     // `DenseFp8Cache::scratch_row_scale_va` (input row_scale_up[T]) so TPCs reading
     // row_scale_up and writing row_scale_dn never false-share a cache line.
     ::ge::HbmAlloc out_row_scale_alloc{};
     uint64_t       out_row_scale_va    = 0ULL;
     uint64_t       out_row_scale_bytes = 0ULL;
+
+    // Disjoint HBM buffers for Plan A (`STEP_SHARED_OVERLAP=1`) / Plan B (`STEP_SHARED_TP4=1`)
+    // so `sh_gu` and `sh_out` never alias `topk_ids`/`topk_w`/`moe_gu`/`moe_rout` in the arena.
+    ::ge::HbmAlloc shared_gu_alloc{};
+    uint64_t       shared_gu_va    = 0ULL;
+    uint64_t       shared_gu_bytes = 0ULL;
+    ::ge::HbmAlloc shared_out_alloc{};
+    uint64_t       shared_out_va    = 0ULL;
+    uint64_t       shared_out_bytes = 0ULL;
 
     uint64_t                                              logged_rows_mask = 0ULL;
     std::unordered_map<uint64_t, SharedMidFusedPlanIndex> plans;
@@ -341,8 +400,144 @@ struct SharedMidFusedCache {
                     dev.free_prepared_chain(act.replace_chain);
                 }
             }
+            for (auto& kv : pi.layer_bundles) {
+                if (kv.second.full_chain.valid()) {
+                    dev.free_prepared_chain(kv.second.full_chain);
+                }
+            }
         }
         pi.actions.clear();
+        pi.layer_bundles.clear();
+        pi.overlap_layer_mask.clear();
+    }
+
+    static void patch_moe_combine_tp4_fold(::ge::TpcLaunchParams& tp,
+                                           const SharedLayerBundle& b,
+                                           uint64_t comb_va,
+                                           uint64_t comb_hash,
+                                           bool comb_small_vlm) noexcept {
+        if (tp.tensors.size() < 6u || tp.srfs.empty()) return;
+        tp.kernel_text_hbm_va = comb_va;
+        tp.code_hash          = comb_hash;
+        tp.small_vlm          = comb_small_vlm;
+        tp.tensors[4] = ::ge::make_tpc_tensor_2d(b.sh_out_va, ::ge::kTpcDtBf16, b.hidden, b.rows);
+        tp.tensors[5] = ::ge::make_tpc_tensor_2d(b.sh_rs_va, ::ge::kTpcDtFp32, b.rows, 1u);
+        ::ge::BlockTpcTensor t_cs = ::ge::make_tpc_tensor_2d(b.sh_cs_va, ::ge::kTpcDtFp32, b.hidden, 1u);
+        if (tp.tensors.size() < 7u) {
+            tp.tensors.push_back(t_cs);
+        } else {
+            tp.tensors[6] = t_cs;
+        }
+        while (tp.tensors.size() < 9u) {
+            tp.tensors.push_back(t_cs);
+        }
+        tp.srfs[0] = 32u; // base_mode 0 | rescale_shared (32)
+    }
+
+    static void patch_moe_combine_shared_tp4_post(::ge::TpcLaunchParams& tp,
+                                                  uint64_t comb_va,
+                                                  uint64_t comb_hash,
+                                                  bool comb_small_vlm) noexcept {
+        if (tp.tensors.size() < 6u || tp.srfs.empty()) return;
+        tp.kernel_text_hbm_va = comb_va;
+        tp.code_hash          = comb_hash;
+        tp.small_vlm          = comb_small_vlm;
+        const uint32_t rx_bits = tp.srfs[0] & (16u | 64u);
+        tp.srfs[0] = 2u | rx_bits; // mode=2 (post-AR cast), mode=18 (Direct-RX FP32), or mode=82 (Direct-RX BF16)
+    }
+
+    bool load_combine_tp4_elf(::ge::DirectScalCard& dev,
+                              RankDriver& d,
+                              const std::string& elfs_dir,
+                              std::string* err = nullptr) {
+        if (!dev.is_open()) return false;
+        if (combine_tp4_ready && combine_tp4_va != 0ULL) return true;
+        if (combine_tp4_tried) return false;
+        combine_tp4_tried = true;
+        if (const ::ge::TpcKernelSlot* slot = d.registry().find(kCombineTp4KernelName);
+            slot != nullptr && slot->loaded && slot->hbm_va != 0ULL) {
+            combine_tp4_borrowed  = true;
+            combine_tp4_va        = slot->hbm_va;
+            combine_tp4_hash      = (slot->code_hash != 0ULL) ? slot->code_hash : slot->fnv1a_hash;
+            combine_tp4_small_vlm = slot->image.small_vlm;
+            combine_tp4_ready     = true;
+            return true;
+        }
+        std::string lerr;
+        if (!load_roce_kernel_file(dev, elfs_dir, kCombineTp4KernelFile, combine_tp4_kern, lerr)) {
+            if (err != nullptr) *err = std::string("shared_mid_fused: ") + lerr;
+            return false;
+        }
+        combine_tp4_borrowed  = false;
+        combine_tp4_va        = combine_tp4_kern.dev_va();
+        combine_tp4_hash      = combine_tp4_kern.code_hash;
+        combine_tp4_small_vlm = combine_tp4_kern.small_vlm;
+        combine_tp4_ready     = true;
+        return true;
+    }
+
+    bool ensure_disjoint_io(::ge::DirectScalCard& dev,
+                            uint32_t rows,
+                            uint32_t max_inter,
+                            uint32_t max_hidden,
+                            std::string* err = nullptr) {
+        const uint64_t req_gu  = detail::align_up_256(uint64_t(rows) * uint64_t(2u * max_inter) * sizeof(uint16_t));
+        const uint64_t req_out = detail::align_up_256(uint64_t(rows) * uint64_t(max_hidden) * sizeof(uint16_t));
+        bool realloced = false;
+        if (!shared_gu_alloc.valid() || shared_gu_bytes < req_gu) {
+            if (shared_gu_alloc.valid() && dev.is_open()) dev.free_hbm(shared_gu_alloc);
+            shared_gu_alloc = dev.alloc_hbm(req_gu, err);
+            if (!shared_gu_alloc.valid()) {
+                shared_gu_va    = 0ULL;
+                shared_gu_bytes = 0ULL;
+                return false;
+            }
+            shared_gu_va    = shared_gu_alloc.dev_va;
+            shared_gu_bytes = req_gu;
+            realloced       = true;
+        }
+        if (!shared_out_alloc.valid() || shared_out_bytes < req_out) {
+            if (shared_out_alloc.valid() && dev.is_open()) dev.free_hbm(shared_out_alloc);
+            shared_out_alloc = dev.alloc_hbm(req_out, err);
+            if (!shared_out_alloc.valid()) {
+                shared_out_va    = 0ULL;
+                shared_out_bytes = 0ULL;
+                return false;
+            }
+            shared_out_va    = shared_out_alloc.dev_va;
+            shared_out_bytes = req_out;
+            realloced        = true;
+        }
+        if (realloced && dev.is_open()) {
+            for (auto& kv : plans) {
+                free_plan_chains(dev, kv.second);
+                kv.second.attempted = false;
+            }
+        }
+        return true;
+    }
+
+    bool launch_layer_shared_async(::ge::DirectScalCard& dev,
+                                   const SharedMidFusedPlanIndex& pi,
+                                   int32_t layer_idx,
+                                   std::string* err = nullptr) const {
+        const SharedLayerBundle* b = pi.find_bundle(layer_idx);
+        if (b == nullptr || b->full_ops.empty()) {
+            if (err != nullptr) *err = "shared_mid_fused: missing overlap bundle for layer " + std::to_string(layer_idx);
+            return false;
+        }
+        if (!b->full_chain.valid() || b->full_chain.kernel_epoch != dev.kernel_epoch()) {
+            if (b->full_chain.valid()) {
+                dev.free_prepared_chain(b->full_chain);
+            }
+            if (!dev.prepare_chain(b->full_ops, b->full_chain, pi.chain_opts, err)) {
+                return false;
+            }
+        }
+        if (!shared_mid_detail::family_timing_on() && dev.has_async_chain() && b->full_chain.in_chain_sob_reset) {
+            return dev.launch_chain_async(b->full_chain, err);
+        }
+        return dev.launch_chain_sync(b->full_chain, nullptr, err, 10000.0);
     }
 
     // Call BEFORE `vmoe.plan_for()` (and before any `PreparedChain` compilation) so loading
@@ -414,6 +609,9 @@ struct SharedMidFusedCache {
               uint32_t max_rows = kSharedMidPreallocRows,
               std::string* err = nullptr) {
         if (!load_elfs(dev, d, elfs_dir, err)) return false;
+        if (step_shared_tp4_on()) {
+            (void)load_combine_tp4_elf(dev, d, elfs_dir, nullptr);
+        }
         return ensure_out_row_scale(dev, max_rows, err);
     }
 
@@ -427,7 +625,12 @@ struct SharedMidFusedCache {
                                       const VmoePlanIndex* vmoe_pi,
                                       const std::string& elfs_dir,
                                       uint32_t rank,
-                                      const std::unordered_map<int32_t, std::pair<uint64_t, uint64_t>>* ext_up_f8_by_layer = nullptr) {
+                                      const std::unordered_map<int32_t, std::pair<uint64_t, uint64_t>>* ext_up_f8_by_layer = nullptr,
+                                      bool want_shared_tp4 = false,
+                                      bool want_shared_overlap = false,
+                                      const uint8_t* overlap_layer_mask = nullptr,
+                                      size_t overlap_layer_mask_len = 0u,
+                                      bool defer_comb_direct_rx = false) {
         if (!shared_mid_fused_on()) return nullptr;
         if (!dev.is_open() || !dev.has_qman_chain_sync() || !bufs.tpc_params_cb || !bufs.mme_addrs_cb) {
             return nullptr;
@@ -461,6 +664,22 @@ struct SharedMidFusedCache {
         const bool     allow_dual   = dual_mme_on();
         const int      vmoe_ov_mode = (vmoe_pi != nullptr && vmoe_pi->usable) ? vmoe_pi->shared_overlap_mode : 0;
         const bool     vmoe_ov_fp8  = (vmoe_pi != nullptr && vmoe_pi->usable) ? vmoe_pi->shared_overlap_fp8 : false;
+        const bool     eff_tp4      = want_shared_tp4 && dense_fp8->shared_tp4_ready &&
+                                      !shared_mid_detail::family_timing_on() &&
+                                      load_combine_tp4_elf(dev, d, elfs_dir, &warn_err) &&
+                                      combine_tp4_va != 0ULL;
+        const bool     eff_overlap  = want_shared_overlap && !shared_mid_detail::family_timing_on() &&
+                                      overlap_layer_mask != nullptr && overlap_layer_mask_len > 0u;
+        if (eff_tp4 || eff_overlap) {
+            const uint32_t max_sh_inter  = eff_tp4 ? 576u : 2304u;
+            const uint32_t max_sh_hidden = std::max<uint32_t>(5120u, dense_fp8->max_k);
+            if (!ensure_disjoint_io(dev, rows, max_sh_inter, max_sh_hidden, &warn_err)) {
+                if (rank == 0u && !warn_err.empty()) {
+                    std::fprintf(stderr, "[WARN] shared_mid_fused: disjoint_io alloc failed: %s\n", warn_err.c_str());
+                }
+                return nullptr;
+            }
+        }
         const uint64_t df8_a_va     = dense_fp8->scratch_a_f8_va;
         const uint64_t df8_rs_va    = dense_fp8->scratch_row_scale_va;
 
@@ -474,9 +693,21 @@ struct SharedMidFusedCache {
         key = shared_mid_detail::mix_u64(key, df8_a_va);
         key = shared_mid_detail::mix_u64(key, df8_rs_va);
         key = shared_mid_detail::mix_u64(key, out_row_scale_va);
+        key = shared_mid_detail::mix_u64(key, (eff_tp4 || eff_overlap) ? shared_gu_va : 0ULL);
+        key = shared_mid_detail::mix_u64(key, (eff_tp4 || eff_overlap) ? shared_out_va : 0ULL);
         key = shared_mid_detail::mix_u64(key, static_cast<uint64_t>(allow_dual ? 1u : 0u) |
                                                   (static_cast<uint64_t>(vmoe_ov_mode & 0xFF) << 8u) |
-                                                  (static_cast<uint64_t>(vmoe_ov_fp8 ? 1u : 0u) << 16u));
+                                                  (static_cast<uint64_t>(vmoe_ov_fp8 ? 1u : 0u) << 16u) |
+                                                  (eff_tp4 ? (1ULL << 24u) : 0ULL) |
+                                                  (eff_overlap ? (1ULL << 25u) : 0ULL) |
+                                                  (defer_comb_direct_rx ? (1ULL << 26u) : 0ULL));
+        if (eff_overlap && overlap_layer_mask != nullptr) {
+            uint64_t om_sig = static_cast<uint64_t>(overlap_layer_mask_len);
+            for (size_t li = 0u; li < overlap_layer_mask_len; ++li) {
+                if (overlap_layer_mask[li] != 0u) om_sig = shared_mid_detail::mix_u64(om_sig, li + 1u);
+            }
+            key = shared_mid_detail::mix_u64(key, om_sig);
+        }
         if (ext_up_f8_by_layer != nullptr && !ext_up_f8_by_layer->empty()) {
             uint64_t ext_sig = static_cast<uint64_t>(ext_up_f8_by_layer->size());
             for (const auto& kv : *ext_up_f8_by_layer) {
@@ -498,18 +729,40 @@ struct SharedMidFusedCache {
         pi.attempted  = true;
         pi.epoch      = cur_epoch;
         pi.df8_epoch  = dense_fp8->epoch;
-        pi.rows       = rows;
-        pi.dev        = &dev;
-        pi.chain_opts = shared_mid_detail::default_chain_opts();
+        pi.rows           = rows;
+        pi.dev            = &dev;
+        pi.chain_opts     = shared_mid_detail::default_chain_opts();
+        pi.tp4_active     = false;
+        pi.overlap_active = false;
+        pi.disjoint_sh_out_va = (eff_tp4 || eff_overlap) ? shared_out_va : 0ULL;
 
         const auto& ops = d.trace().ops;
         if (ops.size() < 3u) return nullptr;
 
         uint32_t max_didx = 0u;
+        int32_t  max_lid  = -1;
         for (const OpDispatchRecord& op : ops) {
             max_didx = std::max(max_didx, op.dispatch_idx);
+            if (op.layer_idx > max_lid) max_lid = op.layer_idx;
         }
         pi.actions.resize(static_cast<size_t>(max_didx) + 1u);
+        if (max_lid >= 0) {
+            pi.overlap_layer_mask.assign(static_cast<size_t>(max_lid) + 1u, 0u);
+        }
+
+        // Index per-layer `moe_combine` and `moe_combine_shared` records for Plan B TP4 folding.
+        std::unordered_map<int32_t, size_t> comb_pos_by_layer;
+        std::unordered_map<int32_t, size_t> comb_sh_pos_by_layer;
+        if (eff_tp4) {
+            for (size_t oi = 0u; oi < ops.size(); ++oi) {
+                if (ops[oi].op_kind != StepOpKind::TPC || ops[oi].layer_idx < 0) continue;
+                if (ops[oi].op_name == kMoeCombineOpName) {
+                    comb_pos_by_layer[ops[oi].layer_idx] = oi;
+                } else if (ops[oi].op_name == kMoeCombineSharedOpName) {
+                    comb_sh_pos_by_layer[ops[oi].layer_idx] = oi;
+                }
+            }
+        }
 
         for (size_t i = 0u; i + 2u < ops.size(); ++i) {
             const OpDispatchRecord& r_up  = ops[i];
@@ -540,8 +793,22 @@ struct SharedMidFusedCache {
             // VMOE Mode 1 without FP8 deferred rescale: fail-closed leave untouched.
             if (layer_ov_mode == 1 && (!layer_ov_fp8 || !layer_ov_def)) continue;
 
-            const DenseFp8Cache::WeightEntry* up_entry = dense_fp8->find(lid, kSharedUpOpName);
-            const DenseFp8Cache::WeightEntry* dn_entry = dense_fp8->find(lid, kSharedDownOpName);
+            const DenseFp8Cache::WeightEntry* tp4_up = (eff_tp4 && layer_ov_mode == 0)
+                                                           ? dense_fp8->find_shared_tp4(lid, kSharedUpOpName)
+                                                           : nullptr;
+            const DenseFp8Cache::WeightEntry* tp4_dn = (eff_tp4 && layer_ov_mode == 0)
+                                                           ? dense_fp8->find_shared_tp4(lid, kSharedDownOpName)
+                                                           : nullptr;
+            const bool layer_use_tp4 = (tp4_up != nullptr && tp4_dn != nullptr &&
+                                        comb_pos_by_layer.count(lid) != 0u &&
+                                        comb_sh_pos_by_layer.count(lid) != 0u);
+            const bool layer_use_overlap = eff_overlap && layer_ov_mode == 0 &&
+                                           static_cast<size_t>(lid) < overlap_layer_mask_len &&
+                                           overlap_layer_mask[static_cast<size_t>(lid)] != 0u;
+            const bool use_disjoint = layer_use_tp4 || layer_use_overlap;
+
+            const DenseFp8Cache::WeightEntry* up_entry = layer_use_tp4 ? tp4_up : dense_fp8->find(lid, kSharedUpOpName);
+            const DenseFp8Cache::WeightEntry* dn_entry = layer_use_tp4 ? tp4_dn : dense_fp8->find(lid, kSharedDownOpName);
             if (up_entry == nullptr || dn_entry == nullptr) continue;
             if (dn_entry->k == 0u || (dn_entry->k % 32u) != 0u || up_entry->n != 2u * dn_entry->k) continue;
 
@@ -557,6 +824,14 @@ struct SharedMidFusedCache {
                 dense_fp8->scratch_scale_bytes < need_s ||
                 out_row_scale_bytes < need_s) {
                 continue;
+            }
+            if (use_disjoint) {
+                const uint64_t need_gu  = uint64_t(rows) * uint64_t(2u * inter) * sizeof(uint16_t);
+                const uint64_t need_out = uint64_t(rows) * uint64_t(dn_entry->n) * sizeof(uint16_t);
+                if (shared_gu_va == 0ULL || shared_gu_bytes < need_gu ||
+                    shared_out_va == 0ULL || shared_out_bytes < need_out) {
+                    continue;
+                }
             }
 
             // Bind MME A/C addresses for both shared_up and shared_down.
@@ -586,10 +861,20 @@ struct SharedMidFusedCache {
                 shared_mid_detail::block_va(t_out) != dn_a_va) {
                 continue;
             }
-            if (!shared_mid_detail::is_dense_2d(t_gu, 2u * inter, rows) ||
-                !shared_mid_detail::is_dense_2d(t_out, inter, rows)) {
-                continue;
+            if (layer_use_tp4) {
+                if (t_gu.dim_0_size < 2u * inter || t_gu.dim_1_size != rows ||
+                    t_out.dim_0_size < inter || t_out.dim_1_size != rows) {
+                    continue;
+                }
+            } else {
+                if (!shared_mid_detail::is_dense_2d(t_gu, 2u * inter, rows) ||
+                    !shared_mid_detail::is_dense_2d(t_out, inter, rows)) {
+                    continue;
+                }
             }
+
+            const uint64_t eff_up_c_va = use_disjoint ? shared_gu_va : up_c_va;
+            const uint64_t eff_dn_c_va = use_disjoint ? shared_out_va : dn_c_va;
 
             // Compile / fetch MME templates for shared_up (if Mode 0) and shared_down.
             const bool use_dual = allow_dual && (rows >= kDenseFp8DualMmeMinRows);
@@ -621,16 +906,16 @@ struct SharedMidFusedCache {
             // Build fused mid TPC launch params (`sh_gu + row_scale_up + c_scale_up -> a_f8_dn + row_scale_dn`).
             const ::ge::TpcLaunchParams mid_tpc = shared_mid_detail::make_shared_mid_f8_params(
                 kern_va, kern_hash, kern_small_vlm,
-                up_c_va, up_f8_rs_va, up_entry->c_scale_va,
+                eff_up_c_va, up_f8_rs_va, up_entry->c_scale_va,
                 df8_a_va, out_row_scale_va,
                 inter, rows, limit_bits, /*flags=*/0u);
 
             // Build `dsv4_shared_down` ops without input quant: [dn_mme, optional dn_rescale(out_row_scale_va)].
-            const bool defer_dn_rescale = DenseFp8Cache::can_fuse_shdown_combine(d, lid);
+            const bool defer_dn_rescale = layer_use_tp4 || DenseFp8Cache::can_fuse_shdown_combine(d, lid);
             std::vector<::ge::ChainOpSpec> dn_ops;
             dn_ops.reserve(3u);
             shared_mid_detail::append_fp8_mme_ops(
-                *dn_entry, *dn_tmpls, use_dual, rows, df8_a_va, dn_c_va,
+                *dn_entry, *dn_tmpls, use_dual, rows, df8_a_va, eff_dn_c_va,
                 ::ge::ChainBarrierMode::kWaitTpc, dn_ops);
             if (!defer_dn_rescale) {
                 ::ge::ChainOpSpec rop{};
@@ -639,7 +924,7 @@ struct SharedMidFusedCache {
                 rop.signal_after = true;
                 rop.tpc          = build_f8_post_mme_rescale_launch(
                     dense_fp8->row_va, dense_fp8->row_hash, dense_fp8->row_small_vlm,
-                    dn_c_va, dn_c_va, out_row_scale_va, dn_entry->c_scale_va,
+                    eff_dn_c_va, eff_dn_c_va, out_row_scale_va, dn_entry->c_scale_va,
                     dn_entry->n, rows, /*f32_in=*/false);
                 dn_ops.push_back(std::move(rop));
             } else {
@@ -670,8 +955,127 @@ struct SharedMidFusedCache {
                     up_ops.push_back(std::move(qop));
                 }
                 shared_mid_detail::append_fp8_mme_ops(
-                    *up_entry, *up_tmpls, use_dual, rows, up_f8_a_va, up_c_va,
+                    *up_entry, *up_tmpls, use_dual, rows, up_f8_a_va, eff_up_c_va,
                     skip_up_q ? ::ge::ChainBarrierMode::kNone : ::ge::ChainBarrierMode::kWaitTpc, up_ops);
+
+                if (layer_use_tp4 || layer_use_overlap) {
+                    SharedLayerBundle bundle{};
+                    bundle.valid      = true;
+                    bundle.use_tp4    = layer_use_tp4;
+                    bundle.overlapped = layer_use_overlap;
+                    bundle.layer_idx  = lid;
+                    bundle.inter      = inter;
+                    bundle.hidden     = dn_entry->n;
+                    bundle.rows       = rows;
+                    bundle.sh_out_va  = eff_dn_c_va;
+                    bundle.sh_rs_va   = out_row_scale_va;
+                    bundle.sh_cs_va   = dn_entry->c_scale_va;
+                    bundle.full_ops.reserve(up_ops.size() + 1u + a_dn.ops.size());
+                    for (const auto& cop : up_ops) bundle.full_ops.push_back(cop);
+                    {
+                        ::ge::ChainOpSpec mop{};
+                        mop.engine_group = ::ge::kScalGroupTpc;
+                        mop.wait_before  = ::ge::ChainBarrierMode::kWaitMme;
+                        mop.signal_after = true;
+                        mop.tpc          = mid_tpc;
+                        bundle.full_ops.push_back(std::move(mop));
+                    }
+                    for (const auto& cop : a_dn.ops) bundle.full_ops.push_back(cop);
+
+                    bool tp4_comb_ok = !layer_use_tp4;
+                    ::ge::TpcLaunchParams p_comb_fold{};
+                    ::ge::TpcLaunchParams p_comb_post{};
+                    const OpDispatchRecord* r_comb_ptr    = nullptr;
+                    const OpDispatchRecord* r_comb_sh_ptr = nullptr;
+                    if (layer_use_tp4) {
+                        r_comb_ptr    = &ops[comb_pos_by_layer[lid]];
+                        r_comb_sh_ptr = &ops[comb_sh_pos_by_layer[lid]];
+                        p_comb_fold.kernel_text_hbm_va = combine_tp4_va;
+                        p_comb_post.kernel_text_hbm_va = combine_tp4_va;
+                        if (bufs.tpc_params_cb(*r_comb_ptr, p_comb_fold, &berr) &&
+                            bufs.tpc_params_cb(*r_comb_sh_ptr, p_comb_post, &berr) &&
+                            p_comb_fold.tensors.size() >= 6u && !p_comb_fold.srfs.empty() &&
+                            p_comb_post.tensors.size() >= 6u && !p_comb_post.srfs.empty()) {
+                            patch_moe_combine_tp4_fold(p_comb_fold, bundle, combine_tp4_va, combine_tp4_hash,
+                                                       combine_tp4_small_vlm);
+                            patch_moe_combine_shared_tp4_post(p_comb_post, combine_tp4_va, combine_tp4_hash,
+                                                              combine_tp4_small_vlm);
+                            tp4_comb_ok = true;
+                        }
+                    }
+
+                    if (tp4_comb_ok) {
+                        auto make_absorb = [&](const OpDispatchRecord& rec) {
+                            SharedMidAction abs{};
+                            abs.kind         = SharedMidActionKind::kAbsorb;
+                            abs.layer_idx    = lid;
+                            abs.op_name_hash = shared_mid_detail::hash_str(rec.op_name);
+                            abs.sig          = shared_mid_detail::mix_u64(0x534D494441425332ULL,
+                                                                          static_cast<uint64_t>(rec.dispatch_idx));
+                            return abs;
+                        };
+                        pi.actions[r_up.dispatch_idx]  = make_absorb(r_up);
+                        pi.actions[r_act.dispatch_idx] = make_absorb(r_act);
+                        pi.actions[r_dn.dispatch_idx]  = make_absorb(r_dn);
+
+                        if (layer_use_tp4) {
+                            if (layer_use_overlap) {
+                                SharedMidAction a_cf{};
+                                a_cf.kind         = SharedMidActionKind::kFoldCombineOnly;
+                                a_cf.layer_idx    = lid;
+                                a_cf.op_name_hash = shared_mid_detail::hash_str(r_comb_ptr->op_name);
+                                a_cf.last_group   = ::ge::kScalGroupTpc;
+                                a_cf.mid_tpc      = std::move(p_comb_fold);
+                                a_cf.sig          = shared_mid_detail::hash_tpc_launch(
+                                    shared_mid_detail::mix_u64(0x534D494443463031ULL, static_cast<uint64_t>(lid)),
+                                    a_cf.mid_tpc);
+                                pi.actions[r_comb_ptr->dispatch_idx] = std::move(a_cf);
+                            } else {
+                                SharedMidAction a_pf{};
+                                a_pf.kind         = SharedMidActionKind::kPrependSharedAndFoldComb;
+                                a_pf.layer_idx    = lid;
+                                a_pf.op_name_hash = shared_mid_detail::hash_str(r_comb_ptr->op_name);
+                                a_pf.last_group   = ::ge::kScalGroupTpc;
+                                a_pf.ops          = bundle.full_ops;
+                                ::ge::ChainOpSpec cf_op{};
+                                cf_op.engine_group = ::ge::kScalGroupTpc;
+                                cf_op.wait_before  = (a_dn.last_group == ::ge::kScalGroupMme)
+                                                         ? ::ge::ChainBarrierMode::kWaitMme
+                                                         : ::ge::ChainBarrierMode::kWaitTpc;
+                                cf_op.signal_after = true;
+                                cf_op.tpc          = std::move(p_comb_fold);
+                                a_pf.ops.push_back(std::move(cf_op));
+                                a_pf.sig = shared_mid_detail::hash_chain_ops(
+                                    shared_mid_detail::mix_u64(0x534D494450463031ULL, static_cast<uint64_t>(lid)),
+                                    a_pf.ops);
+                                pi.actions[r_comb_ptr->dispatch_idx] = std::move(a_pf);
+                            }
+                            if (!defer_comb_direct_rx) {
+                                SharedMidAction a_cp{};
+                                a_cp.kind         = SharedMidActionKind::kCombineSharedTp4Post;
+                                a_cp.layer_idx    = lid;
+                                a_cp.op_name_hash = shared_mid_detail::hash_str(r_comb_sh_ptr->op_name);
+                                a_cp.last_group   = ::ge::kScalGroupTpc;
+                                a_cp.mid_tpc      = std::move(p_comb_post);
+                                a_cp.sig          = shared_mid_detail::hash_tpc_launch(
+                                    shared_mid_detail::mix_u64(0x534D494443503031ULL, static_cast<uint64_t>(lid)),
+                                    a_cp.mid_tpc);
+                                pi.actions[r_comb_sh_ptr->dispatch_idx] = std::move(a_cp);
+                            }
+                            ++pi.tp4_layers;
+                            pi.tp4_active = true;
+                        }
+                        if (layer_use_overlap && static_cast<size_t>(lid) < pi.overlap_layer_mask.size()) {
+                            pi.overlap_layer_mask[static_cast<size_t>(lid)] = 1u;
+                            ++pi.overlap_layers;
+                            pi.overlap_active = true;
+                        }
+                        pi.layer_bundles[lid] = std::move(bundle);
+                        ++pi.mode0_layers;
+                        if (skip_up_q) ++pi.skip_up_quant_layers;
+                        continue;
+                    }
+                }
 
                 SharedMidAction a_up{};
                 a_up.kind         = SharedMidActionKind::kUpNoRescale;
@@ -730,9 +1134,9 @@ struct SharedMidFusedCache {
             const uint32_t saved_launches = total_layers * 2u + pi.skip_up_quant_layers;
             std::fprintf(stderr,
                          "[INFO] dsv41 shared_mid_fused: active rows=%u mode0=%u overlap1=%u skip_up_q=%u "
-                         "(-%u TPC launches & -%u barriers/step)\n",
+                         "step_tp4=%u step_overlap=%u (-%u TPC launches & -%u barriers/step)\n",
                          rows, pi.mode0_layers, pi.overlap1_layers, pi.skip_up_quant_layers,
-                         saved_launches, saved_launches);
+                         pi.tp4_layers, pi.overlap_layers, saved_launches, saved_launches);
         }
         return pi.usable ? &pi : nullptr;
     }
@@ -789,7 +1193,9 @@ struct SharedMidFusedCache {
                     : shared_mid_detail::wait_for_prev_group(prev_group);
 
             if (act->kind == SharedMidActionKind::kMidFused ||
-                act->kind == SharedMidActionKind::kMidFusedWaitAll) {
+                act->kind == SharedMidActionKind::kMidFusedWaitAll ||
+                act->kind == SharedMidActionKind::kFoldCombineOnly ||
+                act->kind == SharedMidActionKind::kCombineSharedTp4Post) {
                 ::ge::ChainOpSpec top{};
                 top.engine_group = ::ge::kScalGroupTpc;
                 top.wait_before  = entry_wait;
@@ -797,8 +1203,7 @@ struct SharedMidFusedCache {
                 top.tpc          = act->mid_tpc;
                 out_ops.push_back(std::move(top));
             } else {
-                // kUpNoRescale or kDownNoQuant: copy prebuilt ops and stamp dynamic entry barrier on the
-                // leading op (and any SameGroupAsPrev Dual-MME twin at index 1).
+                // kUpNoRescale / kDownNoQuant / kPrependSharedAndFoldComb: copy prebuilt ops and stamp dynamic entry barrier.
                 const size_t base_idx = out_ops.size();
                 for (size_t k = 0u; k < act->ops.size(); ++k) {
                     ::ge::ChainOpSpec cop = act->ops[k];
@@ -846,7 +1251,9 @@ struct SharedMidFusedCache {
             }
             ::ge::DirectScalCard& dev = *pi_ptr->dev;
             if (act->kind == SharedMidActionKind::kMidFused ||
-                act->kind == SharedMidActionKind::kMidFusedWaitAll) {
+                act->kind == SharedMidActionKind::kMidFusedWaitAll ||
+                act->kind == SharedMidActionKind::kFoldCombineOnly ||
+                act->kind == SharedMidActionKind::kCombineSharedTp4Post) {
                 if (!dev.has_qman_chain_sync() || shared_mid_detail::family_timing_on()) {
                     return dev.launch_tpc_sync(act->mid_tpc, nullptr, err);
                 }
@@ -904,34 +1311,60 @@ struct SharedMidFusedCache {
             if (out_row_scale_alloc.valid()) {
                 dev.free_hbm(out_row_scale_alloc);
             }
+            if (shared_gu_alloc.valid()) {
+                dev.free_hbm(shared_gu_alloc);
+            }
+            if (shared_out_alloc.valid()) {
+                dev.free_hbm(shared_out_alloc);
+            }
             if (!kern_borrowed && kern.text_alloc.valid()) {
                 dev.free_hbm(kern.text_alloc);
             }
+            if (!combine_tp4_borrowed && combine_tp4_kern.text_alloc.valid()) {
+                dev.free_hbm(combine_tp4_kern.text_alloc);
+            }
         }
-        out_row_scale_alloc = ::ge::HbmAlloc{};
-        out_row_scale_va    = 0ULL;
-        out_row_scale_bytes = 0ULL;
-        kern                = RoceFp32Kernel{};
-        kern_borrowed       = false;
-        kern_va             = 0ULL;
-        kern_hash           = 0ULL;
-        kern_small_vlm      = false;
-        kern_tried          = false;
-        kern_ready          = false;
+        out_row_scale_alloc   = ::ge::HbmAlloc{};
+        out_row_scale_va      = 0ULL;
+        out_row_scale_bytes   = 0ULL;
+        shared_gu_alloc       = ::ge::HbmAlloc{};
+        shared_gu_va          = 0ULL;
+        shared_gu_bytes       = 0ULL;
+        shared_out_alloc      = ::ge::HbmAlloc{};
+        shared_out_va         = 0ULL;
+        shared_out_bytes      = 0ULL;
+        kern                  = RoceFp32Kernel{};
+        kern_borrowed         = false;
+        kern_va               = 0ULL;
+        kern_hash             = 0ULL;
+        kern_small_vlm        = false;
+        kern_tried            = false;
+        kern_ready            = false;
+        combine_tp4_kern      = RoceFp32Kernel{};
+        combine_tp4_borrowed  = false;
+        combine_tp4_va        = 0ULL;
+        combine_tp4_hash      = 0ULL;
+        combine_tp4_small_vlm = false;
+        combine_tp4_tried     = false;
+        combine_tp4_ready     = false;
     }
 };
 
 } // namespace banz::dsv41
 
 namespace banz::dsv41_weights {
+using ::banz::dsv41::SharedLayerBundle;
 using ::banz::dsv41::SharedMidAction;
 using ::banz::dsv41::SharedMidActionKind;
 using ::banz::dsv41::SharedMidFusedCache;
 using ::banz::dsv41::SharedMidFusedPlanIndex;
+using ::banz::dsv41::kCombineTp4KernelFile;
+using ::banz::dsv41::kCombineTp4KernelName;
 using ::banz::dsv41::kSharedActOpName;
 using ::banz::dsv41::kSharedDownOpName;
 using ::banz::dsv41::kSharedMidFusedKernelFile;
 using ::banz::dsv41::kSharedMidFusedKernelName;
 using ::banz::dsv41::kSharedUpOpName;
 using ::banz::dsv41::shared_mid_fused_on;
+using ::banz::dsv41::step_shared_overlap_on;
 } // namespace banz::dsv41_weights

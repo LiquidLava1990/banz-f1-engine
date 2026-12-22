@@ -2004,6 +2004,7 @@ struct DirectMtpDSparkCommitRequest {
     uint64_t                                      kv_pos_va       = 0ULL; // [rows] I32 (0 -> ws.positions_va)
     uint64_t                                      row_slots_va    = 0ULL; // [rows] I32 (0 -> ws.row_slots_va)
     std::array<uint64_t, kDirectMtpDSparkStages>  stage_win_kv_va{}; // 0 -> weights.stages[s].win_kv_base_va
+    uint32_t                                      commit_slot     = 0u; // Ping-pong Host-ECB slot [0..1] (0 races w/ async commit)
     bool                                          sync_after      = false; // false => zero host drains
 };
 
@@ -4002,10 +4003,10 @@ struct DirectMtpBucketState {
 };
 
 struct DirectMtpDSparkCommitBucketState {
-    uint32_t                        rows = 0u;
-    DirectMtpDSparkCommitSramLayout sram{};
-    PatchedMtpHostEcbChain          commit_chain{};
-    bool                            ready = false;
+    uint32_t                                 rows = 0u;
+    DirectMtpDSparkCommitSramLayout          sram{};
+    std::array<PatchedMtpHostEcbChain, 2>    commit_chains{}; // Double-buffered for race-free async ping-pong commit
+    bool                                     ready = false;
 };
 
 struct DirectMtpDSparkDraftBucketState {
@@ -4246,7 +4247,7 @@ public:
             bump(kv.second.lm_head_chain);
         }
         for (auto& kv : dspark_commit_buckets_) {
-            bump(kv.second.commit_chain);
+            for (auto& ch : kv.second.commit_chains) bump(ch);
         }
         for (auto& kv : dspark_draft_buckets_) {
             for (auto& ch : kv.second.stage_attn_chains) bump(ch);
@@ -4522,7 +4523,9 @@ public:
         }
         const auto ops = detail_mtp_dag::build_dspark_commit_chain_ops(
             rows, dims_, bs.sram, kernels_, mb, dspark_weights_, dspark_ws_);
-        if (!compile_and_register_chain(ops, bs.commit_chain, err)) return false;
+        for (uint32_t slot = 0u; slot < 2u; ++slot) {
+            if (!compile_and_register_chain(ops, bs.commit_chains[slot], err)) return false;
+        }
 
         bs.ready = true;
         dspark_commit_buckets_[rows] = std::move(bs);
@@ -4568,15 +4571,16 @@ public:
         }
 
         DirectMtpDSparkCommitBucketState& bs = it->second;
+        PatchedMtpHostEcbChain& ch           = bs.commit_chains[req.commit_slot & 1u];
         const auto t0 = std::chrono::steady_clock::now();
         size_t patched = 0u;
-        if (!bs.commit_chain.patch(pv, &patched)) {
+        if (!ch.patch(pv, &patched)) {
             if (err != nullptr) *err = "DirectMtpEngine DSpark commit Host-ECB patch failed";
             return false;
         }
         const auto t1 = std::chrono::steady_clock::now();
 
-        if (!backend_.launch_async_fn(bs.commit_chain.prepared, err)) return false;
+        if (!backend_.launch_async_fn(ch.prepared, err)) return false;
         uint32_t drains = 0u;
         if (req.sync_after) {
             if (!backend_.wait_chain_fn(cfg_.chain_timeout_ms, err)) return false;
@@ -4586,8 +4590,8 @@ public:
         out.bucket_rows      = req.rows;
         out.host_drains      = drains;
         out.chains_launched  = 1u;
-        out.tpc_ops_executed = bs.commit_chain.tpc_op_count;
-        out.mme_ops_executed = bs.commit_chain.mme_op_count;
+        out.tpc_ops_executed = ch.tpc_op_count;
+        out.mme_ops_executed = ch.mme_op_count;
         out.patch_sites      = patched;
         out.patch_us         = std::chrono::duration<double, std::micro>(t1 - t0).count();
         return true;

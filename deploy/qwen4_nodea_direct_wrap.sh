@@ -25,6 +25,8 @@ export BANZ_QWEN4_P3_GRP_MOE="${BANZ_QWEN4_P3_GRP_MOE:-0}"
 export BANZ_PROMPT_LOOKUP_FASTPATH="${BANZ_PROMPT_LOOKUP_FASTPATH:-0}"
 export BANZ_LM_HEAD_FP8="${BANZ_LM_HEAD_FP8:-1}"
 export BANZ_DF2_DRAFT_FP8="${BANZ_DF2_DRAFT_FP8:-0}"
+# No BF16 copy of slot 0's whole 524,288 token KV: 10.00 GiB back a card; its prefill reads INT4 KV as slots 1 to 7 do.
+export BANZ_INCR_KV_DEQ_MAX_GIB="${BANZ_INCR_KV_DEQ_MAX_GIB:-0}"
 export BANZ_DENSE_FP8_MME="${BANZ_DENSE_FP8_MME:-0}"
 export BANZ_QWEN4_SCAL_CFG=/mnt/fastmodels/banz-f1/deploy/dsv41/scal-ep4-direct.json
 export SCAL_CFG_OVERRIDE_PATH=/mnt/fastmodels/banz-f1/deploy/dsv41/scal-ep4-direct.json

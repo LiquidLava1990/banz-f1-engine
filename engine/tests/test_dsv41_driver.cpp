@@ -250,6 +250,68 @@ void check_engram_order(const std::string& repo) {
               ", collapse " + std::to_string(block) + ")");
 }
 
+// Under BANZ_DSV41_KV_QUANT=1, backbone plans keep the FP4 sink attention kernel while MtpDraft and MtpCommit
+// rebind ge::kAttnDecodeSinkKernel to the preserved BF16 MTP slot (DSpark rings stay BF16 with read_split=false).
+void check_fp4_mtp_sink_preservation(const std::string& repo) {
+    std::string err;
+    dw::RankDriver backbone, backbone_b2, draft, commit;
+    dw::DriverOptions ob = probe_options(repo, 0u);
+    ob.layers            = {0u};
+    ob.window            = {};
+    check(backbone.compile(ob, &err), "fp4/mtp test backbone compiles: " + err);
+    check(backbone_b2.compile(ob, &err), "fp4/mtp test backbone bucket 2 compiles: " + err);
+
+    dw::DriverOptions od = probe_options(repo, 0u);
+    od.graph             = dw::GraphKind::MtpDraft;
+    od.rows              = 6u;
+    od.layers.clear();
+    od.window            = {};
+    check(draft.compile(od, &err), "fp4/mtp test MtpDraft compiles: " + err);
+
+    dw::DriverOptions oc = probe_options(repo, 0u);
+    oc.graph             = dw::GraphKind::MtpCommit;
+    oc.rows              = 4u;
+    oc.layers.clear();
+    oc.window            = {};
+    check(commit.compile(oc, &err), "fp4/mtp test MtpCommit compiles: " + err);
+
+    ge::TpcKernelImage bf16_img{};
+    bf16_img.name       = ge::kAttnDecodeSinkBf16MtpKernel;
+    bf16_img.text_bytes.assign(256u, 0xAAu);
+    bf16_img.raw_size   = 256u;
+    const uint64_t bf16_va   = 0x200000ull;
+    const uint64_t bf16_hash = ge::TpcKernelRegistry::compute_code_hash(bf16_img);
+
+    ge::TpcKernelImage fp4_img{};
+    fp4_img.name       = ge::kAttnDecodeSinkKernel;
+    fp4_img.text_bytes.assign(256u, 0x55u);
+    fp4_img.raw_size   = 256u;
+    const uint64_t fp4_va   = 0x300000ull;
+    const uint64_t fp4_hash = ge::TpcKernelRegistry::compute_code_hash(fp4_img);
+
+    check(backbone.registry().register_image(bf16_img, bf16_va, &err, nullptr),
+          "register preserved BF16 MTP sink slot: " + err);
+    check(backbone.registry().register_image(fp4_img, fp4_va, &err, nullptr),
+          "register FP4 backbone sink slot: " + err);
+
+    check(backbone_b2.share_kernels(backbone, &err), "backbone bucket 2 shares kernels: " + err);
+    check(draft.share_kernels(backbone, &err), "MtpDraft shares kernels: " + err);
+    check(commit.share_kernels(backbone, &err), "MtpCommit shares kernels: " + err);
+
+    const auto* s_bb  = backbone.registry().find(ge::kAttnDecodeSinkKernel);
+    const auto* s_bb2 = backbone_b2.registry().find(ge::kAttnDecodeSinkKernel);
+    const auto* s_dr  = draft.registry().find(ge::kAttnDecodeSinkKernel);
+    const auto* s_cm  = commit.registry().find(ge::kAttnDecodeSinkKernel);
+    check(s_bb != nullptr && s_bb->hbm_va == fp4_va && s_bb->code_hash == fp4_hash,
+          "backbone retains FP4 sink attention kernel");
+    check(s_bb2 != nullptr && s_bb2->hbm_va == fp4_va && s_bb2->code_hash == fp4_hash,
+          "backbone bucket 2 retains FP4 sink attention kernel");
+    check(s_dr != nullptr && s_dr->hbm_va == bf16_va && s_dr->code_hash == bf16_hash,
+          "MtpDraft rebinds kAttnDecodeSinkKernel to preserved BF16 MTP slot");
+    check(s_cm != nullptr && s_cm->hbm_va == bf16_va && s_cm->code_hash == bf16_hash,
+          "MtpCommit rebinds kAttnDecodeSinkKernel to preserved BF16 MTP slot");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -263,6 +325,7 @@ int main(int argc, char** argv) {
     check_layer_choice(argv[1]);
     check_engram_step(argv[1]);
     check_engram_order(argv[1]);
+    check_fp4_mtp_sink_preservation(argv[1]);
     std::printf("test_dsv41_driver: %d checks, %d failures\n", g_checks, g_failures);
     return g_failures == 0 ? 0 : 1;
 }

@@ -33,10 +33,19 @@
 //   - bit 3 (8):  HCF_FLAG_POW2_SCALE     Use tight power-of-2 FP8 row scale instead of linear `amax/240`
 //   - bit 4 (16): HCF_FLAG_SKIP_MS        Skip writing `ms_or_rrms` (modes 0, 2)
 //   - bit 5 (32): HCF_FLAG_POST_BCAST     Identity `hc_res` (`y_i = x_i + post_i * h_sub`, modes 0, 2)
+//   - bit 6 (64): HCF_FLAG_DIRECT_RX_4    Direct-RX 4-bank AR fold: `h_sub` is 3D BF16 `[H, R, 4]`
+//                                         (arbitrary dim_2_stride, e.g. 60 KiB contiguous or 64 KiB
+//                                         small_rx_bank); computes canonical `bf16_rhne((((r0+r1)+r2)+r3))`
+//                                         in FP32 inside registers (0-ULP vs `banz_roce_reduce_bf16`).
+//   - bit 7 (128): HCF_FLAG_DIRECT_RX_3P  Direct-RX 1-self + 3-peer RoCE kSob AR fold: `h_sub` (T1) is
+//                                         2D BF16 `[H, R]` self partial, `h_peers` (T10) is 3D BF16
+//                                         `[H, R, 3]` contiguous peer RX banks in ascending peer order,
+//                                         and bits [9:8] carry `local_rank in [0..3]`. Computes exact
+//                                         canonical `bf16_rhne((((r0+r1)+r2)+r3))` in registers (0-ULP).
 //
-// Tensors (10 tensors, dim 0 fastest):
+// Tensors (10 tensors baseline; optional trailing T10 `h_peers` accessed ONLY when DIRECT_RX_3P):
 //   0 x_streams   BF16 [H, 4, R]        4-stream residual state (H % 128 == 0, H <= 8192; in-place)
-//   1 h_sub       BF16 [H, R]           Sublayer BF16 output (`fast_ar_recv_va` or HBM; unread mode 1)
+//   1 h_sub       BF16 [H, R] or [H, R, 4] Sublayer BF16 output (or 4 Direct-RX banks / self partial; unread mode 1)
 //   2 hc_post     FP32 [R, 4] or [4, R] Post-scatter weights (unread mode 1)
 //   3 hc_res      FP32 [R,16] or [16,R] 4x4 Sinkhorn mixing matrix [j*4 + i] (unread mode 1 / bcast)
 //   4 next_pre    FP32 [R, 4] or [4, R] Pre-collapse weights (unread mode 0)
@@ -45,6 +54,7 @@
 //   7 out_norm    BF16 [H, R]           Optional BF16 normed output (written iff WRITE_NORM && mode != 0)
 //   8 out_f8      FP8  [H, R]           Native Gaudi 2 FP8_143 activation codes (modes 1, 2)
 //   9 out_scale   FP32 [R] or [1, R]    Per-row FP32 activation scale (modes 1, 2)
+//  10 h_peers     BF16 [H, R, 3]        Optional 3 contiguous peer RX banks (accessed ONLY when DIRECT_RX_3P)
 //
 // SRFs (5 scalar arguments):
 //   0 mode        int    0 = post+ms/rrms, 1 = pre+norm+fp8, 2 = full fused post+ms/rrms+pre+norm+fp8
@@ -70,6 +80,10 @@
 #define HCF_FLAG_POW2_SCALE  (1 << 3)
 #define HCF_FLAG_SKIP_MS     (1 << 4)
 #define HCF_FLAG_POST_BCAST  (1 << 5)
+#define HCF_FLAG_DIRECT_RX_4      (1 << 6)
+#define HCF_FLAG_DIRECT_RX_3P     (1 << 7)
+#define HCF_FLAG_LOCAL_RANK_SHIFT 8
+#define HCF_FLAG_LOCAL_RANK_MASK  (3 << HCF_FLAG_LOCAL_RANK_SHIFT)
 
 #define HCF_MAX_TILES        64
 #define HCF_FP8_MAX          240.0f
@@ -81,8 +95,10 @@
    SW_DUAL_GROUP3_EN)
 
 // 38 KiB static VLM (fits comfortably inside Gaudi 2 64 KiB VLM with 0 spills).
+#ifndef BANZ_HCF_NO_MAIN
 static __local__ bfloat128 g_hcf_y[HCF_MAX_TILES];
 static __local__ bfloat128 g_hcf_w[HCF_MAX_TILES];
+#endif
 static __local__ float64   g_hcf_res_v[16];
 static __local__ float64   g_hcf_qp_v[8];
 
@@ -174,6 +190,11 @@ static inline void hcf_load_row_coeffs(tensor hc_post,
   }
 }
 
+#ifndef HCF_COLLAPSE_HALF
+#define HCF_COLLAPSE_HALF(X0, X1, X2, X3, P0, P1, P2, P3) \
+  v_f32_mac_b((X3), (P3), v_f32_mac_b((X2), (P2), v_f32_mac_b((X1), (P1), (X0) * (P0), 0), 0), 0)
+#endif
+
 typedef struct {
   bfloat128 collapsed;
   float128  xsq;
@@ -183,9 +204,13 @@ typedef struct {
 // and optionally collapse the updated BF16 streams with `next_pre` in registers.
 static inline hcf_tile_res_t hcf_update_tile128(tensor x_streams,
                                                 tensor h_sub,
+                                                tensor h_peers,
                                                 const int col,
                                                 const int r,
                                                 const int bcast_only,
+                                                const int direct_rx_4,
+                                                const int direct_rx_3p,
+                                                const int local_rank,
                                                 const int do_ms,
                                                 const int do_collapse,
                                                 float128 xsq) {
@@ -194,7 +219,42 @@ static inline hcf_tile_res_t hcf_update_tile128(tensor x_streams,
   const int5 ix2 = {col, 2, r, 0, 0};
   const int5 ix3 = {col, 3, r, 0, 0};
 
-  const float128 hv = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b((int5){col, r, 0, 0, 0}, h_sub));
+  float128 hv;
+  if (direct_rx_4) {
+    const float128 r0 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b((int5){col, r, 0, 0, 0}, h_sub, SW_L0CS));
+    const float128 r1 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b((int5){col, r, 1, 0, 0}, h_sub, SW_L0CS));
+    const float128 r2 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b((int5){col, r, 2, 0, 0}, h_sub, SW_L0CS));
+    const float128 r3 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b((int5){col, r, 3, 0, 0}, h_sub, SW_L0CS));
+    float128 acc = {r0.v1 + r1.v1, r0.v2 + r1.v2};
+    acc.v1 = acc.v1 + r2.v1;
+    acc.v2 = acc.v2 + r2.v2;
+    acc.v1 = acc.v1 + r3.v1;
+    acc.v2 = acc.v2 + r3.v2;
+    hv = v_convert_bf16_to_f32_all_b(convert_float128_to_bfloat128(acc, SW_RHNE));
+  } else if (direct_rx_3p) {
+    const float128 sv = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b((int5){col, r, 0, 0, 0}, h_sub, SW_L0CS));
+    const float128 p0 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b((int5){col, r, 0, 0, 0}, h_peers, SW_L0CS));
+    const float128 p1 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b((int5){col, r, 1, 0, 0}, h_peers, SW_L0CS));
+    const float128 p2 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b((int5){col, r, 2, 0, 0}, h_peers, SW_L0CS));
+    float128 r0, r1, r2, r3;
+    if (local_rank == 0) {
+      r0 = sv; r1 = p0; r2 = p1; r3 = p2;
+    } else if (local_rank == 1) {
+      r0 = p0; r1 = sv; r2 = p1; r3 = p2;
+    } else if (local_rank == 2) {
+      r0 = p0; r1 = p1; r2 = sv; r3 = p2;
+    } else {
+      r0 = p0; r1 = p1; r2 = p2; r3 = sv;
+    }
+    float128 acc = {r0.v1 + r1.v1, r0.v2 + r1.v2};
+    acc.v1 = acc.v1 + r2.v1;
+    acc.v2 = acc.v2 + r2.v2;
+    acc.v1 = acc.v1 + r3.v1;
+    acc.v2 = acc.v2 + r3.v2;
+    hv = v_convert_bf16_to_f32_all_b(convert_float128_to_bfloat128(acc, SW_RHNE));
+  } else {
+    hv = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b((int5){col, r, 0, 0, 0}, h_sub));
+  }
   const float128 s0 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(ix0, x_streams));
   const float128 s1 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(ix1, x_streams));
   const float128 s2 = v_convert_bf16_to_f32_all_b(v_bf16_ld_tnsr_b(ix2, x_streams));
@@ -261,8 +321,8 @@ static inline hcf_tile_res_t hcf_update_tile128(tensor x_streams,
     const float128 xf3 = v_convert_bf16_to_f32_all_b(xb3);
     const float64 p0 = g_hcf_qp_v[4], p1 = g_hcf_qp_v[5], p2 = g_hcf_qp_v[6], p3 = g_hcf_qp_v[7];
     float128 col_f;
-    col_f.v1 = v_f32_mac_b(xf3.v1, p3, v_f32_mac_b(xf2.v1, p2, v_f32_mac_b(xf1.v1, p1, xf0.v1 * p0, 0), 0), 0);
-    col_f.v2 = v_f32_mac_b(xf3.v2, p3, v_f32_mac_b(xf2.v2, p2, v_f32_mac_b(xf1.v2, p1, xf0.v2 * p0, 0), 0), 0);
+    col_f.v1 = HCF_COLLAPSE_HALF(xf0.v1, xf1.v1, xf2.v1, xf3.v1, p0, p1, p2, p3);
+    col_f.v2 = HCF_COLLAPSE_HALF(xf0.v2, xf1.v2, xf2.v2, xf3.v2, p0, p1, p2, p3);
     out.collapsed = convert_float128_to_bfloat128(col_f, SW_RHNE);
   } else {
     out.collapsed = (bfloat128)(bf16)0.0f;
@@ -283,6 +343,7 @@ static inline bfloat128 hcf_collapse_tile128(tensor x_streams, const int col, co
   return convert_float128_to_bfloat128(col_f, SW_RHNE);
 }
 
+#ifndef BANZ_HCF_NO_MAIN
 // Pass 2: RMSNorm + optional BF16 write + single-rounded `FP8_143` quant from VLM `g_hcf_y` & `g_hcf_w`.
 static inline void hcf_emit_norm_fp8(tensor out_norm,
                                      tensor out_f8,
@@ -358,6 +419,7 @@ void main(tensor x_streams,
           tensor out_norm,
           tensor out_f8,
           tensor out_scale,
+          tensor h_peers,
           int mode,
           int flags,
           float rms_eps,
@@ -385,8 +447,14 @@ void main(tensor x_streams,
   const int pow2_scale = (flags & HCF_FLAG_POW2_SCALE) ? 1 : 0;
   const int do_post    = (mode != 1) ? 1 : 0;
   const int do_pre     = (mode != 0) ? 1 : 0;
-  const int do_ms      = (do_post && !(flags & HCF_FLAG_SKIP_MS)) ? 1 : 0;
-  const int bcast_only = (flags & HCF_FLAG_POST_BCAST) ? 1 : 0;
+  const int do_ms       = (do_post && !(flags & HCF_FLAG_SKIP_MS)) ? 1 : 0;
+  const int bcast_only  = (flags & HCF_FLAG_POST_BCAST) ? 1 : 0;
+  const int direct_rx_4  = (flags & HCF_FLAG_DIRECT_RX_4) ? 1 : 0;
+  const int direct_rx_3p = (flags & HCF_FLAG_DIRECT_RX_3P) ? 1 : 0;
+  const int local_rank   = (flags & HCF_FLAG_LOCAL_RANK_MASK) >> HCF_FLAG_LOCAL_RANK_SHIFT;
+  if (do_post && direct_rx_4 && direct_rx_3p) return;
+  if (do_post && direct_rx_4 && (int)get_dim_size(h_sub, 2) < 4) return;
+  if (do_post && direct_rx_3p && (int)get_dim_size(h_peers, 2) < 3) return;
 
   const int ms_is_2d = (do_ms && (int)get_dim_size(ms_or_rrms, 1) > 1) ? 1 : 0;
   const int sc_is_2d = (do_pre && (int)get_dim_size(out_scale, 1) > 1) ? 1 : 0;
@@ -422,7 +490,7 @@ void main(tensor x_streams,
       bfloat128 b0;
       if (do_post) {
         const hcf_tile_res_t res = hcf_update_tile128(
-            x_streams, h_sub, col, r, bcast_only, do_ms, do_pre, xsq);
+            x_streams, h_sub, h_peers, col, r, bcast_only, direct_rx_4, direct_rx_3p, local_rank, do_ms, do_pre, xsq);
         b0  = res.collapsed;
         xsq = res.xsq;
       } else {
@@ -460,3 +528,4 @@ void main(tensor x_streams,
     }
   }
 }
+#endif

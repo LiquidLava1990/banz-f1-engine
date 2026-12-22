@@ -4,6 +4,8 @@
 // checked(): Rule::t passes a view through as given, so a view of another dtype or shape would bind silently.
 #include "tpc_arg_bind_rule.hpp"
 
+#include "banz/dsv41_kv_quant.hpp"
+
 #include <cmath>
 #include <cstddef>
 #include <string>
@@ -327,8 +329,10 @@ void rule_dsv41_csa_pool(Rule& r) {
 }
 
 // The KV write's sizes: width, mode and ratio from its node; rows a ring or block and chat slots or blocks from dst.
+// `fp4`: the compressed rows go into FP4 pages (dsv41_kv_quant.hpp), dst U8 [256, lines, 1, pages].
 struct KvWriteDims {
     uint32_t width = 0u, mode = 0u, ratio = 0u, rows = 0u, blocks = 0u;
+    bool     fp4 = false;
 };
 
 // The ring (mode 0) must hold the window; a compressed block (mode 1) holds 128 / ratio rows, a ratio of 1, 2, 4 or
@@ -358,7 +362,11 @@ std::string kv_write_dims(const Rule& r, KvWriteDims& d) {
     if (d.width == 0u || d.width % 128u != 0u) {
         return "KV write width " + std::to_string(d.width) + " is not a positive multiple of 128";
     }
-    if (dst->dtype != kBf16 || dst->size[0] != d.width || dst->size[2] != 1u || d.rows == 0u || d.blocks == 0u) {
+    d.fp4 = d.mode == 1u && dst->dtype == kU8 && (d.width == 512u || d.width == 128u);
+    if (d.fp4) d.rows = d.width == 512u ? dsv41::kvq_latent_rows(d.rows) : dsv41::kvq_key_rows(d.rows);
+    const uint32_t dim0 = d.fp4 ? dsv41::kKvqLine : d.width;
+    if ((dst->dtype != kBf16 && !d.fp4) || dst->size[0] != dim0 || dst->size[2] != 1u || d.rows == 0u ||
+        d.blocks == 0u) {
         return "view 'dst' is " + shape_text(*dst) + "; the kernel needs BF16 [" + std::to_string(d.width) +
                ", B, 1, N]";
     }
@@ -395,7 +403,7 @@ void rule_dsv41_kv_write(Rule& r) {
     r.view("dst");
     r.i32_fixed("mode", static_cast<int32_t>(d.mode));
     r.i32_fixed("ratio", static_cast<int32_t>(d.ratio));
-    r.space2_1wave(d.width / 128u, t);
+    r.space2_1wave(d.fp4 ? 1u : d.width / 128u, t);  // an FP4 row packs whole
 }
 
 } // namespace

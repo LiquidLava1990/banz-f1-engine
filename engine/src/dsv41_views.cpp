@@ -2,10 +2,12 @@
 // The External views of one DeepSeek V4.1 1214 step (dsv41_views.hpp).
 #include "banz/dsv41_views.hpp"
 
+#include "banz/dsv41_kv_quant.hpp"
 #include "banz/step_executor.hpp"
 
 #include <algorithm>
 #include <cstring>
+#include <numeric>
 #include <unordered_map>
 #include <unordered_set>
 #include <string>
@@ -69,6 +71,18 @@ binders::TensorArg ring_view(const DenseKvVa& kv) {
                                       kv.kv_row * kv.ring, slot_elems);
 }
 
+// One kv source's blocks over the FP4 pages: U8 {256, lines, 1, pages}, `page_bytes` from one page to the next.
+binders::TensorArg page_view(uint64_t va, uint32_t lines, uint32_t pages, uint32_t page_bytes) {
+    return binders::tensor_4d_strided(va, ge::kTpcDtUint8, kKvqLine, lines, 1u, pages, kKvqLine, kKvqLine * lines,
+                                      page_bytes);
+}
+
+// The compressed rows layer `kv` reads or writes, `rows` rows a block: its FP4 pages, or the whole BF16 pool.
+binders::TensorArg latent_view(const DenseKvVa& kv, uint32_t rows) {
+    if (kv.comp_va != 0u) return page_view(kv.comp_va, kvq_latent_lines(rows), kv.comp_pages, kv.page_bytes);
+    return binders::tensor_4d(kv.pool_va, ge::kTpcDtBf16, kv.kv_row, rows, 1u, kv.pool_rows / rows);
+}
+
 bool provide_kv(const StepViews& v, const OpDispatchRecord& rec, uint32_t rows, binders::TensorTable& table,
                 std::string* err) {
     for (const DenseKvVa& kv : v.kv) {
@@ -80,8 +94,7 @@ bool provide_kv(const StepViews& v, const OpDispatchRecord& rec, uint32_t rows, 
                                  " row blocks (" + std::to_string(kv.table_rows) + " table rows, " +
                                  std::to_string(kv.pool_rows) + " pool rows)");
         }
-        const binders::TensorArg cache =
-            binders::tensor_4d(kv.pool_va, ge::kTpcDtBf16, kv.kv_row, block, 1u, kv.pool_rows / block);
+        const binders::TensorArg cache = latent_view(kv, block);
         table.view("k_cache", cache).view("v_cache", cache).i32("flags", 1 << 18);
         table.view("block_tables", binders::tensor_2d(kv.block_va, ge::kTpcDtInt32, kv.read_blocks, rows));
         table.va("seq_meta", kv.meta_va).va("mask_or_indices", kv.mask_va);
@@ -135,8 +148,10 @@ bool key_views(const IndexerVa& x, uint32_t rows, const char* pool, binders::Ten
                              "tables of " + std::to_string(rows) + " rows (" + std::to_string(x.blocks) + " blocks, " +
                              std::to_string(x.table_rows) + " table rows)");
     }
-    const uint32_t pool_blocks = x.blocks * std::max(1u, x.slots);  // every chat slot's blocks, slot-major
-    table.view(pool, binders::tensor_4d(x.keys_va, ge::kTpcDtBf16, x.head_dim, per_block, 1u, pool_blocks));
+    const uint32_t slice       = x.slice_blocks > 0u ? x.slice_blocks : x.blocks;
+    const uint32_t pool_blocks = slice * std::max(1u, x.slots);  // every chat slot's blocks, slot-major
+    table.view(pool, x.pages > 0u ? page_view(x.keys_va, kvq_key_lines(per_block), x.pages, x.page_bytes)
+                                  : binders::tensor_4d(x.keys_va, ge::kTpcDtBf16, x.head_dim, per_block, 1u, pool_blocks));
     table.view("block_tables", binders::tensor_2d(x.table_va, ge::kTpcDtInt32, x.blocks, rows));
     return true;
 }
@@ -190,12 +205,14 @@ struct PoolRegion {
     uint32_t rows  = 0u;
 };
 
-std::vector<PoolRegion> pool_regions(const std::vector<DenseKvVa>& layers, uint32_t groups) {
+std::vector<PoolRegion> pool_regions(const std::vector<DenseKvVa>& layers, uint32_t groups, KvRoom room) {
     std::vector<PoolRegion> out;
     for (size_t i = 0; i < layers.size(); ++i) {
         out.push_back({i, true, ge::kDsv41KvBlockTokens});
         const uint32_t ratio = layers[i].ratio;
-        if (ratio > 0u) out.push_back({i, false, compressed_blocks(groups, ratio) * (ge::kDsv41KvBlockTokens / ratio)});
+        if (ratio == 0u) continue;
+        const uint32_t rows = room == KvRoom::Tokens ? (groups + ratio - 1u) / ratio : groups;
+        out.push_back({i, false, compressed_blocks(rows, ratio) * (ge::kDsv41KvBlockTokens / ratio)});
     }
     return out;
 }
@@ -211,8 +228,21 @@ std::vector<int32_t> region_blocks(uint32_t first, uint32_t rows, uint32_t block
 // Layer i's read table: its ring's blocks in order (none on a compressed layer under the read split, which reads the
 // ring as win_cache; a window layer keeps them, unread there), then a compressed layer's kv source's compressed blocks
 // (`comp` rows from pool row `at`, the source's write order). False when the source is missing or reads another ratio.
+// One launch row's table over shared pages: entry j is page j's block, from the blocks `slice` of slot slice 0 and
+// slices `stride` blocks apart; -1 past the slot's pages.
+std::vector<int32_t> paged_table(const std::vector<int32_t>& slice, uint32_t stride, const SlotPages& paged) {
+    std::vector<int32_t> out(paged.width, -1);
+    const int32_t        n    = static_cast<int32_t>(slice.size());
+    const size_t         used = n > 0 ? std::min<size_t>(paged.width, paged.pages.size()) : 0u;
+    for (size_t j = 0; j < used; ++j) {
+        const int32_t p = paged.pages[j];
+        if (p >= 0) out[j] = slice[static_cast<size_t>(p % n)] + p / n * static_cast<int32_t>(stride);
+    }
+    return out;
+}
+
 // The tables of sink layer i (views.kv[i], pool index i) for `slot`: its read table, and a kv source's write table.
-bool layer_slot_tables(const DenseKvVa& kv, const KvPoolLayout& pool, size_t i, uint32_t slot,
+bool layer_slot_tables(const DenseKvVa& kv, const KvPoolLayout& pool, size_t i, uint32_t slot, const SlotPages* paged,
                        std::vector<TableWrite>& out, std::string* err) {
     const uint32_t read = read_block_rows(kv), write = kv.ratio > 0u ? ge::kDsv41KvBlockTokens / kv.ratio : 1u;
     if (slot >= std::max(1u, kv.slots) || i >= pool.read.size() || pool.rows % read != 0u || pool.rows % write != 0u) {
@@ -220,23 +250,36 @@ bool layer_slot_tables(const DenseKvVa& kv, const KvPoolLayout& pool, size_t i, 
                              " of " + std::to_string(kv.slots) + " on a pool of " + std::to_string(pool.rows) +
                              " rows a slot");
     }
-    out.push_back({kv.block_va, slot_table(pool.read[i], slot, pool.rows, read)});
+    const bool shared = paged != nullptr && reads_compressed(kv);
+    if (shared && !split_layer(kv)) {
+        return fail(err, "dsv41 views: layer " + std::to_string(kv.layer) + " reads shared pages only under the read split");
+    }
+    // Blocks from one slot's slice to the next: its share of the pool, or of the FP4 pages, whose tables name pages.
+    const bool     fp4     = kv.comp_va != 0u;
+    const uint32_t read_n  = fp4 ? static_cast<uint32_t>(pool.read[i].size()) : pool.rows / read;
+    const uint32_t write_n = fp4 ? static_cast<uint32_t>(pool.write[i].size()) : pool.rows / write;
+    out.push_back({kv.block_va, shared ? paged_table(pool.read[i], read_n, *paged)
+                                       : slot_table(pool.read[i], slot, read_n, 1u)});
     if (kv.table_va != 0u && !pool.write[i].empty()) {
-        out.push_back({kv.table_va, slot_table(pool.write[i], slot, pool.rows, write)});
+        out.push_back({kv.table_va, shared ? paged_table(pool.write[i], write_n, *paged)
+                                           : slot_table(pool.write[i], slot, write_n, 1u)});
     }
     return true;
 }
 
 // The identity table of an owned index key pool `x` (its kv source's own) for `slot`.
-bool key_slot_table(const IndexerVa& x, uint32_t slot, std::vector<TableWrite>& out, std::string* err) {
+bool key_slot_table(const IndexerVa& x, uint32_t slot, const SlotPages* paged, std::vector<TableWrite>& out,
+                    std::string* err) {
     const uint32_t per_block = x.ratio > 0u ? ge::kDsv41KvBlockTokens / x.ratio : 0u;
     if (per_block == 0u || slot >= std::max(1u, x.slots)) {
         return fail(err, "dsv41 views: layer " + std::to_string(x.layer) + "'s index keys have no slot " +
                              std::to_string(slot) + " of " + std::to_string(x.slots));
     }
-    std::vector<int32_t> identity(x.blocks);
-    for (uint32_t b = 0; b < x.blocks; ++b) identity[b] = static_cast<int32_t>(b);
-    out.push_back({x.table_va, slot_table(identity, slot, x.blocks * per_block, per_block)});
+    const uint32_t       slice = x.slice_blocks > 0u ? x.slice_blocks : x.blocks;
+    std::vector<int32_t> identity(slice);
+    for (uint32_t b = 0; b < slice; ++b) identity[b] = static_cast<int32_t>(b);
+    out.push_back({x.table_va, paged != nullptr ? paged_table(identity, slice, *paged)
+                                                : slot_table(identity, slot, slice * per_block, per_block)});
     return true;
 }
 
@@ -305,13 +348,13 @@ bool reads_compressed(const DenseKvVa& kv) noexcept {
 }
 
 bool kv_pool_layout(const std::vector<DenseKvVa>& layers, uint32_t groups, bool permuted, KvPoolLayout& out,
-                    std::string* err) {
+                    std::string* err, KvRoom room) {
     out = KvPoolLayout{};
     out.ring_row.assign(layers.size(), 0u);
     out.read.assign(layers.size(), {});
     out.write.assign(layers.size(), {});
     std::vector<uint32_t>   at(layers.size(), 0u), comp(layers.size(), 0u);
-    std::vector<PoolRegion> regions = pool_regions(layers, groups);
+    std::vector<PoolRegion> regions = pool_regions(layers, groups, room);
     if (permuted) std::reverse(regions.begin(), regions.end());
     for (const PoolRegion& g : regions) {
         (g.ring ? out.ring_row[g.layer] : at[g.layer]) = out.rows;
@@ -340,6 +383,32 @@ std::vector<int32_t> repeat_rows(const std::vector<int32_t>& table, uint32_t row
     return out;
 }
 
+bool kv_page_layout(const std::vector<DenseKvVa>& layers, KvPageLayout& out, std::string* err) {
+    out = KvPageLayout{};
+    for (const DenseKvVa& kv : layers) {
+        if (kv.ratio == 0u) continue;
+        const uint32_t rows = ge::kDsv41KvBlockTokens / kv.ratio;
+        if (kv.kv_row != 512u || kvq_latent_rows(kvq_latent_lines(rows)) != rows) {
+            return fail(err, "dsv41 views: FP4 pages take rows of 512 at ratio 1 or 2, layer " +
+                                 std::to_string(kv.layer) + " writes " + std::to_string(kv.kv_row) + " at ratio " +
+                                 std::to_string(kv.ratio));
+        }
+        const uint32_t key = out.bytes + kvq_latent_lines(rows) * kKvqLine;
+        out.sources.push_back({kv.layer, out.bytes, key});
+        out.bytes = key + kvq_key_lines(rows) * kKvqLine;
+    }
+    return !out.sources.empty() || fail(err, "dsv41 views: FP4 pages need a kv source layer");
+}
+
+void page_tables(const std::vector<DenseKvVa>& layers, uint32_t pages, KvPoolLayout& pool) {
+    std::vector<int32_t> in_order(pages);
+    std::iota(in_order.begin(), in_order.end(), 0);
+    for (size_t i = 0; i < layers.size(); ++i) {
+        if (reads_compressed(layers[i])) pool.read[i] = in_order;
+        if (layers[i].ratio > 0u) pool.write[i] = in_order;
+    }
+}
+
 bool kv_write_views(const DenseKvVa& kv, const ge::OpKvWritePayload& kp, uint32_t rows, binders::TensorTable& table,
                     std::string* err) {
     const std::string tag = "dsv41 views: layer " + std::to_string(kv.layer) + "'s KV write";
@@ -358,8 +427,7 @@ bool kv_write_views(const DenseKvVa& kv, const ge::OpKvWritePayload& kp, uint32_
                              std::to_string(kv.table_rows) + " table rows, " + std::to_string(kv.pool_rows) +
                              " pool rows)");
     }
-    const uint32_t blocks = kv.pool_rows / per_block;
-    table.view("dst", binders::tensor_4d(kv.pool_va, ge::kTpcDtBf16, kv.kv_row, per_block, 1u, blocks));
+    table.view("dst", latent_view(kv, per_block));
     table.view("block_tables", binders::tensor_2d(kv.table_va, ge::kTpcDtInt32, kv.write_blocks, rows));
     return true;
 }
@@ -439,12 +507,12 @@ std::vector<int32_t> slot_table(const std::vector<int32_t>& table, uint32_t slot
 }
 
 bool slot_tables(const StepViews& views, const KvPoolLayout& pool, uint32_t slot, std::vector<TableWrite>& out,
-                 std::string* err) {
+                 std::string* err, const SlotPages* paged) {
     out.clear();
     std::unordered_set<uint64_t> seen_va;
     for (size_t i = 0; i < views.kv.size(); ++i) {
         const size_t before = out.size();
-        if (!layer_slot_tables(views.kv[i], pool, i, slot, out, err)) return false;
+        if (!layer_slot_tables(views.kv[i], pool, i, slot, paged, out, err)) return false;
         size_t w = before;
         for (size_t k = before; k < out.size(); ++k) {
             if (out[k].va == 0u || seen_va.insert(out[k].va).second) {
@@ -456,7 +524,7 @@ bool slot_tables(const StepViews& views, const KvPoolLayout& pool, uint32_t slot
     }
     for (const IndexerVa& x : views.indexer) {
         const size_t before = out.size();
-        if (x.key_source == x.layer && !key_slot_table(x, slot, out, err)) return false;
+        if (x.key_source == x.layer && !key_slot_table(x, slot, paged, out, err)) return false;
         size_t w = before;
         for (size_t k = before; k < out.size(); ++k) {
             if (out[k].va == 0u || seen_va.insert(out[k].va).second) {

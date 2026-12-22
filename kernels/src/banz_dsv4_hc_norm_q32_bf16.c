@@ -1030,6 +1030,7 @@ static inline void hcn_write_f8(tensor weight, tensor out, tensor out_q, tensor 
 }
 #endif
 
+#ifndef BANZ_HCN_NO_MAIN
 void main(tensor x, tensor pre, tensor weight, tensor out, tensor out_q,
           tensor mixes_t, tensor ms, tensor scale, tensor base,
           tensor pre_out, tensor post_out, tensor comb_out,
@@ -1113,3 +1114,4 @@ void main(tensor x, tensor pre, tensor weight, tensor out, tensor out_q,
     }
   }
 }
+#endif

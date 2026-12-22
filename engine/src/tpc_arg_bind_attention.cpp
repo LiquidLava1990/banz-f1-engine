@@ -84,6 +84,12 @@ bool bind_decode_outputs(Rule& r, bool unnormalized, const DecodeBox& box, uint3
     return true;
 }
 
+// Values of one row under cache view `t`: its dim 0; the node's head_dim without a view, or over FP4 pages
+// (banz/dsv41_kv_quant.hpp), whose dim 0 is a line of bytes.
+uint32_t cache_row_width(const TensorArg* t, uint32_t head_dim) noexcept {
+    return t == nullptr || t->dtype == kU8 ? head_dim : t->size[0];
+}
+
 // GLM MLA + DSA decode (banz_glm53_runner.cpp:21114), Qwen prefill attention (banz_qwen4_runner.cpp:18691).
 // q is K-wide (d_qk); the output is V-wide (d_v) and its dtype follows the effective emit_unnormalized.
 void rule_mla_dsa_attn_decode(Rule& r) {
@@ -92,8 +98,8 @@ void rule_mla_dsa_attn_decode(Rule& r) {
     const TensorArg* vc = r.peek("v_cache");
     if (!ap) return r.fail("needs an OpAttention node");
     const uint32_t heads   = ap->num_q_heads_local, mb = r.in.seqs;
-    const uint32_t width   = kc ? kc->size[0] : ap->head_dim;
-    const uint32_t v_width = vc ? vc->size[0] : ap->head_dim;
+    const uint32_t width   = cache_row_width(kc, ap->head_dim);
+    const uint32_t v_width = cache_row_width(vc, ap->head_dim);
     const int32_t  mode    = kernel_mask_mode(ap->mask_mode);
     const bool     unnorm  = r.fact_u32("emit_unnormalized", ap->emit_unnormalized ? 1u : 0u) != 0u;
     r.t("q", tensor_3d(0, kBf16, width, heads, mb));
@@ -219,8 +225,8 @@ void rule_mla_dsa_attn_decode_sink(Rule& r) {
         const TensorArg* vc = r.peek("v_cache");
         const uint32_t heads = ap->num_q_heads_local, mb = r.in.seqs;
         const uint32_t h_kv  = std::max(1u, ap->num_kv_heads_local);
-        const uint32_t d_qk  = kc ? kc->size[0] : ap->head_dim;
-        const uint32_t d_v   = vc ? vc->size[0] : ap->head_dim;
+        const uint32_t d_qk  = cache_row_width(kc, ap->head_dim);
+        const uint32_t d_v   = cache_row_width(vc, ap->head_dim);
         const SinkDecodeBox box = sink_decode_box(heads, h_kv, mb, d_qk, d_v);
         r.space({heads, mb, 1u}, {box.box_h, box.box_t, 1u});
     }

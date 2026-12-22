@@ -888,7 +888,7 @@ bool TpcKernelRegistry::register_image(const TpcKernelImage& img,
                                        DirectScalCard* card) {
     auto it = slots_.find(img.name);
     if (it == slots_.end()) {
-        if (is_optional_tpc_kernel(img.name)) {
+        if (is_optional_tpc_kernel(img.name) || img.name == kAttnDecodeSinkBf16MtpKernel) {
             TpcKernelSlot opt_slot{};
             opt_slot.name = img.name;
             it = slots_.emplace(img.name, std::move(opt_slot)).first;

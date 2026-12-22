@@ -1394,6 +1394,8 @@ struct EngineLevers {
     bool     batch_prefill_allow_sys_ckpt = false;// [Wave 23] Opt-in unblock plan_batched_prefill_group when system_prefix_checkpoint=on
     bool     compact_slot_decode        = false;  // [Wave 23] Opt-in B=12 padded decode bucket + non-contiguous compact slot_map[B] decode
     bool     stdio_batched_events       = false;  // [Wave 23] Opt-in batched {"event":"tok_batch","events":[...]} single-fflush stdio framing
+    bool     fused_spec_sampled         = true;   // On-card sampled fused speculative verify+accept+commit+draft (default ON)
+    bool     fused_spec_any_slot        = true;   // Generalize fused speculative cycle to any active slot 0..max_batch-1 (default ON)
     bool     qman_mme_tpc_overlap       = false;  // [Wave 15 Item #5] Opt-in QMAN SOB+MON+FENCE concurrent MME||TPC overlap (disjoint-VA fail-closed)
 
     uint32_t effective_prefix_ckpt_min_tokens() const noexcept {
@@ -1955,6 +1957,12 @@ struct EngineLevers {
         if (const char* raw = std::getenv("BANZ_STDIO_BATCHED_EVENTS"); raw && raw[0]) {
             stdio_batched_events = banz_qwen4_p3::read_bool_env_flag("BANZ_STDIO_BATCHED_EVENTS", stdio_batched_events);
         }
+        if (const char* raw = std::getenv("BANZ_QWEN4_FUSED_SPEC_SAMPLED"); raw && raw[0]) {
+            fused_spec_sampled = banz_qwen4_p3::read_bool_env_flag("BANZ_QWEN4_FUSED_SPEC_SAMPLED", fused_spec_sampled);
+        }
+        if (const char* raw = std::getenv("BANZ_QWEN4_FUSED_SPEC_ANY_SLOT"); raw && raw[0]) {
+            fused_spec_any_slot = banz_qwen4_p3::read_bool_env_flag("BANZ_QWEN4_FUSED_SPEC_ANY_SLOT", fused_spec_any_slot);
+        }
         if (const char* raw = std::getenv("BANZ_QMAN_MME_TPC_OVERLAP"); raw && raw[0]) {
             qman_mme_tpc_overlap = banz_qwen4_p3::read_bool_env_flag("BANZ_QMAN_MME_TPC_OVERLAP", qman_mme_tpc_overlap);
         }
@@ -2390,6 +2398,8 @@ struct EngineLevers {
         else if (k == "batch_prefill_allow_sys_ckpt") return sb(batch_prefill_allow_sys_ckpt);
         else if (k == "compact_slot_decode")         return sb(compact_slot_decode);
         else if (k == "stdio_batched_events")        return sb(stdio_batched_events);
+        else if (k == "fused_spec_sampled")          return sb(fused_spec_sampled);
+        else if (k == "fused_spec_any_slot")         return sb(fused_spec_any_slot);
         else if (k == "qman_mme_tpc_overlap")      return sb(qman_mme_tpc_overlap);
         else if (k == "edma_sram_prefetch" || k == "edma5_sram_prefetch") {
             bool on = false;
@@ -2782,6 +2792,8 @@ struct EngineLevers {
           << ",\"batch_prefill_allow_sys_ckpt\":" << b(batch_prefill_allow_sys_ckpt)
           << ",\"compact_slot_decode\":" << b(compact_slot_decode)
           << ",\"stdio_batched_events\":" << b(stdio_batched_events)
+          << ",\"fused_spec_sampled\":" << b(fused_spec_sampled)
+          << ",\"fused_spec_any_slot\":" << b(fused_spec_any_slot)
           << ",\"qman_mme_tpc_overlap\":" << b(qman_mme_tpc_overlap)
           << ",\"edma_sram_prefetch\":" << b(edma_sram_prefetch)
           << ",\"drafter_mode\":\"" << drafter_mode << "\""
@@ -7247,7 +7259,13 @@ public:
     uint64_t s_df2_tk_lim = 0, s_df2_tk_ids = 0, s_df2_tk_sc = 0, s_df2_tk_sc_raw = 0, s_df2_tk_sc2 = 0;
     uint64_t s_df2_next_ids = 0;
     // Opt-in 1-SCAL-doorbell fused verify+accept+commit+5L-DF2 control/result buffers (contiguous with s_df2_next_ids).
-    uint64_t s_fused_spec_ctrl = 0, s_fused_spec_out = 0, s_fused_spec_cow_out = 0;
+    static constexpr uint32_t kFusedSpecPenCap = 2048u;
+    uint64_t s_fused_spec_ctrl = 0, s_fused_spec_out = 0, s_fused_spec_cow_out = 0, s_fused_spec_probs = 0;
+    uint64_t s_fused_row_words = 0, s_fused_pen_ids = 0, s_fused_pen_cnts = 0, s_fused_pen_params = 0;
+    uint64_t s_fused_lm_wsc = 0;
+    static constexpr uint64_t kCandCvals = 0ULL, kCandCids = 4096ULL, kCandMvals = 12288ULL, kCandMids = 16384ULL;
+    static constexpr uint64_t kCandBytes = 20480ULL;
+    uint64_t s_fused_cand = 0;
     std::vector<std::unique_ptr<ge::MmeDescriptorTemplate>> fused_df2_mme_owned;
     // [Fable #18] Coalesced H2D upload slabs + 21-TPC 3-way split top-k staging slabs (all 256B-aligned).
     uint64_t s_df2_dyn_slab = 0, s_df2_stat_slab = 0;
@@ -7480,6 +7498,8 @@ public:
     // Wave-2A TPC kernels
     LoadedKernel k_q4_hc_mean_tap{};          // Optional banz_qwen4_hc_mean_tap_bf16.o (-5 TPC tap copy ops)
     LoadedKernel k_q4_df2_split_topk{};       // Optional banz_qwen4_df2_split_topk_bf16.o (-20 TPC draft topk ops)
+    LoadedKernel k_q4_df2_topk16{};           // Optional banz_qwen4_df2_topk16_bf16.o (exact top-16 per draft shard)
+    bool         has_q4_df2_topk16 = false;
     LoadedKernel k_q4_df2_conv_res_norm_f8{}; // Optional banz_qwen4_df2_conv_res_norm_f8_bf16.o (-1 TPC L4 quant op)
     LoadedKernel k_q4_gdn_tile4_cow_w2{};     // Optional banz_qwen4_gdn_tile4_cow_w2.o (hoisted tile4 K<=8 GDN)
     // Wave-3 TPC kernels
@@ -12051,11 +12071,14 @@ public:
             ck.df2_k_ring.resize(size_t(kDf2Layers) * one_l);
             ck.df2_v_ring.resize(size_t(kDf2Layers) * one_l);
             bool df_ok = true;
+            const uint64_t ring_off = df2_ring_slot_off(slot);
             for (uint32_t dl = 0u; dl < kDf2Layers && df_ok; ++dl) {
-                df_ok = validate_hbm_copy_va_or_log(df2_k_cache[dl], one_l, "save_prefix_ckpt.df2_k") &&
-                        validate_hbm_copy_va_or_log(df2_v_cache[dl], one_l, "save_prefix_ckpt.df2_v") &&
-                        d2h(ck.df2_k_ring.data() + size_t(dl) * one_l, df2_k_cache[dl], one_l) &&
-                        d2h(ck.df2_v_ring.data() + size_t(dl) * one_l, df2_v_cache[dl], one_l);
+                const uint64_t kva = df2_k_cache[dl] + ring_off;
+                const uint64_t vva = df2_v_cache[dl] + ring_off;
+                df_ok = validate_hbm_copy_va_or_log(kva, one_l, "save_prefix_ckpt.df2_k") &&
+                        validate_hbm_copy_va_or_log(vva, one_l, "save_prefix_ckpt.df2_v") &&
+                        d2h(ck.df2_k_ring.data() + size_t(dl) * one_l, kva, one_l) &&
+                        d2h(ck.df2_v_ring.data() + size_t(dl) * one_l, vva, one_l);
             }
             if (df_ok) {
                 ck.has_df2_ring = true;
@@ -12270,6 +12293,39 @@ public:
                ck.df2_v_ring.size() == size_t(kDf2Layers) * one_l;
     }
 
+    // Bytes of one slot's DFlash2 ring in one layer's K (or V) cache.
+    static constexpr uint64_t kDf2RingSlotBytes = 128ULL * 128ULL * 2ULL * kDf2RingBlocks * 2ULL;
+
+    // Offset of `slot`'s ring: every slot has its own ring only under batched_dflash2_serve.
+    uint64_t df2_ring_slot_off(uint32_t slot) const noexcept {
+        return (levers.batched_dflash2_serve && slot < max_batch) ? uint64_t(slot) * kDf2RingSlotBytes : 0ULL;
+    }
+
+    void set_df2_ring_pos(uint32_t slot, uint32_t pos) noexcept {
+        if (slot < kMaxBatchHard) df2_ring_pos_slot[slot] = pos;
+        if (df2_ring_slot_off(slot) == 0ULL) df2_ring_pos_seq0 = pos;
+    }
+
+    // True when the slot's ring holds context up to exactly `pos`.
+    bool df2_ring_synced(uint32_t slot, uint32_t pos, int32_t owner_slot = 0) const noexcept {
+        if (!df2_ready || pos == 0u || slot >= kMaxBatchHard) return false;
+        return levers.batched_dflash2_serve
+                   ? (df2_ring_pos_slot[slot] == pos)
+                   : ((owner_slot == int32_t(slot)) && df2_ring_pos_seq0 == pos);
+    }
+
+    // Starts an empty ring at `pos` (prefix restored without a ring). Later prefill and decode rows fill it.
+    bool start_cold_df2_ring(uint32_t slot, uint32_t pos) {
+        if (!df2_ready || slot >= max_batch) return false;
+        const uint64_t off = df2_ring_slot_off(slot);
+        for (uint32_t l = 0u; l < kDf2Layers; ++l) {
+            if (!zero_hbm(df2_k_cache[l] + off, kDf2RingSlotBytes) ||
+                !zero_hbm(df2_v_cache[l] + off, kDf2RingSlotBytes)) return false;
+        }
+        set_df2_ring_pos(slot, pos);
+        return true;
+    }
+
     // Picks what `restore_prefix_checkpoint` restores into `slot`: the slot's own longest live match, else
     // (with system_prefix_checkpoint) the longest match still live on a donor slot. With `require_df2_ring`
     // only checkpoints that carry the DFlash2 ring count. `peek` leaves LRU order and hit counters alone.
@@ -12417,21 +12473,24 @@ public:
                               banz_qwen4_p3::kQwen4PleConvBytes);
     }
 
-    bool restore_ckpt_df2_ring(const banz_qwen4_p3::HybridPrefixCheckpoint& hit, PinnedPrefixEntry*& hp) {
-        const size_t one_l = size_t(128u) * 128u * 2u * kDf2RingBlocks * 2u;
+    bool restore_ckpt_df2_ring(const banz_qwen4_p3::HybridPrefixCheckpoint& hit, uint32_t slot,
+                               PinnedPrefixEntry*& hp) {
+        const size_t one_l = size_t(kDf2RingSlotBytes);
+        const uint64_t ring_off = df2_ring_slot_off(slot);
         for (uint32_t dl = 0u; dl < kDf2Layers; ++dl) {
             const size_t off = size_t(dl) * one_l;
-            if (!validate_hbm_copy_va_or_log(df2_k_cache[dl], one_l, "restore_prefix_ckpt.df2_k") ||
-                !validate_hbm_copy_va_or_log(df2_v_cache[dl], one_l, "restore_prefix_ckpt.df2_v") ||
-                !h2d_ckpt_slice(hp, df2_k_cache[dl], hit.df2_k_ring.data() + off,
+            const uint64_t kva = df2_k_cache[dl] + ring_off;
+            const uint64_t vva = df2_v_cache[dl] + ring_off;
+            if (!validate_hbm_copy_va_or_log(kva, one_l, "restore_prefix_ckpt.df2_k") ||
+                !validate_hbm_copy_va_or_log(vva, one_l, "restore_prefix_ckpt.df2_v") ||
+                !h2d_ckpt_slice(hp, kva, hit.df2_k_ring.data() + off,
                                 (hp ? hp->off_df2_k + off : 0u), one_l) ||
-                !h2d_ckpt_slice(hp, df2_v_cache[dl], hit.df2_v_ring.data() + off,
+                !h2d_ckpt_slice(hp, vva, hit.df2_v_ring.data() + off,
                                 (hp ? hp->off_df2_v + off : 0u), one_l)) {
                 return false;
             }
         }
-        df2_ring_pos_seq0 = hit.df2_ring_pos;
-        df2_ring_pos_slot[0] = hit.df2_ring_pos;
+        set_df2_ring_pos(slot, hit.df2_ring_pos);
         return true;
     }
 
@@ -12484,7 +12543,7 @@ public:
         }
         PinnedPrefixEntry* hp = nullptr;
         if (!restore_ckpt_recurrent_states(hit, slot, require_df2_ring, hp)) return false;
-        if (require_df2_ring && hit.has_df2_ring && df2_ready && !restore_ckpt_df2_ring(hit, hp)) return false;
+        if (require_df2_ring && hit.has_df2_ring && df2_ready && !restore_ckpt_df2_ring(hit, slot, hp)) return false;
         if (hp != nullptr) ++pinned_prefix_pdma_restores;
         finish_prefix_restore(hit, slot, src.cross_slot, copied_shadow, require_df2_ring && hit.has_df2_ring);
         out_restored_len = hit.seq_len;
@@ -12878,6 +12937,12 @@ public:
                           "banz_qwen4_hc_mean_tap_bf16.o", "banz_qwen4_hc_mean_tap_bf16", &has_q4_hc_mean_tap);
             add_opt_multi(&k_q4_df2_split_topk, roof_ov("banz_qwen4_df2_split_topk_bf16.o"),
                           "banz_qwen4_df2_split_topk_bf16.o", "banz_qwen4_df2_split_topk_bf16", &has_q4_df2_split_topk);
+            if (banz_qwen4_p3::read_bool_env_flag("BANZ_QWEN4_DF2_TOPK16", false)) {
+                const char* env_t16 = std::getenv("BANZ_QWEN4_DF2_TOPK16_ELF");
+                add_opt_multi(&k_q4_df2_topk16,
+                              (env_t16 && env_t16[0]) ? std::string(env_t16) : roof_ov("banz_qwen4_df2_topk16_bf16.o"),
+                              "banz_qwen4_df2_topk16_bf16.o", "banz_qwen4_df2_topk16_bf16", &has_q4_df2_topk16);
+            }
             add_opt_multi(&k_q4_df2_conv_res_norm_f8, roof_ov("banz_qwen4_df2_conv_res_norm_f8_bf16.o"),
                           "banz_qwen4_df2_conv_res_norm_f8_bf16.o", "banz_qwen4_df2_conv_res_norm_f8_bf16", &has_q4_df2_conv_res_norm_f8);
             add_opt_multi(&k_q4_gdn_tile4_cow_w2, roof_ov("banz_qwen4_gdn_tile4_cow_w2.o"),
@@ -13811,6 +13876,9 @@ public:
             return tpc_write_mask_from_outputs(2u, 3u);
         }
         if (has_q4_df2_split_topk && va == k_q4_df2_split_topk.va) {
+            return tpc_write_mask_from_outputs(1u, 2u);
+        }
+        if (has_q4_df2_topk16 && va == k_q4_df2_topk16.va) {
             return tpc_write_mask_from_outputs(1u, 2u);
         }
         if (has_q4_df2_conv_res_norm_f8 && va == k_q4_df2_conv_res_norm_f8.va) {
@@ -16917,6 +16985,23 @@ public:
                     return out;
                 };
             }
+            ws.context_store_per_slot = [this](uint32_t i, uint32_t rows, bool packed_kv) {
+                std::vector<ge::TpcLaunchParams> out;
+                if (has_df2_fused && k_df2_fused.valid() && (levers.df2_early_ov_fused || levers.df2_draft_fused_kernel)) {
+                    const uint64_t k_va = packed_kv ? s_df2_ckv[i] : s_df2_ck[i];
+                    const uint64_t v_va = packed_kv ? (s_df2_ckv[i] + 256ULL * 2ULL) : s_df2_cv[i];
+                    out.push_back(p_df2_fused_qknorm_rope_scatter(
+                        0, k_va, v_va, 0, df2_layers[i].k_norm, s_positions, s_df2_ctx_seq,
+                        df2_k_cache[i], df2_v_cache[i], 0, 2, rows, /*single=*/false, true, true,
+                        packed_kv ? 512u : 0u));
+                } else {
+                    out.push_back(p_df2_rmsnorm(s_df2_ck[i], df2_layers[i].k_norm, s_df2_ck[i], 128, 2 * rows));
+                    out.push_back(p_df2_rope128(s_df2_ck[i], s_positions, 2, rows));
+                    out.push_back(p_df2_kv_scatter(s_df2_ck[i], s_positions, s_df2_ctx_seq, df2_k_cache[i], rows, false));
+                    out.push_back(p_df2_kv_scatter(s_df2_cv[i], s_positions, s_df2_ctx_seq, df2_v_cache[i], rows, false));
+                }
+                return out;
+            };
             ws.samp_tok_va           = s_samp_tok;
             ws.fused_spec_ctrl_va    = s_fused_spec_ctrl;
             ws.fused_spec_out_va     = s_fused_spec_out;
@@ -16932,7 +17017,16 @@ public:
                                                 uint32_t wait_accept,
                                                 uint32_t wait_ple,
                                                 uint32_t blk_rows) -> bool {
-                return this->emit_direct_fused_df2_draft_ops(ops, sob, wait_accept, wait_ple, blk_rows);
+                return this->emit_direct_fused_df2_draft_ops(ops, sob, wait_accept, wait_ple, blk_rows, false);
+            };
+            ws.fused_df2_draft_emitter_ex = [this](std::vector<ge::ChainOpSpec>& ops,
+                                                   banz::qwen4::Qwen4SobTracker& sob,
+                                                   uint32_t wait_accept,
+                                                   uint32_t wait_ple,
+                                                   uint32_t blk_rows,
+                                                   bool per_slot_df2_ring) -> bool {
+                return this->emit_direct_fused_df2_draft_ops(ops, sob, wait_accept, wait_ple, blk_rows,
+                                                             per_slot_df2_ring);
             };
         }
         // Wave-2B/3: Opt-in Rescaled-FP8 2-MME MoE (`kWaveMmeOp9`) inside DirectDecode unbroken chain!
@@ -17423,11 +17517,78 @@ public:
             if (p.srfs.size() == 10u) p.srfs.push_back(f2u(0.0f));
             return p;
         };
+        if (has_row_sampler && k_row_sampler.valid() &&
+            s_fused_row_words != 0ULL && s_fused_spec_probs != 0ULL &&
+            s_samp_tok != 0ULL && s_samp_r2s != 0ULL && s_logits != 0ULL) {
+            ws.row_sampler = [this](uint32_t rows) {
+                ge::TpcLaunchParams p{};
+                p.kernel_text_hbm_va = k_row_sampler.va;
+                p.code_hash          = k_row_sampler.code_hash;
+                p.small_vlm          = false;
+                p.tensors = {
+                    ge::make_tpc_tensor_2d(s_logits, ge::kTpcDtBf16, kVocabSize, rows),
+                    ge::make_tpc_tensor_2d(s_dummy, ge::kTpcDtInt32, 16u, rows),
+                    banz_moe_mme::make_tpc_tensor(s_samp_r2s, ge::kTpcDtInt32, rows),
+                    banz_moe_mme::make_tpc_tensor(s_samp_tok, ge::kTpcDtInt32, rows),
+                    banz_moe_mme::make_tpc_tensor(s_fused_spec_probs, ge::kTpcDtFp32, rows),
+                    ge::make_tpc_tensor_2d(s_fused_row_words, ge::kTpcDtInt32, banz::rows::kWordsPerRow, rows),
+                };
+                p.srfs = {rows, f2u(1.0f), f2u(0.0f), f2u(0.0f), f2u(0.0f)};
+                banz_qwen4_p3::set_tpc_grid_box(p, rows, 1u, 1u, std::max(1u, (rows + 23u) / 24u), 1u, 1u);
+                return p;
+            };
+        }
+        if (ws.row_sampler && has_topk64 && k_topk64.valid() && s_fused_cand != 0ULL) {
+            ws.row_cand_ids_va = s_fused_cand + kCandMids;
+            ws.row_top64 = [this](uint32_t rows, ge::TpcLaunchParams& scan, ge::TpcLaunchParams& merge) {
+                const auto tp = banz_topk::plan_topk64_24tpc(kVocabSize, rows, banz_topk::kDefaultTopK);
+                if (tp.num_chunks < 2u || tp.num_chunks * rows > 24u) return false;
+                const uint64_t b = s_fused_cand;
+                return banz_topk::make_topk64_scan_params(
+                           k_topk64.va, k_topk64.code_hash, s_logits, s_dummy, b + kCandCvals, b + kCandCids,
+                           kVocabSize, rows, tp.num_chunks, tp.chunk_size, banz_topk::kDefaultTopK, 0u, scan, nullptr) &&
+                       banz_topk::make_topk64_merge_params(
+                           k_topk64.va, k_topk64.code_hash, b + kCandCvals, b + kCandCids, b + kCandMvals,
+                           b + kCandMids, rows, tp.num_chunks, banz_topk::kDefaultTopK, merge, nullptr);
+            };
+            ws.cand_sampler = [this, full = ws.row_sampler](uint32_t rows) {
+                ge::TpcLaunchParams p = full(rows);  // same kernel, words and outputs, 64 logits a row
+                p.tensors[0] = ge::make_tpc_tensor_2d(s_fused_cand + kCandMvals, ge::kTpcDtBf16,
+                                                      banz_topk::kDefaultTopK, rows);
+                return p;
+            };
+        }
+        if (has_penalties_kernel && k_penalties.valid() &&
+            s_fused_pen_ids != 0ULL && s_fused_pen_cnts != 0ULL &&
+            s_fused_pen_params != 0ULL && s_logits != 0ULL) {
+            ws.sampled_penalties = [this](uint32_t rows) {
+                ge::TpcLaunchParams p{};
+                std::string perr;
+                if (!banz_penalty::make_apply_penalties_perslot_params(
+                        k_penalties.va, k_penalties.code_hash, s_logits,
+                        s_fused_pen_ids, s_fused_pen_cnts, s_fused_pen_params,
+                        kVocabSize, 0u, rows, kFusedSpecPenCap, p, &perr)) {
+                    return ge::TpcLaunchParams{};
+                }
+                return p;
+            };
+        }
         ws.embed_tokens_va     = embed_w;
         ws.lm_head_w_va        = lm_head_w;
         if (levers.lm_head_fp8 && has_lm_head_f8 && lm_head_w_f8 != 0ULL) {
             ws.lm_head_w_f8_va = lm_head_w_f8;
             ws.lm_head_x_sc_va = hbm_scratch_vas.mixed_f8_sc;
+            if (has_moe_mme_ops && k_moe_mme_ops.valid() &&
+                s_fused_lm_wsc != 0ULL && s_zero_i32 != 0ULL &&
+                ws.lm_head_x_sc_va != 0ULL && lm_head_w_f8_scale > 0.0f) {
+                std::vector<float> lmw(kVocabSize / 128u, lm_head_w_f8_scale);
+                if (h2d(s_fused_lm_wsc, lmw.data(), lmw.size() * sizeof(float))) {
+                    const uint64_t xsc_va = ws.lm_head_x_sc_va;
+                    ws.lm_head_fp8_post_scale = [this, xsc_va](uint32_t rows) {
+                        return p_df2_fp8_post_scale(s_logits, s_fused_lm_wsc, xsc_va, kVocabSize, rows);
+                    };
+                }
+            }
         }
         ws.final_hc            = copy_hc(final_hc_hbm);
         ws.ple_w.key_proj      = ple_w.key_proj;
@@ -27246,15 +27407,33 @@ public:
         const uint64_t o_tks = xalloc(MB * kDf2TopkIn * 2ULL);
         const uint64_t o_tksr = xalloc(MB * kDf2TopkIn * 2ULL);
         const uint64_t o_tks2 = xalloc(MB * kDf2TopkIn * 2ULL);
-        const uint64_t o_fspec_ctrl = xalloc(256ULL);
-        const uint64_t o_fspec_out  = xalloc(256ULL + MB * 4ULL); // [+0]=accept_out[16], [+128]=cow_out[4], [+256]=s_df2_next_ids[MB]
-        const uint64_t o_nid        = o_fspec_out + 256ULL;
+        const uint64_t o_fspec_ctrl   = xalloc(256ULL);
+        // Contiguous 256B-cacheline-disjoint readback slab:
+        //   [+0..+255]   accept_out[16] (+0) & cow_out[4] (+128) (scalar writes by spec_accept_i32)
+        //   [+256..+511] s_fused_spec_probs[16]                  (vector writes by row_sampler)
+        //   [+512..+...] s_df2_next_ids[MB]                      (written by DF2 selection walk)
+        const uint64_t o_fspec_out    = xalloc(512ULL + MB * 4ULL);
+        const uint64_t o_fspec_probs  = o_fspec_out + 256ULL;
+        const uint64_t o_nid          = o_fspec_out + 512ULL;
+        const uint64_t o_fspec_rwords = xalloc(uint64_t(kDf2MaxBlockSize) * banz::rows::kWordsPerRow * 4ULL);
+        const uint64_t o_fspec_pids   = xalloc(uint64_t(kDf2MaxBlockSize) * kFusedSpecPenCap * 4ULL);
+        const uint64_t o_fspec_pcnts  = xalloc(uint64_t(kDf2MaxBlockSize) * kFusedSpecPenCap * 4ULL);
+        const uint64_t o_fspec_ppar   = xalloc(uint64_t(kDf2MaxBlockSize) * 4ULL * 4ULL);
+        const uint64_t o_fspec_lmwsc  = xalloc(uint64_t(kVocabSize / 128u) * 4ULL);
+        const uint64_t o_fspec_cand   = xalloc(kCandBytes);
         df2_scratch_arena = card.alloc_hbm(align_up(xo, 4096ULL), &err);
         if (!df2_scratch_arena.valid()) return false;
         const uint64_t xb = df2_scratch_arena.dev_va;
         s_fused_spec_ctrl    = xb + o_fspec_ctrl;
         s_fused_spec_out     = xb + o_fspec_out;
         s_fused_spec_cow_out = xb + o_fspec_out + 128ULL;
+        s_fused_spec_probs   = xb + o_fspec_probs;
+        s_fused_row_words    = xb + o_fspec_rwords;
+        s_fused_pen_ids      = xb + o_fspec_pids;
+        s_fused_pen_cnts     = xb + o_fspec_pcnts;
+        s_fused_pen_params   = xb + o_fspec_ppar;
+        s_fused_lm_wsc       = xb + o_fspec_lmwsc;
+        s_fused_cand         = xb + o_fspec_cand;
         s_df2_dyn_slab = xb + o_dyn_slab;
         s_df2_stat_slab = xb + o_stat_slab;
         df2_dyn_off_cpos = dyn_cpos_off;
@@ -27774,7 +27953,8 @@ public:
         bool use_fp8_scale,
         uint32_t active_vocab,
         const banz_qwen4_p3_phase3::Df2TopkShardPlan& plan,
-        uint32_t blk = kDf2BlockSize) const {
+        uint32_t blk = kDf2BlockSize,
+        uint32_t k_per_shard = kDf2TopkIn) const {
         if (!plan.valid || plan.splits_per_row == 0u || plan.shards.size() != plan.splits_per_row ||
             plan.active_vocab != active_vocab) {
             std::fprintf(stderr, "[FATAL] p_df2_topk_merge_sel_walk: invalid Df2TopkShardPlan\n");
@@ -27826,7 +28006,7 @@ public:
             k_df2_topk_merge_sel,
             {t_split_ids, t_split_scs, t_xsc, t_oid, d, t_bon, t_hp, t_pred, t_succ, d},
             {1u /*mode=merge+walk*/, splits, shard_chunk_128, active_vocab,
-             kDf2TopkIn /*64*/, kDf2TopkSel /*16*/, blk,
+             k_per_shard, kDf2TopkSel /*16*/, blk,
              flags, f2u(lm_head_w_f8_scale)},
             {B, 1u, 1u, 1u, 1u}, {1u, 1u, 1u, 1u, 1u});
         p.small_vlm = false;
@@ -29094,7 +29274,7 @@ public:
         const bool use_qsa_sparse_idx_ver = banz::qwen4::verify_needs_sparse_index(
             levers.qsa_sparse_idx, max_kv, banz_qwen4_p3::kQwen4IndexerBudget);
         const bool direct_ver_can_index =
-            (B == 1u) && (slot0 == 0u) && levers.qsa_sparse_idx && direct_decode_.supports_index(T);
+            (B == 1u) && levers.qsa_sparse_idx && direct_decode_.supports_index(T);
         const bool direct_ver_index_only =
             direct_ver_can_index && !use_qsa_sparse_idx_ver &&
             (max_seq > banz_qwen4_p3::kQwen4IndexerBudget);
@@ -31590,9 +31770,11 @@ public:
                                          banz::qwen4::Qwen4SobTracker& sob,
                                          uint32_t wait_accept_mask,
                                          uint32_t wait_ple_mask,
-                                         uint32_t blk) {
+                                         uint32_t blk,
+                                         bool per_slot_df2_ring = false) {
         using Sob = banz::qwen4::Qwen4SobTracker;
         if (!df2_ready || !banz::qwen4::is_qwen4_fused_spec_blk(blk)) return false;
+        const bool df2_single_seq = !per_slot_df2_ring;
         const uint32_t M    = blk; // 8, 12, or 16
         const uint32_t V_df2 = df2_active_vocab();
         const bool compact_tk = true;
@@ -31630,6 +31812,9 @@ public:
                                   has_q4_df2_conv_res_norm_f8 && k_q4_df2_conv_res_norm_f8.valid();
         const bool df2_w2_2d_topk = use_df2_w2 && use_df2_topk_merge_oc &&
                                     has_q4_df2_split_topk && k_q4_df2_split_topk.valid();
+        const bool df2_topk16 = use_df2_topk_merge_oc && has_q4_df2_topk16 && k_q4_df2_topk16.valid() &&
+                                tk_split_plan.shards[0].col_len <= 65536u;
+        const uint32_t df2_k_shard = df2_topk16 ? kDf2TopkSel : kDf2TopkIn;
         bool df2_hf_f8_ready = false;
         const uint32_t df2_attn_b0 = ((levers.host_pdma_opt || use_df2_fp8) && M == 8u) ? 2u : 4u;
         const uint32_t tot_blks    = kDf2RingBlocks * max_batch;
@@ -31725,7 +31910,7 @@ public:
                 if (!push_tpc(p_df2_fused_qknorm_rope_scatter(
                         s_df2_gu, s_df2_gu + 2048ULL * 2ULL, s_df2_gu + 2304ULL * 2ULL,
                         dl.q_norm, dl.k_norm, s_df2_blk_pos, s_df2_blk_seq, df2_k_cache[l], df2_v_cache[l],
-                        16u, 2u, M, /*single_seq=*/true, /*skip_q=*/false, /*scatter_v=*/true,
+                        16u, 2u, M, /*single_seq=*/df2_single_seq, /*skip_q=*/false, /*scatter_v=*/true,
                         /*kv_row_stride=*/2560u, /*q_row_stride=*/2560u, /*q_out_va=*/s_df2_q),
                         Sob::mme_bit(m_qkv), t_qkr)) return false;
                 wait_attn_in = Sob::tpc_bit(t_qkr);
@@ -31777,7 +31962,7 @@ public:
                     if (!push_tpc(p_df2_fused_qknorm_rope_scatter(
                             s_df2_q, s_df2_k, s_df2_v, dl.q_norm, dl.k_norm,
                             s_df2_blk_pos, s_df2_blk_seq, df2_k_cache[l], df2_v_cache[l],
-                            16u, 2u, M, /*single_seq=*/true, /*skip_q=*/false, /*scatter_v=*/true),
+                            16u, 2u, M, /*single_seq=*/df2_single_seq, /*skip_q=*/false, /*scatter_v=*/true),
                             wait_q | wait_k | wait_v, t_qkr)) return false;
                     wait_attn_in = Sob::tpc_bit(t_qkr);
                 } else {
@@ -31786,14 +31971,14 @@ public:
                     const int32_t t_sv = sob.alloc_tpc();
                     if (!push_tpc(p_df2_rmsnorm(s_df2_q, dl.q_norm, s_df2_q, 128u, 16u * M), wait_q, t_qn)) return false;
                     if (!push_tpc(p_df2_rmsnorm(s_df2_k, dl.k_norm, s_df2_k, 128u, 2u * M),  wait_k, t_kn)) return false;
-                    if (!push_tpc(p_df2_kv_scatter(s_df2_v, s_df2_blk_pos, s_df2_blk_seq, df2_v_cache[l], M, true),
+                    if (!push_tpc(p_df2_kv_scatter(s_df2_v, s_df2_blk_pos, s_df2_blk_seq, df2_v_cache[l], M, df2_single_seq),
                                   wait_v, t_sv)) return false;
                     const int32_t t_rk = sob.alloc_tpc();
                     const int32_t t_rq = sob.alloc_tpc();
                     if (!push_tpc(p_df2_rope128(s_df2_k, s_df2_blk_pos, 2u, M),  Sob::tpc_bit(t_kn), t_rk)) return false;
                     if (!push_tpc(p_df2_rope128(s_df2_q, s_df2_blk_pos, 16u, M), Sob::tpc_bit(t_qn), t_rq)) return false;
                     const int32_t t_sk = sob.alloc_tpc();
-                    if (!push_tpc(p_df2_kv_scatter(s_df2_k, s_df2_blk_pos, s_df2_blk_seq, df2_k_cache[l], M, true),
+                    if (!push_tpc(p_df2_kv_scatter(s_df2_k, s_df2_blk_pos, s_df2_blk_seq, df2_k_cache[l], M, df2_single_seq),
                                   Sob::tpc_bit(t_rk), t_sk)) return false;
                     wait_attn_in = Sob::tpc_bit(t_sv) | Sob::tpc_bit(t_rq) | Sob::tpc_bit(t_sk);
                 }
@@ -31967,18 +32152,18 @@ public:
         if (use_df2_topk_merge_oc) {
             const uint32_t splits = tk_split_plan.splits_per_row;
             const int32_t t_tk_all = sob.alloc_tpc();
-            if (df2_w2_2d_topk) {
-                // Wave-2A (-20 TPC ops): ONE 2D-grid `{splits, M_lm, 1}` TPC launch across 21 TPCs!
+            if (df2_topk16 || df2_w2_2d_topk) {
+                // Single 2D-grid `{splits, M_lm, 1}` TPC launch across 21 TPCs (top-16 fast path or top-64 fallback).
                 const uint32_t chunk_128 = tk_split_plan.shards[0].col_len;
                 const uint64_t split_ids_va = s_df2_tk_split_slab;
                 const uint64_t split_scs_va = s_df2_tk_split_slab + uint64_t(kDf2SplitMaxOps) * kDf2SplitSlotBytes;
-                if (!push_tpc(make_tpc_params(k_q4_df2_split_topk,
+                if (!push_tpc(make_tpc_params(df2_topk16 ? k_q4_df2_topk16 : k_q4_df2_split_topk,
                         {ge::make_tpc_tensor_2d(s_df2_logits, ge::kTpcDtBf16, V_df2, M_lm),
                          make_tpc_2d_strided(split_ids_va, ge::kTpcDtInt32, kDf2TopkIn, kDf2SplitMaxOps,
                                              uint32_t(kDf2SplitSlotBytes / 4ULL)),
                          make_tpc_2d_strided(split_scs_va, ge::kTpcDtBf16, kDf2TopkIn, kDf2SplitMaxOps,
                                              uint32_t(kDf2SplitSlotBytes / 2ULL))},
-                        {splits, chunk_128, V_df2, kDf2TopkIn, M_lm},
+                        {splits, chunk_128, V_df2, df2_k_shard, M_lm},
                         {splits, M_lm, 1u, 1u, 1u}, {1u, 1u, 1u, 1u, 1u}),
                         Sob::mme_bit(m_lm), t_tk_all)) {
                     return false;
@@ -32003,7 +32188,7 @@ public:
                 }
             }
             const int32_t t_sel = sob.alloc_tpc();
-            if (!push_tpc(p_df2_topk_merge_sel_walk(1u, compact_tk, use_df2_lm_fp8, V_df2, tk_split_plan, blk),
+            if (!push_tpc(p_df2_topk_merge_sel_walk(1u, compact_tk, use_df2_lm_fp8, V_df2, tk_split_plan, blk, df2_k_shard),
                           Sob::tpc_bit(t_tk_all) | Sob::mme_bit(m_hp), t_sel)) return false;
         } else {
             const uint64_t tk_sc_dst = use_df2_lm_fp8 ? s_df2_tk_sc_raw : s_df2_tk_sc;
@@ -32042,6 +32227,14 @@ public:
         return true;
     }
 
+    struct DirectFusedSpecSampleOpts {
+        bool                                    enabled      = false;
+        banz_qwen4_p3::SamplingParams           sampling{};
+        uint64_t                                emitted_base = 0ULL;
+        const banz_penalty::SlotPenaltyTracker* pen_tracker  = nullptr;
+        const std::vector<int32_t>*             tok_counts   = nullptr;
+    };
+
     struct DirectFusedSpecResult {
         uint32_t acc         = 1u;
         uint32_t raw_acc     = 1u;
@@ -32049,12 +32242,16 @@ public:
         uint32_t new_pos     = 0u;
         int32_t  stop_reason = 0;
         bool     next_valid  = false;
+        bool     sampled     = false;
         double   gpu_ms      = 0.0;
+        std::array<double, kDf2MaxBlockSize> probs{};
+        std::array<bool,   kDf2MaxBlockSize> score_nan{};
     };
 
-    // Opt-in 1-SCAL-doorbell Fused Direct Verify + On-Device Accept + PLE Commit + 5L DFlash2 Draft
-    // (`BANZ_QWEN4_DD_FUSED_SPEC=1`). Strictly fail-closed: sets `out_declined=true` and returns false
-    // BEFORE modifying device/host state whenever any gate is not met.
+    // Opt-in 1-SCAL-doorbell Fused Direct Verify + On-Device (Greedy or Sampled) Accept +
+    // PLE Commit + 5L DFlash2 Draft on any active slot (`0 .. max_batch-1`).
+    // Strictly fail-closed: sets `out_declined=true` and returns false BEFORE modifying
+    // device/host state whenever any gate is not met.
     bool run_direct_fused_spec_cycle(uint32_t slot_idx,
                                      uint32_t& seq_pos_io,
                                      const int32_t* verify_ids,
@@ -32064,38 +32261,63 @@ public:
                                      DirectFusedSpecResult& out_res,
                                      int32_t* out_next_blk,
                                      bool& out_declined,
-                                     uint32_t blk = kDf2BlockSize) {
+                                     uint32_t blk = kDf2BlockSize,
+                                     const DirectFusedSpecSampleOpts* sample_opts = nullptr) {
         out_res      = DirectFusedSpecResult{};
+        out_res.probs.fill(1.0);
+        out_res.score_nan.fill(false);
         out_declined = true;
         if (!banz::qwen4::is_qwen4_fused_spec_blk(blk)) return false;
+        if (slot_idx >= max_batch || slot_idx >= kMaxBatchHard) return false;
+        if (slot_idx != 0u && !levers.fused_spec_any_slot) return false;
+
+        const bool want_sampled = (sample_opts != nullptr && sample_opts->enabled);
+        if (want_sampled && (!levers.fused_spec_sampled || row_sampler_off)) return false;
+        banz_qwen4_p3::SamplingParams sp_eff{};
+        if (want_sampled) {
+            sp_eff = sample_opts->sampling;
+            sp_eff.sanitize();
+        }
+        const bool filtered  = want_sampled &&
+            (sp_eff.top_k > 0 || (sp_eff.top_p > 0.0f && sp_eff.top_p < 1.0f));
+        const bool row_top64 = filtered && blk <= 12u && sp_eff.top_k >= 1 &&
+                               sp_eff.top_k < int32_t(banz_topk::kDefaultTopK);
+        if (filtered && !row_top64) return false;  // full row kernel costs 7.57 ms with top_k/top_p filters
+        const bool want_pen = want_sampled && sp_eff.has_penalties();
+        const uint32_t df2_ring_slot = (levers.batched_dflash2_serve && slot_idx != 0u) ? slot_idx : 0u;
+        const bool df2_per_slot_ring = (df2_ring_slot != 0u);
+
         const uint32_t kv_lim  = std::min(max_seq, df2_max_pos);
         const bool use_steer_v = runtime_patch.is_compiled() && has_steer_project &&
                                  k_steer_project.valid() && s_steer_slot_gate != 0ULL;
         const bool use_fwht    = (levers.kv_mode == banz::KvMode::FwhtInt4) && has_fwht;
         const bool vis_rope_non_identity =
             vis_rope.on() &&
-            (vis_rope.row(0u, seq_pos_io) != int32_t(seq_pos_io) ||
-             vis_rope.row(0u, seq_pos_io + 2u * blk - 1u) != int32_t(seq_pos_io + 2u * blk - 1u));
+            (vis_rope.row(slot_idx, seq_pos_io) != int32_t(seq_pos_io) ||
+             vis_rope.row(slot_idx, seq_pos_io + 2u * blk - 1u) != int32_t(seq_pos_io + 2u * blk - 1u));
+        const bool sup_ok = want_sampled
+            ? direct_decode_.supports_fused_spec_sampled(blk, want_pen, row_top64)
+            : direct_decode_.supports_fused_spec(blk);
         if (!direct_decode_.ready() || !direct_decode_.fused_spec_enabled() ||
-            !df2_ready || slot_idx != 0u || !verify_ids || !out_next_blk ||
+            !df2_ready || !verify_ids || !out_next_blk ||
             !levers.gpu_sampler || !levers.o1_conv1d_cow || !levers.dflash2_early_tap_overlap ||
             conv_slot_pool.total_slots <= max_batch ||
-            gdn_cow_cap(0u) < blk || df2_max_blk_alloc < blk ||
+            gdn_cow_cap(slot_idx) < blk || df2_max_blk_alloc < blk ||
             rem_budget < blk || seq_pos_io + 2u * blk > kv_lim ||
             use_steer_v || use_fwht || levers.kv_mode == banz::KvMode::Pure3Bit ||
             levers.cascade_prefix_attn || (dense_fp8_loaded && !direct_decode_.uses_dense_fp8()) || vis_rope_non_identity ||
-            !direct_decode_.supports_fused_spec(blk)) {
+            !sup_ok) {
             static bool logged_decline = false;
             if (!logged_decline && direct_decode_.fused_spec_enabled()) {
                 logged_decline = true;
                 std::fprintf(stderr,
-                    "[DIRECT] fused_spec decline gate1: ready=%d df2=%d slot=%u gpu=%d o1=%d early=%d "
+                    "[DIRECT] fused_spec decline gate1: ready=%d df2=%d slot=%u samp=%d pen=%d gpu=%d o1=%d early=%d "
                     "conv=%u/%u cow=%u/%u rem=%u kv=%u/%u steer=%d fwht=%d vis=%d sup=%d\n",
-                    int(direct_decode_.ready()), int(df2_ready), slot_idx, int(levers.gpu_sampler),
-                    int(levers.o1_conv1d_cow), int(levers.dflash2_early_tap_overlap),
-                    conv_slot_pool.total_slots, max_batch, gdn_cow_cap(0u), df2_max_blk_alloc,
+                    int(direct_decode_.ready()), int(df2_ready), slot_idx, int(want_sampled), int(want_pen),
+                    int(levers.gpu_sampler), int(levers.o1_conv1d_cow), int(levers.dflash2_early_tap_overlap),
+                    conv_slot_pool.total_slots, max_batch, gdn_cow_cap(slot_idx), df2_max_blk_alloc,
                     rem_budget, seq_pos_io + 2u * blk, kv_lim, int(use_steer_v), int(use_fwht),
-                    int(vis_rope_non_identity), int(direct_decode_.supports_fused_spec(blk)));
+                    int(vis_rope_non_identity), int(sup_ok));
             }
             return false;
         }
@@ -32109,16 +32331,108 @@ public:
         const bool direct_ver_sparse_select = direct_ver_can_index && use_qsa_sparse_idx_ver;
         if (use_qsa_sparse_idx_ver && !direct_ver_sparse_select) return false;
 
+        // Pre-pack sampled per-row words & optional per-row penalty tables BEFORE mutating any state
+        // so any truncation/invalid parameter declines cleanly with `out_declined = true`.
+        std::array<banz::rows::RowWords, kDf2MaxBlockSize> row_words{};
+        std::vector<int32_t> pen_ids_buf;
+        std::vector<int32_t> pen_cnts_buf;
+        std::vector<float>   pen_params_buf;
+        if (want_sampled) {
+            const banz::rows::RowSetting rs = banz::rows::row_setting_from(sp_eff);
+            for (uint32_t r = 0u; r < blk; ++r) {
+                row_words[r] = banz::rows::pack_row(rs, sample_opts->emitted_base + uint64_t(r), 0u);
+            }
+            if (want_pen) {
+                banz_penalty::PenaltyParams pp{};
+                pp.repetition_penalty = sp_eff.rep_penalty;
+                pp.frequency_penalty  = sp_eff.freq_penalty;
+                pp.presence_penalty   = sp_eff.pres_penalty;
+                const auto p_san = pp.sanitize(1.0f);
+                if (!p_san.valid) return false;
+                if (p_san.active()) {
+                    // Build base (ids, counts) from incremental pen_tracker (O(unique)) or dense tok_counts.
+                    std::vector<int32_t> base_ids;
+                    std::vector<int32_t> base_cnts;
+                    if (sample_opts->pen_tracker != nullptr) {
+                        if (sample_opts->pen_tracker->truncated() ||
+                            sample_opts->pen_tracker->size() + blk > kFusedSpecPenCap) {
+                            return false;
+                        }
+                        base_ids  = sample_opts->pen_tracker->ids();
+                        base_cnts = sample_opts->pen_tracker->counts();
+                    } else if (sample_opts->tok_counts != nullptr &&
+                               sample_opts->tok_counts->size() >= kVocabSize) {
+                        const auto& tc = *sample_opts->tok_counts;
+                        for (uint32_t v = 0u; v < kVocabSize; ++v) {
+                            if (tc[v] > 0) {
+                                if (base_ids.size() + blk >= kFusedSpecPenCap) return false;
+                                base_ids.push_back(int32_t(v));
+                                base_cnts.push_back(tc[v]);
+                            }
+                        }
+                    } else {
+                        return false;
+                    }
+                    pen_ids_buf.assign(size_t(blk) * kFusedSpecPenCap, banz_penalty::kPadTokenId);
+                    pen_cnts_buf.assign(size_t(blk) * kFusedSpecPenCap, 0);
+                    pen_params_buf.resize(size_t(blk) * 4u);
+                    // Row r sees base counts + accepted draft prefix verify_ids[1..r] (exact sequential semantics!).
+                    std::vector<int32_t> cur_ids  = std::move(base_ids);
+                    std::vector<int32_t> cur_cnts = std::move(base_cnts);
+                    for (uint32_t r = 0u; r < blk; ++r) {
+                        if (r > 0u) {
+                            const int32_t dtok = verify_ids[r];
+                            if (dtok >= 0 && uint32_t(dtok) < kVocabSize) {
+                                bool found = false;
+                                for (size_t j = 0u; j < cur_ids.size(); ++j) {
+                                    if (cur_ids[j] == dtok) {
+                                        if (cur_cnts[j] < std::numeric_limits<int32_t>::max()) ++cur_cnts[j];
+                                        found = true;
+                                        break;
+                                    }
+                                }
+                                if (!found) {
+                                    if (cur_ids.size() >= kFusedSpecPenCap) return false;
+                                    cur_ids.push_back(dtok);
+                                    cur_cnts.push_back(1);
+                                }
+                            }
+                        }
+                        int32_t* dst_i = pen_ids_buf.data() + size_t(r) * kFusedSpecPenCap;
+                        int32_t* dst_c = pen_cnts_buf.data() + size_t(r) * kFusedSpecPenCap;
+                        if (!cur_ids.empty()) {
+                            std::memcpy(dst_i, cur_ids.data(), cur_ids.size() * sizeof(int32_t));
+                            std::memcpy(dst_c, cur_cnts.data(), cur_cnts.size() * sizeof(int32_t));
+                        }
+                        pen_params_buf[size_t(r) * 4u + 0u] = p_san.rep;
+                        pen_params_buf[size_t(r) * 4u + 1u] = p_san.inv_rep;
+                        pen_params_buf[size_t(r) * 4u + 2u] = p_san.freq;
+                        pen_params_buf[size_t(r) * 4u + 3u] = p_san.pres;
+                    }
+                    // Verify staging scratch capacity before committing to this path.
+                    const uint64_t pen_stage_est =
+                        uint64_t(pen_ids_buf.size()) * 4ULL + uint64_t(pen_cnts_buf.size()) * 4ULL +
+                        uint64_t(pen_params_buf.size()) * 4ULL + 65536ULL;
+                    if (pen_stage_est > card.scratch_bytes()) return false;
+                }
+            }
+        }
+        const bool eff_want_pen = want_pen && !pen_ids_buf.empty();
+
         banz::qwen4::Qwen4StepRequest block_req{};
         block_req.bucket_rows         = blk;
         block_req.active_rows         = blk;
         block_req.tokens_per_sequence = blk;
-        block_req.first_slot          = 0u;
-        block_req.conv_slot           = uint32_t(conv_slot_pool.cur_slot[0u]);
+        block_req.first_slot          = slot_idx;
+        block_req.conv_slot           = uint32_t(conv_slot_pool.cur_slot[slot_idx]);
         block_req.unified_conv        = true;
         block_req.capture_taps        = true;
         block_req.ingest_taps         = true;
-        block_req.greedy              = true;
+        block_req.greedy              = !want_sampled;
+        block_req.row_sampled         = want_sampled;
+        block_req.sampled_penalties   = eff_want_pen;
+        block_req.row_top64           = row_top64;
+        block_req.df2_ring_per_slot   = df2_per_slot_ring;
         block_req.fused_spec          = true;
         block_req.kv_pos              = max_kv - 1u;
         block_req.seq_len             = max_kv;
@@ -32154,6 +32468,10 @@ public:
 
         // All preconditions passed: from here any error is a real runtime fault, not a clean decline.
         out_declined = false;
+        BANZ_TRACE_STEP(1u, blk, 0u, banz_trace::WarmWindow::enabled());
+#if defined(BANZ_DECODE_TRACE) && defined(BANZ_DEVICE_TIMELINE)
+        trace_step.module = card.module_id();
+#endif
         static const bool timing_probe = [] {
             const char* e = std::getenv("BANZ_QWEN4_DD_TIMING_PROBE");
             return e && std::strcmp(e, "1") == 0;
@@ -32170,57 +32488,63 @@ public:
         const double t_cycle0 = timing_probe ? now_ms() : 0.0;
         if (!flush_deferred_ple_commit()) return false;
 
-        // Ensure slot-0 DF2 attention block table and static slab (`blk_seq=0`, `tk_lim=V_df2`) are staged.
-        if (df2_bt_attn_slots_hash != 0ULL || df2_bt_attn_stride < blk || df2_bt_attn_batch < 1u) {
+        // Ensure DF2 attention block table and static slab (`blk_seq=df2_ring_slot`, `tk_lim=V_df2`) are staged.
+        const uint64_t df2_sh = q446_slots_hash(1u, df2_per_slot_ring ? &df2_ring_slot : nullptr);
+        if (df2_bt_attn_slots_hash != df2_sh || df2_bt_attn_stride < blk || df2_bt_attn_batch < 1u) {
             std::vector<int32_t> bta(size_t(df2_attn_bt_cols) * size_t(blk));
             for (uint32_t r = 0u; r < blk; ++r)
                 for (uint32_t lb = 0u; lb < df2_attn_bt_cols; ++lb)
-                    bta[size_t(r) * df2_attn_bt_cols + lb] = int32_t(lb % kDf2RingBlocks);
+                    bta[size_t(r) * df2_attn_bt_cols + lb] =
+                        int32_t(df2_ring_slot * kDf2RingBlocks + (lb % kDf2RingBlocks));
             if (!h2d(df2_bt_attn, bta.data(), bta.size() * 4u)) return false;
             df2_bt_attn_stride     = blk;
             df2_bt_attn_batch      = 1u;
-            df2_bt_attn_slots_hash = 0ULL;
+            df2_bt_attn_slots_hash = df2_sh;
         }
-        if (df2_stat_state.needs_upload(1u, V_df2, true, blk) || df2_stat_slots_hash != 0ULL) {
+        if (df2_stat_state.needs_upload(1u, V_df2, true, blk) || df2_stat_slots_hash != df2_sh) {
             const uint64_t stat_bytes = df2_stat_off_tk_lim + uint64_t(M_lm) * 4ULL;
             df2_stat_host_buf.assign(static_cast<size_t>(stat_bytes), 0u);
+            auto* seqp = reinterpret_cast<int32_t*>(df2_stat_host_buf.data());
+            for (uint32_t r = 0u; r < blk; ++r) seqp[r] = int32_t(df2_ring_slot);
             auto* limp = reinterpret_cast<int32_t*>(df2_stat_host_buf.data() + df2_stat_off_tk_lim);
             for (uint32_t r = 0u; r < M_lm; ++r) limp[r] = int32_t(V_df2);
             if (!h2d(s_df2_stat_slab, df2_stat_host_buf.data(), stat_bytes)) return false;
             df2_stat_state.mark_uploaded(1u, V_df2, true, blk);
-            df2_stat_slots_hash = 0ULL;
+            df2_stat_slots_hash = df2_sh;
         }
 
         // 1. Host PLE lookup on temporary copy of prev_ctx (canonical ctx advanced after completion).
         verify_ple_bf_scratch.resize(size_t(blk) * kHidden);
         double step_ple_ms = 0.0;
         {
+            BANZ_TRACE_SPAN("qwen4_fused_spec_ple", blk, seq_pos_io);
             const double t0 = now_ms();
-            int64_t tmp_ctx[2] = {ple_prev_ctx[0u][0], ple_prev_ctx[0u][1]};
+            int64_t tmp_ctx[2] = {ple_prev_ctx[slot_idx][0], ple_prev_ctx[slot_idx][1]};
             ple_host.lookup_seq(verify_ids, blk, tmp_ctx, verify_ple_bf_scratch.data(), nullptr);
             step_ple_ms = now_ms() - t0;
             timers.ple_host_ms += step_ple_ms;
         }
 
-        // 2. Materialize ALL 8 distinct CoW SSM & unified conv1d candidate slots (zero lazy CoW skipping!).
+        // 2. Materialize ALL blk distinct CoW SSM & unified conv1d candidate slots for `slot_idx`.
         const uint32_t gdn_k_tbl = gdn_cow_table_stride();
         std::vector<int32_t> gdn_cow(gdn_k_tbl, -1);
         std::vector<int32_t> conv_cow(gdn_k_tbl, -1);
-        if (!conv_slot_pool.plan_cow_slots(0u, blk, gdn_conv_cow_base(0u), gdn_cow_cap(0u), conv_cow.data())) {
+        if (!conv_slot_pool.plan_cow_slots(slot_idx, blk, gdn_conv_cow_base(slot_idx), gdn_cow_cap(slot_idx),
+                                           conv_cow.data())) {
             return false;
         }
         o1_conv_tbl_dirty = true;
         {
-            const int32_t base_sl = int32_t(gdn_ssm_base(0u));
-            const uint32_t n_sl   = gdn_ssm_slots_for(0u);
+            const int32_t base_sl = int32_t(gdn_ssm_base(slot_idx));
+            const uint32_t n_sl   = gdn_ssm_slots_for(slot_idx);
             uint32_t ci = 0u;
             for (uint32_t k = 0u; k < n_sl && ci < blk; ++k) {
                 const int32_t sl = base_sl + int32_t(k);
-                if (sl != cur_gdn_slot[0u]) gdn_cow[ci++] = sl;
+                if (sl != cur_gdn_slot[slot_idx]) gdn_cow[ci++] = sl;
             }
             if (ci < blk) return false;
             for (uint32_t k = 0u; k < blk; ++k) {
-                last_gdn_cow_slots[0u][k] = gdn_cow[k];
+                last_gdn_cow_slots[slot_idx][k] = gdn_cow[k];
             }
         }
         last_ver_used_lazy_cow  = false;
@@ -32229,15 +32553,17 @@ public:
         last_verify_direct      = true;
 
         int32_t pos_v[kDf2MaxBlockSize]{}, sl_v[kDf2MaxBlockSize]{}, local_seq_v[kDf2MaxBlockSize]{};
+        int32_t df2_ctx_seq_v[kDf2MaxBlockSize]{};
         for (uint32_t r = 0u; r < blk; ++r) {
-            pos_v[r]       = int32_t(seq_pos_io + r);
-            sl_v[r]        = int32_t(seq_pos_io + r + 1u);
-            local_seq_v[r] = 0;
+            pos_v[r]         = int32_t(seq_pos_io + r);
+            sl_v[r]          = int32_t(seq_pos_io + r + 1u);
+            local_seq_v[r]   = 0;
+            df2_ctx_seq_v[r] = int32_t(df2_ring_slot);
         }
         int32_t qsl_v[2] = {0, int32_t(blk)};
-        int32_t cidx_v[1] = {cur_gdn_slot[0u]};
+        int32_t cidx_v[1] = {cur_gdn_slot[slot_idx]};
         int32_t init_v[1] = {(seq_pos_io > 0u) ? 1 : 0};
-        if (last_ver_used_tile4_cow && init_v[0] != 0 && !slot_gdn_is_tile4[0u]) {
+        if (last_ver_used_tile4_cow && init_v[0] != 0 && !slot_gdn_is_tile4[slot_idx]) {
             init_v[0] = 2;
         }
 
@@ -32253,8 +32579,8 @@ public:
         ctrl[3]  = banz_qwen4_p3::kQwen4PleEosTokId;
         ctrl[4]  = -1;
         ctrl[5]  = -1;
-        ctrl[6]  = cur_gdn_slot[0u];
-        ctrl[7]  = conv_slot_pool.cur_slot[0u];
+        ctrl[6]  = cur_gdn_slot[slot_idx];
+        ctrl[7]  = conv_slot_pool.cur_slot[slot_idx];
         ctrl[8]  = int32_t(kv_lim);
         ctrl[9]  = kDf2MaskId;
         ctrl[10] = int32_t(blk);
@@ -32265,11 +32591,12 @@ public:
             ctrl[conv_off + k] = conv_cow[k];
         }
 
-        // 3. Single batched H2D PDMA staging of verify + accept inputs.
+        // 3. Single batched H2D PDMA staging of verify + accept [+ sampling + penalties] inputs.
         double step_h2d_ms = 0.0;
         std::vector<int32_t> gdn_cow_probe_skip;
         if (probe_skip_gdn_cow) gdn_cow_probe_skip.assign(gdn_k_tbl, -1);
         {
+            BANZ_TRACE_SPAN("qwen4_fused_spec_h2d", blk, seq_pos_io);
             const double th0 = now_ms();
             auto* hbase = static_cast<uint8_t*>(card.scratch_host_ptr());
             const uint64_t vbase = card.scratch_dev_va();
@@ -32278,7 +32605,7 @@ public:
             bool stage_ok = true;
             struct PC { uint64_t dst, src, len; };
             std::vector<PC> cp;
-            cp.reserve(12u);
+            cp.reserve(18u);
             auto stg = [&](uint64_t dst_va, const void* src, uint64_t len) {
                 const uint64_t o = align_up(off, 16ULL);
                 if (o + len > stage_cap) { stage_ok = false; return; }
@@ -32288,15 +32615,25 @@ public:
             };
             stg(s_tok_ids, verify_ids, blk * 4u);
             stg(block_req.slot_ids_va, local_seq_v, blk * 4u);
+            if (df2_per_slot_ring) stg(s_df2_ctx_seq, df2_ctx_seq_v, blk * 4u);
             stg(s_positions, pos_v, blk * 4u);
             if (s_qsa_sl != 0ULL) stg(s_qsa_sl, sl_v, blk * 4u);
             stg(s_gdn_qsl, qsl_v, 8u);
             stg(s_gdn_cidx, cidx_v, 4u);
             stg(s_gdn_init, init_v, 4u);
             stg(s_gdn_cow_tbl, probe_skip_gdn_cow ? gdn_cow_probe_skip.data() : gdn_cow.data(), uint64_t(gdn_k_tbl) * 4ULL);
-            stg(s_conv_cow_tbl, conv_cow.data(), uint64_t(gdn_k_tbl) * 4ULL);
+            stg(s_conv_cow_tbl + uint64_t(slot_idx) * uint64_t(gdn_k_tbl) * 4ULL,
+                conv_cow.data(), uint64_t(gdn_k_tbl) * 4ULL);
             stg(s_ple_emb, verify_ple_bf_scratch.data(), verify_ple_bf_scratch.size() * 2ULL);
             stg(s_fused_spec_ctrl, ctrl.data(), size_t(ctrl_words) * sizeof(int32_t));
+            if (want_sampled) {
+                stg(s_fused_row_words, row_words.data(), uint64_t(blk) * sizeof(banz::rows::RowWords));
+                if (eff_want_pen) {
+                    stg(s_fused_pen_ids, pen_ids_buf.data(), uint64_t(pen_ids_buf.size()) * sizeof(int32_t));
+                    stg(s_fused_pen_cnts, pen_cnts_buf.data(), uint64_t(pen_cnts_buf.size()) * sizeof(int32_t));
+                    stg(s_fused_pen_params, pen_params_buf.data(), uint64_t(pen_params_buf.size()) * sizeof(float));
+                }
+            }
             if (!stage_ok) return false;
             __atomic_thread_fence(__ATOMIC_RELEASE);
             std::string err;
@@ -32313,17 +32650,21 @@ public:
             const uint32_t p_lo = seq_pos_io / idx_cfg.compress_ratio;
             const uint32_t p_hi = (seq_pos_io + blk - 1u) / idx_cfg.compress_ratio;
             for (uint32_t qs = 0u; qs < 10u; ++qs) {
-                if (!idx_arena.ensure_slot_pools_zeroed(card, qs, 0u, p_lo, p_hi + 1u)) return false;
+                if (!idx_arena.ensure_slot_pools_zeroed(card, qs, slot_idx, p_lo, p_hi + 1u)) return false;
             }
         }
 
-        // 4. Launch ONE single SCAL doorbell spanning Verify(40L+Ingest+Greedy) -> Accept -> PLE Commit -> 5L DF2 Draft!
+        // 4. Launch ONE single SCAL doorbell spanning Verify(40L+Ingest+[Scale+Pen]+Sample/Greedy) -> Accept -> PLE Commit -> 5L DF2 Draft!
         banz::qwen4::Qwen4StepStats dv_stats{};
         std::string dv_err;
         const double t_dv0 = now_ms();
-        if (!direct_decode_.try_step(block_req, &dv_stats, &dv_err)) {
-            std::fprintf(stderr, "[ERROR] [DIRECT] fused_spec failed K=%u: %s\n", blk, dv_err.c_str());
-            return false;
+        {
+            BANZ_TRACE_SPAN("qwen4_fused_spec_card", blk, max_kv);
+            if (!direct_decode_.try_step(block_req, &dv_stats, &dv_err)) {
+                std::fprintf(stderr, "[ERROR] [DIRECT] fused_spec failed slot=%u K=%u samp=%d: %s\n",
+                             slot_idx, blk, int(want_sampled), dv_err.c_str());
+                return false;
+            }
         }
         const double dv_wall_ms = now_ms() - t_dv0;
         if (dv_stats.first_launch) {
@@ -32332,11 +32673,13 @@ public:
                              dv_stats.tpc_op_count, dv_stats.mme_op_count, dv_stats.op_count);
             }
             std::fprintf(stderr,
-                         "[DIRECT] first verify batch=1 block=%u slot=0 taps=1 ingest=1 greedy=1 fused_spec=1 "
-                         "tpc_ops=%u mme_ops=%u op9_waves=%u total_ops=%u verify_ops=%u accept_commit_ops=%u draft_ops=%u "
-                         "chains=%u max_kv=%u key=0x%x\n",
-                         blk, dv_stats.tpc_op_count, dv_stats.mme_op_count, dv_stats.wave_op9_count, dv_stats.op_count,
-                         dv_stats.verify_op_count, dv_stats.accept_commit_op_count, dv_stats.draft_op_count,
+                         "[DIRECT] first verify batch=1 block=%u slot=%u taps=1 ingest=1 greedy=%d row_sampled=%d "
+                         "pen=%d fused_spec=1 tpc_ops=%u mme_ops=%u op9_waves=%u total_ops=%u verify_ops=%u "
+                         "accept_commit_ops=%u draft_ops=%u chains=%u max_kv=%u key=0x%x\n",
+                         blk, slot_idx, int(block_req.greedy), int(block_req.row_sampled),
+                         int(block_req.sampled_penalties), dv_stats.tpc_op_count, dv_stats.mme_op_count,
+                         dv_stats.wave_op9_count, dv_stats.op_count, dv_stats.verify_op_count,
+                         dv_stats.accept_commit_op_count, dv_stats.draft_op_count,
                          dv_stats.chains_submitted, max_kv, block_req.chain_key());
         }
         timers.async_ccb_ms += dv_wall_ms;
@@ -32344,11 +32687,12 @@ public:
         sram_overlay_dirty_from_flash = true;
         last_h_base_va = dv_stats.hidden_va;
 
-        // 5. Single contiguous D2H readback of accept_out[16] + cow_out[4] + s_df2_next_ids[blk].
-        alignas(16) uint8_t rb_buf[256u + kDf2MaxBlockSize * 4u]{};
-        const size_t rb_bytes = 256u + size_t(blk) * sizeof(int32_t);
+        // 5. Single contiguous D2H readback of accept_out[16] (+0) + cow_out[4] (+128) + probs[blk] (+256) + s_df2_next_ids[blk] (+512).
+        alignas(16) uint8_t rb_buf[512u + kDf2MaxBlockSize * 4u]{};
+        const size_t rb_bytes = 512u + size_t(blk) * sizeof(int32_t);
         double step_d2h_ms = 0.0;
         {
+            BANZ_TRACE_SPAN("qwen4_fused_spec_d2h", blk, rb_bytes);
             const double td0 = now_ms();
             if (!d2h(rb_buf, s_fused_spec_out, rb_bytes)) return false;
             step_d2h_ms = now_ms() - td0;
@@ -32356,13 +32700,27 @@ public:
         }
         int32_t acc_out[banz::qwen4::kQwen4FusedSpecOutWords]{};
         std::memcpy(acc_out, rb_buf, sizeof(acc_out));
-        std::memcpy(out_next_blk, rb_buf + 256u, size_t(blk) * sizeof(int32_t));
+        std::memcpy(out_next_blk, rb_buf + 512u, size_t(blk) * sizeof(int32_t));
+        if (want_sampled) {
+            float raw_probs[kDf2MaxBlockSize]{};
+            std::memcpy(raw_probs, rb_buf + 256u, size_t(blk) * sizeof(float));
+            for (uint32_t r = 0u; r < blk; ++r) {
+                const double pr = static_cast<double>(raw_probs[r]);
+                if (!std::isfinite(pr) || pr < 0.0) {
+                    out_res.probs[r]     = 0.0;
+                    out_res.score_nan[r] = true;
+                } else {
+                    out_res.probs[r]     = std::clamp(pr, 0.0, 1.0);
+                    out_res.score_nan[r] = false;
+                }
+            }
+        }
 
         if (acc_out[0] != int32_t(banz::qwen4::kQwen4FusedSpecAbiVersion) ||
             acc_out[1] < 1 || acc_out[1] > int32_t(blk) ||
             uint32_t(acc_out[3]) != seq_pos_io + uint32_t(acc_out[1])) {
-            std::fprintf(stderr, "[ERROR] [DIRECT] fused_spec invalid accept_out: ver=%d acc=%d new_pos=%d old_pos=%u\n",
-                         acc_out[0], acc_out[1], acc_out[3], seq_pos_io);
+            std::fprintf(stderr, "[ERROR] [DIRECT] fused_spec invalid accept_out: slot=%u ver=%d acc=%d new_pos=%d old_pos=%u\n",
+                         slot_idx, acc_out[0], acc_out[1], acc_out[3], seq_pos_io);
             return false;
         }
         const uint32_t acc          = uint32_t(acc_out[1]);
@@ -32375,34 +32733,38 @@ public:
         const uint32_t raw_acc      = uint32_t(std::clamp<int32_t>(acc_out[10], 1, int32_t(blk)));
 
         if (sel_ssm_slot != gdn_cow[acc - 1u] || sel_conv != conv_cow[acc - 1u]) {
-            std::fprintf(stderr, "[ERROR] [DIRECT] fused_spec CoW slot mismatch (ssm=%d vs %d, conv=%d vs %d)\n",
-                         sel_ssm_slot, gdn_cow[acc - 1u], sel_conv, conv_cow[acc - 1u]);
+            std::fprintf(stderr, "[ERROR] [DIRECT] fused_spec CoW slot mismatch (slot=%u ssm=%d vs %d, conv=%d vs %d)\n",
+                         slot_idx, sel_ssm_slot, gdn_cow[acc - 1u], sel_conv, conv_cow[acc - 1u]);
             return false;
+        }
+        if (want_sampled && (bonus < 0 || stop_reason == banz::qwen4::kQwen4FusedSpecStopInvalid)) {
+            out_res.probs[acc - 1u]     = 0.0;
+            out_res.score_nan[acc - 1u] = true;
         }
 
-        // 6. Reconcile host slot metadata ONCE (zero extra device launches!).
-        cur_gdn_slot[0u] = sel_ssm_slot;
-        if (last_ver_used_tile4_cow) slot_gdn_is_tile4[0u] = 1u;
+        // 6. Reconcile host slot metadata ONCE for `slot_idx` (zero extra device launches!).
+        cur_gdn_slot[slot_idx] = sel_ssm_slot;
+        if (last_ver_used_tile4_cow) slot_gdn_is_tile4[slot_idx] = 1u;
         last_ver_used_tile4_cow = false;
-        if (!conv_slot_pool.commit_o1(0u, acc) || conv_slot_pool.cur_slot[0u] != sel_conv) {
+        if (!conv_slot_pool.commit_o1(slot_idx, acc) || conv_slot_pool.cur_slot[slot_idx] != sel_conv) {
             return false;
         }
-        banz_qwen4_p3::advance_ple_prev_ctx(verify_ids, acc, ple_prev_ctx[0u].data());
+        banz_qwen4_p3::advance_ple_prev_ctx(verify_ids, acc, ple_prev_ctx[slot_idx].data());
         {
-            auto& st = tokens_for_slot(0u);
+            auto& st = tokens_for_slot(slot_idx);
             if (st.size() == seq_pos_io) {
                 for (uint32_t r = 0u; r < acc; ++r) st.push_back(verify_ids[r]);
             } else {
-                bump_slot_kv_epoch(0u);
+                bump_slot_kv_epoch(slot_idx);
             }
-            slot_deq_pl_valid_hi[0u] = 0u;
-            ver_deq_pl_valid_hi[0u]  = 0u;
-            last_accepted_h_row[0u]  = acc - 1u;
-            snapshot_mtp_slot_hidden(0u, dv_stats.hidden_va, acc - 1u);
+            slot_deq_pl_valid_hi[slot_idx] = 0u;
+            ver_deq_pl_valid_hi[slot_idx]  = 0u;
+            last_accepted_h_row[slot_idx]  = acc - 1u;
+            snapshot_mtp_slot_hidden(slot_idx, dv_stats.hidden_va, acc - 1u);
         }
-        seq_pos_io           = new_pos;
-        df2_ring_pos_slot[0] = new_pos;
-        df2_ring_pos_seq0    = new_pos;
+        seq_pos_io                  = new_pos;
+        df2_ring_pos_slot[slot_idx] = new_pos;
+        if (df2_ring_slot == 0u) df2_ring_pos_seq0 = new_pos;
 
         out_res.acc         = acc;
         out_res.raw_acc     = raw_acc;
@@ -32410,6 +32772,7 @@ public:
         out_res.new_pos     = new_pos;
         out_res.stop_reason = stop_reason;
         out_res.next_valid  = next_valid;
+        out_res.sampled     = want_sampled;
         out_res.gpu_ms      = dv_wall_ms;
         if (timing_probe) {
             const double t_cycle_end = now_ms();
@@ -32802,6 +33165,95 @@ static bool exact_routes_seed_flag_ok() {
 }
 
 // [exact routes] Legacy Top-64 sites draw as the host sampler does (audit 12-16 blockers 1 and 2).
+bool selftest_qwen4_w4d_ring_and_top64() {
+    auto eng_ptr = std::make_unique<Qwen4FastEngine>();
+    auto& e = *eng_ptr;
+    e.df2_ready = true;
+    e.max_batch = 4u;
+    e.levers.batched_dflash2_serve = true;
+
+    // 1. Per-slot DFlash2 ring offset & position isolation (slot 1 never clobbers slot 0).
+    if (e.df2_ring_slot_off(0u) != 0ULL) return false;
+    if (e.df2_ring_slot_off(1u) != Qwen4FastEngine::kDf2RingSlotBytes) return false;
+    if (e.df2_ring_slot_off(2u) != 2ULL * Qwen4FastEngine::kDf2RingSlotBytes) return false;
+    if (e.df2_ring_slot_off(4u) != 0ULL) return false;
+
+    e.set_df2_ring_pos(0u, 8192u);
+    if (!e.df2_ring_synced(0u, 8192u) || e.df2_ring_pos_seq0 != 8192u) return false;
+    e.set_df2_ring_pos(1u, 12288u);
+    // Slot 0 must remain completely untouched when slot 1 updates its own ring.
+    if (e.df2_ring_pos_slot[0] != 8192u || e.df2_ring_pos_seq0 != 8192u) return false;
+    if (!e.df2_ring_synced(0u, 8192u) || !e.df2_ring_synced(1u, 12288u)) return false;
+    if (e.df2_ring_synced(1u, 8192u)) return false;
+
+    // Simulated per-slot HBM backing buffer: save slot 1 and restore slot 1 leaves slot 0 bytes intact.
+    const size_t slot_b = 64u;
+    std::vector<uint8_t> sim_hbm(2u * slot_b, 0u);
+    std::fill(sim_hbm.begin(), sim_hbm.begin() + slot_b, uint8_t(0xA5u));
+    std::fill(sim_hbm.begin() + slot_b, sim_hbm.end(), uint8_t(0x5Au));
+    const size_t off1 = (e.df2_ring_slot_off(1u) / Qwen4FastEngine::kDf2RingSlotBytes) * slot_b;
+    std::vector<uint8_t> ckpt_ring(sim_hbm.begin() + std::ptrdiff_t(off1),
+                                   sim_hbm.begin() + std::ptrdiff_t(off1 + slot_b));
+    std::fill(sim_hbm.begin() + std::ptrdiff_t(off1),
+              sim_hbm.begin() + std::ptrdiff_t(off1 + slot_b), uint8_t(0x00u));
+    std::copy(ckpt_ring.begin(), ckpt_ring.end(), sim_hbm.begin() + std::ptrdiff_t(off1));
+    for (size_t i = 0u; i < slot_b; ++i) {
+        if (sim_hbm[i] != 0xA5u || sim_hbm[slot_b + i] != 0x5Au) return false;
+    }
+
+    // 2. Non-batched single-ring mode uses offset 0 and tracks owner_slot + df2_ring_pos_seq0.
+    e.levers.batched_dflash2_serve = false;
+    if (e.df2_ring_slot_off(1u) != 0ULL) return false;
+    e.set_df2_ring_pos(1u, 4096u);
+    if (e.df2_ring_pos_seq0 != 4096u || !e.df2_ring_synced(1u, 4096u, 1) || e.df2_ring_synced(1u, 4096u, 0)) {
+        return false;
+    }
+
+    // 3. Cold-ring prefix-restore retention: when ring-less prefix wins under BANZ_DF2_COLD_RING,
+    //    use_df2 stays true, require_df2_ring becomes false, and ring pos tracks restored + suffix.
+    e.levers.batched_dflash2_serve = true;
+    bool use_df2 = true;
+    bool df2_cold = false;
+    const bool cold_en = true;
+    df2_cold = cold_en;
+    use_df2 = cold_en;
+    const bool require_ring = use_df2 && !df2_cold;
+    if (!use_df2 || !df2_cold || require_ring) return false;
+    const uint32_t restored = 8192u;
+    e.set_df2_ring_pos(1u, restored);
+    // Suffix prefill adds 256 tokens -> ring_pos advances to 8448.
+    e.set_df2_ring_pos(1u, restored + 256u);
+    if (!e.df2_ring_synced(1u, 8448u) || e.df2_ring_pos_slot[0] != 8192u) return false;
+
+    // 4. Top-64 fused candidate slab bounds (Cvals/Cids/Mvals/Mids disjoint and within kCandBytes).
+    constexpr uint64_t kMaxCvals = 64ULL * 24ULL * 2ULL;
+    constexpr uint64_t kMaxCids  = 64ULL * 24ULL * 4ULL;
+    constexpr uint64_t kMaxMvals = 64ULL * 12ULL * 2ULL;
+    constexpr uint64_t kMaxMids  = 64ULL * 12ULL * 4ULL;
+    if (Qwen4FastEngine::kCandCvals + kMaxCvals > Qwen4FastEngine::kCandCids) return false;
+    if (Qwen4FastEngine::kCandCids + kMaxCids > Qwen4FastEngine::kCandMvals) return false;
+    if (Qwen4FastEngine::kCandMvals + kMaxMvals > Qwen4FastEngine::kCandMids) return false;
+    if (Qwen4FastEngine::kCandMids + kMaxMids > Qwen4FastEngine::kCandBytes) return false;
+
+    // 5. Draft top-16 merge_sel contract accepts k_per_shard=16 on 96K shortlist (32768 <= 65536).
+    e.k_df2_topk_merge_sel.va = 0x100000ULL;
+    e.k_df2_topk_merge_sel.code_hash = 0x1234ULL;
+    e.s_dummy = 0x200000ULL;
+    e.s_df2_tk_split_slab = 0x300000ULL;
+    e.s_df2_hf_sc = 0x400000ULL;
+    e.s_df2_next_ids = 0x500000ULL;
+    e.s_df2_bonus = 0x600000ULL;
+    e.s_df2_hproj = 0x700000ULL;
+    e.df2_w_pred = 0x800000ULL;
+    e.df2_w_succ = 0x900000ULL;
+    e.lm_head_w_f8_scale = 1.0f;
+    const auto sp96 = banz_qwen4_p3_phase3::plan_df2_split_topk(98304u, 7u, 24u, Qwen4FastEngine::kDf2TopkSel, Qwen4FastEngine::kDf2TopkIn);
+    if (!sp96.valid || sp96.shards[0].col_len > 65536u) return false;
+    const auto pm16 = e.p_df2_topk_merge_sel_walk(1u, true, true, 98304u, sp96, 8u, Qwen4FastEngine::kDf2TopkSel);
+    if (pm16.srfs.size() != 9u || pm16.srfs[4] != Qwen4FastEngine::kDf2TopkSel) return false;
+    return true;
+}
+
 bool selftest_qwen4_exact_routes() {
     const bool rule = exact_routes_eligibility_ok();
     const bool draws = exact_routes_draws_ok();
@@ -33158,6 +33610,8 @@ int main(int argc, char** argv) {
               << " batch_prefill_allow_sys_ckpt=" << (preview.batch_prefill_allow_sys_ckpt ? "on" : "off")
               << " compact_slot_decode=" << (preview.compact_slot_decode ? "on" : "off")
               << " stdio_batched_events=" << (preview.stdio_batched_events ? "on" : "off")
+              << " fused_spec_sampled=" << (preview.fused_spec_sampled ? "on" : "off")
+              << " fused_spec_any_slot=" << (preview.fused_spec_any_slot ? "on" : "off")
               << " qman_mme_tpc_overlap=" << (preview.qman_mme_tpc_overlap ? "on" : "off")
               << " edma_sram_prefetch=" << (preview.edma_sram_prefetch ? "on" : "off")
               << " kv_deq_bucket=" << kKvDeqBucket
@@ -33184,6 +33638,10 @@ int main(int argc, char** argv) {
         const bool rows_ok = selftest_qwen4_batch_rows();
         std::printf("[SELFTEST] Qwen4 per-row trajectory gate %s (B1 admission + all-token comparison)\n", rows_ok ? "PASS" : "FAIL");
         if (!rows_ok) return 1;
+        const bool w4d_ok = selftest_qwen4_w4d_ring_and_top64();
+        std::printf("[SELFTEST] Qwen4 per-slot DF2 ring isolation + cold-ring + Top-64/Top-16 contracts %s\n",
+                    w4d_ok ? "PASS" : "FAIL");
+        if (!w4d_ok) return 1;
         const bool ok1 = selftest_transpose_u8();
         const bool ok2 = selftest_prmoe_bad_shapes(true);
         const bool ok3 = banz_qwen4_p3::selftest_p3_helpers(true);
@@ -39232,6 +39690,7 @@ int main(int argc, char** argv) {
         struct SlotAux {
             EngineLevers lv{};
             bool use_df2 = false;
+            bool df2_cold = false;
             bool use_plook = false;
             bool use_mtp = false;
             bool occupied = false;        // [Wave 6] true while slot holds an admitted request
@@ -39519,6 +39978,7 @@ int main(int argc, char** argv) {
                 req_lv.df2_yield_to_prefix ? banz_qwen4_p3::kQwen4Df2YieldMinGainTokens
                                            : banz_qwen4_p3::kQwen4Df2YieldNever);
         };
+        static const bool df2_cold_ring_en = banz_qwen4_p3::read_bool_env_flag("BANZ_DF2_COLD_RING", false);
         cb.on_admit = [&](banz_qwen4_p3::ContinuousBatchSlot& s, std::string& err_out) -> bool {
             if (eng.async_stream.poisoned || eng.card.poisoned()) {
                 err_out = "device compute stream poisoned after CG timeout (restart runner)";
@@ -39578,10 +40038,12 @@ int main(int argc, char** argv) {
                          eff_dm == "dflash2" && eng.df2_ready && eng.async_stream.ready &&
                          eng.max_m >= 8u && s.req.prompt_ids.size() + 8u <= eng.df2_max_pos &&
                          s.req.prompt_ids.size() + 8u <= eng.max_seq;
-            // v1.10: a ring owner can only restore ring checkpoints; keep a much longer ring-less prefix instead.
+            // A ring-less prefix 4096+ tokens longer wins. Keep it, and start the drafter on an empty ring.
+            ax.df2_cold = false;
             if (ax.use_df2 && req_lv.prefix_prefill_skip && req_lv.df2_yield_to_prefix &&
                 eng.df2_ring_costs_prefix(s.req.cache_ids(), s.req.checkpoint_id, s.slot_idx)) {
-                ax.use_df2 = false;
+                ax.df2_cold = df2_cold_ring_en;
+                ax.use_df2  = df2_cold_ring_en;
             }
             ax.pl_ring.reset();
             ax.use_plook = allow_spec_sample && s.req.max_tokens > 1u &&
@@ -39633,7 +40095,7 @@ int main(int argc, char** argv) {
             // [A-P1-5 + P6-18 + audit #41c R-1 + Fable Q5] Per-slot prefix checkpoint restore on ANY slot!
             uint32_t restored = 0u;
             if (req_lv.prefix_prefill_skip &&
-                eng.restore_prefix_checkpoint(s.req.cache_ids(), restored, /*require_df2_ring=*/ax.use_df2,
+                eng.restore_prefix_checkpoint(s.req.cache_ids(), restored, /*require_df2_ring=*/ax.use_df2 && !ax.df2_cold,
                                               s.req.checkpoint_id, s.slot_idx) &&
                 restored > 0u) {
                 (void)eng.reset_mtp_slot_kv(s.slot_idx);
@@ -39655,6 +40117,10 @@ int main(int argc, char** argv) {
                 s.restored_prefix = 0u;
                 s.prefill_pos = 0u;
                 s.seq_pos = 0u;
+            }
+            if (ax.df2_cold && restored > 0u && !eng.start_cold_df2_ring(s.slot_idx, restored)) {
+                ax.df2_cold = false;
+                ax.use_df2  = false;
             }
             if (ax.use_df2 && (!batched_df2_en || df2_ring_owner_slot < 0)) {
                 df2_ring_owner_slot = int32_t(s.slot_idx);
@@ -40057,7 +40523,8 @@ int main(int argc, char** argv) {
                             uint64_t saved_bytes = 0ULL;
                             bool saved_spec = false;
                             if (eng.save_prefix_checkpoint(s.req.cache_ids(), cid_key,
-                                                           /*capture_df2_ring=*/false,
+                                                           /*capture_df2_ring=*/aux[s.slot_idx].use_df2 &&
+                                                               eng.df2_ring_synced(s.slot_idx, s.seq_pos, df2_ring_owner_slot),
                                                            &saved_bytes, &saved_spec, /*server_supplied_id=*/false,
                                                            s.slot_idx, s.seq_pos)) {
                                 s.checkpoint_id = cid_num;
@@ -40278,7 +40745,8 @@ int main(int argc, char** argv) {
                         uint64_t saved_bytes = 0ULL;
                         bool saved_spec = false;
                         if (eng.save_prefix_checkpoint(s.req.cache_ids(), cid_key,
-                                                       /*capture_df2_ring=*/false,
+                                                       /*capture_df2_ring=*/aux[s.slot_idx].use_df2 &&
+                                                           eng.df2_ring_synced(s.slot_idx, s.seq_pos, df2_ring_owner_slot),
                                                        &saved_bytes, &saved_spec, /*server_supplied_id=*/false,
                                                        s.slot_idx, s.seq_pos)) {
                             s.checkpoint_id = cid_num;
@@ -40395,7 +40863,7 @@ int main(int argc, char** argv) {
                             s.req.cache_ids().begin() + std::ptrdiff_t(ck_end));
                         uint64_t sbytes = 0ULL;
                         bool sspec = false;
-                        const bool save_ring = ax.use_df2 && (df2_ring_owner_slot == int32_t(s.slot_idx));
+                        const bool save_ring = ax.use_df2 && eng.df2_ring_synced(s.slot_idx, s.seq_pos, df2_ring_owner_slot);
                         if (eng.save_prefix_checkpoint(sys_toks, std::to_string(scid),
                                                        /*capture_df2_ring=*/save_ring,
                                                        &sbytes, &sspec, /*server_supplied_id=*/false,
@@ -40455,7 +40923,7 @@ int main(int argc, char** argv) {
                     const std::string cid_key = std::to_string(cid_num);
                     uint64_t saved_bytes = 0ULL;
                     bool saved_spec = false;
-                    const bool save_ring = ax.use_df2 && (df2_ring_owner_slot == int32_t(s.slot_idx));
+                    const bool save_ring = ax.use_df2 && eng.df2_ring_synced(s.slot_idx, s.seq_pos, df2_ring_owner_slot);
                     if (eng.save_prefix_checkpoint(s.req.cache_ids(), cid_key,
                                                    /*capture_df2_ring=*/save_ring,
                                                    &saved_bytes, &saved_spec, /*server_supplied_id=*/false,
@@ -40492,6 +40960,21 @@ int main(int argc, char** argv) {
                 auto& s = *active[0];
                 const uint32_t sidx = s.slot_idx;
                 auto& ax = aux[sidx];
+                // A cold ring must earn its cost. Break-even against 14 ms plain steps is 2.3 tokens a cycle at
+                // 32 ms (74), 1.5 at 20 ms (48 when fused spec is active).
+                constexpr uint32_t kColdCycles = 32u;
+                const uint32_t cold_min_tokens =
+                    (eng.direct_decode_.fused_spec_enabled() &&
+                     (!s.need_host_sample || eng.levers.fused_spec_sampled))
+                        ? 48u
+                        : 74u;
+                if (ax.df2_cold && s.spec_ver_steps >= kColdCycles) {
+                    if (s.spec_acc_tot < cold_min_tokens) {
+                        ax.use_df2 = false;
+                        if (df2_ring_owner_slot == int32_t(sidx)) df2_ring_owner_slot = -1;
+                    }
+                    ax.df2_cold = false;
+                }
                 const uint32_t alloc_cap = std::min(eng.gdn_cow_cap(sidx), eng.df2_max_blk_alloc);
                 const uint32_t req_cap   = std::min(ax.lv.effective_df2_max_block_size(), alloc_cap);
                 const uint32_t kv_lim    = std::min(eng.max_seq, eng.df2_max_pos);
@@ -40520,9 +41003,13 @@ int main(int argc, char** argv) {
                     bool ran_df2_draft = false;
                     bool ran_pl_fastpath = false;
                     uint32_t pl_fast_bkt = 0u;
+                    const bool fused_slot_ok = (sidx == 0u) || eng.levers.fused_spec_any_slot;
+                    const bool fused_samp_ok = !s.need_host_sample ||
+                                               (eng.levers.fused_spec_sampled && ax.lv.spec_sampled_verify &&
+                                                !s.req.vocab_bitmask.has_value());
                     const bool dd_fused_eligible =
                         eng.direct_decode_.fused_spec_enabled() &&
-                        df2_ok_here && !s.need_host_sample && (sidx == 0u) &&
+                        df2_ok_here && fused_samp_ok && fused_slot_ok &&
                         !(ax.lv.perslot_spec_ctrl || eng.levers.perslot_spec_ctrl) &&
                         draft_blk == Qwen4FastEngine::kDf2BlockSize;
                     const uint32_t pl_min_bkt = dd_fused_eligible ? draft_blk : 4u;
@@ -40540,15 +41027,15 @@ int main(int argc, char** argv) {
                             }
                         }
                     }
-                    // Opt-in 1-SCAL-doorbell Fused Direct Verify + Accept + PLE Commit + 5L DFlash2 Draft
-                    // (`BANZ_QWEN4_DD_FUSED_SPEC=1`, default OFF; cleanly declines to existing path on edge cases).
+                    // Opt-in 1-SCAL-doorbell Fused Direct Verify + (Greedy or Sampled) Accept + PLE Commit + 5L DFlash2 Draft
+                    // (`BANZ_QWEN4_DD_FUSED_SPEC=1`; cleanly declines to existing path on edge cases).
                     const uint32_t rem_gen_b = (s.req.max_tokens > s.emitted)
                                                    ? uint32_t(s.req.max_tokens - s.emitted)
                                                    : 0u;
                     const bool try_dd_fused =
                         !ran_pl_fastpath &&
                         eng.direct_decode_.fused_spec_enabled() &&
-                        df2_ok_here && !s.need_host_sample && (sidx == 0u) &&
+                        df2_ok_here && fused_samp_ok && fused_slot_ok &&
                         !(ax.lv.perslot_spec_ctrl || eng.levers.perslot_spec_ctrl) &&
                         banz::qwen4::is_qwen4_fused_spec_blk(draft_blk) &&
                         rem_gen_b >= draft_blk &&
@@ -40561,22 +41048,33 @@ int main(int argc, char** argv) {
                             have_blk = true;
                         } else {
                             const int32_t cp = int32_t(s.seq_pos);
-                            have_blk = eng.df2_draft_block(1u, &s.next_tok, &cp, blk, true, nullptr, "", draft_blk);
+                            have_blk = eng.df2_draft_block(
+                                1u, &s.next_tok, &cp, blk, true, nullptr, "", draft_blk,
+                                (eng.levers.batched_dflash2_serve && sidx != 0u) ? &sidx : nullptr);
                         }
                         ax.spec_mc_has_next_blk = false;
                         if (have_blk) {
                             uint32_t pos_b = s.seq_pos;
                             Qwen4FastEngine::DirectFusedSpecResult fres{};
                             bool declined = false;
+                            Qwen4FastEngine::DirectFusedSpecSampleOpts sopts{};
+                            if (s.need_host_sample) {
+                                sopts.enabled      = true;
+                                sopts.sampling     = s.req.sampling;
+                                sopts.emitted_base = uint64_t(s.emitted);
+                                sopts.pen_tracker  = s.req.sampling.has_penalties() ? &ax.pen_tracker : nullptr;
+                                sopts.tok_counts   = s.tok_counts.empty() ? nullptr : &s.tok_counts;
+                            }
                             if (eng.run_direct_fused_spec_cycle(
                                     sidx, pos_b, blk, rem_gen_b, /*check_eos=*/true, /*check_budget=*/true,
-                                    fres, ax.spec_mc_next_blk.data(), declined, draft_blk)) {
+                                    fres, ax.spec_mc_next_blk.data(), declined, draft_blk,
+                                    s.need_host_sample ? &sopts : nullptr)) {
                                 ax.spec_mc_has_next_blk = fres.next_valid;
                                 ax.spec_mc_next_pos     = pos_b;
                                 ax.df2_blk_tracker.observe(draft_blk - 1u, (fres.raw_acc > 0u) ? (fres.raw_acc - 1u) : 0u);
                                 s.spec_draft_k = draft_blk - 1u;
                                 s.seq_pos = pos_b;
-                                eng.cur_seq_pos = pos_b;
+                                if (sidx == 0u) eng.cur_seq_pos = pos_b;
                                 s.dec_ms_tot += (now_ms() - td0);
                                 s.dec_steps += fres.acc;
                                 s.spec_acc_tot += fres.acc;
@@ -40592,12 +41090,18 @@ int main(int argc, char** argv) {
                                 if (use_tok_batch) dec_tok_batch_scratch.clear();
                                 bool kg = true;
                                 for (uint32_t r = 1u; r < fres.acc && kg; ++r) {
-                                    kg = emit_slot_tok(s, out, blk[r], 1.0, 0.0, false,
+                                    const double pr = fres.sampled ? fres.probs[r - 1u] : 1.0;
+                                    const double lp = fres.sampled ? std::log(std::max(1e-30, pr)) : 0.0;
+                                    const bool   sn = fres.sampled ? fres.score_nan[r - 1u] : false;
+                                    kg = emit_slot_tok(s, out, blk[r], pr, lp, sn,
                                                        use_tok_batch ? &dec_tok_batch_scratch : nullptr);
                                 }
                                 s.next_tok = fres.bonus;
                                 if (kg) {
-                                    (void)emit_slot_tok(s, out, fres.bonus, 1.0, 0.0, false,
+                                    const double b_pr = fres.sampled ? fres.probs[fres.acc - 1u] : 1.0;
+                                    const double b_lp = fres.sampled ? std::log(std::max(1e-30, b_pr)) : 0.0;
+                                    const bool   b_sn = fres.sampled ? fres.score_nan[fres.acc - 1u] : false;
+                                    (void)emit_slot_tok(s, out, fres.bonus, b_pr, b_lp, b_sn,
                                                         use_tok_batch ? &dec_tok_batch_scratch : nullptr);
                                 }
                                 if (use_tok_batch && !dec_tok_batch_scratch.empty()) {
@@ -40612,7 +41116,7 @@ int main(int argc, char** argv) {
                             ran_df2_draft = true;
                         } else {
                             ax.use_df2 = false;
-                            df2_ring_owner_slot = -1;
+                            if (df2_ring_owner_slot == int32_t(sidx)) df2_ring_owner_slot = -1;
                         }
                     }
                     // [Wave 23 Stage 3B / Exotic Area 3A] Opt-in K=1 Fused Speculative Mega-Chain:

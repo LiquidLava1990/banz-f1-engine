@@ -12,6 +12,7 @@ import asyncio
 import contextlib
 import json
 import re
+import time
 from collections import Counter
 import sys
 from collections.abc import Callable
@@ -306,6 +307,15 @@ def kv_epoch_of(bridge: dict[str, Any]) -> tuple[int, int, int]:
             int(bridge.get("requests_started") or 0))
 
 
+def note_kv_epoch(card: Any, bridge: dict[str, Any], asked_at: float, got_at: float) -> None:
+    """Keep a status reply only when it was asked for after the last kept one arrived: two overlapping reads can land
+    out of order, and the older count would look like a restart and wipe the card's chats from the router."""
+    if asked_at < card.kv_epoch_got_at:
+        return
+    card.kv_epoch_got_at = got_at
+    card.kv_epoch_now = kv_epoch_of(bridge)
+
+
 def kv_memory_lost(before: tuple[int, int, int] | None, now: tuple[int, int, int]) -> bool:
     """A copy's chat memory is gone when a restart count rose or requests started fell (its server restarted)."""
     if before is None:
@@ -331,11 +341,12 @@ async def answer_check_one(card: Any, timeout_s: float) -> str | None:
     """The card's answer to the fixed prompt; None when fewer than two slots are free or its status is unreachable,
     '' on an error or a hang."""
     path = f"{card.base_path}/v1/engine/status"
+    asked_at = time.monotonic()
     status, info = await http_json(card.host, card.port, "GET", path, None, STATUS_TIMEOUT_S)
     bridge = info.get("runner_bridge") if status == 200 and isinstance(info, dict) else None
     if not isinstance(bridge, dict):
         return None
-    card.kv_epoch_now = kv_epoch_of(bridge)
+    note_kv_epoch(card, bridge, asked_at, time.monotonic())
     card.slots = int(bridge.get("runner_max_slots") or 0)
     if card.slots and int(bridge.get("inflight") or 0) >= card.slots - 1:
         return None
@@ -362,13 +373,14 @@ async def answer_check_round(cards: list[Any], timeout_s: float, strikes: int,
 async def kv_poll_one(card: Any, alerts: KvAlerts, now_s: float) -> None:
     """Read one copy's status: its KV accounting, memory epoch and slot count."""
     path = f"{card.base_path}/v1/engine/status"
+    asked_at = time.monotonic()
     status, info = await http_json(card.host, card.port, "GET", path, None, STATUS_TIMEOUT_S)
     if status != 200 or not isinstance(info, dict):
         return
     card.kv = kv_view_of(info)
     bridge = info.get("runner_bridge")
     if isinstance(bridge, dict):
-        card.kv_epoch_now = kv_epoch_of(bridge)
+        note_kv_epoch(card, bridge, asked_at, time.monotonic())
         card.slots = int(bridge.get("runner_max_slots") or card.slots or 0)
     alerts.observe(card.index, card.kv, now_s)
 

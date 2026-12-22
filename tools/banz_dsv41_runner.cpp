@@ -10,6 +10,7 @@
 
 #include "banz/decode_trace.hpp"
 #include "banz_dsv41_guided_mask.hpp"
+#include "banz_dsv41_kv_oracle.hpp"
 #include "banz_dsv41_serve.hpp"
 #include "banz_dsv41_session.hpp"
 #include "banz_dsv41_vision.hpp"
@@ -28,6 +29,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
 #include <limits>
 #include <memory>
@@ -161,7 +163,7 @@ void dump_device_symbols(ss::Rank& r) {
 struct Work {
     enum class Order : uint8_t {
         Step, StepBatch, Reset, Rollback, RollbackBatch, CompactTreeKv, MtpCommit, MtpCommitBatch, MtpDraft,
-        MtpDraftTopK, MtpDraftBatchTopK, Quit
+        MtpDraftTopK, MtpDraftBatchTopK, HostIo, Quit
     };
 
     Order                            order              = Order::Step;
@@ -317,7 +319,13 @@ public:
         for (uint32_t i = 0; i < cfg_.world; ++i) threads_.emplace_back(&Crew::rank_loop, this, i);
         std::unique_lock<std::mutex> lock(mu_);
         gate_.wait_all_done(lock);
-        return !failed_ || (err = err_, false);
+        if (failed_) return (err = err_, false);
+        if (cfg_.host_kv_bytes > 0u) {  // the ranks agree: same page, same rings, same share
+            const ss::Rank& r = *ranks_.front();
+            host_.init(cfg_.max_slots, r.host_frames.count(), ss::window_frames(r), r.views.kv.front().ring,
+                       uint64_t(r.page.bytes) * cfg_.world);
+        }
+        return true;
     }
 
     bool reset(std::string& err) override { return reset_slot(0u, err); }
@@ -582,6 +590,32 @@ public:
         return run(w, err);
     }
 
+    uint32_t kv_pages_short(uint32_t tokens) const override {
+        return cfg_.kv_pages != nullptr ? cfg_.kv_pages->short_of(tokens) : 0u;
+    }
+    bool kv_reserve(uint32_t slot_id, uint32_t keep, uint32_t tokens, std::string& err) override {
+        return cfg_.kv_pages == nullptr || cfg_.kv_pages->reserve(slot_id, keep, tokens, err);
+    }
+    void kv_release(uint32_t slot_id) override {
+        if (cfg_.kv_pages != nullptr) cfg_.kv_pages->release(slot_id);
+    }
+    dw::kvhost::Store* kv_host() override { return host_.on() ? &host_ : nullptr; }
+    bool kv_host_pump(std::string& err) override { return run(Work{Work::Order::HostIo, 0u, 0, 0, false}, err); }
+    uint32_t kv_page(uint32_t slot_id, uint32_t p) const override {
+        return static_cast<uint32_t>(cfg_.kv_pages->map(slot_id)[p]);
+    }
+
+    // Every slot on its slice's share of the shared pages (`on`) for the warm-up steps, which feed rows no request
+    // reserved, or on none again.
+    bool warm_kv_pages(bool on, std::string& err) {
+        if (cfg_.kv_pages == nullptr) return true;
+        const uint32_t share = std::min(cfg_.positions, cfg_.kv_pages->slice_pages() * dw::KvPages::kPageTokens);
+        for (uint32_t slot = 0u; slot < cfg_.max_slots; ++slot) {
+            if (!kv_reserve(slot, 0u, on ? share : 0u, err)) return false;
+        }
+        return true;
+    }
+
     uint32_t max_prefix_truncate_room() const override {
         return prefix_truncate_room_ == std::numeric_limits<uint32_t>::max() ? 0u : prefix_truncate_room_;
     }
@@ -657,7 +691,8 @@ private:
         if (ok && i == 0u) log_rank0_sram(r);
         ok = ok && ss::setup(r, err) &&
              r.driver.enable_fast_path(dw::fast_path_from_env(banz::dsv41::cardtool::host_copy(r.card)), &err) &&
-             (!batch_step_ || cfg_.max_slots <= 1u || ss::plan_buckets(r, cfg_.max_slots, err));
+             (!batch_step_ || cfg_.max_slots <= 1u || ss::plan_buckets(r, cfg_.max_slots, err)) &&
+             ss::kv_quant_oracle(r, err) && ss::map_host_frames(r, cfg_.host_kv_bytes / cfg_.world, err);
         if (ok && i == 0u && cfg_.mtp) r.tap_sink = tap_logger(r);
 #if defined(BANZ_DEVICE_TIMELINE)
         if (ok && device_probe_enabled()) dump_device_symbols(r);
@@ -682,11 +717,21 @@ private:
             BANZ_TRACE_SPAN(w.order == Work::Order::StepBatch ? "dsv41_step_batch" : "dsv41_step",
                             trace_batch, w.padded_bucket);
 #endif
-            ok = apply(r, w, shards_[i], batch_shards_[i], argmax_1_[i], batch_argmax_[i], topk_1_[i], batch_topk_[i],
+            ok = host_io(r, w, lanes_[i], err) &&
+                 apply(r, w, shards_[i], batch_shards_[i], argmax_1_[i], batch_argmax_[i], topk_1_[i], batch_topk_[i],
                        mtp_shards_[i], mtp_topk_[i], err);
             report(i, ok, err);
         }
         r.card.shut();
+    }
+
+    // The host tier's copies ride on every order: finished ones are counted and more submitted with no wait, at most 2 MiB
+    // in flight a direction. An order of their own moves 16 MiB and waits for it.
+    bool host_io(ss::Rank& r, const Work& w, dw::kvhost::Lane& lane, std::string& err) {
+        if (!host_.on()) return true;
+        const bool alone = w.order == Work::Order::HostIo;
+        ss::HostIo io{r};
+        return lane.pump(io, host_.queues(), alone ? 16ull << 20u : 2ull << 20u, alone, err);
     }
 
     // Rank 0's DSpark tap sink: the collapsed hidden tap of the launch rows `fed` names (ascending; grouped into
@@ -748,6 +793,7 @@ private:
                       std::vector<ss::RankArgmax>& batch_argmax, ss::RankTopkRow& topk_1,
                       std::vector<ss::RankTopkRow>& batch_topk, std::vector<float>& mtp_shard,
                       ss::RankMtpTopK& mtp_topk, std::string& err) {
+        if (w.order == Work::Order::HostIo) return true;  // host_io did it
         if (w.order == Work::Order::Reset) return ss::reset_slot(r, w.slot, err);
         if (w.order == Work::Order::Rollback) return ss::rollback_slot(r, w.slot, w.tail, w.committed, err);
         if (w.order == Work::Order::RollbackBatch) {
@@ -1052,7 +1098,15 @@ private:
         if (failed_ || stopped_) return (err = failed_ ? err_ : std::string("the crew stopped"), false);
         gate_.post(w);
         gate_.wait_all_done(lock);
+        if (!failed_ && host_.on()) host_.retire({ranks_done(dw::kvhost::kSpill), ranks_done(dw::kvhost::kRestore)});
         return !failed_ || (err = err_, false);
+    }
+
+    // Host tier jobs of `d` every rank has finished.
+    uint64_t ranks_done(dw::kvhost::Dir d) const {
+        uint64_t done = std::numeric_limits<uint64_t>::max();
+        for (const dw::kvhost::Lane& lane : lanes_) done = std::min(done, lane.done(d));
+        return done;
     }
 
     const ss::Config&                                   cfg_;
@@ -1069,6 +1123,8 @@ private:
     std::vector<ss::RankMtpTopK>                        mtp_topk_;    // DSpark: each rank's parallel top-k draft cands
     std::vector<MtpSlot>                                mtp_slots_;   // DSpark: a chat slot's tap rows and rings
     gm::SlotMaskTable                                   slot_masks_;  // Per-slot guided JSON vocab bitmasks
+    dw::kvhost::Store                                   host_;   // BANZ_DSV41_HOST_KV_GIB; the loop thread's
+    std::vector<dw::kvhost::Lane> lanes_ = std::vector<dw::kvhost::Lane>(cfg_.world);  // each its rank thread's
     std::vector<std::unique_ptr<ss::Rank>> ranks_;
     std::vector<std::thread>               threads_;
     std::mutex                             open_mu_;
@@ -1940,6 +1996,81 @@ bool env_eq(const char* name, const char* expected) {
     return v != nullptr && std::strcmp(v, expected) == 0;
 }
 
+// BANZ_UNIFIED_KV_POOL=1: every chat slot draws 128 token pages from one pool of BANZ_DSV41_KV_POOL_TOKENS tokens
+// (unset: every slot's whole room). Refuses the settings whose launches address a slot's slice directly, and the tail
+// lender, which would hand out frames of a pool that is full of live chats.
+bool prepare_kv_pages(dw::KvPages& pages, ss::Config& cfg, std::string& err) {
+    const auto env = banz::kvpool::UnifiedKvPoolEnvConfig::from_env();
+    if (!env.valid) return (err = env.error, false);
+    if (!env.enabled) return true;
+    if (!cfg.split || !cfg.indexer || cfg.max_slots < 2u || !env_eq("BANZ_DSV41_BATCH_STEP", "1") ||
+        dw::cp4_prefill_on() || env.tail_borrow_enabled) {
+        return (err = "BANZ_UNIFIED_KV_POOL=1 needs --indexer-on-card 1, --max-seqs above 1 and BANZ_DSV41_BATCH_STEP=1, "
+                      "with BANZ_DSV41_CP4_PREFILL and BANZ_UNIFIED_KV_TAIL_BORROW off",
+                false);
+    }
+    uint64_t tokens = uint64_t(cfg.max_slots) * cfg.positions;
+    if (const char* raw = std::getenv("BANZ_DSV41_KV_POOL_TOKENS"); raw != nullptr && raw[0] != '\0') {
+        char* end = nullptr;
+        tokens    = std::strtoull(raw, &end, 10);
+        if (*end != '\0') return (err = std::string("BANZ_DSV41_KV_POOL_TOKENS=") + raw + " is not a count", false);
+    }
+    if (!pages.init(cfg.max_slots, cfg.positions, tokens, &err)) return false;
+    cfg.kv_pages = &pages;
+    std::fprintf(stderr, "[INFO] dsv41 kv pages: %u pages of 128 tokens shared by %u slots of up to %u tokens\n",
+                 pages.free_pages(), cfg.max_slots, cfg.positions);
+    return true;
+}
+
+// Bytes the host can still give out (MemAvailable), 0 when it does not say.
+uint64_t host_free_bytes() {
+    std::ifstream f("/proc/meminfo");
+    std::string   name, unit;
+    for (uint64_t kib = 0u; f >> name >> kib;) {
+        if (name == "MemAvailable:") return kib << 10u;
+        std::getline(f, unit);
+    }
+    return 0u;
+}
+
+// BANZ_DSV41_HOST_KV_GIB: pinned host RAM for KV pages, split evenly over the ranks; unset or 0 is off, 64 the most. It
+// must leave the host 32 GiB.
+bool prepare_host_kv(ss::Config& cfg, std::string& err) {
+    const char* raw = std::getenv("BANZ_DSV41_HOST_KV_GIB");
+    if (raw == nullptr || raw[0] == '\0') return true;
+    char*               end = nullptr;
+    const unsigned long gib = std::strtoul(raw, &end, 10);
+    if (*end != '\0' || gib > 64ul || (gib > 0ul && gib < cfg.world)) {
+        return (err = std::string("BANZ_DSV41_HOST_KV_GIB=") + raw + " is not 0 or " + std::to_string(cfg.world) + " to 64",
+                false);
+    }
+    if (gib == 0ul) return true;
+    if (cfg.kv_pages == nullptr || !dw::kv_quant_on() || !env_eq("BANZ_DSV41_PREFIX_REUSE", "1")) {
+        return (err = "BANZ_DSV41_HOST_KV_GIB needs BANZ_UNIFIED_KV_POOL=1, BANZ_DSV41_KV_QUANT=1 and "
+                      "BANZ_DSV41_PREFIX_REUSE=1",
+                false);
+    }
+    cfg.host_kv_bytes = uint64_t(gib) << 30u;
+    if (host_free_bytes() < cfg.host_kv_bytes + (32ull << 30u)) {
+        return (err = "BANZ_DSV41_HOST_KV_GIB=" + std::to_string(gib) + " would leave the host under 32 GiB of " +
+                      std::to_string(host_free_bytes() >> 30u) + " GiB available",
+                false);
+    }
+    return true;
+}
+
+// BANZ_DSV41_KV_QUANT=1 (FP4 KV pages) refuses every path whose kernels read stored KV rows as BF16.
+bool check_kv_quant(const ss::Config& cfg, std::string& err) {
+    if (!dw::kv_quant_on()) return true;
+    const bool bf16_reader = dw::cp4_prefill_on() || dw::mme_idx_on() || dw::direct_mtp::direct_mtp_on() || dw::dd_mme_attn_on() ||
+                             dw::mme_attn_fp8_on() || dw::cascade_prefix_attn_on();
+    if (cfg.split && cfg.indexer && !bf16_reader) return true;
+    return (err = "BANZ_DSV41_KV_QUANT=1 needs --indexer-on-card 1, with BANZ_DSV41_CP4_PREFILL, BANZ_DSV41_MME_IDX, "
+                  "BANZ_DSV41_DIRECT_MTP, BANZ_DSV41_DD_MME_ATTN, BANZ_DSV41_MME_ATTN_FP8 and "
+                  "BANZ_DSV41_CASCADE_PREFIX_ATTN off",
+            false);
+}
+
 std::vector<uint32_t> parse_prewarm_buckets() {
     const char* raw = std::getenv("BANZ_DSV41_PREWARM_BUCKETS");
     if (raw == nullptr) raw = "6,8,24,48,64,96";
@@ -2142,11 +2273,13 @@ int main(int argc, char** argv) {
     std::string             err;
     dw::EngramHost          engram;
     EngramResidencyRuntime  engram_res;
+    dw::KvPages             kv_pages;
     ss::Config              cfg;
     size_t                  vocab = 0u;
     sv::mtp::MtpConfig      nextn;
     dw::MarkovTables        markov;
     if (!parse_flags(argc, argv, f, err) || !prepare(f, engram, engram_res, cfg, vocab, err) ||
+        !prepare_kv_pages(kv_pages, cfg, err) || !check_kv_quant(cfg, err) || !prepare_host_kv(cfg, err) ||
         !parse_nextn(f, cfg, nextn, err) || !load_drafter(f, cfg, markov, err)) {
         return refuse(wire, err);
     }
@@ -2166,7 +2299,9 @@ int main(int argc, char** argv) {
     const bool batch_step = env_eq("BANZ_DSV41_BATCH_STEP", "1");
     Crew       crew(cfg, vocab, batch_step);
     if (!crew.start(err)) return refuse(wire, "setup: " + err);
-    if (!prewarm(crew, cfg, vocab, err)) return refuse(wire, "prewarm: " + err);
+    if (!crew.warm_kv_pages(true, err) || !prewarm(crew, cfg, vocab, err) || !crew.warm_kv_pages(false, err)) {
+        return refuse(wire, "prewarm: " + err);
+    }
     crew.mark_warm();
     std::unique_ptr<CardDrafter> drafter;
     if (cfg.mtp) drafter = std::make_unique<CardDrafter>(crew, nextn, std::move(markov), cfg.positions);

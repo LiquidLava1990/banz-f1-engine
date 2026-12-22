@@ -9,6 +9,7 @@
 #include "banz/layer_graph.hpp"
 
 #include <cstdint>
+#include <span>
 #include <vector>
 
 namespace banz::dsv41 {
@@ -59,6 +60,9 @@ struct DenseKvVa {
     uint64_t table_va     = 0u; // I32 {write_blocks, table_rows}: each launch row's write table
     bool     read_split   = false; // P8 read split on a list layer (set before kv_pool_layout)
     uint32_t slots        = 1u; // chat slots (page_slots): the ring view's dim 3, slot s pool_rows / slots rows on
+    uint64_t comp_va      = 0u; // FP4 pages (dsv41_kv_quant.hpp): its source's latent block of page 0; 0: rows in the pool
+    uint32_t comp_pages   = 0u; // pages of every slot; a table entry is a page
+    uint32_t page_bytes   = 0u; // from one page's block to the next
 };
 
 // Rows of one block of the pool as layer `kv`'s attention reads it: 128 / read_ratio, 128 on a window layer.
@@ -75,6 +79,25 @@ struct KvPoolLayout {
     std::vector<uint32_t>             ring_row;  // per input layer: the first pool row of its ring
     std::vector<std::vector<int32_t>> read;      // per input layer: one launch row's read table
     std::vector<std::vector<int32_t>> write;     // per input layer: one launch row's write table (kv sources only)
+};
+
+// One FP4 page (dsv41_kv_quant.hpp): the byte at which each kv source's latent and index key block starts.
+struct KvPageLayout {
+    struct Source {
+        int32_t  layer  = -1;
+        uint32_t latent = 0u;
+        uint32_t key    = 0u;
+    };
+    std::vector<Source> sources; // in layer order
+    uint32_t            bytes = 0u;
+
+    // The blocks of kv source `layer`; nullptr for another layer, or for all without FP4 pages.
+    const Source* find(int32_t layer) const noexcept {
+        for (const Source& s : sources) {
+            if (s.layer == layer) return &s;
+        }
+        return nullptr;
+    }
 };
 
 // One kv source layer's compressor tails (B12 INTERFACE.md section 3: comp_kv_state, comp_score_state): FP32
@@ -109,6 +132,9 @@ struct IndexerVa {
     uint64_t list_va    = 0u;
     uint64_t cand_va    = 0u;
     uint32_t slots      = 1u; // chat slots of the key pool (page_slots): `blocks` blocks a slot, slot-major
+    uint32_t slice_blocks = 0u; // blocks a slot slice holds under shared pages (SlotPages); 0: `blocks`
+    uint32_t pages      = 0u; // FP4 pages of every slot, keys_va its source's key block of page 0; 0: BF16 blocks
+    uint32_t page_bytes = 0u;
 };
 
 struct StepViews {
@@ -132,10 +158,22 @@ bool                          same_rope_key(const ge::RopeTableKey& a, const ge:
 // layer at or before it, B12 INTERFACE.md section 3) and read ratio; ring, pool, tables and VAs unset.
 std::vector<DenseKvVa> sink_layers(const ge::LayerGraph& graph);
 
-// `layers`' pool (KvPoolLayout) with room for `groups` compressed rows a kv source. Refuses a compressed layer whose
-// kv source is not among `layers` or reads another ratio, and a ratio off B12's token blocks, naming the layer.
+// What `groups` of kv_pool_layout counts: compressed rows of every kv source, or tokens (a source of ratio r keeps one
+// row of r tokens, so ratio 2 sources take half the rows of a ratio 1 source).
+enum class KvRoom { Rows, Tokens };
+
+// `layers`' pool (KvPoolLayout) with room for `groups` compressed rows (or tokens, `room`) a kv source. Refuses a
+// compressed layer whose kv source is not among `layers` or reads another ratio, and a ratio off B12's token blocks,
+// naming the layer.
 bool kv_pool_layout(const std::vector<DenseKvVa>& layers, uint32_t groups, bool permuted, KvPoolLayout& out,
-                    std::string* err);
+                    std::string* err, KvRoom room = KvRoom::Rows);
+
+// The FP4 page of `layers`' kv sources. Refuses rows of other than 512 values, a ratio other than 1 or 2, or no source.
+bool kv_page_layout(const std::vector<DenseKvVa>& layers, KvPageLayout& out, std::string* err);
+
+// Compressed tables over FP4 pages, into a layout that holds the rings alone (kv_pool_layout for 0 tokens): slot 0's
+// `pages` pages in order for every layer that reads or writes compressed rows.
+void page_tables(const std::vector<DenseKvVa>& layers, uint32_t pages, KvPoolLayout& pool);
 
 // One launch row's `table` for `rows` launch rows (I32 {entries, rows}, every row the same).
 std::vector<int32_t> repeat_rows(const std::vector<int32_t>& table, uint32_t rows);
@@ -189,11 +227,20 @@ struct TableWrite {
     std::vector<int32_t> values;
 };
 
+// A chat slot's pages of the pool every slot shares: its token blocks in order, each a page id. Page p is block
+// p % n of slot slice p / n, n the blocks a slice holds. `width` entries a table row, -1 past the slot's pages.
+struct SlotPages {
+    std::span<const int32_t> pages{};
+    uint32_t                 width = 0u;
+};
+
 // The tables chat slot `slot` reads and writes through, from `pool` (slot 0's layout, the same order as views.kv):
 // each sink layer's read table and a kv source's write table, and each owned index key pool's identity table. Slot 0
-// gives the tables as first written. Refuses a slot past a view's slots or a block size off its slot's rows.
+// gives the tables as first written. With `paged` the compressed rows and index keys are those pages' instead of the
+// slot's own slice (read split only: a combined read table starts with the ring). Refuses a slot past a view's slots
+// or a block size off its slot's rows.
 bool slot_tables(const StepViews& views, const KvPoolLayout& pool, uint32_t slot, std::vector<TableWrite>& out,
-                 std::string* err);
+                 std::string* err, const SlotPages* paged = nullptr);
 
 // The tables of one batched launch of row_slots.size() rows (I32 {entries, rows} each, at the views' VAs, the same
 // order as slot_tables): launch row r reads and writes through chat slot row_slots[r]'s tables (slot_tables), and a

@@ -127,4 +127,5 @@ jobs:
             tools/test_banz_fidelity_eval.py \
             tools/test_banz_forge.py \
             tools/test_banz_vuart_watch.py \
-            tools/test_dp4_router.py -v
+            tools/test_dp4_router.py \
+            tools/test_router_self_heal.py -v

@@ -12,6 +12,8 @@
 #include "banz_dsv41_compact_moe.hpp"
 #include "banz_dsv41_swarm_prefix.hpp"
 
+#include "banz/dsv41_kv_quant.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <array>
@@ -1649,7 +1651,9 @@ struct MmeAttnCache {
         if (gather_va != 0ULL && hbm_scr[0].valid() && hbm_scr[1].valid() && sram_k_va[0] != 0ULL) return true;
         if (kernels_tried) return false;
         kernels_tried = true;
-        if (!load_one(dev, d, elfs_dir, "banz_dsv4_kv_gather_bf16", kMmeAttnGatherFile, k_gather, gather_borrowed,
+        const bool fp4 = kv_quant_on();
+        if (!load_one(dev, d, elfs_dir, fp4 ? "banz_dsv4_kv_gather_fp4" : "banz_dsv4_kv_gather_bf16",
+                      fp4 ? "banz_dsv4_kv_gather_fp4.o" : kMmeAttnGatherFile, k_gather, gather_borrowed,
                       gather_va, gather_hash, gather_sv, err) ||
             !load_one(dev, d, elfs_dir, "banz_mme_dsa_softmax_bf16", kMmeAttnSoftmaxFile, k_softmax, softmax_borrowed,
                       softmax_va, softmax_hash, softmax_sv, err) ||
@@ -2273,7 +2277,7 @@ struct MmeAttnCache {
             MmeAttnLayerPlan lp{};
             lp.layer_idx        = op.layer_idx;
             lp.rows             = rows;
-            lp.block_tokens     = p.tensors[1].dim_1_size;
+            lp.block_tokens     = latent_block_rows(p.tensors[1].dim_0_size, p.tensors[1].dim_1_size);
             lp.num_cache_blocks = p.tensors[1].dim_3_size;
             lp.read_blocks      = p.tensors[3].dim_0_size;
             lp.list_width       = p.tensors[5].dim_0_size;

@@ -12,10 +12,12 @@
 //   5. Fail-closed fallback verification when disabled, misconfigured, or given unsupported requests.
 
 #include "../../tools/banz_qwen4_direct_decode.hpp"
+#include "banz/row_sampler.hpp"
 
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -737,6 +739,899 @@ void test_fail_closed_safety() {
     }
 }
 
+// Helper for Tests 6 & 7: synthetic fused-spec kernel bank, MME bank, and workspace with
+// all callbacks (tap ingest, DF2 draft, greedy sampler, row sampler, penalties, FP8 post-scale).
+struct SyntheticFusedSpecFixture {
+    Qwen4DirectDims dims{};
+    Qwen4KernelBank kb{};
+    std::vector<Qwen4LayerWeights> layers{};
+    Qwen4WorkspaceVas ws{};
+    uint64_t k_greedy_va   = 0x000010002F010000ULL;
+    uint64_t k_post_sc_va  = 0x000010002F020000ULL;
+    uint64_t k_pen_va      = 0x000010002F030000ULL;
+    uint64_t k_rowsamp_va  = 0x000010002F040000ULL;
+    uint64_t k_top64_va    = 0x000010002F090000ULL;
+    uint64_t k_candsamp_va = 0x000010002F0A0000ULL;
+    uint64_t k_ctx_norm_va = 0x000010002F050000ULL;
+    uint64_t k_ctx_st_va   = 0x000010002F060000ULL;
+    uint64_t k_ctx_ps_va   = 0x000010002F070000ULL;
+    uint64_t k_df2_va      = 0x000010002F080000ULL;
+    bool last_draft_per_slot = false;
+    uint32_t ctx_per_slot_calls = 0u;
+
+    static ::ge::TpcLaunchParams make_dummy_tpc(uint64_t kernel_va, uint32_t srf_count, uint32_t tag_srf) {
+        ::ge::TpcLaunchParams p{};
+        p.kernel_text_hbm_va = kernel_va;
+        p.code_hash          = kernel_va ^ 0xA5A5A5A5ULL;
+        p.tensors.push_back(q4_make_tpc_tensor_1d(0x0000103000000000ULL, ::ge::kTpcDtBf16, 128u));
+        p.srfs.assign(srf_count, tag_srf);
+        p.grid_size[0] = 1u;
+        p.box_size[0]  = 1u;
+        return p;
+    }
+
+    SyntheticFusedSpecFixture(bool enable_fp8_lm = false) {
+        dims.max_batch            = 8u;
+        dims.max_seq              = 65536u;
+        dims.cow_stride           = 16u;
+        dims.gdn_conv_total_slots = 48u;
+        kb = make_synthetic_kernel_bank(true);
+        kb.spec_accept_i32.hbm_va    = 0x000010002E010000ULL;
+        kb.spec_accept_i32.code_hash = 0x11111111ULL;
+        kb.ple_commit_bf16.hbm_va    = 0x000010002E020000ULL;
+        kb.ple_commit_bf16.code_hash = 0x22222222ULL;
+
+        layers = make_synthetic_layers(true);
+        ws     = make_synthetic_workspace();
+        uint64_t va = 0x0000104000000000ULL;
+        auto alloc = [&]() {
+            const uint64_t cur = va;
+            va += 0x100000ULL;
+            return cur;
+        };
+        ws.ple_save_va           = alloc();
+        ws.conv_table_va         = alloc();
+        ws.ssm_table_va          = alloc();
+        ws.tap_va                = alloc();
+        ws.tap_weight            = alloc();
+        ws.tap_projected         = alloc();
+        ws.tap_normalized        = alloc();
+        ws.samp_tok_va           = alloc();
+        ws.fused_spec_ctrl_va    = alloc();
+        ws.fused_spec_out_va     = alloc();
+        ws.fused_spec_cow_out_va = alloc();
+        ws.df2_meta_va           = alloc();
+        ws.df2_blk_pos_va        = alloc();
+        ws.df2_blk_ids_va        = alloc();
+        ws.df2_bonus_va          = alloc();
+        ws.df2_cur_pos_va        = alloc();
+        ws.df2_next_ids_va       = alloc();
+        if (enable_fp8_lm) {
+            ws.lm_head_w_f8_va = alloc();
+            ws.lm_head_x_sc_va = alloc();
+        }
+        for (auto& c : ws.context) {
+            c.key       = alloc();
+            c.value     = alloc();
+            c.key_out   = alloc();
+            c.value_out = alloc();
+        }
+        ws.context_norm = [this](uint32_t rows) {
+            return make_dummy_tpc(k_ctx_norm_va, 2u, rows);
+        };
+        ws.context_store = [this](uint32_t layer_i, uint32_t rows, bool) {
+            return std::vector<::ge::TpcLaunchParams>{make_dummy_tpc(k_ctx_st_va, 2u, layer_i * 16u + rows)};
+        };
+        ws.context_store_per_slot = [this](uint32_t layer_i, uint32_t rows, bool) {
+            ++ctx_per_slot_calls;
+            return std::vector<::ge::TpcLaunchParams>{make_dummy_tpc(k_ctx_ps_va, 2u, layer_i * 16u + rows)};
+        };
+        ws.greedy_sampler = [this](uint32_t rows) {
+            return make_dummy_tpc(k_greedy_va, 11u, rows);
+        };
+        ws.lm_head_fp8_post_scale = [this](uint32_t rows) {
+            return make_dummy_tpc(k_post_sc_va, 4u, rows);
+        };
+        ws.sampled_penalties = [this](uint32_t rows) {
+            return make_dummy_tpc(k_pen_va, 4u, rows);
+        };
+        ws.row_sampler = [this](uint32_t rows) {
+            return make_dummy_tpc(k_rowsamp_va, 4u, rows);
+        };
+        ws.row_cand_ids_va = 0x0000102000200000ULL;
+        ws.row_top64 = [this](uint32_t rows, ::ge::TpcLaunchParams& scan, ::ge::TpcLaunchParams& merge) {
+            if (rows > 12u) return false;
+            scan  = make_dummy_tpc(k_top64_va, 6u, rows);
+            merge = make_dummy_tpc(k_top64_va, 5u, rows | 0x100u);
+            return true;
+        };
+        ws.cand_sampler = [this](uint32_t rows) {
+            return make_dummy_tpc(k_candsamp_va, 4u, rows);
+        };
+        ws.fused_df2_draft_emitter_ex =
+            [this](std::vector<::ge::ChainOpSpec>& ops, detail_dag::SobTracker& sob,
+                   uint32_t wait_acc, uint32_t wait_ple, uint32_t blk, bool per_slot_ring) -> bool {
+                last_draft_per_slot = per_slot_ring;
+                const int32_t t_df2 = sob.alloc_tpc();
+                auto op = detail_dag::make_tpc_op_1d({}, {}, {}, 1u, 1u, wait_acc | wait_ple, t_df2);
+                op.tpc = make_dummy_tpc(k_df2_va, 2u, (blk << 1u) | (per_slot_ring ? 1u : 0u));
+                ops.push_back(std::move(op));
+                return true;
+            };
+    }
+
+    Qwen4MmeBank make_mme(uint32_t rows, bool enable_fp8_lm = false) const {
+        Qwen4MmeBank mb = make_synthetic_mme_bank(rows);
+        mb.tap_projection = make_synthetic_mme_tmpl(rows, 10240u, 2048u);
+        if (enable_fp8_lm) {
+            mb.lm_head_f8 = make_synthetic_mme_tmpl(rows, 2048u, 248320u, ::ge::MmeDType::FP8_143);
+        }
+        return mb;
+    }
+
+    Qwen4StepRequest make_fused_req(uint32_t blk, uint32_t slot, uint32_t seq_len, uint32_t qsa_k_sparse,
+                                    bool greedy, bool row_sampled, bool sampled_penalties,
+                                    bool df2_ring_per_slot, bool row_top64 = false) const {
+        Qwen4StepRequest req{};
+        req.bucket_rows         = blk;
+        req.active_rows         = blk;
+        req.tokens_per_sequence = blk;
+        req.first_slot          = slot;
+        req.conv_slot           = slot;
+        req.unified_conv        = true;
+        req.capture_taps        = true;
+        req.ingest_taps         = true;
+        req.greedy              = greedy;
+        req.row_sampled         = row_sampled;
+        req.sampled_penalties   = sampled_penalties;
+        req.row_top64           = row_top64;
+        req.df2_ring_per_slot   = df2_ring_per_slot;
+        req.fused_spec          = true;
+        req.is_spec_verify      = true;
+        req.seq_len             = seq_len;
+        req.kv_pos              = seq_len - 1u;
+        req.ring_offset         = dims.max_seq;
+        req.has_initial_state   = true;
+        req.qsa_k_sparse        = qsa_k_sparse;
+        req.index_only          = (qsa_k_sparse == 0u && seq_len <= 2048u && seq_len > 1024u);
+        req.slot_ids_va         = ws.slot_ids_va;
+        req.logits_dst_va       = ws.logits_dst_va;
+        return req;
+    }
+};
+
+// ============================================================================
+// Test 6: Any-Slot (`slot != 0`) & Long-Context Fused Spec Eligibility +
+//         Per-Slot Buffer Indexing + Host-ECB 0-Byte-Diff Parity (0 -> 1 -> 2)
+// ============================================================================
+void test_fused_spec_any_slot_and_long_context() {
+    constexpr uint32_t kBlk = 8u;
+    SyntheticFusedSpecFixture fx(/*enable_fp8_lm=*/false);
+
+    Qwen4DirectConfig cfg{};
+    cfg.enabled               = true;
+    cfg.max_rows              = 16u;
+    cfg.use_hc_pre_mix_t1_fp8 = true;
+    cfg.use_qsa_sparse_idx    = true;
+    cfg.fused_spec            = true;
+
+    std::unordered_map<uint32_t, Qwen4MmeBank> mb_map{{kBlk, fx.make_mme(kBlk, false)}};
+
+    uint32_t launches = 0u;
+    auto backend = Qwen4DirectBackend::make_cpu_mock(
+        [&](const ::ge::PreparedChain& ch, double timeout_ms, std::string*) -> bool {
+            if (!ch.valid() || timeout_ms <= 0.0) return false;
+            ++launches;
+            return true;
+        });
+
+    Qwen4DirectDecodeEngine engine;
+    std::string err;
+    CHECK(engine.init(cfg, fx.dims, backend, fx.kb, mb_map, fx.layers, fx.ws, {kBlk}, &err),
+          ("Fused spec engine init failed: " + err).c_str());
+    CHECK(engine.supports_fused_spec(kBlk), "supports_fused_spec(8) must be true");
+
+    // Verify eligibility across slots {0, 1, 2, 7} at short, index-only (1800), and long-ctx (65536).
+    for (uint32_t slot : {0u, 1u, 2u, 7u}) {
+        const auto r_short = fx.make_fused_req(kBlk, slot, 512u, 0u, true, false, false, slot != 0u);
+        const auto r_idx   = fx.make_fused_req(kBlk, slot, 1800u, 0u, true, false, false, slot != 0u);
+        const auto r_long  = fx.make_fused_req(kBlk, slot, 65536u, 2048u, true, false, false, slot != 0u);
+        CHECK(engine.can_handle_request(r_short), "Fused spec must accept short ctx on any slot");
+        CHECK(engine.can_handle_request(r_idx), "Fused spec must accept index_only on any slot");
+        CHECK(engine.can_handle_request(r_long), "Fused spec must accept 64K long ctx sparse on any slot");
+
+        // Verify per-slot patch values are strictly distinct & exact (zero cross-slot aliasing!).
+        const Qwen4PatchValues pv = engine.build_step_patch_values(r_long);
+        uint64_t ple_va = 0ULL, conv_tab_va = 0ULL;
+        CHECK(pv.resolve_va(Qwen4PatchTag::kPleStateAddr, kQwen4DirectGlobalPatchLayer, ple_va),
+              "kPleStateAddr must resolve");
+        CHECK(ple_va == fx.ws.ple_conv_state_va +
+                            static_cast<uint64_t>(slot) * fx.dims.ple_conv_slots * fx.dims.hidden4 * sizeof(uint16_t),
+              "kPleStateAddr must offset by slot");
+        CHECK(pv.resolve_va(Qwen4PatchTag::kConvTableAddr, kQwen4DirectGlobalPatchLayer, conv_tab_va),
+              "kConvTableAddr must resolve");
+        CHECK(conv_tab_va == fx.ws.conv_table_va + static_cast<uint64_t>(slot) * fx.dims.cow_stride * sizeof(int32_t),
+              "kConvTableAddr must offset by slot");
+
+        const uint64_t expected_k_ring_off = static_cast<uint64_t>(slot) * 4ULL * 128ULL * sizeof(uint16_t);
+        const uint64_t max_pools           = (fx.dims.max_seq + 3u) / 4u;
+        const uint64_t expected_k_pool_off = static_cast<uint64_t>(slot) * max_pools * 128ULL * sizeof(uint16_t);
+        for (uint32_t li = 0u; li < kQwen4DirectNumLayers; ++li) {
+            if (!fx.layers[li].is_qsa) continue;
+            uint64_t k_ring_va = 0ULL, k_pool_va = 0ULL, k_cache_va = 0ULL, v_cache_va = 0ULL;
+            CHECK(pv.resolve_va(Qwen4PatchTag::kQsaIdxKRingAddr, static_cast<uint16_t>(li), k_ring_va),
+                  "kQsaIdxKRingAddr must resolve for every QSA layer");
+            CHECK(pv.resolve_va(Qwen4PatchTag::kQsaIdxKPoolAddr, static_cast<uint16_t>(li), k_pool_va),
+                  "kQsaIdxKPoolAddr must resolve for every QSA layer");
+            CHECK(pv.resolve_va(Qwen4PatchTag::kQsaKCacheAddr, static_cast<uint16_t>(li), k_cache_va),
+                  "kQsaKCacheAddr must resolve for every QSA layer");
+            CHECK(pv.resolve_va(Qwen4PatchTag::kQsaVCacheAddr, static_cast<uint16_t>(li), v_cache_va),
+                  "kQsaVCacheAddr must resolve for every QSA layer");
+            CHECK(k_ring_va == fx.layers[li].qsa_idx_k_ring_va + expected_k_ring_off,
+                  "kQsaIdxKRingAddr must offset cleanly by slot");
+            CHECK(k_pool_va == fx.layers[li].qsa_idx_k_pool_va + expected_k_pool_off,
+                  "kQsaIdxKPoolAddr must offset cleanly by slot");
+            const uint64_t packed_off =
+                static_cast<uint64_t>(slot) * fx.dims.max_seq * (fx.dims.qsa_kv_dim / 2u);
+            CHECK(k_cache_va == fx.layers[li].qsa_k_int4_va + packed_off,
+                  "kQsaKCacheAddr must offset cleanly by slot");
+            CHECK(v_cache_va == fx.layers[li].qsa_v_int4_va + packed_off,
+                  "kQsaVCacheAddr must offset cleanly by slot");
+        }
+    }
+
+    // Verify greedy slot-0 keeps legacy chain_key (bit 15 clear), while df2_ring_per_slot sets bit 15.
+    const auto r_s0 = fx.make_fused_req(kBlk, 0u, 65536u, 2048u, true, false, false, false);
+    const auto r_s1 = fx.make_fused_req(kBlk, 1u, 65536u, 2048u, true, false, false, true);
+    const auto r_s2 = fx.make_fused_req(kBlk, 2u, 65536u, 2048u, true, false, false, true);
+    CHECK((r_s0.chain_key() & (1u << 15u)) == 0u, "Slot-0 greedy chain_key must keep bit 15 clear");
+    CHECK((r_s1.chain_key() & (1u << 15u)) != 0u, "Per-slot DF2 ring must set chain_key bit 15");
+    CHECK(r_s1.chain_key() == r_s2.chain_key(), "Slots 1 and 2 must share one cached ECB chain via Host-ECB patching");
+
+    // Execute 0 -> 1 -> 2 -> 0 transitions and verify 1 chain launch & 0 host breaks every time.
+    const uint32_t prev_ctx_ps = fx.ctx_per_slot_calls;
+    for (const auto& req : {r_s0, r_s1, r_s2, r_s0}) {
+        launches = 0u;
+        Qwen4StepStats st{};
+        CHECK(engine.try_step(req, &st, &err), ("Any-slot fused try_step failed: " + err).c_str());
+        CHECK(launches == 1u && st.chains_submitted == 1u && st.host_breaks == 0u && st.fused_spec,
+              "Any-slot long-context fused spec must execute in 1 unbroken chain");
+    }
+    CHECK(fx.ctx_per_slot_calls > prev_ctx_ps, "Per-slot DF2 ring chain must invoke context_store_per_slot");
+
+    // Verify Host-ECB 0-byte-diff parity when patching QSA indexer k_ring/k_pool across slots 1 -> 2!
+    const auto* bs_base = engine.bucket_state(kBlk);
+    CHECK(bs_base != nullptr, "Bucket 8 SRAM state must exist");
+    auto ops_tpl = detail_dag::build_full_decode_chain_ops(
+        kBlk, fx.dims, cfg, bs_base->sram, fx.kb, mb_map.at(kBlk), fx.layers, fx.ws, r_s1);
+    CHECK(!ops_tpl.empty(), "Long-context per-slot fused DAG must build cleanly");
+
+    ::ge::CompiledChainImages tpl_img{};
+    CHECK(detail_ecb::build_synthetic_chain_ecb(ops_tpl, tpl_img, &err),
+          ("Template synthetic ECB compile failed: " + err).c_str());
+    Qwen4PatchTable ptab{};
+    CHECK(detail_ecb::scan_ecb_image_for_patches(tpl_img.tpc_img, tpl_img.tpc_stat_chunks, tpl_img.tpc_eng_off_chunks,
+                                                 24u, tpl_img.tpc_single_static, false, ptab.tpc_sites, &err),
+          ("Scan TPC patch sites failed: " + err).c_str());
+    CHECK(detail_ecb::scan_ecb_image_for_patches(tpl_img.mme_img, tpl_img.mme_stat_chunks, tpl_img.mme_eng_off_chunks,
+                                                 2u, tpl_img.mme_single_static, true, ptab.mme_sites, &err),
+          ("Scan MME patch sites failed: " + err).c_str());
+    size_t k_ring_sites = 0u, k_pool_sites = 0u;
+    for (const auto& s : ptab.tpc_sites) {
+        if (s.tag == Qwen4PatchTag::kQsaIdxKRingAddr) ++k_ring_sites;
+        if (s.tag == Qwen4PatchTag::kQsaIdxKPoolAddr) ++k_pool_sites;
+    }
+    CHECK(k_ring_sites >= 10u && k_pool_sites >= 10u,
+          "All 10 QSA layers must record kQsaIdxKRingAddr and kQsaIdxKPoolAddr Host-ECB patch sites");
+
+    for (uint32_t slot : {1u, 2u, 7u}) {
+        const auto req = fx.make_fused_req(kBlk, slot, 65536u, 2048u, true, false, false, true);
+        const Qwen4PatchValues pv = engine.build_step_patch_values(req);
+        std::vector<uint8_t> patched_tpc = tpl_img.tpc_img;
+        std::vector<uint8_t> patched_mme = tpl_img.mme_img;
+        CHECK(ptab.apply(patched_tpc.data(), patched_tpc.size(), patched_mme.data(), patched_mme.size(), pv),
+              "In-place per-slot ECB patch must succeed");
+
+        auto ref_ops = detail_dag::build_full_decode_chain_ops(
+            kBlk, fx.dims, cfg, bs_base->sram, fx.kb, mb_map.at(kBlk), fx.layers, fx.ws, r_s1);
+        substitute_sentinels_in_ops(ref_ops, pv);
+        ::ge::CompiledChainImages ref_img{};
+        CHECK(detail_ecb::build_synthetic_chain_ecb(ref_ops, ref_img, &err),
+              ("Reference per-slot ECB compile failed: " + err).c_str());
+        CHECK(patched_tpc == ref_img.tpc_img, "Patched per-slot TPC ECB must have 0 byte diffs vs fresh compile");
+        CHECK(patched_mme == ref_img.mme_img, "Patched per-slot MME ECB must have 0 byte diffs vs fresh compile");
+    }
+}
+
+// ============================================================================
+// Test 7: Non-Greedy Sampled (`temp > 0, top_p < 1`, + Penalties, + FP8 LM Head)
+//         Fused Spec Eligibility, DAG Ordering, Fail-Closed Guards & Exact Math
+// ============================================================================
+void test_fused_spec_non_greedy_sampled_chain_and_math() {
+    constexpr uint32_t kBlk = 8u;
+
+    // Part A: DAG ordering, chain_key separation, and fail-closed guards (both BF16 and FP8 LM head).
+    for (bool fp8_lm : {false, true}) {
+        SyntheticFusedSpecFixture fx(fp8_lm);
+        Qwen4DirectConfig cfg{};
+        cfg.enabled               = true;
+        cfg.max_rows              = 16u;
+        cfg.use_hc_pre_mix_t1_fp8 = true;
+        cfg.use_qsa_sparse_idx    = true;
+        cfg.fused_spec            = true;
+
+        std::unordered_map<uint32_t, Qwen4MmeBank> mb_map{{kBlk, fx.make_mme(kBlk, fp8_lm)}};
+        Qwen4DirectDecodeEngine engine;
+        std::string err;
+        CHECK(engine.init(cfg, fx.dims, Qwen4DirectBackend::make_cpu_mock(),
+                          fx.kb, mb_map, fx.layers, fx.ws, {kBlk}, &err),
+              ("Sampled fused spec init failed: " + err).c_str());
+        CHECK(engine.supports_fused_spec_sampled(kBlk, false),
+              "supports_fused_spec_sampled(8, false) must be true");
+        CHECK(engine.supports_fused_spec_sampled(kBlk, true),
+              "supports_fused_spec_sampled(8, true) must be true");
+
+        const auto r_greedy   = fx.make_fused_req(kBlk, 0u, 512u, 0u, true, false, false, false);
+        const auto r_samp     = fx.make_fused_req(kBlk, 1u, 512u, 0u, false, true, false, true);
+        const auto r_samp_pen = fx.make_fused_req(kBlk, 2u, 65536u, 2048u, false, true, true, true);
+
+        CHECK(engine.can_handle_request(r_greedy), "Greedy fused spec must remain accepted");
+        CHECK(engine.can_handle_request(r_samp), "Non-greedy sampled fused spec on slot 1 must be accepted");
+        CHECK(engine.can_handle_request(r_samp_pen),
+              "Non-greedy sampled + penalties fused spec on slot 2 @ 64K must be accepted");
+
+        // Distinct chain_keys (bits 30 and 31) while keeping greedy bits 30..31 == 0.
+        CHECK((r_greedy.chain_key() & ((1u << 30u) | (1u << 31u))) == 0u,
+              "Greedy chain_key must leave sampled bits 30..31 clear");
+        CHECK((r_samp.chain_key() & (1u << 30u)) != 0u && (r_samp.chain_key() & (1u << 31u)) == 0u,
+              "Sampled chain_key must set bit 30 only");
+        CHECK((r_samp_pen.chain_key() & ((1u << 30u) | (1u << 31u))) == ((1u << 30u) | (1u << 31u)),
+              "Sampled+penalties chain_key must set bits 30 and 31");
+
+        // Fail-closed invalid combinations must decline cleanly with empty err.
+        {
+            auto bad1 = r_samp;
+            bad1.row_sampled = false; // non-greedy without row_sampled
+            CHECK(!engine.can_handle_request(bad1), "Non-greedy fused_spec without row_sampled must decline");
+            auto bad2 = r_greedy;
+            bad2.row_sampled = true;  // both greedy and row_sampled
+            CHECK(!engine.can_handle_request(bad2), "greedy + row_sampled together must decline");
+            auto bad3 = r_samp;
+            bad3.sampled_penalties = true;
+            bad3.row_sampled = false;
+            CHECK(!engine.can_handle_request(bad3), "sampled_penalties without row_sampled must decline");
+        }
+
+        // Verify exact DAG op ordering in the sampled+penalties chain:
+        // LM head -> [post_scale if FP8] -> penalties -> row_sampler -> spec_accept -> ple_commit -> df2_draft
+        const auto* bs = engine.bucket_state(kBlk);
+        CHECK(bs != nullptr, "Bucket state must exist");
+        const auto ops = detail_dag::build_full_decode_chain_ops(
+            kBlk, fx.dims, cfg, bs->sram, fx.kb, mb_map.at(kBlk), fx.layers, fx.ws, r_samp_pen);
+        CHECK(!ops.empty(), "Sampled+penalties fused DAG must build cleanly");
+
+        int idx_lm = -1, idx_sc = -1, idx_pen = -1, idx_rs = -1, idx_acc = -1, idx_ple = -1, idx_df2 = -1;
+        int greedy_hits = 0;
+        for (int i = 0; i < static_cast<int>(ops.size()); ++i) {
+            const auto& op = ops[static_cast<size_t>(i)];
+            if (op.engine_group == ::ge::kScalGroupMme &&
+                (op.mme_tmpl == &mb_map.at(kBlk).lm_head || op.mme_tmpl == &mb_map.at(kBlk).lm_head_f8)) {
+                idx_lm = i;
+            } else if (op.engine_group == ::ge::kScalGroupTpc) {
+                const uint64_t kva = op.tpc.kernel_text_hbm_va;
+                if (kva == fx.k_greedy_va) ++greedy_hits;
+                if (kva == fx.k_post_sc_va) idx_sc = i;
+                if (kva == fx.k_pen_va) idx_pen = i;
+                if (kva == fx.k_rowsamp_va) idx_rs = i;
+                if (kva == fx.kb.spec_accept_i32.hbm_va) idx_acc = i;
+                if (kva == fx.kb.ple_commit_bf16.hbm_va) idx_ple = i;
+                if (kva == fx.k_df2_va) idx_df2 = i;
+            }
+        }
+        CHECK(greedy_hits == 0, "Sampled fused chain must NOT emit greedy_sampler");
+        CHECK(idx_lm >= 0 && idx_pen > idx_lm && idx_rs > idx_pen &&
+                  idx_acc > idx_rs && idx_ple > idx_acc && idx_df2 > idx_ple,
+              "Sampled fused DAG must order LM -> penalties -> row_sampler -> spec_accept -> ple_commit -> df2_draft");
+        if (fp8_lm) {
+            CHECK(idx_sc > idx_lm && idx_sc < idx_pen,
+                  "FP8 LM head sampled chain must run post-scale strictly between LM head and penalties");
+        } else {
+            CHECK(idx_sc == -1, "BF16 LM head sampled chain must NOT emit FP8 post-scale");
+        }
+
+        // Mock execute all 3 variants in 1 unbroken chain with 0 host breaks.
+        for (const auto& req : {r_greedy, r_samp, r_samp_pen}) {
+            Qwen4StepStats st{};
+            CHECK(engine.try_step(req, &st, &err), ("Sampled fused try_step failed: " + err).c_str());
+            CHECK(st.chains_submitted == 1u && st.host_breaks == 0u && st.fused_spec,
+                  "Each fused spec mode must run in 1 unbroken chain");
+        }
+    }
+
+    // Fail-closed when required sampled callback is missing (e.g., FP8 LM head without post-scale).
+    {
+        SyntheticFusedSpecFixture fx(/*enable_fp8_lm=*/true);
+        fx.ws.lm_head_fp8_post_scale = nullptr;
+        Qwen4DirectConfig cfg{};
+        cfg.enabled = true;
+        cfg.max_rows = 16u;
+        cfg.fused_spec = true;
+        std::unordered_map<uint32_t, Qwen4MmeBank> mb_map{{kBlk, fx.make_mme(kBlk, true)}};
+        Qwen4DirectDecodeEngine engine;
+        std::string err;
+        CHECK(engine.init(cfg, fx.dims, Qwen4DirectBackend::make_cpu_mock(),
+                          fx.kb, mb_map, fx.layers, fx.ws, {kBlk}, &err),
+              "Init without post_scale must still succeed for greedy");
+        CHECK(engine.supports_fused_spec(kBlk), "Greedy fused spec must still be supported");
+        CHECK(!engine.supports_fused_spec_sampled(kBlk, false),
+              "FP8 LM head without post-scale callback must fail closed for sampled fused spec");
+    }
+
+    // Part B: Mathematical correctness of coupled speculative verify sampling, acceptance, and penalties.
+    {
+        // 1. Per-row seed progression matches `emitted + r` (identical to evaluate_sampled_verify_block).
+        banz::rows::RowSetting rs{};
+        rs.inv_temp = 1.0f / 0.6f;
+        rs.top_k    = 40;
+        rs.top_p    = 0.95f;
+        rs.min_p    = 0.0f;
+        rs.seed     = 0x123456789ABCDEF0ULL;
+        const uint64_t emitted_base = 17ULL;
+        std::array<banz::rows::RowWords, kBlk> words{};
+        for (uint32_t r = 0u; r < kBlk; ++r) {
+            words[r] = banz::rows::pack_row(rs, emitted_base + r, 0u);
+            if (r > 0u) {
+                CHECK(words[r][4] != words[r - 1u][4] || words[r][5] != words[r - 1u][5],
+                      "Adjacent verify rows must carry distinct step seeds");
+            }
+            CHECK(words[r][6] == 0, "Single-lane verify rows must set noise_row = 0");
+        }
+
+        // 2. Coupled speculative verify acceptance rule (exact match between banz::rows::accepted_rows
+        //    and on-device spec_accept_i32 semantics: full match, partial mismatch, EOS stop, NaN -1 stop).
+        auto is_eos = [](int32_t t) noexcept { return t == 151645 || t == 151643; };
+        const std::array<int32_t, kBlk> drafts = {100, 101, 102, 103, 104, 105, 106, 107};
+        {
+            const std::array<int32_t, kBlk> full_match = {101, 102, 103, 104, 105, 106, 107, 999};
+            CHECK(banz::rows::accepted_rows(drafts.data(), full_match.data(), kBlk, is_eos) == kBlk,
+                  "Full draft match must accept all 8 tokens including bonus");
+        }
+        {
+            const std::array<int32_t, kBlk> partial = {101, 102, 103, 777, 105, 106, 107, 999};
+            CHECK(banz::rows::accepted_rows(drafts.data(), partial.data(), kBlk, is_eos) == 4u,
+                  "Mismatch at row 3 must accept exactly 4 tokens (3 matched + 1 replacement)");
+        }
+        {
+            const std::array<int32_t, kBlk> eos_mid = {101, 102, 151645, 104, 105, 106, 107, 999};
+            CHECK(banz::rows::accepted_rows(drafts.data(), eos_mid.data(), kBlk, is_eos) == 3u,
+                  "EOS at row 2 must stop immediately at 3 tokens");
+        }
+        {
+            const std::array<int32_t, kBlk> nan_mid = {101, -1, 103, 104, 105, 106, 107, 999};
+            CHECK(banz::rows::accepted_rows(drafts.data(), nan_mid.data(), kBlk, is_eos) == 2u,
+                  "Invalid/NaN (-1) at row 1 must halt acceptance cleanly");
+        }
+
+        // 3. Empirical target-distribution fidelity check for temperature=0.7, top_p=0.9 (with penalties):
+        //    Draws from banz::rows::sample_candidates must match exact softmax-after-top_p distribution
+        //    with zero NaNs and tight L1 error across 4000 independent nonces.
+        //    Pass 6 candidates with top_k=5 (< 6) so the 6th candidate proves no boundary tie outside top_k.
+        const std::array<int32_t, 6> cand_ids = {10, 20, 30, 40, 50, 60};
+        const std::array<float, 6> raw_logits = {4.0f, 3.3f, 2.7f, 1.5f, -3.0f, -10.0f};
+        // Apply repetition_penalty=1.2 + presence_penalty=0.5 to token 10 (simulating sequential prefix count=1)
+        std::array<uint16_t, 6> cand_bf16{};
+        std::array<float, 6> adj_logits{};
+        for (size_t i = 0u; i < 6u; ++i) {
+            float x = raw_logits[i];
+            if (cand_ids[i] == 10) {
+                x = (x > 0.0f) ? (x / 1.2f) : (x * 1.2f);
+                x -= 0.5f;
+            }
+            cand_bf16[i]  = banz::rows::bf16_bits(x);
+            adj_logits[i] = banz::rows::bf16_to_f32(cand_bf16[i]);
+        }
+
+        banz::rows::RowSetting eval_rs{};
+        eval_rs.inv_temp = 1.0f / 0.7f;
+        eval_rs.top_k    = 5;
+        eval_rs.top_p    = 0.90f;
+        eval_rs.min_p    = 0.0f;
+        eval_rs.seed     = 42ULL;
+
+        // Exact reference probabilities after top_k=5, temp=0.7 & nucleus top_p=0.90
+        std::array<double, 5> z{};
+        double zmax = -1e30;
+        for (size_t i = 0u; i < 5u; ++i) {
+            z[i] = static_cast<double>(adj_logits[i]) * static_cast<double>(eval_rs.inv_temp);
+            zmax = std::max(zmax, z[i]);
+        }
+        std::array<size_t, 5> order = {0u, 1u, 2u, 3u, 4u};
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) { return z[a] > z[b]; });
+        double total_w = 0.0;
+        std::array<double, 5> w{};
+        for (size_t i = 0u; i < 5u; ++i) {
+            w[i] = std::exp(z[i] - zmax);
+            total_w += w[i];
+        }
+        double cum = 0.0;
+        size_t keep_n = 0u;
+        for (size_t k = 0u; k < 5u; ++k) {
+            cum += w[order[k]] / total_w;
+            ++keep_n;
+            if (cum >= static_cast<double>(eval_rs.top_p)) break;
+        }
+        std::array<double, 5> ref_p{};
+        double kept_w = 0.0;
+        for (size_t k = 0u; k < keep_n; ++k) kept_w += w[order[k]];
+        for (size_t k = 0u; k < keep_n; ++k) ref_p[order[k]] = w[order[k]] / kept_w;
+
+        auto splitmix64 = [](uint64_t x) noexcept {
+            x += 0x9E3779B97F4A7C15ULL;
+            x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+            x = (x ^ (x >> 27u)) * 0x94D049BB133111EBULL;
+            return x ^ (x >> 31u);
+        };
+        struct DrawRes {
+            int32_t tok = -1;
+            double prob = 0.0;
+            double logprob = 0.0;
+            bool score_nan = false;
+        };
+        constexpr uint32_t kTrials = 4000u;
+        std::array<uint32_t, 5> hist{};
+        for (uint32_t t = 0u; t < kTrials; ++t) {
+            bool spill = false;
+            const auto rw = banz::rows::pack_row(eval_rs, t, 0u);
+            const auto dr = banz::rows::sample_candidates<DrawRes>(
+                cand_bf16.data(), cand_ids.data(), 6u, rw, splitmix64, spill);
+            CHECK(!spill && !dr.score_nan && dr.tok >= 0 && std::isfinite(dr.prob) && dr.prob > 0.0,
+                  "Sampled draw must be finite, non-NaN, and non-spilling");
+            bool matched = false;
+            for (size_t i = 0u; i < 5u; ++i) {
+                if (cand_ids[i] == dr.tok) {
+                    ++hist[i];
+                    matched = true;
+                    // Tail tokens outside nucleus must have probability 0 and never be drawn!
+                    CHECK(ref_p[i] > 0.0, "Token outside top_p nucleus must never be drawn");
+                    CHECK(std::abs(dr.prob - ref_p[i]) < 1e-4, "Reported draw probability must match exact nucleus prob");
+                    break;
+                }
+            }
+            CHECK(matched, "Drawn token must belong to candidate vocabulary");
+        }
+        double l1_err = 0.0;
+        for (size_t i = 0u; i < 5u; ++i) {
+            l1_err += std::abs(static_cast<double>(hist[i]) / static_cast<double>(kTrials) - ref_p[i]);
+        }
+        CHECK(l1_err < 0.06, "Empirical sampled distribution must closely match target nucleus distribution");
+    }
+}
+
+void test_fused_spec_top64_chain_and_oracle() {
+    // 1. Chain builder: row_top64=true inserts Top-64 scan -> merge -> cand_sampler -> spec_accept(cand_mapped=1).
+    constexpr uint32_t kBlk = 8u;
+    SyntheticFusedSpecFixture fx(/*enable_fp8_lm=*/false);
+    Qwen4DirectConfig cfg{};
+    cfg.enabled               = true;
+    cfg.max_rows              = 16u;
+    cfg.use_hc_pre_mix_t1_fp8 = true;
+    cfg.use_qsa_sparse_idx    = true;
+    cfg.fused_spec            = true;
+    std::unordered_map<uint32_t, Qwen4MmeBank> mb_map{{kBlk, fx.make_mme(kBlk, false)}};
+    uint32_t launches = 0u;
+    auto backend = Qwen4DirectBackend::make_cpu_mock(
+        [&](const ::ge::PreparedChain& ch, double timeout_ms, std::string*) -> bool {
+            if (!ch.valid() || timeout_ms <= 0.0) return false;
+            ++launches;
+            return true;
+        });
+
+    Qwen4DirectDecodeEngine eng;
+    std::string err;
+    CHECK(eng.init(cfg, fx.dims, backend, fx.kb, mb_map, fx.layers, fx.ws, {kBlk}, &err),
+          ("Top-64 fused spec engine init failed: " + err).c_str());
+    CHECK(kQwen4FusedSpecAbiVersion == 2u, "Fused spec ABI version must be 2 for candidate mapping");
+    CHECK(eng.supports_fused_spec_sampled(kBlk, true, true), "Top-64 sampled fused spec must be supported");
+
+    const auto req_full  = fx.make_fused_req(kBlk, 1u, 1024u, 0u, false, true, true, true, false);
+    const auto req_top64 = fx.make_fused_req(kBlk, 1u, 1024u, 0u, false, true, true, true, true);
+    const auto req_grdy  = fx.make_fused_req(kBlk, 1u, 1024u, 0u, true,  false, false, true, false);
+    CHECK(req_top64.chain_key() != req_full.chain_key(), "row_top64 must produce a distinct chain_key (bit 14)");
+    CHECK(req_top64.chain_key() != req_grdy.chain_key(), "row_top64 must not collide with greedy chain_key");
+    CHECK(eng.can_handle_request(req_top64), "can_handle_request must accept valid row_top64 request");
+
+    auto bad_t64 = req_grdy;
+    bad_t64.row_top64 = true;
+    CHECK(!eng.can_handle_request(bad_t64), "Greedy request with row_top64 must fail closed");
+
+    // Fail-closed: missing row_cand_ids_va must reject row_top64 while keeping full row_sampler working.
+    SyntheticFusedSpecFixture fx_no_t64(/*enable_fp8_lm=*/false);
+    fx_no_t64.ws.row_cand_ids_va = 0ULL;
+    Qwen4DirectDecodeEngine eng_no_t64;
+    CHECK(eng_no_t64.init(cfg, fx_no_t64.dims, backend, fx_no_t64.kb, mb_map, fx_no_t64.layers, fx_no_t64.ws, {kBlk}, &err),
+          "Engine without row_cand_ids_va should still initialize");
+    CHECK(!eng_no_t64.supports_fused_spec_sampled(kBlk, false, true), "Missing row_cand_ids_va must reject top64");
+    CHECK(eng_no_t64.supports_fused_spec_sampled(kBlk, false, false), "Full row_sampler must remain supported");
+    CHECK(!eng_no_t64.can_handle_request(req_top64), "can_handle_request must reject top64 without cand_ids VA");
+
+    // Build and inspect Top-64 chain ops + execute via try_step().
+    Qwen4StepStats st_t64{};
+    CHECK(eng.try_step(req_top64, &st_t64, &err), ("Top-64 sampled fused step failed: " + err).c_str());
+    CHECK(st_t64.tpc_op_count > 0u && launches >= 1u, "Top-64 sampled fused step must launch direct chain");
+    const auto* bs_t64 = eng.bucket_state(req_top64.chain_key());
+    CHECK(bs_t64 != nullptr, "Top-64 chain must be cached under its chain_key");
+    const auto* bs_base = eng.bucket_state(kBlk);
+    CHECK(bs_base != nullptr, "Base bucket state must exist");
+    if (bs_base) {
+        auto built_t64 = detail_dag::build_full_decode_chain_ops(
+            kBlk, fx.dims, cfg, bs_base->sram, fx.kb, mb_map.at(kBlk), fx.layers, fx.ws, req_top64);
+        int top64_ops = 0, cand_ops = 0, full_row_ops = 0, acc_ops = 0;
+        int idx_pen = -1, idx_t64_first = -1, idx_t64_last = -1, idx_cand = -1, idx_acc = -1;
+        for (int i = 0; i < static_cast<int>(built_t64.size()); ++i) {
+            const auto& op = built_t64[static_cast<size_t>(i)];
+            if (op.engine_group != ::ge::kScalGroupTpc) continue;
+            if (op.tpc.kernel_text_hbm_va == fx.k_pen_va) idx_pen = i;
+            if (op.tpc.kernel_text_hbm_va == fx.k_top64_va) {
+                if (idx_t64_first < 0) idx_t64_first = i;
+                idx_t64_last = i;
+                ++top64_ops;
+            }
+            if (op.tpc.kernel_text_hbm_va == fx.k_candsamp_va) { idx_cand = i; ++cand_ops; }
+            if (op.tpc.kernel_text_hbm_va == fx.k_rowsamp_va) ++full_row_ops;
+            if (op.tpc.kernel_text_hbm_va == fx.kb.spec_accept_i32.hbm_va) {
+                idx_acc = i;
+                ++acc_ops;
+                CHECK(op.tpc.tensors.size() == 11u, "spec_accept ABI v2 must pass 11 tensors (cand_ids at index 10)");
+                CHECK(op.tpc.srfs.size() == 2u && op.tpc.srfs[1] == 1u,
+                      "spec_accept must set cand_mapped=1 when row_top64=true");
+                const uint64_t t10_va =
+                    uint64_t(op.tpc.tensors[10].base_addr_low) | (uint64_t(op.tpc.tensors[10].base_addr_high) << 32u);
+                CHECK(t10_va == fx.ws.row_cand_ids_va && op.tpc.tensors[10].dim_0_size == 64u &&
+                          op.tpc.tensors[10].dim_1_size == kBlk,
+                      "spec_accept tensor 10 must point to row_cand_ids_va [64, tokens]");
+            }
+        }
+        CHECK(top64_ops == 2, "Top-64 chain must emit exactly 2 ops (scan + merge)");
+        CHECK(cand_ops == 1 && full_row_ops == 0, "Top-64 chain must call cand_sampler, not full row_sampler");
+        CHECK(acc_ops == 1, "Top-64 chain must emit exactly 1 spec_accept op");
+        CHECK(idx_pen >= 0 && idx_t64_first > idx_pen && idx_cand > idx_t64_last && idx_acc > idx_cand,
+              "Top-64 chain must order penalties -> scan -> merge -> cand_sampler -> spec_accept");
+    }
+
+    // Greedy chain must pass cand_mapped=0 and dummy tensor 10.
+    if (bs_base) {
+        auto built_grdy = detail_dag::build_full_decode_chain_ops(
+            kBlk, fx.dims, cfg, bs_base->sram, fx.kb, mb_map.at(kBlk), fx.layers, fx.ws, req_grdy);
+        int acc_ops = 0;
+        for (const auto& op : built_grdy) {
+            if (op.engine_group == ::ge::kScalGroupTpc &&
+                op.tpc.kernel_text_hbm_va == fx.kb.spec_accept_i32.hbm_va) {
+                ++acc_ops;
+                CHECK(op.tpc.tensors.size() == 11u && op.tpc.srfs.size() == 2u && op.tpc.srfs[1] == 0u,
+                      "Greedy spec_accept must set cand_mapped=0");
+            }
+        }
+        CHECK(acc_ops == 1, "Greedy chain must emit 1 spec_accept op");
+    }
+
+    // 2. Host oracle: 4,096 draws from a 64-candidate row with top_k=12, top_p=0.9, chi-square z < 5.
+    {
+        auto f2bf16 = [](float f) -> uint16_t {
+            uint32_t u = 0u;
+            std::memcpy(&u, &f, 4u);
+            return static_cast<uint16_t>((u + 0x7FFFu + ((u >> 16u) & 1u)) >> 16u);
+        };
+        auto bf16_2f = [](uint16_t b) -> float {
+            const uint32_t u = static_cast<uint32_t>(b) << 16u;
+            float f = 0.0f;
+            std::memcpy(&f, &u, 4u);
+            return f;
+        };
+        constexpr uint32_t kCand = 64u;
+        std::array<uint16_t, kCand> cvals{};
+        std::array<int32_t, kCand> cids{};
+        std::array<int32_t, kCand> ranks{};
+        for (uint32_t i = 0u; i < kCand; ++i) {
+            cvals[i] = f2bf16(4.0f - 0.18f * static_cast<float>(i));
+            cids[i]  = static_cast<int32_t>(10000u + i * 37u);
+            ranks[i] = static_cast<int32_t>(i);
+        }
+        banz::rows::RowSetting rs{};
+        rs.inv_temp = 1.0f / 0.8f;
+        rs.top_k    = 12;
+        rs.top_p    = 0.9f;
+        rs.min_p    = 0.0f;
+        rs.seed     = 0x9E3779B97F4A7C15ULL;
+        rs.seeded   = true;
+
+        std::array<double, kCand> exps{};
+        const double max_s = static_cast<double>(bf16_2f(cvals[0])) * static_cast<double>(rs.inv_temp);
+        double sum_k = 0.0;
+        for (uint32_t i = 0u; i < 12u; ++i) {
+            exps[i] = std::exp(static_cast<double>(bf16_2f(cvals[i])) * static_cast<double>(rs.inv_temp) - max_s);
+            sum_k += exps[i];
+        }
+        uint32_t keep_n = 0u;
+        double cum = 0.0;
+        for (uint32_t i = 0u; i < 12u; ++i) {
+            cum += exps[i] / sum_k;
+            ++keep_n;
+            if (cum >= static_cast<double>(rs.top_p)) break;
+        }
+        double keep_sum = 0.0;
+        for (uint32_t i = 0u; i < keep_n; ++i) keep_sum += exps[i];
+        std::array<double, kCand> ref_p{};
+        for (uint32_t i = 0u; i < keep_n; ++i) ref_p[i] = exps[i] / keep_sum;
+
+        auto splitmix64 = [](uint64_t x) -> uint64_t {
+            x += 0x9E3779B97F4A7C15ULL;
+            x = (x ^ (x >> 30u)) * 0xBF58476D1CE4E5B9ULL;
+            x = (x ^ (x >> 27u)) * 0x94D049BB133111EBULL;
+            return x ^ (x >> 31u);
+        };
+        struct DrawRes { int32_t tok = -1; double prob = 0.0; double logprob = 0.0; bool score_nan = false; };
+        constexpr uint32_t kDraws = 4096u;
+        std::array<uint32_t, kCand> counts{};
+        for (uint32_t t = 0u; t < kDraws; ++t) {
+            bool spill = false;
+            const auto rw = banz::rows::pack_row(rs, t, 0u);
+            const auto dr = banz::rows::sample_candidates<DrawRes>(
+                cvals.data(), ranks.data(), kCand, rw, splitmix64, spill);
+            CHECK(!spill && !dr.score_nan && dr.tok >= 0 && dr.tok < int32_t(kCand),
+                  "Top-64 draw rank must be valid and non-spilling");
+            const uint32_t rk = static_cast<uint32_t>(dr.tok);
+            const int32_t mapped_id = cids[rk];
+            CHECK(mapped_id == static_cast<int32_t>(10000u + rk * 37u), "Rank-to-vocab mapping must match");
+            CHECK(rk < keep_n && ref_p[rk] > 0.0, "No draw may fall outside the kept top_k/top_p set");
+            ++counts[rk];
+        }
+        double chi2 = 0.0;
+        for (uint32_t i = 0u; i < keep_n; ++i) {
+            const double exp_c = ref_p[i] * static_cast<double>(kDraws);
+            const double diff = static_cast<double>(counts[i]) - exp_c;
+            chi2 += (diff * diff) / exp_c;
+        }
+        const double df = static_cast<double>(keep_n - 1u);
+        const double z = (chi2 - df) / std::sqrt(2.0 * df);
+        CHECK(z < 5.0, "Top-64 4096-draw chi-square z-score must be < 5");
+    }
+}
+
+void test_df2_topk16_wavefront_host_twin() {
+    auto t16_key_u16 = [](uint16_t bits) -> uint16_t {
+        const uint16_t abs_b = static_cast<uint16_t>(bits & 0x7FFFu);
+        if (abs_b > 0x7F80u || bits == 0xFF80u) return 0x0000u;
+        const uint16_t canon = (bits == 0x8000u) ? 0x0000u : bits;
+        return (canon > 0x7FFFu) ? static_cast<uint16_t>(canon ^ 0xFFFFu)
+                                 : static_cast<uint16_t>(canon ^ 0x8000u);
+    };
+    auto run_wavefront_twin = [&](const std::vector<uint16_t>& row,
+                                  std::array<int32_t, 16>& out_ids,
+                                  std::array<uint16_t, 16>& out_scs) {
+        std::array<std::array<uint32_t, 64>, 16> a{};
+        const uint32_t n_blk = static_cast<uint32_t>(row.size() >> 7u);
+        uint32_t inv = 0xFFFFu;
+        auto cx = [](uint32_t& t, uint32_t& x) {
+            const uint32_t hi = std::max(t, x);
+            x = std::min(t, x);
+            t = hi;
+        };
+        for (uint32_t bi = 0u; bi < n_blk; ++bi) {
+            for (uint32_t lane = 0u; lane < 64u; ++lane) {
+                const uint32_t k1 = t16_key_u16(row[bi * 128u + lane]);
+                const uint32_t k2 = t16_key_u16(row[bi * 128u + 64u + lane]);
+                uint32_t x = (k1 == 0u) ? 0u : ((k1 << 16u) | (inv - lane));
+                uint32_t y = (k2 == 0u) ? 0u : ((k2 << 16u) | ((inv - 64u) - lane));
+                cx(a[0][lane], x);
+                for (uint32_t lv = 1u; lv < 15u; ++lv) {
+                    cx(a[lv][lane], x);
+                    cx(a[lv - 1u][lane], y);
+                }
+                a[15][lane] = std::max(a[15][lane], x);
+                cx(a[14][lane], y);
+                a[15][lane] = std::max(a[15][lane], y);
+            }
+            inv -= 128u;
+        }
+        auto sort_desc = [&](std::array<std::array<uint32_t, 64>, 16>& g) {
+            for (int st = 8; st >= 1; st >>= 1) {
+                for (int j = 0; j < 16; ++j) {
+                    if ((j & st) != 0) continue;
+                    for (uint32_t lane = 0u; lane < 64u; ++lane) {
+                        const uint32_t u = g[j][lane], v = g[j + st][lane];
+                        g[j][lane]      = std::max(u, v);
+                        g[j + st][lane] = std::min(u, v);
+                    }
+                }
+            }
+        };
+        for (uint32_t st = 32u; st >= 1u; st >>= 1u) {
+            auto prev = a;
+            for (int j = 0; j < 8; ++j) {
+                for (uint32_t lane = 0u; lane < 64u; ++lane) {
+                    const uint32_t p = prev[j][lane];
+                    const uint32_t q = prev[15 - j][lane];
+                    a[j][lane]      = std::max(p, prev[15 - j][lane ^ st]);
+                    a[15 - j][lane] = std::max(q, prev[j][lane ^ st]);
+                }
+            }
+            sort_desc(a);
+        }
+        for (uint32_t j = 0u; j < 16u; ++j) {
+            const uint32_t o = a[j][j];
+            const uint32_t key = o >> 16u;
+            const uint32_t loc = 0xFFFFu - (o & 0xFFFFu);
+            const uint16_t bits = (key == 0u) ? 0xFF80u
+                                              : static_cast<uint16_t>((key >= 0x8000u) ? (key ^ 0x8000u)
+                                                                                       : ((key ^ 0xFFFFu) & 0xFFFFu));
+            out_ids[j] = (key == 0u) ? -1 : static_cast<int32_t>(loc);
+            out_scs[j] = bits;
+        }
+    };
+    auto run_bruteforce = [&](const std::vector<uint16_t>& row,
+                              std::array<int32_t, 16>& out_ids,
+                              std::array<uint16_t, 16>& out_scs) {
+        std::vector<std::pair<uint16_t, int32_t>> items;
+        items.reserve(row.size());
+        for (size_t i = 0u; i < row.size(); ++i) {
+            const uint16_t k = t16_key_u16(row[i]);
+            if (k != 0u) items.push_back({k, static_cast<int32_t>(i)});
+        }
+        std::sort(items.begin(), items.end(), [](const auto& x, const auto& y) {
+            return (x.first != y.first) ? (x.first > y.first) : (x.second < y.second);
+        });
+        for (size_t j = 0u; j < 16u; ++j) {
+            if (j < items.size()) {
+                const uint16_t k = items[j].first;
+                out_ids[j] = items[j].second;
+                out_scs[j] = static_cast<uint16_t>((k >= 0x8000u) ? (k ^ 0x8000u) : ((k ^ 0xFFFFu) & 0xFFFFu));
+            } else {
+                out_ids[j] = -1;
+                out_scs[j] = 0xFF80u;
+            }
+        }
+    };
+
+    auto verify_case = [&](const char* name, const std::vector<uint16_t>& row) {
+        std::array<int32_t, 16> got_ids{}, ref_ids{};
+        std::array<uint16_t, 16> got_scs{}, ref_scs{};
+        run_wavefront_twin(row, got_ids, got_scs);
+        run_bruteforce(row, ref_ids, ref_scs);
+        CHECK(got_ids == ref_ids && got_scs == ref_scs, name);
+    };
+
+    {
+        std::vector<uint16_t> r(4096u, 0xC100u);
+        for (uint32_t w = 0u; w < 16u; ++w) r[w * 128u + 0u] = static_cast<uint16_t>(0x4100u + w);
+        verify_case("Top16 wavefront must match brute force when all 16 winners sit in lane 0", r);
+    }
+    {
+        std::vector<uint16_t> r(512u, 0x8000u);
+        for (size_t i = 0u; i < r.size(); i += 2u) r[i] = 0x0000u;
+        verify_case("Top16 wavefront must break +0.0/-0.0 ties by lowest local id", r);
+    }
+    {
+        std::vector<uint16_t> r(512u, 0x7FC0u);
+        r[17]  = 0xFF80u;
+        r[3]   = 0xBF80u;
+        r[199] = 0x3F80u;
+        r[200] = 0x7F80u;
+        r[411] = 0xFF7Fu;
+        r[511] = 0xC000u;
+        verify_case("Top16 wavefront must drop NaN/-Inf and preserve +Inf/-max_finite", r);
+    }
+    {
+        std::vector<uint16_t> r(32768u);
+        uint32_t s = 0x12345678u;
+        for (size_t i = 0u; i < r.size(); ++i) {
+            s = s * 1664525u + 1013904223u;
+            const uint16_t b = static_cast<uint16_t>((s >> 16u) & 0xFFFFu);
+            r[i] = (i % 97u == 0u) ? 0x4200u : b;
+        }
+        verify_case("Top16 wavefront must match brute force on full 32768-element shard with ties/NaNs", r);
+    }
+}
+
 } // namespace
 
 int main() {
@@ -745,6 +1640,10 @@ int main() {
     RUN_TEST(test_host_ecb_patching_parity_and_speed);
     RUN_TEST(test_full_40layer_chain_and_mock_execution);
     RUN_TEST(test_fail_closed_safety);
+    RUN_TEST(test_fused_spec_any_slot_and_long_context);
+    RUN_TEST(test_fused_spec_non_greedy_sampled_chain_and_math);
+    RUN_TEST(test_fused_spec_top64_chain_and_oracle);
+    RUN_TEST(test_df2_topk16_wavefront_host_twin);
 
     std::printf("\nSummary: %d passed, %d failed\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;

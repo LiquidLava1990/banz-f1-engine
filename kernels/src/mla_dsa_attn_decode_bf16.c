@@ -24,6 +24,9 @@
 //   /opt/habanalabs/bin/tpc-clang -march=gaudi2 -O2 -Wall -Wextra -Werror -Icommon -c mla_dsa_attn_decode_bf16.c
 
 #include "../common/tpc_math_safe.h"
+#ifdef MLA_KV_FP4
+#include "../common/banz_dsv41_kv_fp4.h"
+#endif
 
 #define BANZ_ATTN_MAX_DV_CHUNKS 8   // 8 * 64 = 512 FP32 lanes
 #define BANZ_ATTN_MAX_DQ_CHUNKS 10  // 10 * 64 = 640 FP32 lanes (covers 576 MLA)
@@ -377,6 +380,11 @@ MLA_INL void mla_read_launch(__local__ MlaCfg *cfg, const __local__ MlaTensors *
   cfg->d_v = get_dim_size(ten->v_cache, 0);
   cfg->block_tokens = get_dim_size(ten->k_cache, 1);
   cfg->num_cache_blocks = get_dim_size(ten->k_cache, 3);
+#ifdef MLA_KV_FP4
+  // FP4 pages: K and V are one row of d_qk codes. A BF16 pool here (window layers, DSpark stages) lists no stored row.
+  cfg->d_v = cfg->d_qk;
+  if (kvq_latent_rows(ten->k_cache) > 0) cfg->block_tokens = kvq_latent_rows(ten->k_cache);
+#endif
   cfg->max_blocks_per_seq = get_dim_size(ten->block_tables, 0);
   cfg->bt_rows = get_dim_size(ten->block_tables, 1);
   cfg->meta_rows = get_dim_size(ten->seq_meta, 1);
@@ -1189,7 +1197,7 @@ MLA_INL int mla_dsv4_gather_block(const __local__ MlaCfg *cfg, const __local__ M
         if (back < 0) back += w;
         if (tm != 0) {
           const int tj = (q_pos - back) - tbase;
-          if ((unsigned int)tj < 8u && (((unsigned int)tm >> (unsigned int)tj) & 1u) == 0u) continue;
+          if ((unsigned int)tj < 16u && (((unsigned int)tm >> (unsigned int)tj) & 1u) == 0u) continue;
         }
         int row = ring_qr - back;
         if (row < 0) row += ring_rows;
@@ -1236,7 +1244,7 @@ MLA_INL int mla_dsv4_gather_block(const __local__ MlaCfg *cfg, const __local__ M
       #pragma clang loop unroll(disable)
       for (int k = 0; k < step; ++k) {
         const int tj = (pos + k) - tbase;
-        if (tm != 0 && (unsigned int)tj < 8u && (((unsigned int)tm >> (unsigned int)tj) & 1u) == 0u) continue;
+        if (tm != 0 && (unsigned int)tj < 16u && (((unsigned int)tm >> (unsigned int)tj) & 1u) == 0u) continue;
         pb_blk[n] = cached_pb;
         sl_blk[n] = blk_sl + k;
         ++n;
@@ -1361,6 +1369,8 @@ MLA_INL void mla_dsv4_dg_pack4_pair(float64 a0, float64 a1, float64 a2, float64 
 
 // Single-site 2-branch 512-BF16 key fetch (4 full 256B SW_L0CS loads): pb < 0 selects win_cache[~pb],
 // pb >= 0 selects k_cache[pb]. Hoisted base coords update only sl and pb.
+// Over FP4 pages a k_cache key comes back as its raw codes (v0) and scale bytes (v1); mla_kvq_put unpacks them once
+// their loads have landed.
 MLA_INL void mla_dsv4_fetch_key_512(tensor k_win, tensor k_main, int pb, int sl,
                                     int5 c0, int5 c1, int5 c2, int5 c3,
                                     __local__ bfloat128 *v0, __local__ bfloat128 *v1,
@@ -1372,10 +1382,32 @@ MLA_INL void mla_dsv4_fetch_key_512(tensor k_win, tensor k_main, int pb, int sl,
     *v0 = MLA_LD_KV_STREAM(c0, k_win);  *v1 = MLA_LD_KV_STREAM(c1, k_win);
     *v2 = MLA_LD_KV_STREAM(c2, k_win);  *v3 = MLA_LD_KV_STREAM(c3, k_win);
   } else {
+#ifdef MLA_KV_FP4
+    *v0 = (bfloat128)kvq_ld_latent_codes(k_main, sl, pbi);
+    *v1 = (bfloat128)kvq_ld_latent_scales(k_main, sl, pbi, kvq_latent_rows(k_main));
+    *v2 = *v0;
+    *v3 = *v1;
+#else
     *v0 = MLA_LD_KV_STREAM(c0, k_main); *v1 = MLA_LD_KV_STREAM(c1, k_main);
     *v2 = MLA_LD_KV_STREAM(c2, k_main); *v3 = MLA_LD_KV_STREAM(c3, k_main);
+#endif
   }
 }
+
+#ifdef MLA_KV_FP4
+// One fetched key into its four VLM chunks: a ring row as loaded, a page row unpacked. kvq holds the code table and the
+// scale index, kept in VLM so they take no register across the block loop.
+MLA_INL void mla_kvq_put(__local__ bfloat128 *k, const __local__ bfloat128 *kvq, int pb, bfloat128 a0, bfloat128 a1,
+                         bfloat128 a2, bfloat128 a3) {
+  if (pb < 0) {
+    k[0] = a0; k[1] = a1; k[2] = a2; k[3] = a3;
+    return;
+  }
+  const uchar256 codes = (uchar256)a0, scales = kvq_spread((uchar256)a1);
+  #pragma clang loop unroll(full)
+  for (int c = 0; c < 4; ++c) k[c] = kvq_latent_chunk(codes, scales, c, kvq[0], (ushort128)kvq[1]);
+}
+#endif
 
 // Fused single-site 2-key-ahead software-pipelined HBM stream + VLM BF16-MAC QK for D=512:
 //   - Folded `i = -2, 0, 2, ..., n-2` loop uses ONE single fetch site in .text (no prologue dup!).
@@ -1412,10 +1444,16 @@ MLA_INL float64 mla_dsv4_stream_qk_512(const __local__ MlaLanes *ln, tensor k_wi
   for (int i = -2; i < n; i += 2) {
     if (i >= 0 && i < n_fetch) {
       const int dst = shift1 ? ((n - 1) << 2) : (i << 2);
+#ifdef MLA_KV_FP4
+      const __local__ bfloat128 *kvq = k_vlm + (MLA_DSV4_KV_VLM_KEYS << 2);
+      mla_kvq_put(k_vlm + dst, kvq, pb_blk[dst >> 2], p0, p1, p2, p3);
+      if (!shift1) mla_kvq_put(k_vlm + dst + 4, kvq, pb_blk[i + 1], p4, p5, p6, p7);
+#else
       k_vlm[dst + 0] = p0; k_vlm[dst + 1] = p1; k_vlm[dst + 2] = p2; k_vlm[dst + 3] = p3;
       if (!shift1) {
         k_vlm[dst + 4] = p4; k_vlm[dst + 5] = p5; k_vlm[dst + 6] = p6; k_vlm[dst + 7] = p7;
       }
+#endif
     }
     if (i + 2 < n_fetch) {
       const int n_sub = shift1 ? 1 : 2;
@@ -1579,8 +1617,12 @@ MLA_INL void mla_dsv4_run_block(const __local__ MlaCfg *cfg, const __local__ Mla
   const tensor k_win = ten->win_cache, k_main = ten->k_cache, v_main = ten->v_cache;
   const uint64 sh_base = ln->sh_base;
   const uchar256 gm4 = ln->m4, gm2 = ln->m2, gm1 = ln->m1;
+#ifdef MLA_KV_FP4
+  const int is_512_sh = 1;  // mla_dsv4_setup refuses any other shape, so the general paths compile out
+#else
   const int is_512_sh = (cfg->dq_full128 == 4 && cfg->dq_tail == 0 && cfg->dv_full128 == 4 &&
                          cfg->dv_tail == 0 && cfg->shared_kv != 0);
+#endif
   __local__ bfloat128 *k_vlm = vm->k_vlm;
   if (is_512_sh) {
     mx = mla_dsv4_stream_qk_512(ln, k_win, k_main, kv_h0, n, shift1, pb_blk, sl_blk,
@@ -1765,6 +1807,10 @@ MLA_INL int mla_dsv4_setup(__local__ MlaCfg *cfg, const __local__ MlaTensors *te
     return 0;
   }
   cfg->shared_kv = (flags & MLA_FLAG_SHARED_KV) ? 1 : 0;
+#ifdef MLA_KV_FP4
+  if (kvq_latent_rows(ten->k_cache) == 0) cfg->num_cache_blocks = 0;  // no FP4 page: every stored entry is skipped
+  if (cfg->d_qk != 512 || cfg->shared_kv == 0) return 0;
+#endif
   if (w == 0) return 1;
   return (cfg->ring_rows >= w && (int)get_dim_size(ten->win_cache, 0) >= width &&
           (int)get_dim_size(ten->win_cache, 2) >= cfg->h_kv && cfg->ring_slots > 0 &&
@@ -1925,8 +1971,8 @@ MLA_INL void mla_dsv4_rows(const __local__ MlaCfg *cfg, const __local__ MlaLanes
     rw[ti].q_row = qr;
     rw[ti].kv_len = kv_len;
     rw[ti].q_pos = q_pos;
-    rw[ti].tree_mask = raw_tm & 0xFF;
-    rw[ti].tree_base = q_pos - ((raw_tm >> 8) & 7);
+    rw[ti].tree_mask = raw_tm & 0xFFFF;
+    rw[ti].tree_base = q_pos - ((raw_tm >> 16) & 15);
     rw[ti].sparse_count = s_i32_min(s_i32_max(raw_sp, 0), cfg->mask_dim0);
     rw[ti].vis_start = (cfg->sliding_window > 0) ? s_i32_max(0, q_pos - cfg->sliding_window + 1) : 0;
     int vis_end = kv_len;
@@ -2063,7 +2109,13 @@ void main(tensor q, tensor k_cache, tensor v_cache, tensor block_tables, tensor 
   float64 q4[4 * BANZ_ATTN_MAX_DQ_CHUNKS];
   float64 o4[64];
   float64 s_blk[4];
+#ifdef MLA_KV_FP4
+  bfloat128 k_vlm[MLA_DSV4_KV_VLM_KEYS * 4 + 2];
+  k_vlm[MLA_DSV4_KV_VLM_KEYS * 4 + 0] = kvq_table(KVQ_LATENT_HALF);
+  k_vlm[MLA_DSV4_KV_VLM_KEYS * 4 + 1] = (bfloat128)kvq_latent_index();
+#else
   bfloat128 k_vlm[MLA_DSV4_KV_VLM_KEYS * 4];
+#endif
   const MlaVlm vm = {MLA_VLM(q4), MLA_VLM(o4), 0, 0, 0, MLA_VLM(s_blk), (__local__ bfloat128 *)(k_vlm)};
 #else
   float64 q4[4 * BANZ_ATTN_MAX_DQ_CHUNKS];

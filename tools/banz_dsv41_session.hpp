@@ -34,6 +34,7 @@
 #include "banz_dsv41_fast_logits.hpp"
 #include "banz_dsv41_hc_mixes_mme.hpp"
 #include "banz_dsv41_kv_prep_fused.hpp"
+#include "banz_dsv41_layer_major_prefill.hpp"
 #include "banz_dsv41_mhc_pre_fused.hpp"
 #include "banz_dsv41_mme_attn.hpp"
 #include "banz_dsv41_mme_idx.hpp"
@@ -46,9 +47,11 @@
 #include "banz_dsv41_tp4_moe.hpp"
 #include "banz_dsv41_vision.hpp"
 #include "banz_dsv41_vmoe.hpp"
-#include "banz_unified_kv_pool.hpp"
+#include "banz_dsv41_kv_host.hpp"
+#include "banz_dsv41_kv_pages.hpp"
 
 #include "banz/dsv41_engram.hpp"
+#include "banz/dsv41_kv_quant.hpp"
 
 #include <algorithm>
 #include <array>
@@ -182,6 +185,8 @@ struct Config {
     uint32_t              max_slots = 1u;    // chat slots of KV room (reset_slot, step_slot); 0 counts as 1
     bool                  mtp       = false; // BANZ_DSV41_NEXTN above 0: every plan pins the DSpark hidden tap
                                              // (dw::kMtpTapLayers); false: every plan and step exactly as before
+    dw::KvPages*          kv_pages  = nullptr; // BANZ_UNIFIED_KV_POOL=1: the pages every slot shares; else slot slices
+    uint64_t              host_kv_bytes = 0u;  // BANZ_DSV41_HOST_KV_GIB: pinned host RAM for KV pages, over all ranks
 };
 
 // One row of a batched step (the scheduler's BatchRow): its chat slot, position, token and whether its logits come
@@ -242,6 +247,7 @@ struct BucketPlan {
     uint64_t                        arena       = 0u;
     bool                            meta_h2d_deferred = false; // skipped H2D when mme_attn covers all sink layers
     std::vector<int32_t>            table_slots;  // a slot a launch row, -1 a padding row; empty before the first write
+    std::vector<uint32_t>           slot_epochs;  // KvPages::epoch of each slot when its rows were last written
     std::vector<dw::TableWrite>     table_bufs;   // fallback host staging buffers when map_host() is unavailable
     std::unordered_map<uint32_t, std::vector<dw::TableWrite>> slot_tables_cache; // per-slot 1-row table templates
     void*                           table_host_ptr   = nullptr; // pinned THP host staging for all tables
@@ -1482,6 +1488,7 @@ struct DirectMtpLiveRuntime {
     std::vector<int32_t>            scratch_slots;
     std::vector<uint16_t>           scratch_win_mask;
     std::vector<float>              scratch_pre_mix;
+    std::vector<float>              scratch_id_comb;
 
     void clear(::ge::DirectScalCard& dev, dw::direct_mtp::DirectMtpEngine& eng) noexcept {
         eng.clear();
@@ -1591,6 +1598,26 @@ inline bool async_engram_try_submit(Rank& r, AsyncEngramH2dSlot& slot, uint64_t 
 inline bool async_engram_finish(Rank& r, AsyncEngramH2dSlot& slot, uint64_t arena_va, std::string* err);
 inline void async_engram_drain_all(Rank& r) noexcept;
 
+// A rank's pinned host RAM for KV pages (map_host_frames), in chunks of 1 GiB mapped on its card, freed with the rank.
+struct HostFrames {
+    static constexpr uint64_t kChunk = 1ull << 30u;
+    std::vector<std::pair<void*, uint64_t>> chunks;  // host address, device address
+    uint32_t                                per_chunk = 0u;  // whole frames a chunk holds
+
+    HostFrames()                             = default;
+    HostFrames(const HostFrames&)            = delete;
+    HostFrames& operator=(const HostFrames&) = delete;
+    ~HostFrames() {
+#if defined(__linux__)
+        for (const auto& [host, va] : chunks) ::munmap(host, kChunk);  // the card closed first: nothing copies any more
+#endif
+    }
+    uint32_t count() const noexcept { return uint32_t(chunks.size()) * per_chunk; }
+    uint64_t va(uint32_t frame, uint64_t bytes) const noexcept {
+        return chunks[frame / per_chunk].second + uint64_t(frame % per_chunk) * bytes;
+    }
+};
+
 struct Rank {
     Rank() = default;
     Rank(const Rank&)            = delete;
@@ -1609,6 +1636,7 @@ struct Rank {
         mme_idx.clear(card.dev());
         mme_indexer.clear(card.dev());
         mme_attn.clear(card.dev());
+        layer_major_prefill.free(card.dev());
         kv_prep_fused.clear(card.dev());
         mhc_pre_fused.clear(card.dev());
         shared_mid_fused.clear(card.dev());
@@ -1679,6 +1707,7 @@ struct Rank {
     dw::KvPoolLayout       pool;
     std::vector<dw::NgramState> ngram;      // one n-gram history a chat slot (slots_of)
     uint32_t               table_slot = 0u; // the chat slot the block tables point at (step_slot)
+    uint32_t               table_epoch = 0u; // that slot's KvPages::epoch when they were written
     uint32_t               chunk      = kPrefillChunk; // a slot's rows one launch holds at most (prefill_chunk)
     Kernels                kernels    = Kernels::UnpackSram;  // the routed expert kernels of the plans (setup)
     uint32_t               max_bucket = kPrefillChunk;  // the largest padded row bucket a launch takes (max_batch_bucket)
@@ -1689,6 +1718,11 @@ struct Rank {
     uint64_t               pool_bytes = 0u; // every slot's
     uint64_t               slot_bytes = 0u; // one slot's slice: slot s at pool_va + s * slot_bytes
     std::vector<std::pair<uint64_t, uint64_t>> key_pools; // each index key pool's VA and bytes (every slot's)
+    dw::KvPageLayout       page;            // BANZ_DSV41_KV_QUANT=1: one FP4 page (every kv source's latents and keys)
+    uint64_t               page_va    = 0u; // page 0 on the card; page p is p * page.bytes further on
+    uint32_t               page_count = 0u; // every slot's
+    HostFrames             host_frames;     // BANZ_DSV41_HOST_KV_GIB: this rank's share of the host tier
+    uint32_t               host_misses = 0u; // orders in a row that found the card still computing (HostIo::idle)
     std::unique_ptr<meta::MetaSlab> meta_slab;  // every sink layer's seq_meta and list on the host (write_meta)
     uint64_t               meta_va    = 0u;     // the slab on the card
     std::vector<size_t>    list_slice;          // the slab slice holding sink layer i's list (its source's if shared)
@@ -1712,8 +1746,6 @@ struct Rank {
     DirectMtpLiveRuntime                  direct_mtp_live;    // Gaudi 2 live Direct-MTP kernels & scratch
     dw::tp4moe::Tp4MoeEngine              tp4_moe;            // opt-in TP4 intermediate-sharded MoE (BANZ_DSV41_TP4_MOE=1)
     Tp4MoeLiveRuntime                     tp4_moe_live;       // Gaudi 2 live TP4 MoE kernels & scratch
-    banz::kvpool::UnifiedKvPoolEnvConfig  unified_kv_env{};   // opt-in unified paged KV pool env (BANZ_UNIFIED_KV_POOL=1)
-    banz::kvpool::UnifiedKvPagePool       unified_kv_pool;    // model-agnostic paged KV frame & tail-borrow pool
     dw::VmoeCache                         vmoe;         // opt-in zero-host-sync C=1..8 Vector-MoE (BANZ_DSV41_VMOE=1)
     dw::CompactMoeCache                   mtp_compact_moe; // isolated MtpDraft (L40..L42, n_local=32) CompactMoE cache
     dw::VmoeCache                         mtp_vmoe;        // isolated MtpDraft (L40..L42, n_local=32) VMOE cache
@@ -1725,6 +1757,7 @@ struct Rank {
     dw::MmeAttnCache                      mme_attn;     // cached MME FlashAttention chains (prefill)
     dw::MmeIdxCache                       mme_idx;      // cached FP8 MME DSA indexer chains (prefill)
     dw::MmeIndexerCache                   mme_indexer;  // opt-in exact BF16 MME DSA indexer (BANZ_DSV41_MME_INDEXER=1)
+    dw::LayerMajorPrefillCache            layer_major_prefill; // opt-in layer-major multi-chunk prefill (BANZ_DSV41_LAYER_MAJOR_PREFILL=1)
     std::unordered_map<uint64_t, AsyncFfnArPlan> async_ffn_ar_plans; // per-arena async ffn_allreduce map
     PrefillArBf16Cache                           prefill_ar_bf16;    // opt-in prefill BF16 ffn_allreduce staging
     struct DirectRxReduceCache {
@@ -1906,6 +1939,34 @@ inline std::vector<meta::LayerBytes> meta_layout(const std::vector<dw::DenseKvVa
     return out;
 }
 
+// The 128 token pages a slot slice holds in every pool: its share of the shared pages, or a whole chat's room.
+inline uint32_t slice_pages(const Rank& r) {
+    return r.cfg->kv_pages != nullptr ? r.cfg->kv_pages->slice_pages()
+                                      : dw::KvPages::pages(std::max(r.cfg->positions, kWindow));
+}
+
+// One launch row's compressed block table as first written: the slot slice's own blocks, or a whole chat's entries
+// with none mapped under the shared pages.
+inline std::vector<int32_t> first_table(const Rank& r, const std::vector<int32_t>& slice, bool compressed) {
+    if (r.cfg->kv_pages == nullptr || !compressed || slice.empty()) return slice;
+    return std::vector<int32_t>(r.cfg->kv_pages->slot_pages(), -1);
+}
+
+// Chat slot `slot`'s block tables over `views` (dw::slot_tables): its shared pages, or its own slice.
+inline bool chat_tables(const Rank& r, const dw::StepViews& views, uint32_t slot, std::vector<dw::TableWrite>& out,
+                        std::string& err) {
+    const dw::KvPages* kp = r.cfg->kv_pages;
+    if (kp == nullptr) return dw::slot_tables(views, r.pool, slot, out, &err);
+    const dw::SlotPages pages{kp->map(slot), kp->slot_pages()};
+    return dw::slot_tables(views, r.pool, slot, out, &err, &pages);
+}
+
+// True when chat slot `slot` may feed position `p`: always on its own slice, else only on a page it holds.
+inline bool position_mapped(const Rank& r, uint32_t slot, int32_t p, std::string& err) {
+    if (r.cfg->kv_pages == nullptr || r.cfg->kv_pages->holds(slot, p)) return true;
+    return (err = "slot " + std::to_string(slot) + " holds no KV page for position " + std::to_string(p), false);
+}
+
 // One slab on the card for every sink layer's seq_meta and list, zeros as each buffer was alone: write_meta then
 // copies one step's metadata in one H2D copy instead of two a layer.
 inline bool alloc_meta(Rank& r, const std::vector<dw::DenseKvVa>& kv, std::string& err) {
@@ -1925,11 +1986,13 @@ inline bool alloc_layer_kv(Rank& r, dw::DenseKvVa kv, size_t i, uint64_t pool_va
     kv.pool_va      = pool_va;
     kv.pool_rows    = r.pool.rows;
     kv.cache_va     = pool_va + uint64_t(r.pool.ring_row[i]) * kv.kv_row * 2u;
-    kv.read_blocks  = static_cast<uint32_t>(r.pool.read[i].size());
-    kv.write_blocks = static_cast<uint32_t>(r.pool.write[i].size());
+    const std::vector<int32_t> read  = first_table(r, r.pool.read[i], dw::reads_compressed(kv));
+    const std::vector<int32_t> write = first_table(r, r.pool.write[i], true);
+    kv.read_blocks  = static_cast<uint32_t>(read.size());
+    kv.write_blocks = static_cast<uint32_t>(write.size());
     kv.table_rows   = 1u;
-    kv.block_va = ct::put_new(r.card, raw_bytes(r.pool.read[i]), err);
-    kv.table_va = r.pool.write[i].empty() ? 0u : ct::put_new(r.card, raw_bytes(r.pool.write[i]), err);
+    kv.block_va = ct::put_new(r.card, raw_bytes(read), err);
+    kv.table_va = write.empty() ? 0u : ct::put_new(r.card, raw_bytes(write), err);
     kv.meta_va  = r.meta_va + r.meta_slab->slice(i).seq_meta_offset;
     kv.mask_va  = r.meta_va + r.meta_slab->slice(r.list_slice.at(i)).mask_offset;
     if (kv.block_va == 0u || (!r.pool.write[i].empty() && kv.table_va == 0u)) {
@@ -1979,14 +2042,40 @@ inline bool widen_rings(dw::KvPoolLayout& pool, const std::vector<dw::DenseKvVa>
     return true;
 }
 
-// The KV of every sink layer in one paged pool, zeros at the sequence start, room for a compressed row a position
-// (ratio 1) over every position of a sequence, each ring ring_rows rows, a slice a chat slot (slots_of; setup pages
-// the views over them).
+inline bool zero_device(Rank& r, uint64_t va, uint64_t bytes, std::string& err);
+
+// Every slot's FP4 pages (dsv41_kv_quant.hpp), zeros, and each compressed layer's block and tables over them.
+inline bool alloc_pages(Rank& r, std::vector<dw::DenseKvVa>& layers, std::string& err) {
+    if (!dw::kv_page_layout(layers, r.page, &err)) return false;
+    const uint32_t slice = slice_pages(r);
+    r.page_count         = slice * slots_of(r);
+    const uint64_t bytes = uint64_t(r.page_count) * r.page.bytes;
+    r.page_va            = r.card.alloc(bytes, err);
+    if (r.page_va == 0u || !zero_device(r, r.page_va, bytes, err)) {
+        return (err = std::to_string(r.page_count) + " FP4 KV pages of " + std::to_string(r.page.bytes) + " B: " + err,
+                false);
+    }
+    for (dw::DenseKvVa& kv : layers) {
+        const dw::KvPageLayout::Source* src = r.page.find(kv.kv_source);
+        if (src == nullptr) continue;  // a window layer: its list never leaves its ring
+        kv.comp_va    = r.page_va + src->latent;
+        kv.comp_pages = r.page_count;
+        kv.page_bytes = r.page.bytes;
+    }
+    dw::page_tables(layers, slice, r.pool);
+    return true;
+}
+
+// The KV of every sink layer in one paged pool, zeros at the sequence start, room for slice_pages pages a kv source
+// (a page is 128 / ratio compressed rows), each ring ring_rows rows, a slice a chat slot (slots_of; setup pages the
+// views over them). Under BANZ_DSV41_KV_QUANT=1 the pool holds the rings alone and the pages are FP4 (alloc_pages).
 inline bool alloc_kv(Rank& r, std::string& err) {
     std::vector<dw::DenseKvVa> layers = dw::sink_layers(r.driver.graph());
-    const uint32_t             groups = std::max(r.cfg->positions, kWindow);
+    const bool                 fp4    = dw::kv_quant_on();
+    const uint32_t             tokens = fp4 ? 0u : slice_pages(r) * ge::kDsv41KvBlockTokens;
     for (dw::DenseKvVa& kv : layers) kv.read_split = r.cfg->split;
-    if (!dw::kv_pool_layout(layers, groups, false, r.pool, &err) || !widen_rings(r.pool, layers, ring_rows(r), err)) {
+    if (!dw::kv_pool_layout(layers, tokens, false, r.pool, &err, dw::KvRoom::Tokens) ||
+        !widen_rings(r.pool, layers, ring_rows(r), err) || (fp4 && !alloc_pages(r, layers, err))) {
         return false;
     }
     r.slot_bytes = uint64_t(r.pool.rows) * layers.front().kv_row * 2u;
@@ -2002,19 +2091,29 @@ inline bool alloc_kv(Rank& r, std::string& err) {
     return true;
 }
 
-// Index source x's index key pool (a kv source's own, zeros, room for `groups` compressed rows in blocks of 128 /
-// ratio rows, an identity block table); a source past it reads its key source's pool.
-inline bool alloc_key_pool(Rank& r, dw::IndexerVa& x, uint32_t groups, std::string& err) {
+// Index source x's index key pool (a kv source's own, zeros, slice_pages blocks of 128 / ratio rows a slot slice, an
+// identity block table or an unmapped one under the shared pages); a source past it reads its key source's pool.
+inline bool alloc_key_pool(Rank& r, dw::IndexerVa& x, std::string& err) {
     for (const dw::IndexerVa& s : r.views.indexer) {
         if (s.layer != x.key_source || x.key_source == x.layer) continue;
-        std::tie(x.blocks, x.keys_va, x.table_va) = std::tuple(s.blocks, s.keys_va, s.table_va);
+        std::tie(x.blocks, x.slice_blocks, x.keys_va, x.table_va, x.pages, x.page_bytes) =
+            std::tuple(s.blocks, s.slice_blocks, s.keys_va, s.table_va, s.pages, s.page_bytes);
         return true;
     }
     if (x.key_source != x.layer) return (err = "index source " + std::to_string(x.layer) + " has no key pool", false);
-    x.blocks = dw::compressed_blocks(groups, x.ratio);
-    std::vector<int32_t> table(x.blocks);
-    for (uint32_t b = 0; b < x.blocks; ++b) table[b] = int32_t(b);
-    const uint64_t slot  = uint64_t(x.blocks) * (ge::kDsv41KvBlockTokens / x.ratio) * x.head_dim * 2u;
+    x.slice_blocks = slice_pages(r);
+    std::vector<int32_t> slice(x.slice_blocks);
+    for (uint32_t b = 0; b < x.slice_blocks; ++b) slice[b] = int32_t(b);
+    const std::vector<int32_t> table = first_table(r, slice, true);
+    x.blocks             = static_cast<uint32_t>(table.size());
+    if (const dw::KvPageLayout::Source* src = r.page.find(x.layer); src != nullptr) {  // its block of the FP4 pages
+        x.keys_va    = r.page_va + src->key;
+        x.pages      = r.page_count;
+        x.page_bytes = r.page.bytes;
+        x.table_va   = ct::put_new(r.card, raw_bytes(table), err);
+        return x.table_va != 0u;
+    }
+    const uint64_t slot  = uint64_t(x.slice_blocks) * (ge::kDsv41KvBlockTokens / x.ratio) * x.head_dim * 2u;
     const uint64_t bytes = slot * slots_of(r);  // a slice a chat slot, slot 0's first
     x.keys_va            = ct::put_new(r.card, Bytes(size_t(bytes), 0u), err);
     x.table_va           = ct::put_new(r.card, raw_bytes(table), err);
@@ -2027,7 +2126,6 @@ inline bool alloc_key_pool(Rank& r, dw::IndexerVa& x, uint32_t groups, std::stri
 inline bool alloc_indexer(Rank& r, std::string& err) {
     if (!r.cfg->indexer) return true;
     std::vector<dw::IndexerVa> xs     = dw::indexer_layers(r.driver.graph());
-    const uint32_t             groups = std::max(r.cfg->positions, kWindow);
     uint64_t                   cand   = 0u;
     for (dw::IndexerVa& x : xs) {
         x.table_rows = 1u;
@@ -2036,7 +2134,7 @@ inline bool alloc_indexer(Rank& r, std::string& err) {
         for (const dw::DenseKvVa& kv : r.views.kv) {
             if (kv.layer == x.layer) std::tie(x.list_va, x.list_width) = std::tuple(kv.mask_va, kv.list_width);
         }
-        if (!alloc_key_pool(r, x, groups, err) || x.list_va == 0u || cand == 0u) {
+        if (!alloc_key_pool(r, x, err) || x.list_va == 0u || cand == 0u) {
             return (err = "indexer views of layer " + std::to_string(x.layer) + ": " + err, false);
         }
         r.views.indexer.push_back(x);
@@ -2375,7 +2473,10 @@ inline bool setup_rank(Rank& r, std::string& err) {
     const dw::DriverOptions o = options(r, *win);
     if (!r.driver.compile(o, &err) || !upload_weights(r, o, err)) return false;
     r.card.held().emplace_back();
-    if (!dw::load_card_kernels(r.card.dev(), r.cfg->elfs, r.driver.registry(), r.card.held().back(), &err)) return false;
+    if (!dw::load_card_kernels(r.card.dev(), r.cfg->elfs, r.driver.registry(), r.card.held().back(), &err,
+                               dw::kv_quant_on())) {
+        return false;
+    }
     if (!preexpand_dense_bf16(r, err)) return false;
     if (dw::dense_fp8_on()) {
         if (!r.dense_fp8.init(r.card.dev(), r.driver, r.addrs, r.cfg->elfs, r.rank, &err)) {
@@ -2386,6 +2487,13 @@ inline bool setup_rank(Rank& r, std::string& err) {
         }
         for (const auto& [k, e] : r.dense_fp8.entries) {
             r.addrs.op_weight_vas[k] = e.weight_f8_va;
+        }
+        if (dw::step_shared_tp4_on() && r.cfg != nullptr && r.cfg->world == 4u) {
+            std::string st_err;
+            if (!r.dense_fp8.ensure_shared_tp4(r.card.dev(), r.cfg->elfs, r.rank, r.cfg->world, &st_err) &&
+                r.rank == 0u && !st_err.empty()) {
+                std::fprintf(stderr, "[WARN] %s\n", st_err.c_str());
+            }
         }
     }
     if (dw::hc_mixes_mme_on()) {
@@ -3677,6 +3785,12 @@ inline void init_direct_decode(Rank& r, bool setup_ok) {
             dst.hbm_va    = slot->hbm_va;
             dst.code_hash = (slot->code_hash != 0ULL) ? slot->code_hash : slot->fnv1a_hash;
             dst.small_vlm = slot->image.small_vlm;
+#ifdef BANZ_DEVICE_TIMELINE
+            if (std::getenv("BANZ_DEVICE_PROBE") != nullptr) {
+                std::fprintf(stderr, "DEVICE_SYMBOL,%u,TPC_%llx,%s\n", r.card.dev().module_id(),
+                             static_cast<unsigned long long>(slot->hbm_va), sym);
+            }
+#endif
             return true;
         }
         dw::RoceFp32Kernel loaded{};
@@ -3719,6 +3833,12 @@ inline void init_direct_decode(Rank& r, bool setup_ok) {
         if (local_ok && (cfg.attn_compact || cfg.inline_vmoe || cfg.vmoe_a2)) {
             (void)load_kern(KN::kHcNormQ32Bf16, kbank.hc_norm_q32, false);
         }
+        if (local_ok && cfg.fused_tpc_ops) {
+            (void)load_kern(KN::kHcStageQ32Bf16, kbank.hc_stage_q32, false);
+        }
+        if (local_ok && cfg.fused_sinkhorn) {
+            (void)load_kern(KN::kDqSinkhornBf16, kbank.dq_sinkhorn_bf16, false);
+        }
         if (local_ok && cfg.shared_tp4) {
             (void)load_kern(KN::kSliceSharedTp4, slice_shared_tp4_kern, false);
         }
@@ -3757,6 +3877,12 @@ inline void init_direct_decode(Rank& r, bool setup_ok) {
             }
             (void)load_kern(EKN::kSramSwigluF8, ep4_pp_kernels.sram_swiglu_f8, false);
             (void)load_kern(EKN::kMmeReduceF8, ep4_pp_kernels.mme_reduce_f8, false);
+            if (cfg.fused_router_pack) {
+                (void)load_kern(EKN::kRouterPackQman, ep4_pp_kernels.router_pack_qman, false);
+            }
+            if (cfg.fused_sinkhorn) {
+                (void)load_kern(EKN::kReduceSinkhorn, ep4_pp_kernels.reduce_sinkhorn_f8, false);
+            }
         }
     }
 
@@ -4464,7 +4590,7 @@ inline void init_direct_decode(Rank& r, bool setup_ok) {
         std::fprintf(stderr,
                      "[INFO] dsv41 direct_decode: initialized (world=4, moe=%s %ux%u, shared=%s %u, max_rows=%u, "
                      "buckets=%zu, ws=%.2f MiB, fp4=%s, oa=%s, pcie_tpc_io=%d, fast_ar=%d, roce_ksob_bf16=%d, "
-                     "mme_attn_k=%u, ondev_kl=%d)\n",
+                     "mme_attn_k=%u, ondev_kl=%d, fused_tpc=%d, fused_sink=%d, fused_rp=%d, late_sh=%d)\n",
                      dims.moe_tp_sharded ? "tp4_sharded" : "ep4", rank_experts, rank_inter,
                      dims.shared_tp_sharded ? "tp4_sharded" : "replicated", dims.rank_shared_inter(),
                      max_r, buckets_to_prep.size(),
@@ -4475,7 +4601,11 @@ inline void init_direct_decode(Rank& r, bool setup_ok) {
                      fast_shm_ar_ready(r) ? 1 : 0,
                      (r.roce_ksob.ready() && r.roce_ksob.bf16_wire_ready()) ? 1 : 0,
                      dd_mme_attn_keys,
-                     kbank.dd_kv_keylist.valid() ? 1 : 0);
+                     kbank.dd_kv_keylist.valid() ? 1 : 0,
+                     cfg.fused_tpc_ops ? 1 : 0,
+                     cfg.fused_sinkhorn ? 1 : 0,
+                     cfg.fused_router_pack ? 1 : 0,
+                     cfg.late_shared ? 1 : 0);
     }
 }
 
@@ -4581,6 +4711,12 @@ inline void init_direct_mtp(Rank& r, bool setup_ok) {
             dst.hbm_va    = slot->hbm_va;
             dst.code_hash = (slot->code_hash != 0ULL) ? slot->code_hash : slot->fnv1a_hash;
             dst.small_vlm = slot->image.small_vlm;
+#ifdef BANZ_DEVICE_TIMELINE
+            if (std::getenv("BANZ_DEVICE_PROBE") != nullptr) {
+                std::fprintf(stderr, "DEVICE_SYMBOL,%u,TPC_%llx,%s\n", r.card.dev().module_id(),
+                             static_cast<unsigned long long>(slot->hbm_va), sym);
+            }
+#endif
             return true;
         }
         dw::RoceFp32Kernel loaded{};
@@ -4987,6 +5123,13 @@ inline void init_direct_mtp(Rank& r, bool setup_ok) {
             const std::vector<float>   ones_f32(dims.head_dim, 1.0f);
             std::vector<float> id_pre(size_t(max_ctrl_r) * dims.hc_mult, 0.0f);
             for (uint32_t j = 0u; j < max_ctrl_r; ++j) id_pre[j] = 1.0f;
+            // Identity 4x4 mHC combination matrix (token-fastest `[R, hc*hc]`): seed both `ffn_hc_comb_va`
+            // and `attn_hc_comb_va` so Stage-0 Mode-2 never observes uninitialized/stale Sinkhorn state.
+            std::vector<float> id_comb(size_t(max_draft_r) * dims.hc_mult * dims.hc_mult, 0.0f);
+            for (uint32_t c = 0u; c < dims.hc_mult; ++c) {
+                const size_t base_c = size_t(c * dims.hc_mult + c) * max_draft_r;
+                for (uint32_t j = 0u; j < max_draft_r; ++j) id_comb[base_c + j] = 1.0f;
+            }
             std::string zerr;
             const std::vector<ct::Card::PutSlice> zslices = {
                 {ws.comm_acc_f32_va,    zeros.data(),    zeros.size(),                                   0ULL},
@@ -4996,6 +5139,8 @@ inline void init_direct_mtp(Rank& r, bool setup_ok) {
                 {ws.topk64_dummy_id_va, zeros.data(),    256ULL,                                         0ULL},
                 {ws.ones_f32_va,        ones_f32.data(), ones_f32.size() * sizeof(float),                0ULL},
                 {ws.pre_mix_va,         id_pre.data(),   id_pre.size() * sizeof(float),                  0ULL},
+                {ws.ffn_hc_comb_va,     id_comb.data(),  id_comb.size() * sizeof(float),                 0ULL},
+                {ws.attn_hc_comb_va,    id_comb.data(),  id_comb.size() * sizeof(float),                 0ULL},
             };
             if (!r.card.put_batch(zslices, zerr)) {
                 local_ok = false;
@@ -5135,8 +5280,10 @@ inline void init_direct_mtp(Rank& r, bool setup_ok) {
                                            ::ge::MmeDType::BF16);
                 oa_bf16_key.batch_interleaved = (dims.o_local_groups > 1u && rows > 1u);
 
-                // `banz_dsv4_dec_dq_pcie_send_bf16` Mode 1 strictly reads 256-col BF16 `s_win` and `win_mask`.
-                const uint32_t mla_w = dims.window_buf_cap;
+                // Exact `kv_ring` width (160) with FP32 QK scores: zero KV ring OOB rows (passes
+                // `kv_ring_safe_for_width` unconditionally) and matches `mla_dsa_attn_decode_sink_bf16`
+                // FP32 QK precision via `banz_dsv4_dec_dq_pcie_send_bf16` Mode 1 `SM_FLAG_S_F32`.
+                const uint32_t mla_w = dims.kv_ring;
                 bool ok_b =
                     compile_mme(mk_fp8(rows, dims.hidden_size, dims.qa_kv_dim), kSram, kHbm, kSram, bank.qkv_a, &merr) &&
                     compile_mme(mk_fp8(rows, dims.q_lora_rank, dims.qb_dim), kSram, kHbm, kSram, bank.q_b, &merr) &&
@@ -5148,8 +5295,8 @@ inline void init_direct_mtp(Rank& r, bool setup_ok) {
                     compile_mme(mk_fp8(rows, dims.shared_inter, dims.hidden_size), kSram, kHbm, kHbm,
                                 bank.shared_down, &merr) &&
                     compile_mme(mk_bf16(rows * dims.num_local_heads, dims.head_dim, mla_w, 1u, 1u,
-                                        ::ge::MmeDType::BF16),
-                                kSram, kHbm, kSram, bank.mla_qk_w256_bf16, &merr) &&
+                                        ::ge::MmeDType::FP32),
+                                kSram, kHbm, kSram, bank.mla_qk_w256_f32, &merr) &&
                     compile_mme(mk_bf16(rows * dims.num_local_heads, mla_w, dims.head_dim, 1u, 0u,
                                         ::ge::MmeDType::FP32),
                                 kSram, kHbm, kSram, bank.mla_pv_w256_bf16, &merr);
@@ -5277,13 +5424,17 @@ inline void init_direct_mtp(Rank& r, bool setup_ok) {
         weights.stages.begin(), weights.stages.end(),
         [](const dw::direct_mtp::DirectMtpLayerWeights& lw) { return !lw.fp4_contiguous_w13; });
     if (r.rank == 0u) {
+        const uint32_t log_mla_w = draft_buckets.empty() ? 0u : r.direct_mtp.dspark_draft_mla_win_width(draft_buckets.front());
+        const bool log_mla_f32   = !draft_buckets.empty() && r.direct_mtp.dspark_draft_bucket_state(draft_buckets.front()) != nullptr &&
+                                   r.direct_mtp.dspark_draft_bucket_state(draft_buckets.front())->mla_s_is_f32;
         std::fprintf(stderr,
                      "[INFO] dsv41 direct_mtp: dspark 3-stage ready (world=4, commit_buckets=%zu, draft_buckets=%zu, "
-                     "ws=%.2f MiB, roce_ksob_bf16=%d, topk64=%d, topk64_f32=%d, oa_bf16=%d, per_exp_fp4=%d%s%s)\n",
+                     "ws=%.2f MiB, roce_ksob_bf16=%d, topk64=%d, topk64_f32=%d, mla_w=%u, mla_f32=%d, "
+                     "oa_bf16=%d, per_exp_fp4=%d%s%s)\n",
                      commit_buckets.size(), draft_buckets.size(),
                      double(r.direct_mtp_live.ws_slab.bytes) / double(1ULL << 20u),
                      has_roce_ar ? 1 : 0, cfg.dspark_use_topk64 ? 1 : 0,
-                     kbank.topk64_f32.valid() ? 1 : 0,
+                     kbank.topk64_f32.valid() ? 1 : 0, log_mla_w, log_mla_f32 ? 1 : 0,
                      any_stage_oa_bf16 ? 1 : 0, uses_per_exp_fp4 ? 1 : 0,
                      draft_buckets.empty() && !draft_skip_reason.empty() ? ", draft_fallback=" : "",
                      draft_buckets.empty() && !draft_skip_reason.empty() ? draft_skip_reason.c_str() : "");
@@ -5342,55 +5493,6 @@ inline void init_tp4_moe(Rank& r, bool setup_ok) {
     if (r.rank == 0u) {
         std::fprintf(stderr, "[INFO] dsv41 tp4_moe: enabled (world=4, max_rows=%u, local_inter=%u)\n",
                      cfg.max_rows, dims.local_inter);
-    }
-}
-
-// ---- Opt-In Unified HBM Paged KV Pool Setup (`BANZ_UNIFIED_KV_POOL=1`) ----
-inline void init_unified_kv_pool(Rank& r, bool setup_ok) {
-    r.unified_kv_env = banz::kvpool::UnifiedKvPoolEnvConfig::from_env();
-    if (!r.unified_kv_env.valid) {
-        if (r.rank == 0u) {
-            std::fprintf(stderr, "[WARN] dsv41 unified_kv_pool: %s\n", r.unified_kv_env.error.c_str());
-        }
-        return;
-    }
-    if (!r.unified_kv_env.enabled || !setup_ok || r.cfg == nullptr || r.pool_va == 0ULL || r.pool_bytes == 0ULL) {
-        return;
-    }
-    const uint64_t aligned_base = banz::kvpool::align_up_bytes(r.pool_va, banz::kvpool::kHbmPageAlignBytes);
-    const uint64_t pad_bytes    = (aligned_base >= r.pool_va) ? (aligned_base - r.pool_va) : r.pool_bytes;
-    const uint64_t usable_bytes = (pad_bytes < r.pool_bytes) ? (r.pool_bytes - pad_bytes) : 0ULL;
-    const uint64_t page_bytes   = banz::kvpool::kDefaultPageBytes;
-    const uint32_t total_frames = static_cast<uint32_t>(
-        std::min<uint64_t>(usable_bytes / page_bytes, banz::kvpool::kMaxSupportedFrames));
-    if (total_frames == 0u) {
-        if (r.rank == 0u) {
-            std::fprintf(stderr, "[WARN] dsv41 unified_kv_pool: disabled (pool_bytes=%llu < 1 frame)\n",
-                         static_cast<unsigned long long>(r.pool_bytes));
-        }
-        return;
-    }
-    banz::kvpool::UnifiedKvPoolConfig pcfg{};
-    pcfg.base_va             = aligned_base;
-    pcfg.total_frames        = total_frames;
-    pcfg.page_tokens         = banz::kvpool::kDefaultPageTokens;
-    pcfg.page_bytes          = page_bytes;
-    pcfg.max_slots           = std::max<uint32_t>(1u, slots_of(r));
-    pcfg.max_pages_per_slot  = std::max<uint32_t>(
-        1u, banz::kvpool::pages_for_tokens(std::max<uint32_t>(r.cfg->positions, kWindow), pcfg.page_tokens));
-    pcfg.tail_borrow_enabled = r.unified_kv_env.effective_tail_borrow();
-    std::string perr;
-    if (!r.unified_kv_pool.init(pcfg, &perr)) {
-        if (r.rank == 0u) {
-            std::fprintf(stderr, "[WARN] dsv41 unified_kv_pool: disabled (%s)\n", perr.c_str());
-        }
-        return;
-    }
-    if (r.rank == 0u) {
-        std::fprintf(stderr,
-                     "[INFO] dsv41 unified_kv_pool: enabled (frames=%u, page_kib=%llu, max_slots=%u, tail_borrow=%d)\n",
-                     pcfg.total_frames, static_cast<unsigned long long>(pcfg.page_bytes / 1024ULL),
-                     pcfg.max_slots, pcfg.tail_borrow_enabled ? 1 : 0);
     }
 }
 
@@ -5501,7 +5603,6 @@ inline bool setup(Rank& r, std::string& err) {
     init_direct_decode(r, ok);
     init_direct_mtp(r, ok);
     init_tp4_moe(r, ok);
-    init_unified_kv_pool(r, ok);
     return ok;
 }
 
@@ -5557,6 +5658,93 @@ inline bool zero_device(Rank& r, uint64_t va, uint64_t bytes, std::string& err) 
     return r.card.put(va, zeros.data(), zeros.size(), err);
 }
 
+// ---- Host RAM tier (banz_dsv41_kv_host.hpp): this rank's memory and addresses ----
+
+// `bytes` of pinned host RAM mapped on the card, whole chunks. Touched here, on the rank's thread, so it lands on the
+// card's own NUMA node.
+inline bool map_host_frames(Rank& r, uint64_t bytes, std::string& err) {
+    if (bytes == 0u) return true;
+#if defined(__linux__)
+    r.host_frames.per_chunk = uint32_t(HostFrames::kChunk / std::max(1u, r.page.bytes));
+    for (uint64_t at = 0u; at + HostFrames::kChunk <= bytes; at += HostFrames::kChunk) {
+        void* p = ::mmap(nullptr, HostFrames::kChunk, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (p == MAP_FAILED) return (err = "host KV: no memory for GiB " + std::to_string(at >> 30u), false);
+        r.host_frames.chunks.emplace_back(p, 0u);
+        (void)::madvise(p, HostFrames::kChunk, MADV_HUGEPAGE);
+        std::memset(p, 0, HostFrames::kChunk);
+        r.host_frames.chunks.back().second = r.card.dev().map_host(p, HostFrames::kChunk, &err);
+        if (r.host_frames.chunks.back().second == 0u) return (err = "host KV: " + err, false);
+    }
+    std::printf("[INFO] rank %u host KV: %u pages of %u B pinned\n", r.rank, r.host_frames.count(), r.page.bytes);
+    return r.host_frames.count() > 0u || (err = "host KV: less than 1 GiB a rank", false);
+#else
+    (void)r;
+    return (err = "host KV needs Linux", false);
+#endif
+}
+
+// Host frames one window takes: kWindow ring rows of every sink layer.
+inline uint32_t window_frames(const Rank& r) {
+    uint64_t bytes = 0u;
+    for (const dw::DenseKvVa& kv : r.views.kv) bytes += uint64_t(kWindow) * kv.kv_row * 2u;
+    return uint32_t((bytes + r.page.bytes - 1u) / r.page.bytes);
+}
+
+// Ring rows [first, first + n) of `kv` for slot `slot` as pieces of job `j`, from byte `off` of its frames on.
+inline void ring_pieces(const Rank& r, const dw::kvhost::Job& j, const dw::DenseKvVa& kv, uint32_t first, uint32_t n,
+                        uint64_t& off, std::vector<dw::kvhost::Piece>& out) {
+    const uint64_t frame = r.page.bytes, row = uint64_t(kv.kv_row) * 2u;
+    uint64_t       va   = kv.cache_va + (uint64_t(j.slot) * (kv.pool_rows / kv.slots) + first) * row;
+    for (uint64_t left = n * row; left > 0u;) {
+        const uint64_t take = std::min(left, frame - off % frame);
+        out.push_back({va, r.host_frames.va(j.frames[size_t(off / frame)], frame) + off % frame, take});
+        va += take;
+        off += take;
+        left -= take;
+    }
+}
+
+// The rank's card as the host tier's lanes drive it (dw::kvhost::Lane).
+struct HostIo {
+    Rank& r;
+
+    // A page may be read once nothing that writes it still runs. A card that always has work queued is waited for every
+    // 32nd order, so a long prefill cannot hold back every save.
+    bool idle() {
+        constexpr uint32_t kPatience = 32u;
+        ge::DirectScalCard& dev      = r.card.dev();
+        if (dev.compute_busy() && ++r.host_misses < kPatience) return false;
+        r.host_misses = 0u;
+        std::string why;
+        return dev.wait_compute_cg(dev.compute_cg_target(), 5000.0, &why);
+    }
+    void pieces(const dw::kvhost::Job& j, std::vector<dw::kvhost::Piece>& out) const {
+        const uint64_t frame = r.page.bytes;
+        if (j.end == 0u) {
+            out.push_back({r.page_va + uint64_t(j.page) * frame, r.host_frames.va(j.frames.front(), frame), frame});
+            return;
+        }
+        uint64_t off = 0u;
+        for (const dw::DenseKvVa& kv : r.views.kv) {
+            const uint32_t first = (j.end - kWindow) % kv.ring, head = std::min(kWindow, kv.ring - first);
+            ring_pieces(r, j, kv, first, head, off, out);
+            ring_pieces(r, j, kv, 0u, kWindow - head, off, out);  // the rest where the ring wraps
+        }
+    }
+    bool submit(dw::kvhost::Dir d, const dw::kvhost::Piece& p, uint64_t& target, std::string& err) {
+        const bool save = d == dw::kvhost::kSpill;
+        return r.card.dev().submit_pdma_async(stream(d), save ? p.host_va : p.card_va, save ? p.card_va : p.host_va,
+                                              p.bytes, &target, &err);
+    }
+    bool reached(dw::kvhost::Dir d, uint64_t target) { return r.card.dev().pdma_cg_reached(stream(d), target); }
+    bool wait(dw::kvhost::Dir d, uint64_t target, std::string& err) {
+        return r.card.dev().wait_pdma_cg(stream(d), target, 5000.0, &err);
+    }
+    static ge::SchedPdmaDir stream(dw::kvhost::Dir d) {
+        return d == dw::kvhost::kSpill ? ge::kPdmaDev2Host : ge::kPdmaHost2Dev;
+    }
+};
+
 // A new sequence: every KV row to zeros, the compressor tails to model.py's start, no n-gram history.
 inline bool reset(Rank& r, std::string& err) {
     if (r.pool_va == 0u || !zero_device(r, r.pool_va, r.pool_bytes, err)) {
@@ -5564,6 +5752,9 @@ inline bool reset(Rank& r, std::string& err) {
     }
     for (const auto& [va, bytes] : r.key_pools) {
         if (!zero_device(r, va, bytes, err)) return (err = "index key pool reset: " + err, false);
+    }
+    if (r.page_va != 0u && !zero_device(r, r.page_va, uint64_t(r.page_count) * r.page.bytes, err)) {
+        return (err = "FP4 KV page reset: " + err, false);
     }
     r.ngram.assign(slots_of(r), dw::NgramState{});
     return ct::reset_tails(r.card, r.views.tails, err);
@@ -5594,7 +5785,9 @@ inline bool reset_slot(Rank& r, uint32_t slot, std::string& err) {
     }
     if (slots == 1u) return reset(r, err);
     if (r.pool_va == 0u || r.slot_bytes == 0u) return (err = "KV slot reset: not set up", false);
-    if (!skip_slot_zero_on()) {
+    // Under the shared pages a slice holds other chats' rows, so it is never zeroed: every reader stops at its row's
+    // reach, and the chat rewrites each page before it reads it.
+    if (!skip_slot_zero_on() && r.cfg->kv_pages == nullptr) {
         if (!zero_device(r, r.pool_va + uint64_t(slot) * r.slot_bytes, r.slot_bytes, err)) {
             return (err = "KV slot " + std::to_string(slot) + " reset: " + err, false);
         }
@@ -5603,6 +5796,10 @@ inline bool reset_slot(Rank& r, uint32_t slot, std::string& err) {
             if (!zero_device(r, va + uint64_t(slot) * each, each, err)) {
                 return (err = "index key slot reset: " + err, false);
             }
+        }
+        const uint64_t slice = uint64_t(r.page_count / slots) * r.page.bytes;  // 0 without FP4 pages
+        if (!zero_device(r, r.page_va + uint64_t(slot) * slice, slice, err)) {
+            return (err = "FP4 KV slot reset: " + err, false);
         }
     } else if (r.rank == 0u && !r.active_idx.logged_skip_zero) {
         r.active_idx.logged_skip_zero = true;
@@ -5723,15 +5920,17 @@ inline bool step_inputs(Rank& r, int32_t p, int32_t token, Inputs& in, std::stri
 // The block tables pointed at chat slot `slot` (dw::slot_tables: every sink layer's read and write tables, every owned
 // index key pool's), written only when the slot changes, so one slot never writes them.
 inline bool point_tables(Rank& r, uint32_t slot, std::string& err) {
-    if (slot == r.table_slot) return true;
+    const uint32_t epoch = r.cfg->kv_pages != nullptr ? r.cfg->kv_pages->epoch(slot) : 0u;
+    if (slot == r.table_slot && epoch == r.table_epoch) return true;
     std::vector<dw::TableWrite> writes;
-    if (!dw::slot_tables(r.views, r.pool, slot, writes, &err)) return false;
+    if (!chat_tables(r, r.views, slot, writes, err)) return false;
     for (const dw::TableWrite& w : writes) {
         if (!r.card.put(w.va, w.values.data(), w.values.size() * 4u, err)) {
             return (err = "slot " + std::to_string(slot) + " tables: " + err, false);
         }
     }
-    r.table_slot = slot;
+    r.table_slot  = slot;
+    r.table_epoch = epoch;
     return true;
 }
 
@@ -5744,7 +5943,8 @@ inline bool step_slot(Rank& r, uint32_t slot, int32_t p, int32_t token, Inputs& 
     if (slot >= slots_of(r)) {
         return (err = "slot " + std::to_string(slot) + " is past max_slots " + std::to_string(slots_of(r)), false);
     }
-    return point_tables(r, slot, err) && write_meta(r, p, err) && step_inputs(r, p, token, in, err, slot);
+    return position_mapped(r, slot, p, err) && point_tables(r, slot, err) && write_meta(r, p, err) &&
+           step_inputs(r, p, token, in, err, slot);
 }
 
 // Direct-RoCE's wait for one FP32 collective (its entry barrier, each chunk's peers and the exit barrier).
@@ -6025,21 +6225,62 @@ inline bool launch_active_idx_op(
                : dev.launch_prepared_sync(it->second.pl, nullptr, err, it->second.pl.code_hash);
 }
 
+// Per-chunk dynamic state for Layer-Major multi-chunk prefill inside `execute_on`.
+struct LayerMajorChunkExec {
+    std::vector<size_t>       at;
+    uint32_t                  bucket      = 0u;
+    Inputs                    in{};
+    std::vector<int32_t>      positions;
+    std::vector<int32_t>      row_slots;
+    uint32_t                  active_rows = 0u;
+    int32_t                   max_pos     = -1;
+    bool                      want_logits = false;
+    std::array<uint32_t, 128> active_slots{};
+    std::array<uint8_t, 128>  idx_ar_handled{};
+    std::array<uint8_t, 128>  ksob_idx_mode{};
+    std::array<uint8_t, 128>  async_idx_kick{};
+    std::array<uint8_t, 128>  mme_idx_untrimmed{};
+    std::array<uint8_t, 128>  fuse_wproj_layers{};
+};
+
+struct LayerMajorExecState {
+    const dw::LayerMajorOpSlices*     slices = nullptr;
+    const dw::LayerMajorBufferLayout* layout = nullptr;
+    dw::CompactMoePlanIndex*          cmp    = nullptr;
+    std::vector<LayerMajorChunkExec>  chunks;
+    std::vector<uint32_t>             chunk_active_rows;
+    uint32_t                          cur_c                 = 0u;
+    uint64_t                          cur_moe_rout_va       = 0ULL;
+    uint32_t                          cur_packed_rows       = 0u;
+    uint64_t                          cur_chunk_slot_row_va = 0ULL;
+    bool                              want_tap              = false;
+    std::function<bool(int32_t, std::string*)>                              kick_split_ffn_fn;
+    std::function<bool(uint32_t, std::string*)>                             upload_prologue_fn;
+    std::function<bool(uint32_t, const dw::LayerMajorLayerBufs&, bool, std::string*)> prepare_phase1_fn;
+    std::function<bool(uint32_t, std::string*)>                             read_logits_fn;
+    std::function<bool(std::string*)>                                       finish_tap_fn;
+
+    const LayerMajorChunkExec& cur() const noexcept { return chunks[cur_c]; }
+};
+
 inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs& in, dw::CollectiveCb cb,
                        std::string& err, const LmHeadHint* lm_hint = nullptr,
                        const std::vector<int32_t>* rope_positions = nullptr, bool has_tree_meta = false,
-                       const std::vector<std::pair<uint32_t, const uint16_t*>>* vision_embeds = nullptr) {
+                       const std::vector<std::pair<uint32_t, const uint16_t*>>* vision_embeds = nullptr,
+                       LayerMajorExecState* lm = nullptr) {
     struct AsyncEngramDrainGuard {
         Rank& rank;
         ~AsyncEngramDrainGuard() { async_engram_drain_all(rank); }
     } async_eg_guard{r};
-    if (!ct::fill_inputs(r.card, d.activation_plan(), arena, in, err,
-                         r.step_in_dev_va.empty() ? nullptr : &r.step_in_dev_va)) {
-        return false;
-    }
-    if (!async_engram_try_submit(r, r.async_eg_l1, arena, &err) ||
-        !async_engram_try_submit(r, r.async_eg_l14, arena, &err)) {
-        return false;
+    if (lm == nullptr) {
+        if (!ct::fill_inputs(r.card, d.activation_plan(), arena, in, err,
+                             r.step_in_dev_va.empty() ? nullptr : &r.step_in_dev_va)) {
+            return false;
+        }
+        if (!async_engram_try_submit(r, r.async_eg_l1, arena, &err) ||
+            !async_engram_try_submit(r, r.async_eg_l14, arena, &err)) {
+            return false;
+        }
     }
     banz::LiveStepBuffers& bufs = d.step_buffers(arena);
     banz::StepOpHooks      saved_hooks{};
@@ -6182,17 +6423,65 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
             for (const auto& [lid, lo] : idx.layers) {
                 if (lid < 0 || static_cast<size_t>(lid) >= active_slots.size()) continue;
                 const size_t ulid = static_cast<size_t>(lid);
-                if (use_active_idx) {
-                    const uint32_t C = max_pos < 0 ? 0u : static_cast<uint32_t>(max_pos + 1) / lo.ratio;
+                auto compute_s_act = [&](int32_t mp) noexcept -> uint32_t {
+                    const uint32_t C = mp < 0 ? 0u : static_cast<uint32_t>(mp + 1) / lo.ratio;
                     const uint32_t nb = (C + 7u) / 8u;
                     const uint32_t need_n = lo.use_cand ? 8u * std::min(nb, lo.cand) : C;
-                    uint32_t s_act = 128u;
+                    uint32_t sa = 128u;
                     if (need_n <= 2048u) {
-                        while (s_act < need_n && s_act < lo.full_slots) s_act <<= 1u;
+                        while (sa < need_n && sa < lo.full_slots) sa <<= 1u;
                     } else {
-                        s_act = ((need_n + 511u) / 512u) * 512u;
+                        sa = ((need_n + 511u) / 512u) * 512u;
                     }
-                    s_act = std::min(s_act, lo.full_slots);
+                    return std::min(sa, lo.full_slots);
+                };
+                if (lm != nullptr) {
+                    for (auto& ck : lm->chunks) {
+                        const uint32_t ck_s = use_active_idx ? compute_s_act(ck.max_pos) : lo.full_slots;
+                        const uint64_t ck_bytes = uint64_t(ck_s) * uint64_t(lo.rows) * sizeof(uint16_t);
+                        if (use_active_idx && (has_roce_bf16 || ck_bytes <= scratch_cap)) {
+                            ck.active_slots[ulid]   = ck_s;
+                            ck.idx_ar_handled[ulid] = 1u;
+                            any_trimmed             = true;
+                            if (!any_trimmed || sample_act == 0u) {
+                                sample_full = lo.full_slots;
+                                sample_act  = ck_s;
+                            }
+                        }
+                        const uint32_t ck_eff = ck.active_slots[ulid] > 0u ? ck.active_slots[ulid] : lo.full_slots;
+                        const uint64_t ck_eff_b = uint64_t(ck_eff) * uint64_t(lo.rows) * sizeof(uint16_t);
+                        const bool ck_ksob_ok =
+                            ksob_idx_enabled && lo.scores_va != 0ULL && ck_eff_b >= ksob_idx_min_bytes &&
+                            r.roce_ksob.supports_op("idx_allreduce", ::ge::kTpcDtBf16, ck_eff_b);
+                        if (ck_ksob_ok) {
+                            ck.ksob_idx_mode[ulid]  = (ksob_idx_can_split && split_idx_layers[ulid] != 0u) ? 2u : 1u;
+                            ck.idx_ar_handled[ulid] = 0u;
+                            any_ksob_idx            = true;
+                        } else if (use_active_idx && can_async_idx && split_idx_layers[ulid] != 0u &&
+                                   ck_eff_b >= eff_async_idx_min && lo.scores_va != 0ULL) {
+                            ck.async_idx_kick[ulid] = ck.active_slots[ulid] > 0u ? 2u : 1u;
+                            ck.idx_ar_handled[ulid] = 1u;
+                            any_async_idx           = true;
+                        }
+                        const bool mmi_handles_ck = (mmi != nullptr && mmi->covers_layer(lid));
+                        if (((mi != nullptr && mi->covers_layer(lid)) || mmi_handles_ck) && ck.active_slots[ulid] == 0u) {
+                            ck.mme_idx_untrimmed[ulid] = 1u;
+                            any_mme_untrimmed          = true;
+                        }
+                    }
+                    // Populate base arrays from chunk 0 so invariant skip/async_after hooks cover all chunks.
+                    if (!lm->chunks.empty()) {
+                        active_slots[ulid]      = lm->chunks[0].active_slots[ulid];
+                        idx_ar_handled[ulid]    = lm->chunks[0].idx_ar_handled[ulid];
+                        ksob_idx_mode[ulid]     = lm->chunks[0].ksob_idx_mode[ulid];
+                        async_idx_kick[ulid]    = lm->chunks[0].async_idx_kick[ulid];
+                        mme_idx_untrimmed[ulid] = lm->chunks[0].mme_idx_untrimmed[ulid];
+                        cand_layers[ulid]       = lo.cand_select != nullptr ? 1u : 0u;
+                    }
+                    continue;
+                }
+                if (use_active_idx) {
+                    const uint32_t s_act = compute_s_act(max_pos);
                     const uint64_t bytes = uint64_t(s_act) * uint64_t(lo.rows) * sizeof(uint16_t);
                     if (s_act < lo.full_slots && (has_roce_bf16 || bytes <= scratch_cap)) {
                         active_slots[ulid]   = s_act;
@@ -6309,23 +6598,32 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
                                                async_idx_kick, ksob_idx_mode, ksob_async_on, aidx_ptr,
                                                mi, mi_active_rows, mmi, mmi_active_rows,
                                                mmi_row_slots, mmi_row_slots_count,
-                                               mmi_positions, mmi_positions_count](int32_t layer_idx, bool do_fuse_wproj,
-                                                                                   std::string* e) -> bool {
+                                               mmi_positions, mmi_positions_count, lm](int32_t layer_idx, bool do_fuse_wproj,
+                                                                                       std::string* e) -> bool {
                     const size_t   lid         = static_cast<size_t>(layer_idx);
                     const auto&    lo          = idx.layers.at(layer_idx);
-                    const bool     is_trimmed  = (active_slots[lid] != 0u);
-                    const uint32_t eff_s       = is_trimmed ? active_slots[lid] : lo.full_slots;
-                    const bool     score_async = (async_idx_kick[lid] == 0u) &&
+                    const uint32_t cur_as      = (lm != nullptr) ? lm->cur().active_slots[lid] : active_slots[lid];
+                    const uint8_t  cur_ksob    = (lm != nullptr) ? lm->cur().ksob_idx_mode[lid] : ksob_idx_mode[lid];
+                    const uint8_t  cur_akick   = (lm != nullptr) ? lm->cur().async_idx_kick[lid] : async_idx_kick[lid];
+                    const uint32_t cur_mi_act  = (lm != nullptr) ? lm->cur().active_rows : mi_active_rows;
+                    const uint32_t cur_mmi_act = (lm != nullptr) ? lm->cur().active_rows : mmi_active_rows;
+                    const int32_t* cur_rs      = (lm != nullptr) ? lm->cur().row_slots.data() : mmi_row_slots;
+                    const size_t   cur_rs_cnt  = (lm != nullptr) ? lm->cur().row_slots.size() : mmi_row_slots_count;
+                    const int32_t* cur_pos     = (lm != nullptr) ? lm->cur().positions.data() : mmi_positions;
+                    const size_t   cur_pos_cnt = (lm != nullptr) ? lm->cur().positions.size() : mmi_positions_count;
+                    const bool     is_trimmed  = (cur_as != 0u);
+                    const uint32_t eff_s       = is_trimmed ? cur_as : lo.full_slots;
+                    const bool     score_async = (cur_akick == 0u) &&
                                                  (split_idx_layers[lid] != 0u ||
-                                                  (ksob_idx_mode[lid] != 0u && ksob_async_on));
+                                                  (cur_ksob != 0u && ksob_async_on));
                     if (!launch_active_idx_op(r, d, arena, *tpc_cb, lo, 0u, eff_s, e, score_async,
-                                              mi, mi_active_rows, do_fuse_wproj,
-                                              mmi, mmi_active_rows, mmi_row_slots, mmi_row_slots_count,
-                                              mmi_positions, mmi_positions_count)) {
+                                              mi, cur_mi_act, do_fuse_wproj,
+                                              mmi, cur_mmi_act, cur_rs, cur_rs_cnt,
+                                              cur_pos, cur_pos_cnt)) {
                         r.reduce->abort();
                         return false;
                     }
-                    if (ksob_idx_mode[lid] == 2u) {
+                    if (cur_ksob == 2u) {
                         if (aidx_ptr->ksob_tok.active) {
                             r.roce_ksob.abort_split_inflight();
                             aidx_ptr->ksob_tok.reset();
@@ -6340,7 +6638,7 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
                             lo.scores_va, lo.scores_va, bytes, /*is_fp32=*/false,
                             aidx_ptr->ksob_tok, e, kRoceFp32TimeoutMs);
                     }
-                    if (async_idx_kick[lid] != 0u) {
+                    if (cur_akick != 0u) {
                         if (aidx_ptr->handle.active) {
                             r.roce->abort_inflight_bf16_deterministic_rank(aidx_ptr->handle);
                             if (e) *e = "async idx_allreduce: overlapping inflight handle";
@@ -6384,14 +6682,15 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
                 }
                 bufs.op_hooks.after = [&r, &d, arena, tpc_cb, &idx, orig_after, active_slots, cand_layers,
                                        split_idx_layers, async_idx_kick, mme_idx_untrimmed, fuse_wproj_layers,
-                                       ksob_idx_mode, aidx_ptr, run_idx_score_and_kick](
+                                       ksob_idx_mode, aidx_ptr, run_idx_score_and_kick, lm](
                                           const banz::OpDispatchRecord& rec, std::string* e) -> bool {
                     if (orig_after && !orig_after(rec, e)) return false;
                     if (rec.layer_idx >= 0 && static_cast<size_t>(rec.layer_idx) < active_slots.size()) {
                         const size_t lid = static_cast<size_t>(rec.layer_idx);
-                        if (active_slots[lid] != 0u && cand_layers[lid] != 0u && rec.op_name == "idx_cand_emit") {
+                        const uint32_t cur_as = (lm != nullptr) ? lm->cur().active_slots[lid] : active_slots[lid];
+                        if (cur_as != 0u && cand_layers[lid] != 0u && rec.op_name == "idx_cand_emit") {
                             return launch_active_idx_op(r, d, arena, *tpc_cb, idx.layers.at(rec.layer_idx), 2u,
-                                                        active_slots[lid], e, /*async_launch=*/true);
+                                                        cur_as, e, /*async_launch=*/true);
                         }
                         if (fuse_wproj_layers[lid] == 0u && rec.op_name == "idx_wproj" &&
                             ((active_slots[lid] != 0u && split_idx_layers[lid] != 0u) ||
@@ -6438,8 +6737,8 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
                 dw::CollectiveCb inner_cb = std::move(cb);
                 cb = [&r, &d, arena, tpc_cb, &idx, active_slots, split_idx_layers, fuse_wproj_layers,
                       ksob_idx_mode, ksob_async_on, has_roce_bf16, fast_idx_max_bytes, aidx_ptr, mi, mi_active_rows,
-                      inner_cb = std::move(inner_cb)](const banz::OpDispatchRecord& rec, uint64_t token,
-                                                      std::string* e) mutable -> bool {
+                      lm, inner_cb = std::move(inner_cb)](const banz::OpDispatchRecord& rec, uint64_t token,
+                                                          std::string* e) mutable -> bool {
                     auto launch_post_ar = [&](int32_t lid_i32, uint32_t s_act_post) -> bool {
                         const auto& lo = idx.layers.at(lid_i32);
                         if (mi != nullptr && mi->can_fuse_post_ar(lid_i32)) {
@@ -6485,24 +6784,26 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
                         return true;
                     }
                     if (rec.op_name == "idx_allreduce" && rec.layer_idx >= 0 &&
-                        static_cast<size_t>(rec.layer_idx) < active_slots.size() &&
-                        active_slots[static_cast<size_t>(rec.layer_idx)] != 0u) {
+                        static_cast<size_t>(rec.layer_idx) < active_slots.size()) {
                         const size_t   ulid  = static_cast<size_t>(rec.layer_idx);
-                        const uint32_t s_act = active_slots[ulid];
+                        const uint32_t s_act = (lm != nullptr) ? lm->cur().active_slots[ulid] : active_slots[ulid];
+                        if (s_act != 0u) {
+                        const uint8_t  cur_km = (lm != nullptr) ? lm->cur().ksob_idx_mode[ulid] : ksob_idx_mode[ulid];
+                        const uint32_t cur_mi = (lm != nullptr) ? lm->cur().active_rows : mi_active_rows;
                         const auto&    lo    = idx.layers.at(rec.layer_idx);
                         if (split_idx_layers[ulid] == 0u && fuse_wproj_layers[ulid] == 0u) {
-                            const bool score_async = (ksob_idx_mode[ulid] != 0u && ksob_async_on);
+                            const bool score_async = (cur_km != 0u && ksob_async_on);
                             if (!launch_active_idx_op(r, d, arena, *tpc_cb, lo, 0u, s_act, e,
-                                                      score_async, mi, mi_active_rows)) {
+                                                      score_async, mi, cur_mi)) {
                                 r.reduce->abort();
                                 return false;
                             }
-                        } else if (ksob_idx_mode[ulid] == 0u) {
+                        } else if (cur_km == 0u) {
                             r.mme_idx.drain_async(r.card.dev());
                         }
                         const size_t numel = size_t(s_act) * size_t(lo.rows);
                         const size_t bytes = numel * sizeof(uint16_t);
-                        if (ksob_idx_mode[ulid] != 0u) {
+                        if (cur_km != 0u) {
                             if (!r.roce_ksob.allreduce_bf16(lo.scores_va, lo.scores_va, numel,
                                                             kRoceFp32TimeoutMs, e)) {
                                 return false;
@@ -6538,6 +6839,7 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
                             }
                         }
                         return launch_post_ar(rec.layer_idx, s_act);
+                        }
                     }
                     if (rec.op_name == "idx_allreduce") {
                         const bool handled_by_ksob =
@@ -6636,13 +6938,14 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
                        lmask[static_cast<size_t>(rec.layer_idx)] != 0u &&
                        dw::MmeAttnCache::is_q_rope_op(rec.op_name);
             };
-            bufs.op_hooks.after = [&r, ma, lmask, ma_active_rows, orig_after](
+            bufs.op_hooks.after = [&r, ma, lmask, ma_active_rows, lm, orig_after](
                                       const banz::OpDispatchRecord& rec, std::string* e) -> bool {
                 if (orig_after && !orig_after(rec, e)) return false;
                 if (rec.layer_idx >= 0 && static_cast<size_t>(rec.layer_idx) < lmask.size() &&
                     lmask[static_cast<size_t>(rec.layer_idx)] != 0u &&
                     dw::MmeAttnCache::is_q_rope_op(rec.op_name)) {
-                    return r.mme_attn.run_layer(r.card.dev(), *ma, rec.layer_idx, ma_active_rows, e, r.reduce, r.rank,
+                    const uint32_t act_r = (lm != nullptr) ? lm->cur().active_rows : ma_active_rows;
+                    return r.mme_attn.run_layer(r.card.dev(), *ma, rec.layer_idx, act_r, e, r.reduce, r.rank,
                                                 r.cfg->world, /*prior_async=*/true);
                 }
                 return true;
@@ -6725,15 +7028,6 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
             vmoe_active = true;
         }
     }
-    const dw::SharedMidFusedPlanIndex* active_smp = nullptr;
-    if (dw::shared_mid_fused_on() && dw::dense_fp8_on() && r.dense_fp8.ready &&
-        r.cfg != nullptr && r.card.dev().is_open()) {
-        if (dw::SharedMidFusedPlanIndex* smp = r.shared_mid_fused.plan_for(
-                r.card.dev(), d, arena, bufs, &r.dense_fp8, active_vp, r.cfg->elfs, r.rank)) {
-            r.shared_mid_fused.install_hooks(bufs, *smp, saved_hooks, wrapped_hooks);
-            active_smp = smp;
-        }
-    }
     bool direct_rx_ffn_planned = false;
     if (r.roce_ksob.fused_reduce_enabled() && r.roce_ksob.ready() && roce_fp32_on() &&
         !dw::ksob_detail::step_family_timing_on() && !d.traces_batch_diff() &&
@@ -6754,20 +7048,65 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
             }
         }
     }
+    const bool want_step_tp4 = dw::shared_mid_fused_on() && dw::dense_fp8_on() && r.dense_fp8.ready &&
+                               dw::step_shared_tp4_on() && !dw::ksob_detail::step_family_timing_on() &&
+                               !d.traces_batch_diff() && !vmoe_active &&
+                               r.cfg != nullptr && r.cfg->world == 4u && r.card.dev().is_open() &&
+                               r.dense_fp8.ensure_shared_tp4(r.card.dev(), r.cfg->elfs, r.rank, r.cfg->world, nullptr);
+    dw::CompactMoePlanIndex* pre_cmp = nullptr;
+    if (dw::step_shared_overlap_on() && !vmoe_active && moe_accel_graph && dw::compact_moe_mme_on() &&
+        !dw::ksob_detail::step_family_timing_on() && !d.traces_batch_diff() &&
+        r.cfg != nullptr && r.card.dev().is_open()) {
+        pre_cmp = active_compact_moe.plan_for(r.card.dev(), d, arena, bufs, r.cfg->elfs, r.rank, r.cfg->world);
+    }
+    const bool want_step_overlap = (lm == nullptr) && dw::shared_mid_fused_on() && dw::dense_fp8_on() && r.dense_fp8.ready &&
+                                   dw::step_shared_overlap_on() && pre_cmp != nullptr &&
+                                   !pre_cmp->layer_mask.empty();
+    if ((want_step_tp4 || want_step_overlap) && r.card.dev().is_open()) {
+        const uint32_t max_sh_inter  = want_step_tp4 ? 576u : 2304u;
+        const uint32_t max_sh_hidden = std::max<uint32_t>(5120u, r.dense_fp8.max_k);
+        (void)r.shared_mid_fused.ensure_disjoint_io(r.card.dev(), d.rows(), max_sh_inter, max_sh_hidden, nullptr);
+    }
     const dw::DenseFp8Cache::SkipQuantPlan* active_sq_plan = nullptr;
     if (dw::dense_fp8_on() && r.dense_fp8.ready && r.card.dev().is_open() && bufs.mme_addrs_cb) {
         const uint64_t ext_shdown_rs_va =
-            (active_smp != nullptr && active_smp->shdown_rescale_deferred) ? r.shared_mid_fused.out_row_scale_va : 0ULL;
+            (dw::shared_mid_fused_on() && r.shared_mid_fused.out_row_scale_va != 0ULL)
+                ? r.shared_mid_fused.out_row_scale_va
+                : 0ULL;
+        const uint64_t ext_shdown_out_va =
+            (want_step_overlap && !want_step_tp4 && r.shared_mid_fused.shared_out_va != 0ULL)
+                ? r.shared_mid_fused.shared_out_va
+                : 0ULL;
         const int direct_rx_comb_mode = direct_rx_ffn_planned ? 1 : 0;
         const dw::DenseFp8Cache::SkipQuantPlan* sq_plan =
             dw::dense_fp8_skip_in_quant_on()
                 ? r.dense_fp8.plan_skip_quant(r.card.dev(), d, arena, bufs, r.rank, mhc_pre_fused_active,
-                                              direct_rx_comb_mode, ext_shdown_rs_va)
+                                              direct_rx_comb_mode, ext_shdown_rs_va, false, nullptr,
+                                              ext_shdown_out_va, /*disable_shdown_combine=*/want_step_tp4,
+                                              /*disable_ffn_dual_f8=*/lm != nullptr)
                 : nullptr;
         active_sq_plan = sq_plan;
         if (sq_plan != nullptr) {
             r.dense_fp8.install_skip_quant_hooks(bufs, *sq_plan, saved_hooks, wrapped_hooks);
         }
+    }
+    const dw::SharedMidFusedPlanIndex* active_smp = nullptr;
+    if (dw::shared_mid_fused_on() && dw::dense_fp8_on() && r.dense_fp8.ready &&
+        r.cfg != nullptr && r.card.dev().is_open()) {
+        const auto* ext_ffn_f8 =
+            (lm == nullptr && active_sq_plan != nullptr) ? active_sq_plan->ffn_dual_f8_map() : nullptr;
+        if (dw::SharedMidFusedPlanIndex* smp = r.shared_mid_fused.plan_for(
+                r.card.dev(), d, arena, bufs, &r.dense_fp8, active_vp, r.cfg->elfs, r.rank,
+                ext_ffn_f8, want_step_tp4, want_step_overlap,
+                pre_cmp != nullptr ? pre_cmp->layer_mask.data() : nullptr,
+                pre_cmp != nullptr ? pre_cmp->layer_mask.size() : 0u,
+                direct_rx_ffn_planned)) {
+            r.shared_mid_fused.install_hooks(bufs, *smp, saved_hooks, wrapped_hooks);
+            active_smp = smp;
+        }
+    }
+    if (dw::dense_fp8_on() && r.dense_fp8.ready && r.card.dev().is_open() && bufs.mme_addrs_cb) {
+        const dw::DenseFp8Cache::SkipQuantPlan* sq_plan = active_sq_plan;
         if (!wrapped_hooks) {
             saved_hooks   = bufs.op_hooks;
             wrapped_hooks = true;
@@ -7069,7 +7408,7 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
         const act::ActivationPlan* ksob_plan           = &d.activation_plan();
         auto                       orig_acpred         = bufs.op_hooks.async_collective_pred;
         bufs.op_hooks.async_collective_pred =
-            [&r, ksob_plan, ksob_roce_min_bytes, prefill_ar_bf16_active, idx_ar_handled, ksob_idx_mode, orig_acpred](
+            [&r, ksob_plan, ksob_roce_min_bytes, prefill_ar_bf16_active, idx_ar_handled, ksob_idx_mode, lm, orig_acpred](
                 const banz::OpDispatchRecord& rec) -> bool {
                 if (orig_acpred && orig_acpred(rec)) return true;
                 if (rec.op_kind != banz::StepOpKind::ALLREDUCE_SHM && rec.op_kind != banz::StepOpKind::ALLREDUCE_NIC) {
@@ -7080,8 +7419,10 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
                     if (!mme_idx_ksob_ar_on()) return false;
                     if (rec.layer_idx >= 0 && static_cast<size_t>(rec.layer_idx) < ksob_idx_mode.size()) {
                         const size_t lid = static_cast<size_t>(rec.layer_idx);
-                        if (ksob_idx_mode[lid] != 0u) return true;
-                        if (idx_ar_handled[lid] != 0u) return false;
+                        const uint8_t km = (lm != nullptr) ? lm->cur().ksob_idx_mode[lid] : ksob_idx_mode[lid];
+                        const uint8_t ih = (lm != nullptr) ? lm->cur().idx_ar_handled[lid] : idx_ar_handled[lid];
+                        if (km != 0u) return true;
+                        if (ih != 0u) return false;
                     }
                 }
                 const act::PlannedBuffer* x = dw::collective_x(*ksob_plan, rec);
@@ -7090,14 +7431,105 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
             };
     }
     bool compact_moe_active = false;
+    dw::CompactMoePlanIndex* active_cmp = nullptr;
     if (!vmoe_active && moe_accel_graph && dw::compact_moe_mme_on() && r.cfg != nullptr && r.card.dev().is_open()) {
-        if (dw::CompactMoePlanIndex* cmp = active_compact_moe.plan_for(
-                r.card.dev(), d, arena, bufs, r.cfg->elfs, r.rank, r.cfg->world)) {
+        dw::CompactMoePlanIndex* cmp = (pre_cmp != nullptr)
+                                           ? pre_cmp
+                                           : active_compact_moe.plan_for(
+                                                 r.card.dev(), d, arena, bufs, r.cfg->elfs, r.rank, r.cfg->world);
+        if (cmp != nullptr) {
             compact_moe_active = true;
+            active_cmp         = cmp;
             if (!wrapped_hooks) {
                 saved_hooks   = bufs.op_hooks;
                 wrapped_hooks = true;
             }
+            if (lm != nullptr) {
+                // Layer-Major prefill: Phase 2 runs ONE unpack-once CompactMoE pass across all C chunks,
+                // and Phase 3 replaces `moe_combine` to read `lm->cur_moe_rout_va` + `lm->cur_chunk_slot_row_va`
+                // directly from the Layer-Major MoE slab (composing seamlessly with Plan B STEP_SHARED_TP4=1).
+                lm->cmp = cmp;
+                const auto lmask = cmp->layer_mask;
+                const dw::SharedMidFusedPlanIndex* lm_smp = active_smp;
+                const auto* tpc_cb_ptr = &bufs.tpc_params_cb;
+                auto orig_epred = std::move(bufs.op_hooks.expand_pred);
+                auto orig_rpred = std::move(bufs.op_hooks.replace_pred);
+                auto orig_rfn   = std::move(bufs.op_hooks.replace_fn);
+                auto orig_rap   = std::move(bufs.op_hooks.replace_async_pred);
+                auto is_lm_comb = [lmask](const banz::OpDispatchRecord& rec) -> bool {
+                    return rec.layer_idx >= 0 && static_cast<size_t>(rec.layer_idx) < lmask.size() &&
+                           lmask[static_cast<size_t>(rec.layer_idx)] != 0u && rec.op_name == "moe_combine";
+                };
+                bufs.op_hooks.expand_pred = [orig_epred = std::move(orig_epred), is_lm_comb](
+                                                const banz::OpDispatchRecord& rec) -> bool {
+                    if (is_lm_comb(rec)) return false;
+                    return orig_epred && orig_epred(rec);
+                };
+                bufs.op_hooks.replace_pred = [orig_rpred, is_lm_comb](const banz::OpDispatchRecord& rec) -> bool {
+                    return is_lm_comb(rec) || (orig_rpred && orig_rpred(rec));
+                };
+                bufs.op_hooks.replace_async_pred = [orig_rap = std::move(orig_rap), is_lm_comb](
+                                                       const banz::OpDispatchRecord& rec) -> bool {
+                    return is_lm_comb(rec) || (orig_rap && orig_rap(rec));
+                };
+                bufs.op_hooks.replace_fn =
+                    [&r, &d, lm, lm_smp, tpc_cb_ptr, is_lm_comb, orig_rpred = std::move(orig_rpred),
+                     orig_rfn = std::move(orig_rfn)](const banz::OpDispatchRecord& rec, std::string* e) -> bool {
+                        if (!is_lm_comb(rec)) {
+                            return (orig_rpred && orig_rfn && orig_rpred(rec)) ? orig_rfn(rec, e) : false;
+                        }
+                        auto& dev = r.card.dev();
+                        ::ge::TpcLaunchParams tp{};
+                        bool wait_mme = false;
+                        if (lm_smp != nullptr && lm_smp->tp4_active) {
+                            if (rec.dispatch_idx >= lm_smp->actions.size() ||
+                                lm_smp->actions[rec.dispatch_idx].ops.empty()) {
+                                if (e) *e = "layer_major: missing tp4 moe_combine action at L" + std::to_string(rec.layer_idx);
+                                return false;
+                            }
+                            if (!r.shared_mid_fused.launch_layer_shared_async(dev, *lm_smp, rec.layer_idx, e)) {
+                                return false;
+                            }
+                            tp       = lm_smp->actions[rec.dispatch_idx].ops.back().tpc;
+                            wait_mme = true;
+                        } else {
+                            const ::ge::TpcKernelSlot* slot = d.executor().tpc_registry().find(rec.tpc_kernel_name);
+                            if (slot == nullptr || !slot->loaded || slot->hbm_va == 0ULL) {
+                                if (e) *e = "layer_major: missing moe_combine kernel " + rec.tpc_kernel_name;
+                                return false;
+                            }
+                            tp.kernel_text_hbm_va = slot->hbm_va;
+                            tp.code_hash          = (slot->code_hash != 0ULL) ? slot->code_hash : slot->fnv1a_hash;
+                            tp.small_vlm          = slot->image.small_vlm;
+                            tp.grid_size[0]       = rec.tpc_grid_x;
+                            tp.box_size[0]        = 1u;
+                            if (!tpc_cb_ptr || !(*tpc_cb_ptr)(rec, tp, e)) return false;
+                        }
+                        if (!dw::LayerMajorPrefillCache::patch_moe_combine_for_chunk(
+                                tp, lm->cur_moe_rout_va, lm->cur_packed_rows, lm->cur_chunk_slot_row_va)) {
+                            if (e) *e = "layer_major: failed to patch moe_combine tensors";
+                            return false;
+                        }
+                        ::ge::ChainOpSpec cop{};
+                        cop.engine_group = ::ge::kScalGroupTpc;
+                        cop.wait_before  = wait_mme ? ::ge::ChainBarrierMode::kWaitMme : ::ge::ChainBarrierMode::kNone;
+                        cop.signal_after = true;
+                        cop.tpc          = std::move(tp);
+                        std::vector<::ge::ChainOpSpec> one{std::move(cop)};
+                        ::ge::ChainBuildOptions opts{};
+                        opts.in_chain_sob_reset           = true;
+                        opts.enable_qman_delta_compaction = false;
+                        opts.enable_qman_compaction       = true;
+                        const bool comb_ok = dev.has_async_chain()
+                                                 ? dev.launch_temp_chain_async(one, opts, e, 5000.0)
+                                                 : dev.launch_temp_chain_sync(one, opts, e, 5000.0);
+                        if (!comb_ok) return false;
+                        if (lm->kick_split_ffn_fn && !lm->kick_split_ffn_fn(rec.layer_idx, e)) {
+                            return false;
+                        }
+                        return true;
+                    };
+            } else {
             uint32_t active_rows = cmp->rows;
             if (const auto pit = in.find("step.positions"); pit != in.end() && (pit->second.size() % 4u) == 0u) {
                 const size_t npos = pit->second.size() / 4u;
@@ -7109,10 +7541,12 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
                 }
                 active_rows = static_cast<uint32_t>(std::min<size_t>(last_real, cmp->rows));
             }
-            const auto lmask   = cmp->layer_mask;
-            auto orig_skip     = bufs.op_hooks.skip;
-            auto orig_sync     = bufs.op_hooks.sync_after;
-            auto orig_after    = bufs.op_hooks.after;
+            const auto lmask = cmp->layer_mask;
+            const bool use_sh_ov = (active_smp != nullptr && active_smp->overlap_active);
+            const dw::SharedMidFusedPlanIndex* ov_smp = active_smp;
+            auto orig_skip  = bufs.op_hooks.skip;
+            auto orig_sync  = bufs.op_hooks.sync_after;
+            auto orig_after = bufs.op_hooks.after;
             bufs.op_hooks.skip = [orig_skip, lmask](const banz::OpDispatchRecord& rec) -> bool {
                 if (orig_skip && orig_skip(rec)) return true;
                 if (rec.layer_idx >= 0 && static_cast<size_t>(rec.layer_idx) < lmask.size() &&
@@ -7121,21 +7555,53 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
                 }
                 return false;
             };
-            bufs.op_hooks.sync_after = [orig_sync, lmask](const banz::OpDispatchRecord& rec) -> bool {
+            bufs.op_hooks.sync_after = [orig_sync, lmask, use_sh_ov, ov_smp](const banz::OpDispatchRecord& rec) -> bool {
                 if (orig_sync && orig_sync(rec)) return true;
-                return rec.layer_idx >= 0 && static_cast<size_t>(rec.layer_idx) < lmask.size() &&
-                       lmask[static_cast<size_t>(rec.layer_idx)] != 0u && rec.op_name == "moe_route";
+                if (rec.layer_idx >= 0 && static_cast<size_t>(rec.layer_idx) < lmask.size() &&
+                    lmask[static_cast<size_t>(rec.layer_idx)] != 0u && rec.op_name == "moe_route") {
+                    if (use_sh_ov && static_cast<size_t>(rec.layer_idx) < ov_smp->overlap_layer_mask.size() &&
+                        ov_smp->overlap_layer_mask[static_cast<size_t>(rec.layer_idx)] != 0u) {
+                        return false; // Plan A: non-blocking async_after launches shared_expert before wait_compute_cg!
+                    }
+                    return true;
+                }
+                return false;
             };
-            bufs.op_hooks.after = [&r, &d, &active_compact_moe, cmp, lmask, active_rows, orig_after](
+            if (use_sh_ov) {
+                auto orig_async = bufs.op_hooks.async_after;
+                bufs.op_hooks.async_after = [orig_async, lmask, ov_smp](const banz::OpDispatchRecord& rec) -> bool {
+                    if (orig_async && orig_async(rec)) return true;
+                    return rec.layer_idx >= 0 && static_cast<size_t>(rec.layer_idx) < lmask.size() &&
+                           lmask[static_cast<size_t>(rec.layer_idx)] != 0u &&
+                           static_cast<size_t>(rec.layer_idx) < ov_smp->overlap_layer_mask.size() &&
+                           ov_smp->overlap_layer_mask[static_cast<size_t>(rec.layer_idx)] != 0u &&
+                           rec.op_name == "moe_route";
+                };
+            }
+            bufs.op_hooks.after = [&r, &d, &active_compact_moe, cmp, lmask, active_rows, use_sh_ov, ov_smp, orig_after](
                                       const banz::OpDispatchRecord& rec, std::string* e) -> bool {
                 if (rec.layer_idx >= 0 && static_cast<size_t>(rec.layer_idx) < lmask.size() &&
                     lmask[static_cast<size_t>(rec.layer_idx)] != 0u && rec.op_name == "moe_route") {
+                    if (use_sh_ov && static_cast<size_t>(rec.layer_idx) < ov_smp->overlap_layer_mask.size() &&
+                        ov_smp->overlap_layer_mask[static_cast<size_t>(rec.layer_idx)] != 0u) {
+                        auto& dev = r.card.dev();
+                        const uint64_t route_cg_tgt = dev.compute_cg_target();
+                        // Enqueue cached shared_expert chain (route_cg_tgt + 1) BEFORE waiting on moe_route!
+                        if (!r.shared_mid_fused.launch_layer_shared_async(dev, *ov_smp, rec.layer_idx, e)) {
+                            return false;
+                        }
+                        // Unblock the instant moe_route finishes while shared_expert executes on device!
+                        if (!dev.wait_compute_cg(route_cg_tgt, 10000.0, e)) {
+                            return false;
+                        }
+                    }
                     return active_compact_moe.run_layer(r.card.dev(), d, *cmp, rec.layer_idx, r.rank, r.cfg->world,
                                                         active_rows, e);
                 }
                 if (orig_after && !orig_after(rec, e)) return false;
                 return true;
             };
+            } // end else (standard chunk-major CompactMoE)
         }
     }
     // Fail-closed fallback: if CompactMoE claimed `rows` but declined this plan, allow VMOE if eligible.
@@ -7171,7 +7637,9 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
         r.roce != nullptr &&
         (prefill_ar_bf16_active ? r.roce->has_deterministic_reduce_hook()
                                 : r.roce->has_deterministic_reduce_fp32_hook());
-    if (async_ffn_ar_enabled && roce_fp32_on() &&
+    const bool shared_moved_before_ar =
+        (active_smp != nullptr && (active_smp->tp4_active || active_smp->overlap_active));
+    if (lm == nullptr && !shared_moved_before_ar && async_ffn_ar_enabled && roce_fp32_on() &&
         r.roce != nullptr && r.cfg != nullptr &&
         r.cfg->world > 1u && r.roce->active_backend() == banz::RoceBackendKind::DirectHblRoce &&
         async_ffn_hook_ok) {
@@ -7408,7 +7876,8 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
             if (direct_rx_mixer_ok && direct_rx_ffn_ok) break;
         }
     }
-    const bool ksob_split_ffn_active = dw::roce_ksob_split_ffn_active(d.rows(), vmoe_active);
+    const bool ksob_split_ffn_active =
+        !shared_moved_before_ar && dw::roce_ksob_split_ffn_active(d.rows(), vmoe_active);
     if (ksob_split_ffn_active && !prefill_ar_bf16_active && !dw::ksob_detail::step_family_timing_on() &&
         r.roce_ksob.ready() && dw::roce_ksob_async_on() && roce_fp32_on() &&
         r.cfg != nullptr && r.cfg->world > 1u) {
@@ -7452,35 +7921,58 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
             dw::KsobInflightToken* tok_ptr  = &ksob_ffn_tok;
             dw::DeferredReduceInfo* df_ptr  = direct_rx_ffn_ok ? &deferred_ffn_ar : nullptr;
             const char* kick_name           = vmoe_active ? "moe_route" : "moe_combine";
-            auto orig_async                 = bufs.op_hooks.async_after;
-            auto orig_after                 = bufs.op_hooks.after;
-            bufs.op_hooks.async_after = [orig_async, kp_ptr, kick_name](const banz::OpDispatchRecord& rec) -> bool {
-                if (orig_async && orig_async(rec)) return true;
-                return rec.layer_idx >= 0 && rec.layer_idx < 128 &&
-                       rec.op_name == kick_name &&
-                       kp_ptr->va[static_cast<size_t>(rec.layer_idx)] != 0ULL;
-            };
-            bufs.op_hooks.after = [&r, orig_after, kp_ptr, tok_ptr, kick_name, direct_rx_ffn_ok](
-                                      const banz::OpDispatchRecord& rec, std::string* e) -> bool {
-                if (orig_after && !orig_after(rec, e)) return false;
-                if (rec.layer_idx >= 0 && rec.layer_idx < 128 && rec.op_name == kick_name) {
-                    const size_t lid = static_cast<size_t>(rec.layer_idx);
+            if (lm != nullptr) {
+                // Layer-Major Phase 3 replaces `moe_combine` via `replace_fn`; kick `roce_ksob`
+                // split-FFN directly from `lm->kick_split_ffn_fn` so `ffn_allreduce` overlaps behind
+                // `dsv4_shared_up/act/down` inside Layer-Major prefill too!
+                lm->kick_split_ffn_fn = [&r, kp_ptr, tok_ptr, direct_rx_ffn_ok](int32_t layer_idx,
+                                                                                std::string* e) -> bool {
+                    if (layer_idx < 0 || layer_idx >= 128) return true;
+                    const size_t lid = static_cast<size_t>(layer_idx);
                     const uint64_t va = kp_ptr->va[lid];
-                    if (va != 0ULL) {
-                        if (tok_ptr->active) {
-                            r.roce_ksob.abort_split_inflight();
-                            tok_ptr->reset();
-                            if (e) *e = "ksob split ffn_allreduce: overlapping inflight token";
-                            return false;
-                        }
-                        const bool is_f32 = (kp_ptr->use_bf16[lid] == 0u);
-                        return r.roce_ksob.kick_allreduce_async_maybe_defer(
-                            va, va, kp_ptr->count[lid], is_f32, /*allow_defer=*/(direct_rx_ffn_ok && is_f32),
-                            *tok_ptr, e, kRoceFp32TimeoutMs);
+                    if (va == 0ULL) return true;
+                    if (tok_ptr->active) {
+                        r.roce_ksob.abort_split_inflight();
+                        tok_ptr->reset();
+                        if (e) *e = "ksob split ffn_allreduce: overlapping inflight token";
+                        return false;
                     }
-                }
-                return true;
-            };
+                    const bool is_f32 = (kp_ptr->use_bf16[lid] == 0u);
+                    return r.roce_ksob.kick_allreduce_async_maybe_defer(
+                        va, va, kp_ptr->count[lid], is_f32, /*allow_defer=*/(direct_rx_ffn_ok && is_f32),
+                        *tok_ptr, e, kRoceFp32TimeoutMs);
+                };
+            } else {
+                auto orig_async                 = bufs.op_hooks.async_after;
+                auto orig_after                 = bufs.op_hooks.after;
+                bufs.op_hooks.async_after = [orig_async, kp_ptr, kick_name](const banz::OpDispatchRecord& rec) -> bool {
+                    if (orig_async && orig_async(rec)) return true;
+                    return rec.layer_idx >= 0 && rec.layer_idx < 128 &&
+                           rec.op_name == kick_name &&
+                           kp_ptr->va[static_cast<size_t>(rec.layer_idx)] != 0ULL;
+                };
+                bufs.op_hooks.after = [&r, orig_after, kp_ptr, tok_ptr, kick_name, direct_rx_ffn_ok](
+                                          const banz::OpDispatchRecord& rec, std::string* e) -> bool {
+                    if (orig_after && !orig_after(rec, e)) return false;
+                    if (rec.layer_idx >= 0 && rec.layer_idx < 128 && rec.op_name == kick_name) {
+                        const size_t lid = static_cast<size_t>(rec.layer_idx);
+                        const uint64_t va = kp_ptr->va[lid];
+                        if (va != 0ULL) {
+                            if (tok_ptr->active) {
+                                r.roce_ksob.abort_split_inflight();
+                                tok_ptr->reset();
+                                if (e) *e = "ksob split ffn_allreduce: overlapping inflight token";
+                                return false;
+                            }
+                            const bool is_f32 = (kp_ptr->use_bf16[lid] == 0u);
+                            return r.roce_ksob.kick_allreduce_async_maybe_defer(
+                                va, va, kp_ptr->count[lid], is_f32, /*allow_defer=*/(direct_rx_ffn_ok && is_f32),
+                                *tok_ptr, e, kRoceFp32TimeoutMs);
+                        }
+                    }
+                    return true;
+                };
+            }
             auto inner_cb = std::move(cb);
             cb = [&r, inner_cb = std::move(inner_cb), kp_ptr, tok_ptr, df_ptr](
                      const banz::OpDispatchRecord& rec, uint64_t token, std::string* e) mutable -> bool {
@@ -7564,7 +8056,12 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
             if (orig_rp && orig_rp(rec)) return orig_rap ? orig_rap(rec) : false;
             return false;
         };
+        const bool     rx_sh_tp4_active = (active_smp != nullptr && active_smp->tp4_active);
+        const uint64_t rx_tp4_comb_va   = r.shared_mid_fused.combine_tp4_va;
+        const uint64_t rx_tp4_comb_hash = r.shared_mid_fused.combine_tp4_hash;
+        const bool     rx_tp4_comb_svlm = r.shared_mid_fused.combine_tp4_small_vlm;
         bufs.op_hooks.replace_fn = [&r, rx_plan_key, rx_tpc_cb, rx_reg_ptr, dm_ptr, df_ptr, active_sq_plan,
+                                    rx_sh_tp4_active, rx_tp4_comb_va, rx_tp4_comb_hash, rx_tp4_comb_svlm,
                                     is_rx_cons, is_rx_mixer_op,
                                     orig_rp = std::move(orig_rp), orig_rf = std::move(orig_rf)](
                                        const banz::OpDispatchRecord& rec, std::string* e) -> bool {
@@ -7591,7 +8088,9 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
             const uint64_t fused_ms_va =
                 (is_mixer && super_post == nullptr) ? r.hc_mixes_mme.ms_out_va_for_post_op(rec.dispatch_idx) : 0ULL;
             const dw::DenseFp8Cache::ShdownCombineInfo* shc =
-                (!is_mixer && active_sq_plan != nullptr) ? active_sq_plan->find_shdown_combine(rec) : nullptr;
+                (!is_mixer && !rx_sh_tp4_active && active_sq_plan != nullptr)
+                    ? active_sq_plan->find_shdown_combine(rec)
+                    : nullptr;
             const uint64_t bank_tag = info.active ? static_cast<uint64_t>(info.bank) : 0xFFULL;
             const uint64_t ckey = rx_plan_key ^
                                   (static_cast<uint64_t>(static_cast<uint32_t>(rec.layer_idx + 16)) << 16u) ^
@@ -7599,6 +8098,8 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
                                   (fused_ms_va != 0ULL ? 0x0100ULL : 0ULL) ^
                                   (super_post != nullptr ? 0x0200ULL : 0ULL) ^
                                   (info.is_bf16 ? 0x0400ULL : 0ULL) ^
+                                  ((!is_mixer && rx_sh_tp4_active) ? 0x0800ULL : 0ULL) ^
+                                  ((shc != nullptr && shc->shared_va_override != 0ULL) ? 0x1000ULL : 0ULL) ^
                                   (shc != nullptr ? 0x4000000000000000ULL : 0ULL);
             auto it = r.direct_rx_cache.chains.find(ckey);
             if (it == r.direct_rx_cache.chains.end()) {
@@ -7674,7 +8175,10 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
                                                            (info.is_bf16 ? 64 : 0));
                     }
                 }
-                if (shc != nullptr) {
+                if (!is_mixer && rx_sh_tp4_active && rx_tp4_comb_va != 0ULL) {
+                    dw::SharedMidFusedCache::patch_moe_combine_shared_tp4_post(
+                        tp, rx_tp4_comb_va, rx_tp4_comb_hash, rx_tp4_comb_svlm);
+                } else if (shc != nullptr) {
                     dw::DenseFp8Cache::SkipQuantPlan::patch_moe_combine_rescale(tp, *shc);
                 }
                 ::ge::ChainOpSpec cop{};
@@ -7952,7 +8456,289 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
     if (r.roce_ksob.ready()) r.roce_ksob.reset_step_fused_stats();
     d.executor().set_card(&r.card.dev());
     banz::LiveStepStatus st;
-    d.executor().execute_live_step_status(d.request(), bufs, &st);
+    if (lm == nullptr) {
+        d.executor().execute_live_step_status(d.request(), bufs, &st);
+    } else {
+        // Layer-Major Multi-Chunk Prefill Loop:
+        //   1. Prologue (descending c = C-1..0 so c=0 stays hot in arena)
+        //   2. Per layer li = 0..N-1:
+        //        Phase 1 (ascending c = 0..C-1 for bit-exact KV & Engram causality)
+        //        Phase 2 (ONE unpack-once multi-chunk CompactMoE across all C chunks!)
+        //        Phase 3 (descending c = C-1..0 so c=C-1 starts hot & c=0 ends hot for li+1!)
+        //   3. Epilogue (only chunks requesting logits/greedy/topk) + optional MTP tap restore.
+        st.ok = true;
+        auto& dev = r.card.dev();
+        auto& lmc = r.layer_major_prefill;
+        const auto& sl = *lm->slices;
+        const auto& bl = *lm->layout;
+        const uint32_t C = static_cast<uint32_t>(lm->chunks.size());
+        auto run_slice = [&](size_t beg, size_t end) -> bool {
+            if (beg >= end) return true;
+            bufs.op_hooks.op_range_begin = beg;
+            bufs.op_hooks.op_range_end   = end;
+            banz::LiveStepStatus sub{};
+            d.executor().execute_live_step_status(d.request(), bufs, &sub);
+            st.sync_flush_count       += sub.sync_flush_count;
+            st.async_flush_count      += sub.async_flush_count;
+            st.chain_host_spill_count += sub.chain_host_spill_count;
+            if (!sub.ok) {
+                st.ok    = false;
+                st.error = sub.error;
+                return false;
+            }
+            return true;
+        };
+        auto d2h_chunk_topk = [&](uint32_t c, const dw::LayerMajorLayerBufs& lb, std::string* e) -> bool {
+            const uint32_t act = lm->chunks[c].active_rows;
+            const size_t n_tk_c = size_t(act) * size_t(lmc.top_k);
+            if (n_tk_c == 0u) return true;
+            const size_t ids_b = n_tk_c * sizeof(int32_t);
+            const size_t w_b   = n_tk_c * sizeof(float);
+            const size_t w_off = (ids_b + 63u) & ~size_t(63u);
+            const size_t tk_off = size_t(c) * size_t(lmc.chunk_rows) * size_t(lmc.top_k);
+            if (dev.scratch_host_ptr() == nullptr || dev.scratch_dev_va() == 0ULL ||
+                w_off + w_b > dev.scratch_bytes()) {
+                if (e) *e = "layer_major: scratch too small for topk D2H";
+                return false;
+            }
+            uint64_t tgt = 0u;
+            if (!dev.submit_pdma_async(::ge::kPdmaDev2Host, dev.scratch_dev_va(), arena + lb.topk_ids_off, ids_b,
+                                       &tgt, e) ||
+                !dev.submit_pdma_async(::ge::kPdmaDev2Host, dev.scratch_dev_va() + w_off, arena + lb.topk_w_off, w_b,
+                                       &tgt, e) ||
+                !dev.wait_pdma_cg(::ge::kPdmaDev2Host, tgt, 5000.0, e)) {
+                return false;
+            }
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            const auto* sb = static_cast<const uint8_t*>(dev.scratch_host_ptr());
+            std::memcpy(lmc.host_topk_ids.data() + tk_off, sb, ids_b);
+            std::memcpy(lmc.host_topk_w.data() + tk_off, sb + w_off, w_b);
+            return true;
+        };
+
+        const auto lm_t0 = std::chrono::steady_clock::now();
+        double ms_p1 = 0.0, ms_p2 = 0.0, ms_p3 = 0.0, ms_copy = 0.0;
+        uint64_t total_act_e = 0ULL, total_p2_calls = 0ULL;
+        auto dt_ms = [](auto a, auto b) { return std::chrono::duration<double, std::milli>(b - a).count(); };
+
+        // 1. Prologue (descending c = C-1..0 so c=0 remains hot in arena + step.hc).
+        int32_t arena_hc_chunk = -1;
+        std::string lerr;
+        for (uint32_t rev = 0u; rev < C && st.ok; ++rev) {
+            const uint32_t c = C - 1u - rev;
+            lm->cur_c = c;
+            if (!lm->upload_prologue_fn(c, &lerr)) {
+                st.ok = false; st.error = lerr; break;
+            }
+            if (!run_slice(sl.prologue_begin, sl.prologue_end)) break;
+            if (c > 0u) {
+                const auto tc0 = std::chrono::steady_clock::now();
+                const std::vector<dw::LayerMajorCopyJob> jobs{{lmc.park_hc_va[c], arena + bl.step_hc_off, bl.hc_bytes}};
+                if (!lmc.copy_hbm_batch(dev, jobs, /*async_launch=*/false, &lerr)) {
+                    st.ok = false; st.error = lerr; break;
+                }
+                ms_copy += dt_ms(tc0, std::chrono::steady_clock::now());
+            } else {
+                arena_hc_chunk = 0;
+            }
+        }
+
+        // 2. Layers 0..N-1.
+        for (size_t li = 0u; li < sl.layers.size() && st.ok; ++li) {
+            const auto& lo = sl.layers[li];
+            const auto& lb = bl.layers[li];
+            int32_t arena_attn_chunk = -1;
+
+            // Phase 1: chunks c = 0..C-1 ascending (bit-exact KV & Engram causality).
+            const auto tp1_0 = std::chrono::steady_clock::now();
+            for (uint32_t c = 0u; c < C && st.ok; ++c) {
+                lm->cur_c = c;
+                if (!lm->prepare_phase1_fn(c, lb, mme_attn_all_kv, &lerr)) {
+                    st.ok = false; st.error = lerr; break;
+                }
+                if (arena_hc_chunk != static_cast<int32_t>(c)) {
+                    const auto tc0 = std::chrono::steady_clock::now();
+                    std::vector<dw::LayerMajorCopyJob> jobs;
+                    jobs.reserve(2u);
+                    jobs.push_back({arena + lb.prev_hc_off, lmc.park_hc_va[c], bl.hc_bytes});
+                    if (li > 0u) {
+                        jobs.push_back({arena + lb.prev_ffn_pre_off, lmc.park_ffn_pre_va[c], bl.ffn_pre_bytes});
+                    }
+                    if (!lmc.copy_hbm_batch(dev, jobs, /*async_launch=*/true, &lerr)) {
+                        st.ok = false; st.error = lerr; break;
+                    }
+                    ms_copy += dt_ms(tc0, std::chrono::steady_clock::now());
+                }
+                if (!run_slice(lo.begin_op, lo.moe_route_end)) break;
+                if (!d2h_chunk_topk(c, lb, &lerr)) {
+                    st.ok = false; st.error = lerr; break;
+                }
+                const auto tc0 = std::chrono::steady_clock::now();
+                std::vector<dw::LayerMajorCopyJob> save_jobs;
+                save_jobs.reserve(6u);
+                const uint64_t ffn_in_dst =
+                    lmc.ffn_in_va + uint64_t(c) * uint64_t(lmc.chunk_rows) * uint64_t(lmc.hidden) * 2ULL;
+                save_jobs.push_back({ffn_in_dst, arena + lb.ffn_in_q8_off, bl.ffn_in_bytes});
+                if (c + 1u < C) {
+                    save_jobs.push_back({lmc.park_hc_va[c], arena + lb.attn_hc_off, bl.hc_bytes});
+                    save_jobs.push_back({lmc.park_ffn_post_va[c], arena + lb.ffn_post_off, bl.ffn_post_bytes});
+                    save_jobs.push_back({lmc.park_ffn_comb_va[c], arena + lb.ffn_comb_off, bl.ffn_comb_bytes});
+                    save_jobs.push_back({lmc.park_ffn_pre_va[c], arena + lb.ffn_pre_off, bl.ffn_pre_bytes});
+                    save_jobs.push_back({lmc.park_topk_ids_va[c], arena + lb.topk_ids_off, bl.topk_ids_bytes});
+                } else {
+                    // Save chunk C-1's ffn_pre (32 KiB) so it survives Phase 3 c = C-2..0 for L(li+1) / Epilogue.
+                    save_jobs.push_back({lmc.park_ffn_pre_va[c], arena + lb.ffn_pre_off, bl.ffn_pre_bytes});
+                }
+                if (!lmc.copy_hbm_batch(dev, save_jobs, /*async_launch=*/true, &lerr)) {
+                    st.ok = false; st.error = lerr; break;
+                }
+                ms_copy += dt_ms(tc0, std::chrono::steady_clock::now());
+                arena_attn_chunk = static_cast<int32_t>(c);
+                arena_hc_chunk   = -1;
+            }
+            if (!st.ok) break;
+            ms_p1 += dt_ms(tp1_0, std::chrono::steady_clock::now());
+
+            // Phase 2 + Phase 3 helper for chunk sub-range `[cbeg, cbeg + ccnt)` (normally `[0, C)` in 1 pass!).
+            auto run_p2_p3_subrange = [&](uint32_t cbeg, uint32_t ccnt, bool is_final_sub) -> bool {
+                const auto tp2_0 = std::chrono::steady_clock::now();
+                uint32_t packed_rows = 0u, act_e = 0u;
+                const auto mc_args = lmc.make_mc_moe_args(
+                    cbeg, ccnt, lm->chunk_active_rows.data(), &packed_rows, &act_e, /*force_sync_chain=*/false);
+                std::string p2_err;
+                if (!active_compact_moe.run_layer(dev, d, *active_cmp, lo.layer_idx, r.rank, r.cfg->world,
+                                                  mc_args.total_rows, &p2_err, &mc_args)) {
+                    lerr = std::move(p2_err);
+                    return false;
+                }
+                total_act_e += act_e;
+                ++total_p2_calls;
+                ms_p2 += dt_ms(tp2_0, std::chrono::steady_clock::now());
+
+                // Phase 3: chunks descending from `cbeg + ccnt - 1` down to `cbeg`.
+                const auto tp3_0 = std::chrono::steady_clock::now();
+                for (uint32_t rev = 0u; rev < ccnt; ++rev) {
+                    const uint32_t c = cbeg + ccnt - 1u - rev;
+                    lm->cur_c                 = c;
+                    lm->cur_moe_rout_va       = mc_args.moe_rout_va;
+                    lm->cur_packed_rows       = packed_rows;
+                    lm->cur_chunk_slot_row_va = lmc.slot_row_va +
+                        uint64_t(c) * uint64_t(lmc.chunk_rows) * uint64_t(lmc.top_k) * sizeof(int32_t);
+
+                    if (arena_attn_chunk != static_cast<int32_t>(c)) {
+                        const auto tc0 = std::chrono::steady_clock::now();
+                        const uint64_t ffn_in_src =
+                            lmc.ffn_in_va + uint64_t(c) * uint64_t(lmc.chunk_rows) * uint64_t(lmc.hidden) * 2ULL;
+                        const std::vector<dw::LayerMajorCopyJob> rest_jobs{
+                            {arena + lb.attn_hc_off, lmc.park_hc_va[c], bl.hc_bytes},
+                            {arena + lb.ffn_in_q8_off, ffn_in_src, bl.ffn_in_bytes},
+                            {arena + lb.ffn_post_off, lmc.park_ffn_post_va[c], bl.ffn_post_bytes},
+                            {arena + lb.ffn_comb_off, lmc.park_ffn_comb_va[c], bl.ffn_comb_bytes},
+                            {arena + lb.topk_ids_off, lmc.park_topk_ids_va[c], bl.topk_ids_bytes},
+                        };
+                        if (!lmc.copy_hbm_batch(dev, rest_jobs, /*async_launch=*/true, &lerr)) {
+                            st.ok = false; st.error = lerr; return false;
+                        }
+                        ms_copy += dt_ms(tc0, std::chrono::steady_clock::now());
+                    }
+                    if (!run_slice(lo.moe_combine_beg, lo.end_op)) return false;
+                    if (r.roce_ksob.ready() && dw::roce_ksob_async_on() && r.roce_ksob.has_inflight()) {
+                        if (!r.roce_ksob.wait_inflight(kRoceFp32TimeoutMs, &lerr)) {
+                            st.ok = false; st.error = lerr; return false;
+                        }
+                    }
+                    arena_attn_chunk = -1;
+
+                    const auto tc0 = std::chrono::steady_clock::now();
+                    std::vector<dw::LayerMajorCopyJob> out_jobs;
+                    out_jobs.reserve(2u);
+                    if (lm->want_tap && c + 1u == C &&
+                        (lo.layer_idx == 36 || lo.layer_idx == 37 || lo.layer_idx == 38)) {
+                        const uint64_t tap_dst = lmc.park_tap_hc_va[static_cast<size_t>(lo.layer_idx - 36)];
+                        if (tap_dst != 0ULL) out_jobs.push_back({tap_dst, arena + lb.hc_off, bl.hc_bytes});
+                    }
+                    if (c == 0u && is_final_sub) {
+                        // Keep chunk 0's L(li).hc hot in arena for L(li+1) Phase 1, and restore chunk 0's ffn_pre!
+                        out_jobs.push_back({arena + lb.ffn_pre_off, lmc.park_ffn_pre_va[0], bl.ffn_pre_bytes});
+                        arena_hc_chunk = 0;
+                    } else {
+                        out_jobs.push_back({lmc.park_hc_va[c], arena + lb.hc_off, bl.hc_bytes});
+                    }
+                    if (!out_jobs.empty() && !lmc.copy_hbm_batch(dev, out_jobs, /*async_launch=*/true, &lerr)) {
+                        st.ok = false; st.error = lerr; return false;
+                    }
+                    ms_copy += dt_ms(tc0, std::chrono::steady_clock::now());
+                }
+                ms_p3 += dt_ms(tp3_0, std::chrono::steady_clock::now());
+                return true;
+            };
+
+            // Try 1 single unpack-once pass over all C chunks; if extreme routing skew exceeds slab cap,
+            // fail-closed split into two sub-batches `[C/2, C)` then `[0, C/2)`.
+            if (!run_p2_p3_subrange(0u, C, /*is_final_sub=*/true)) {
+                if (st.ok && !dev.poisoned() && C >= 2u &&
+                    lerr.find("exceeded slab cap") != std::string::npos) {
+                    lerr.clear();
+                    const uint32_t mid = C / 2u;
+                    if (!run_p2_p3_subrange(mid, C - mid, /*is_final_sub=*/false) ||
+                        !run_p2_p3_subrange(0u, mid, /*is_final_sub=*/true)) {
+                        if (st.ok) { st.ok = false; st.error = lerr; }
+                        break;
+                    }
+                } else {
+                    if (st.ok) { st.ok = false; st.error = lerr; }
+                    break;
+                }
+            }
+        }
+
+        // 3. Epilogue (only chunks requesting logits/greedy/topk) + optional MTP hidden tap restore.
+        if (st.ok) {
+            const auto& last_lb = bl.layers.back();
+            for (uint32_t c = 0u; c < C && st.ok; ++c) {
+                if (!lm->chunks[c].want_logits) continue;
+                lm->cur_c = c;
+                if (arena_hc_chunk != static_cast<int32_t>(c)) {
+                    const std::vector<dw::LayerMajorCopyJob> ep_jobs{
+                        {arena + last_lb.hc_off, lmc.park_hc_va[c], bl.hc_bytes},
+                        {arena + last_lb.ffn_pre_off, lmc.park_ffn_pre_va[c], bl.ffn_pre_bytes},
+                    };
+                    if (!lmc.copy_hbm_batch(dev, ep_jobs, /*async_launch=*/true, &lerr)) {
+                        st.ok = false; st.error = lerr; break;
+                    }
+                    arena_hc_chunk = static_cast<int32_t>(c);
+                }
+                if (!run_slice(sl.epilogue_begin, sl.epilogue_end)) break;
+                if (!lm->read_logits_fn(c, &lerr)) {
+                    st.ok = false; st.error = lerr; break;
+                }
+            }
+            if (st.ok && lm->want_tap && lm->finish_tap_fn) {
+                std::vector<dw::LayerMajorCopyJob> tap_jobs;
+                tap_jobs.reserve(3u);
+                for (const auto& lb : bl.layers) {
+                    if (lb.layer_idx == 36 || lb.layer_idx == 37 || lb.layer_idx == 38) {
+                        const uint64_t src = lmc.park_tap_hc_va[static_cast<size_t>(lb.layer_idx - 36)];
+                        if (src != 0ULL) tap_jobs.push_back({arena + lb.hc_off, src, bl.hc_bytes});
+                    }
+                }
+                if (!lmc.copy_hbm_batch(dev, tap_jobs, /*async_launch=*/false, &lerr) ||
+                    !lm->finish_tap_fn(&lerr)) {
+                    st.ok = false; st.error = lerr;
+                }
+            }
+        }
+        bufs.op_hooks.op_range_begin = 0u;
+        bufs.op_hooks.op_range_end   = 0u;
+        if (st.ok && r.rank == 0u && dw::layer_major_prof_on()) {
+            const double tot_ms = dt_ms(lm_t0, std::chrono::steady_clock::now());
+            std::fprintf(stderr,
+                         "[PROF_LM] chunks=%u layers=%zu p2_calls=%llu avg_act_e=%.1f p1=%.1f p2=%.1f p3=%.1f copy=%.1f tot=%.1f ms\n",
+                         C, sl.layers.size(), static_cast<unsigned long long>(total_p2_calls),
+                         total_p2_calls > 0ULL ? (double(total_act_e) / double(total_p2_calls)) : 0.0,
+                         ms_p1, ms_p2, ms_p3, ms_copy, tot_ms);
+        }
+    }
     d.executor().set_card(nullptr);
     if (st.ok && r.roce_ksob.ready()) r.roce_ksob.log_step_fused_stats_once(d.rows());
     if (mi != nullptr) r.mme_idx.drain_async(r.card.dev());
@@ -8630,12 +9416,27 @@ inline bool plan_buckets(Rank& r, uint32_t max_rows, std::string& err) {
     return ok;
 }
 
+// Drops what bucket `b` keeps of every slot whose shared pages moved since it wrote them: the slot's table template,
+// and the slot of its launch rows (-2: no slot, so the next launch writes them again).
+inline void expire_moved_slots(const Rank& r, BucketPlan& b) {
+    const dw::KvPages* kp = r.cfg->kv_pages;
+    if (kp == nullptr) return;
+    b.slot_epochs.resize(slots_of(r), 0u);
+    for (uint32_t s = 0u; s < slots_of(r); ++s) {
+        if (b.slot_epochs[s] == kp->epoch(s)) continue;
+        b.slot_epochs[s] = kp->epoch(s);
+        b.slot_tables_cache.erase(s);
+        std::replace(b.table_slots.begin(), b.table_slots.end(), static_cast<int32_t>(s), -2);
+    }
+}
+
 // The bucket's tables pointed at each launch row's slot (dw::batch_slot_tables; padding rows reach no block), written
 // only when the launch's slots change. Tracks dirty row ranges, caches per-slot 1-row templates, and stages directly
 // into a persistent map_host() pinned THP buffer when available for zero-copy direct PDMA.
 inline bool point_batch_tables(Rank& r, BucketPlan& b, const std::vector<int32_t>& slots, std::string& err) {
     const size_t nrows = slots.size();
     if (nrows == 0u) return (err = "batch tables: empty slot list", false);
+    expire_moved_slots(r, b);
 
     const bool first_init = (b.table_slots.size() != nrows) || b.table_vas.empty();
     if (!first_init) {
@@ -8659,7 +9460,7 @@ inline bool point_batch_tables(Rank& r, BucketPlan& b, const std::vector<int32_t
         auto it = b.slot_tables_cache.find(sl);
         if (it == b.slot_tables_cache.end()) {
             std::vector<dw::TableWrite> raw;
-            if (!dw::slot_tables(b.views, r.pool, sl, raw, &err)) return false;
+            if (!chat_tables(r, b.views, sl, raw, err)) return false;
             it = b.slot_tables_cache.emplace(sl, std::move(raw)).first;
         }
         last_sl  = static_cast<int64_t>(sl);
@@ -9603,7 +10404,8 @@ inline void prewarm_shared_engram(Rank& r, uint32_t top) {
 }
 
 inline bool batch_inputs(Rank& r, const BatchRow* rows, const Launch& l, const act::ActivationPlan& plan, Inputs& in,
-                         std::string& err, const BatchRow* next_rows = nullptr, const Launch* next_l = nullptr) {
+                         std::string& err, const BatchRow* next_rows = nullptr, const Launch* next_l = nullptr,
+                         bool materialize_in_host = false) {
     async_engram_drain_all(r);
     r.step_in_dev_va.clear();
     r.deferred_l1_hook  = nullptr;
@@ -9660,10 +10462,12 @@ inline bool batch_inputs(Rank& r, const BatchRow* rows, const Launch& l, const a
             // with zero L1 `cv.wait_for` or extra `wait_pdma_cg`, while keeping L14 fully async on `bg_th`.
             const size_t min_defer_l1_bkt  = engram_async_h2d_on() ? 32u : 128u;
             const size_t min_defer_l14_bkt = engram_async_h2d_on() ? 4u : 128u;
-            const bool can_defer_l1 = (layers >= 1u && !t.layer_ids.empty() && t.layer_ids[0] == 1u &&
+            const bool can_defer_l1 = !materialize_in_host &&
+                                      (layers >= 1u && !t.layer_ids.empty() && t.layer_ids[0] == 1u &&
                                        r.driver.graph().spec().num_hidden_layers >= 2u && bkt >= min_defer_l1_bkt &&
                                        has_l0_ffn_ar);
-            const bool can_defer_l14 = (layers == 2u && t.layer_ids.size() == 2u && t.layer_ids[1] == 14u &&
+            const bool can_defer_l14 = !materialize_in_host &&
+                                       (layers == 2u && t.layer_ids.size() == 2u && t.layer_ids[1] == 14u &&
                                         r.driver.graph().spec().num_hidden_layers >= 15u && bkt >= min_defer_l14_bkt &&
                                         has_l13_ffn_ar);
 
@@ -10075,7 +10879,7 @@ inline bool batch_inputs(Rank& r, const BatchRow* rows, const Launch& l, const a
                 for (uint32_t li = 0; li < layers; ++li) {
                     if (pb.name == ("L" + std::to_string(t.layer_ids[li]) + ".eg_rows")) {
                         if (pb.bytes != bkt * row_bytes) { direct_ok = false; break; }
-                        if (dma_slot_dev != 0ULL) {
+                        if (!materialize_in_host && dma_slot_dev != 0ULL) {
                             const bool async_eg = engram_async_h2d_on() && r.card.dev().is_open();
                             const bool use_l1_async =
                                 async_eg && li == 0u && t.layer_ids[0] == 1u &&
@@ -11041,6 +11845,99 @@ inline bool ensure_direct_decode_paged_bucket(Rank& r, uint32_t rows, dw::RankDr
     }
     if (!r.direct_decode.attach_paged_bucket(rows, paged_layers, err)) {
         return false;
+    }
+    // Opt-in Single-Chain In-Chain RoCEv2 AllReduce (`BANZ_DSV41_DD_SINGLE_CHAIN_AR=1`, default 0):
+    // Collapses Attn + RoCE AR + EP4 Ping-Pong FFN + RoCE AR across contiguous spans into minimal
+    // unbroken PreparedChains with all 80 RoCEv2 ARs in-chain (fail-closed to per-layer on any guard).
+    if (r.direct_decode.config().single_chain_ar && rows <= dw::kDdSingleChainMaxRows &&
+        r.roce_ksob.small_ring128_active() && r.direct_decode.ep4_pingpong_active(rows)) {
+        dw::Dsv41KsobAllReduce::KsobInChainHardwareSpec hw{};
+        if (r.roce_ksob.export_inchain_hw_spec(hw)) {
+            dw::DirectDecodeSingleChainArBinding scb{};
+            scb.rank                       = hw.rank;
+            scb.world_size                 = hw.world_size;
+            scb.sm_dcore                   = hw.sm_dcore;
+            scb.provisioned_links          = hw.provisioned_links;
+            scb.single_link_bytes          = hw.single_link_bytes;
+            scb.small_ring128_ready        = hw.small_ring128_ready;
+            scb.tx_sync_cfg                = hw.tx_sync_cfg;
+            scb.has_rwq                    = hw.has_rwq;
+            scb.num_endpoints              = hw.num_endpoints;
+            scb.min_fifo_usable_credits    = hw.min_fifo_usable_credits;
+            for (uint32_t i = 0u; i < hw.num_endpoints && i < dw::kDdSingleChainMaxDoorbells; ++i) {
+                scb.ep_db_fifo_lbw64[i] = hw.ep_db_fifo_lbw64[i];
+                scb.ep_db_dw1[i]        = hw.ep_db_dw1[i];
+            }
+            for (uint32_t b = 0u; b < dw::kDdSingleChainSmallRingBanks; ++b) {
+                scb.small_sob_id[b]    = hw.small_sob_id[b];
+                scb.small_sob_lbw64[b] = hw.small_sob_lbw64[b];
+            }
+            scb.small_rx_peer_stride_bytes = hw.small_rx_peer_stride_bytes;
+            if (hw.bf16_reduce_kernel.valid()) {
+                scb.bf16_reduce_kernel.hbm_va    = hw.bf16_reduce_kernel.dev_va();
+                scb.bf16_reduce_kernel.code_hash = hw.bf16_reduce_kernel.code_hash;
+                scb.bf16_reduce_kernel.small_vlm = hw.bf16_reduce_kernel.small_vlm;
+            }
+            scb.has_engram           = true;
+            scb.has_kv_sources       = true;
+            scb.has_index_sources    = r.cfg->indexer;
+            scb.has_target_taps      = static_cast<bool>(r.tap_sink);
+            scb.max_layers_per_chain = r.direct_decode.config().single_chain_max_layers;
+            scb.prepare_batch_fn = [&r](const uint64_t* src_vas,
+                                        const uint64_t* dst_vas,
+                                        uint32_t num_ars,
+                                        size_t elems_bf16,
+                                        bool direct_rx_mode,
+                                        std::vector<dw::SingleChainArSlotPatch>& out_patches,
+                                        std::string* e) -> bool {
+                std::vector<dw::Dsv41KsobAllReduce::KsobInChainArSlotPatch> raw;
+                if (!r.roce_ksob.prepare_inchain_ar_batch(
+                        src_vas, dst_vas, num_ars, elems_bf16, direct_rx_mode, raw, e)) {
+                    return false;
+                }
+                out_patches.resize(raw.size());
+                for (size_t k = 0u; k < raw.size(); ++k) {
+                    out_patches[k].bank          = raw[k].bank;
+                    out_patches[k].rx_sob_id     = raw[k].rx_sob_id;
+                    out_patches[k].wait_target   = raw[k].wait_target;
+                    out_patches[k].rx_sob_lbw64  = raw[k].rx_sob_lbw64;
+                    out_patches[k].num_doorbells = raw[k].num_doorbells;
+                    for (uint32_t di = 0u; di < raw[k].num_doorbells && di < dw::kDdSingleChainMaxDoorbells; ++di) {
+                        out_patches[k].dw0[di] = raw[k].dw0[di];
+                    }
+                    for (uint32_t rr = 0u; rr < 4u; ++rr) {
+                        out_patches[k].rank_rx_va[rr] = raw[k].rank_rx_va[rr];
+                    }
+                    out_patches[k].peers_base_va = raw[k].peers_base_va;
+                }
+                return true;
+            };
+            scb.commit_target_fn = [&r](const std::vector<dw::SingleChainArSlotPatch>& patches) {
+                std::vector<dw::Dsv41KsobAllReduce::KsobInChainArSlotPatch> raw(patches.size());
+                for (size_t k = 0u; k < patches.size(); ++k) raw[k].bank = patches[k].bank;
+                r.roce_ksob.record_inchain_ar_batch_target(raw, r.card.dev().last_async_chain_target());
+            };
+            scb.abort_collective_fn = [&r](const std::string& why) {
+                r.roce_ksob.signal_external_abort(why);
+            };
+            std::string sc_err;
+            if (r.direct_decode.attach_single_chain_ar(scb, &sc_err, rows)) {
+                if (r.rank == 0u) {
+                    std::fprintf(stderr,
+                                 "[DIRECT] single_chain_ar=on b=%u segments=%u inchain_ars=80 "
+                                 "mme_hbm_kib=%.1f tpc_host_kib=%.1f direct_rx=%d\n",
+                                 rows,
+                                 r.direct_decode.single_chain_segment_count(rows),
+                                 static_cast<double>(r.direct_decode.single_chain_mme_hbm_bytes(rows)) / 1024.0,
+                                 static_cast<double>(r.direct_decode.single_chain_tpc_host_bytes(rows)) / 1024.0,
+                                 r.direct_decode.config().direct_rx_ar ? 1 : 0);
+                }
+            } else if (r.rank == 0u) {
+                std::fprintf(stderr,
+                             "[DIRECT] single_chain_ar=off b=%u reason=%s\n",
+                             rows, sc_err.empty() ? "attach declined" : sc_err.c_str());
+            }
+        }
     }
     if (const dw::DirectDecodeBucketState* attached = r.direct_decode.bucket_state(rows);
         attached != nullptr && attached->mme_attn_active && r.rank == 0u) {
@@ -14569,6 +15466,302 @@ inline dw::Cp4RunStatus try_run_cp4_prefill(
     return dw::Cp4RunStatus::kHandled;
 }
 
+// Layer-Major multi-chunk prefill (`BANZ_DSV41_LAYER_MAJOR_PREFILL=1`):
+// unpacks all 96 local MXFP4 routed experts ONCE per layer across C chunks (up to 4x fewer MoE unpacks)
+// while preserving 100% bit-exact KV ring/tail/compressed causality, Engram state, and MTP hidden taps.
+inline dw::Cp4RunStatus try_run_layer_major_prefill(Rank& r,
+                                                    const BatchRow* rows,
+                                                    size_t n,
+                                                    uint32_t padded,
+                                                    std::vector<std::vector<float>>& out,
+                                                    std::string& err,
+                                                    std::vector<RankArgmax>* argmax_out,
+                                                    std::vector<RankTopkRow>* topk_out) {
+    if (!dw::layer_major_prefill_on() || r.cfg == nullptr || !r.card.dev().is_open() ||
+        !dw::compact_moe_mme_on() || n <= size_t(r.chunk)) {
+        return dw::Cp4RunStatus::kFallbackTp4;
+    }
+
+    // 1. Pure-CPU eligibility & chunk partition check (ZERO state mutation before all checks pass).
+    std::vector<dw::LayerMajorChunkRowDesc> descs(n);
+    for (size_t i = 0u; i < n; ++i) {
+        descs[i].slot_id     = rows[i].slot_id;
+        descs[i].pos         = rows[i].position;
+        descs[i].rope_pos    = rows[i].rope_position;
+        descs[i].tree_meta   = rows[i].tree_meta;
+        descs[i].has_embed   = (rows[i].embed != nullptr);
+        descs[i].want_logits = rows[i].want_logits ||
+                               (argmax_out != nullptr && rows[i].want_greedy) ||
+                               (topk_out != nullptr && rows[i].want_topk);
+        descs[i].want_tap    = rows[i].want_tap;
+    }
+    const dw::LayerMajorChunkPlan plan = dw::plan_layer_major_chunks(
+        descs.data(), n, r.chunk, dw::layer_major_max_chunks(), slots_of(r), padded);
+    if (!plan.eligible) return dw::Cp4RunStatus::kFallbackTp4;
+
+    // Verify chunk_limits accepts r.chunk chunks for this slot (no serial fallback rows).
+    const BatchSplit split = split_rows(rows, plan.covered_rows, slots_of(r));
+    if (!split.serial.empty()) return dw::Cp4RunStatus::kFallbackTp4;
+    const ChunkLimits clim = chunk_limits(r.views, r.chunk, r.max_bucket);
+    if (clim.chunk < r.chunk) return dw::Cp4RunStatus::kFallbackTp4;
+
+    std::string berr;
+    BucketPlan* bp = bucket_of(r, r.chunk, berr);
+    if (bp == nullptr || bp->driver.traces_batch_diff()) return dw::Cp4RunStatus::kFallbackTp4;
+
+    const dw::LayerMajorOpSlices* slices = r.layer_major_prefill.get_op_slices(bp->driver, bp->arena);
+    if (slices == nullptr) return dw::Cp4RunStatus::kFallbackTp4;
+    const dw::LayerMajorBufferLayout* layout =
+        r.layer_major_prefill.get_buffer_layout(bp->driver, bp->arena, *slices);
+    if (layout == nullptr) return dw::Cp4RunStatus::kFallbackTp4;
+
+    banz::LiveStepBuffers& bufs = bp->driver.step_buffers(bp->arena);
+    dw::CompactMoePlanIndex* cmp = r.compact_moe.plan_for(
+        r.card.dev(), bp->driver, bp->arena, bufs, r.cfg->elfs, r.rank, r.cfg->world);
+    if (cmp == nullptr || !cmp->tight_m_ready || !cmp->use_fp8 || cmp->owner.tp_sharded || cmp->layers.empty()) {
+        return dw::Cp4RunStatus::kFallbackTp4;
+    }
+    for (const auto& lo : slices->layers) {
+        if (lo.layer_idx < 0 || static_cast<size_t>(lo.layer_idx) >= cmp->layer_mask.size() ||
+            cmp->layer_mask[static_cast<size_t>(lo.layer_idx)] == 0u) {
+            return dw::Cp4RunStatus::kFallbackTp4;
+        }
+    }
+
+    const auto& lp0 = cmp->layers.begin()->second;
+    const uint32_t hidden = lp0.hidden;
+    const uint32_t inter  = lp0.inter;
+    const uint32_t top_k  = lp0.top_k;
+    const bool want_tap = (r.tap_sink != nullptr) && [&]() {
+        const size_t last_beg = size_t(plan.num_chunks - 1u) * size_t(plan.chunk_rows);
+        for (size_t i = last_beg; i < plan.covered_rows; ++i) {
+            if (rows[i].want_tap) return true;
+        }
+        return false;
+    }();
+
+    std::string serr;
+    if (!r.layer_major_prefill.ensure_ready(r.card.dev(), r.compact_moe, *layout,
+                                            plan.num_chunks, plan.chunk_rows, hidden, inter, top_k,
+                                            want_tap, r.rank, &serr)) {
+        if (r.rank == 0u) {
+            std::fprintf(stderr, "[WARN] dsv41 layer_major_prefill: declined (%s)\n", serr.c_str());
+        }
+        return dw::Cp4RunStatus::kFallbackTp4;
+    }
+
+    // 2. All preconditions verified -> prepare C chunk Inputs sequentially (monotonic Engram state).
+    LayerMajorExecState lm{};
+    lm.slices            = slices;
+    lm.layout            = layout;
+    lm.cmp               = cmp;
+    lm.chunk_active_rows = plan.chunk_active_rows;
+    lm.want_tap          = want_tap;
+    lm.chunks.resize(plan.num_chunks);
+
+    const auto& aplan = bp->driver.activation_plan();
+    uint32_t logit_chunks_cnt = 0u;
+    uint32_t single_logit_c   = 0u;
+    for (uint32_t c = 0u; c < plan.num_chunks; ++c) {
+        auto& ck       = lm.chunks[c];
+        const size_t beg = size_t(c) * size_t(plan.chunk_rows);
+        const size_t cnt = plan.chunk_active_rows[c];
+        ck.bucket        = plan.chunk_rows;
+        ck.active_rows   = plan.chunk_active_rows[c];
+        ck.want_logits   = (plan.chunk_want_logits[c] != 0u);
+        if (ck.want_logits) {
+            ++logit_chunks_cnt;
+            single_logit_c = c;
+        }
+        ck.at.resize(cnt);
+        for (size_t j = 0u; j < cnt; ++j) ck.at[j] = beg + j;
+        Launch l_tmp{ck.at, ck.bucket};
+        ck.positions = launch_positions(rows, l_tmp);
+        ck.row_slots = launch_slots(rows, l_tmp);
+        ck.max_pos   = -1;
+        for (int32_t pv : ck.positions) {
+            if (pv > ck.max_pos) ck.max_pos = pv;
+        }
+        if (!batch_inputs(r, rows, l_tmp, aplan, ck.in, err, nullptr, nullptr, /*materialize_in_host=*/true)) {
+            if (r.rank == 0u && r.reduce != nullptr) SharedEngramState::for_crew(r.reduce)->join_prefetch();
+            return dw::Cp4RunStatus::kError;
+        }
+    }
+
+    // Slim LM head hint when at most one chunk requests logits (standard cold prompt prefill).
+    LmHeadHint lm_hint{};
+    const LmHeadHint* lm_hint_ptr = nullptr;
+    if (skip_prefill_lm_head_on() && logit_chunks_cnt <= 1u) {
+        lm_hint.active = true;
+        if (logit_chunks_cnt == 1u) {
+            const Launch l_log{lm.chunks[single_logit_c].at, lm.chunks[single_logit_c].bucket};
+            lm_hint.runs = logit_runs(rows, l_log, argmax_out != nullptr, topk_out != nullptr);
+        }
+        lm_hint_ptr = &lm_hint;
+    }
+
+    // Point block tables once for chunk 0 (full chunk); refresh only when active row count changes.
+    uint32_t last_bt_active_rows = UINT32_MAX;
+    auto ensure_chunk_bt = [&](uint32_t c, std::string* e) -> bool {
+        if (lm.chunks[c].active_rows == last_bt_active_rows) return true;
+        std::string terr;
+        if (!point_batch_tables(r, *bp, lm.chunks[c].row_slots, terr)) {
+            if (e) *e = std::move(terr);
+            return false;
+        }
+        last_bt_active_rows = lm.chunks[c].active_rows;
+        return true;
+    };
+    {
+        std::string terr;
+        if (!ensure_chunk_bt(0u, &terr)) {
+            err = std::move(terr);
+            return dw::Cp4RunStatus::kError;
+        }
+    }
+
+    auto put_input_keys = [&](uint32_t c, const std::vector<std::string>& keys, std::string* e) -> bool {
+        const auto& cin = lm.chunks[c].in;
+        std::vector<ct::Card::PutSlice> slices_put;
+        slices_put.reserve(keys.size());
+        for (const std::string& k : keys) {
+            const auto iit = cin.find(k);
+            if (iit == cin.end() || iit->second.empty()) continue;
+            const act::PlannedBuffer* pb = aplan.find(k);
+            if (pb == nullptr || pb->bytes != iit->second.size()) continue;
+            slices_put.push_back(ct::Card::PutSlice{bp->arena + pb->offset, iit->second.data(),
+                                                    iit->second.size(), 0ULL});
+        }
+        if (slices_put.empty()) return true;
+        std::string perr;
+        if (!r.card.put_batch(slices_put, perr)) {
+            if (e) *e = std::move(perr);
+            return false;
+        }
+        return true;
+    };
+
+    // Pre-cache all csa_positions buffer names per layer so Phase 1 never scans `aplan` per layer.
+    std::unordered_map<int32_t, std::string> csa_pos_key_by_layer;
+    for (const dw::DenseKvVa& kv : r.views.kv) {
+        if (kv.ratio > 0u) {
+            csa_pos_key_by_layer[kv.layer] = "L" + std::to_string(kv.layer) + ".csa_positions";
+        }
+    }
+
+    lm.upload_prologue_fn = [&](uint32_t c, std::string* e) -> bool {
+        return put_input_keys(c, {"step.token_ids", "step.ffn_pre", "step.is_image", "step.eg_keep"}, e);
+    };
+    lm.prepare_phase1_fn = [&](uint32_t c, const dw::LayerMajorLayerBufs& lb, bool mme_attn_all_kv,
+                               std::string* e) -> bool {
+        if (!ensure_chunk_bt(c, e)) return false;
+        std::string merr;
+        const bool defer_meta = mme_attn_all_kv && dw::mme_attn_on() && r.cfg->indexer;
+        if (!write_batch_meta(r, *bp, lm.chunks[c].positions, merr, defer_meta, nullptr)) {
+            if (e) *e = std::move(merr);
+            return false;
+        }
+        if (dw::mme_attn_on() && bp->slab != nullptr) {
+            r.mme_attn.begin_step();
+            r.mme_attn.set_host_row_slots(lm.chunks[c].row_slots.data(), lm.chunks[c].row_slots.size());
+            for (size_t i = 0u; i < bp->views.kv.size(); ++i) {
+                const auto& sl = bp->slab->slice(i);
+                r.mme_attn.set_host_seq_meta(
+                    bp->views.kv[i].meta_va,
+                    reinterpret_cast<const int32_t*>(bp->slab->data() + sl.seq_meta_offset),
+                    sl.seq_meta_bytes / sizeof(int32_t));
+                const bool is_src = (i < r.list_slice.size() && r.list_slice[i] == i);
+                if (is_src && sl.mask_bytes > 0u) {
+                    r.mme_attn.set_host_mask_list(
+                        bp->views.kv[i].mask_va,
+                        reinterpret_cast<const int32_t*>(bp->slab->data() + sl.mask_offset),
+                        sl.mask_bytes / sizeof(int32_t));
+                }
+            }
+        }
+        if (dw::mme_indexer_on() && r.cfg->indexer) {
+            r.mme_indexer.begin_step();
+        }
+        if (dw::mme_idx_on() && r.cfg->indexer) {
+            r.mme_idx.begin_step();
+            r.mme_idx.set_host_row_slots(lm.chunks[c].row_slots.data(), lm.chunks[c].row_slots.size());
+        }
+        std::vector<std::string> keys{"step.positions", "step.row_slots", "step.is_image", "step.eg_keep"};
+        if (const auto cit = csa_pos_key_by_layer.find(lb.layer_idx); cit != csa_pos_key_by_layer.end()) {
+            keys.push_back(cit->second);
+        }
+        if (lb.has_engram) {
+            keys.push_back("L" + std::to_string(lb.layer_idx) + ".eg_rows");
+        }
+        return put_input_keys(c, keys, e);
+    };
+    lm.read_logits_fn = [&](uint32_t c, std::string* e) -> bool {
+        const Launch l_c{lm.chunks[c].at, lm.chunks[c].bucket};
+        std::string rerr;
+        if (!read_batch_logits(r, *bp, rows, l_c, out, rerr, argmax_out, topk_out)) {
+            if (e) *e = std::move(rerr);
+            return false;
+        }
+        return true;
+    };
+    if (want_tap && r.tap_sink) {
+        lm.finish_tap_fn = [&](std::string* e) -> bool {
+            const uint32_t c_last = plan.num_chunks - 1u;
+            const Launch l_last{lm.chunks[c_last].at, lm.chunks[c_last].bucket};
+            std::string terr;
+            if (!r.tap_sink(bp->driver, bp->arena, launch_tap_rows(rows, l_last), terr)) {
+                if (e) *e = std::move(terr);
+                return false;
+            }
+            return true;
+        };
+    }
+
+    // Seed initial `bp->slab` with chunk 0 metadata so `execute_on`'s pre-loop `mme_attn` / `step_has_tree_meta`
+    // inspection sees valid non-tree metadata.
+    if (!write_batch_meta(r, *bp, lm.chunks[0].positions, err,
+                          /*defer_meta_h2d=*/dw::mme_attn_on() && r.cfg->indexer, nullptr)) {
+        return dw::Cp4RunStatus::kError;
+    }
+
+    static bool logged_active_lm = false;
+    if (!logged_active_lm && r.rank == 0u) {
+        logged_active_lm = true;
+        std::fprintf(stderr,
+                     "[INFO] dsv41 layer_major_prefill: active (n=%zu, chunks=%u x %u, covered=%u, tail=%u, "
+                     "layers=%zu, step_shared_tp4=%u)\n",
+                     n, plan.num_chunks, plan.chunk_rows, plan.covered_rows, plan.tail_rows,
+                     slices->layers.size(), dw::step_shared_tp4_on() ? 1u : 0u);
+    }
+
+    if (!execute_on(r, bp->driver, bp->arena, lm.chunks[0].in, collective_on(r, bp->driver, bp->arena), err,
+                    lm_hint_ptr, nullptr, false, nullptr, &lm)) {
+        if (r.rank == 0u && r.reduce != nullptr) SharedEngramState::for_crew(r.reduce)->join_prefetch();
+        return dw::Cp4RunStatus::kError;
+    }
+
+    // Hand off any small remainder (<= chunk_rows / 2) to standard step_batched cleanly.
+    if (plan.tail_rows > 0u) {
+        std::vector<std::vector<float>> tail_out(plan.tail_rows);
+        std::vector<RankArgmax>         tail_am;
+        std::vector<RankTopkRow>        tail_tk;
+        if (argmax_out != nullptr) tail_am.assign(plan.tail_rows, RankArgmax{});
+        if (topk_out != nullptr) tail_tk.assign(plan.tail_rows, RankTopkRow{});
+        if (!step_batched(r, rows + plan.covered_rows, plan.tail_rows, 0u, tail_out, err,
+                          argmax_out != nullptr ? &tail_am : nullptr,
+                          topk_out != nullptr ? &tail_tk : nullptr)) {
+            return dw::Cp4RunStatus::kError;
+        }
+        for (uint32_t j = 0u; j < plan.tail_rows; ++j) {
+            const size_t dst_i = size_t(plan.covered_rows) + j;
+            if (dst_i < out.size()) out[dst_i] = std::move(tail_out[j]);
+            if (argmax_out != nullptr && dst_i < argmax_out->size()) (*argmax_out)[dst_i] = tail_am[j];
+            if (topk_out != nullptr && dst_i < topk_out->size()) (*topk_out)[dst_i] = tail_tk[j];
+        }
+    }
+    return dw::Cp4RunStatus::kHandled;
+}
+
 // Several rows in batched launches, each slot's prefill rows in pieces within chunk_limits (with or without the card
 // indexer, at any position): rows whose slot may not run batched (chunk_refusal) step alone after the launches (slots
 // are independent, each slot's rows keep their order) and count one fallback a step.
@@ -14578,9 +15771,18 @@ inline bool step_batched(Rank& r, const BatchRow* rows, size_t n, uint32_t padde
                          const BatchRow* next_hint_rows, size_t next_hint_n) {
     const uint32_t positions = std::max(r.cfg->positions, kWindow);
     if (!check_rows(rows, n, slots_of(r), positions, err)) return false;
+    for (size_t i = 0; i < n; ++i) {
+        if (!position_mapped(r, rows[i].slot_id, rows[i].position, err)) return false;
+    }
     if (r.cp4_prefill.is_ready() && r.cp4_live.ready && n >= r.cp4_prefill.config().min_tokens) {
         const dw::Cp4RunStatus st =
             try_run_cp4_prefill(r, rows, n, padded, positions, out, err, argmax_out, topk_out);
+        if (st == dw::Cp4RunStatus::kHandled) return true;
+        if (st == dw::Cp4RunStatus::kError) return false;
+    }
+    if (dw::layer_major_prefill_on() && n > size_t(r.chunk)) {
+        const dw::Cp4RunStatus st =
+            try_run_layer_major_prefill(r, rows, n, padded, out, err, argmax_out, topk_out);
         if (st == dw::Cp4RunStatus::kHandled) return true;
         if (st == dw::Cp4RunStatus::kError) return false;
     }
@@ -15303,6 +16505,7 @@ inline bool try_direct_mtp_dspark_commit_batch(Rank& r, const std::vector<MtpCom
     creq.tap_src_va   = live.commit_tap_va[buf_idx];
     creq.kv_pos_va    = live.commit_pos_va[buf_idx];
     creq.row_slots_va = live.commit_slots_va[buf_idx];
+    creq.commit_slot  = buf_idx; // Disjoint Host-ECB image matching commit_*_va[buf_idx] (0 races!)
     creq.sync_after   = false; // FIFO ordered on compute0; zero host drains!
     dw::direct_mtp::DirectMtpDSparkCommitResult cres{};
     std::string derr;
@@ -15333,13 +16536,104 @@ inline bool try_direct_mtp_dspark_commit_single(Rank& r, uint32_t slot, int32_t 
     return try_direct_mtp_dspark_commit_batch(r, rows, used, err);
 }
 
+// Commit oracle helper (BANZ_DSV41_DIRECT_MTP_ORACLE=1): reads back the exact KV ring rows written
+// across all 3 DSpark stages so DirectMTP commit can be verified against StepExecutor commit on live HBM.
+inline bool direct_mtp_read_commit_kv_snapshot(Rank& r, const std::vector<MtpCommitRow>& items,
+                                               std::array<std::vector<uint16_t>, 3>& out,
+                                               std::string& err) {
+    const auto& live = r.direct_mtp_live;
+    const auto& dims = r.direct_mtp.dims();
+    const auto& dw_w = r.direct_mtp.dspark_weights();
+    const size_t kv_dim    = dims.kv_lora_rank;
+    const size_t row_bytes = kv_dim * sizeof(uint16_t);
+    if (live.host_mailbox_dev_va == 0ULL || live.host_mailbox_ptr == nullptr ||
+        live.host_mailbox_bytes < row_bytes) {
+        return false;
+    }
+    for (uint32_t s = 0u; s < dw::direct_mtp::kDirectMtpDSparkStages; ++s) {
+        const auto& st      = dw_w.stages[s];
+        const uint32_t ring = (st.kv_ring > 0u) ? st.kv_ring : dims.kv_ring;
+        out[s].assign(items.size() * kv_dim, 0u);
+        for (size_t j = 0u; j < items.size(); ++j) {
+            if (items[j].position < 0 || items[j].slot >= st.kv_slots) continue;
+            const uint32_t rr = static_cast<uint32_t>(items[j].position) % ring;
+            const uint64_t elem_off =
+                uint64_t(items[j].slot) * st.kv_slot_elem_stride + uint64_t(rr) * kv_dim;
+            const uint64_t va = st.win_kv_base_va + elem_off * sizeof(uint16_t);
+            if (!r.card.dev().memcpy_d2h(live.host_mailbox_dev_va, va, row_bytes, nullptr, &err)) {
+                return false;
+            }
+            std::memcpy(out[s].data() + j * kv_dim, live.host_mailbox_ptr, row_bytes);
+        }
+    }
+    return true;
+}
+
+inline void direct_mtp_log_commit_oracle_diff(uint32_t call_id, size_t n_rows,
+                                              const std::array<std::vector<uint16_t>, 3>& d_kv,
+                                              const std::array<std::vector<uint16_t>, 3>& s_kv) noexcept {
+    auto bf16_to_f32 = [](uint16_t b) noexcept -> float {
+        const uint32_t u = uint32_t(b) << 16u;
+        float f = 0.0f;
+        std::memcpy(&f, &u, sizeof(f));
+        return f;
+    };
+    auto bf16_ord = [](uint16_t b) noexcept -> int32_t {
+        return (b & 0x8000u) ? (0x8000 - int32_t(b & 0x7FFFu)) : (0x8000 + int32_t(b));
+    };
+    std::fprintf(stderr, "[DIRECT_MTP_COMMIT_VS_STEPEX] rank=0 call=%u rows=%zu", call_id, n_rows);
+    for (uint32_t s = 0u; s < dw::direct_mtp::kDirectMtpDSparkStages; ++s) {
+        float    max_diff = 0.0f;
+        uint32_t max_ulp  = 0u;
+        uint32_t nan_cnt  = 0u;
+        const size_t n = std::min(d_kv[s].size(), s_kv[s].size());
+        for (size_t i = 0u; i < n; ++i) {
+            const uint16_t a = d_kv[s][i];
+            const uint16_t b = s_kv[s][i];
+            const float fa = bf16_to_f32(a);
+            const float fb = bf16_to_f32(b);
+            if (!std::isfinite(fa) || !std::isfinite(fb)) {
+                if (a != b) ++nan_cnt;
+                continue;
+            }
+            max_diff = std::max(max_diff, std::fabs(fa - fb));
+            const uint32_t ulp = static_cast<uint32_t>(std::abs(bf16_ord(a) - bf16_ord(b)));
+            max_ulp = std::max(max_ulp, ulp);
+        }
+        std::fprintf(stderr, " s%u(diff=%.6f ulp=%u nan=%u)", s, max_diff, max_ulp, nan_cnt);
+    }
+    std::fprintf(stderr, "\n");
+}
+
 // Batched multi-slot hidden tap commit: packs up to `kMtpCommitRows.back()` (64) mixed-slot `{slot, pos, tap}` rows
 // into one flat launch (padding rows get pos=-1, slot=-1 so kv_win_write and rope skip them safely).
 inline bool mtp_commit_batch(Rank& r, const std::vector<MtpCommitRow>& items, std::string& err) {
     if (items.empty()) return true;
+    static const bool kCommitOracle = []() noexcept {
+        const char* v = std::getenv("BANZ_DSV41_DIRECT_MTP_ORACLE");
+        return v != nullptr && v[0] == '1';
+    }();
+    bool oracle_commit_cmp = false;
+    uint32_t oracle_commit_call = 0u;
+    std::array<std::vector<uint16_t>, 3> direct_kv_snap{};
     bool direct_used = false;
-    if (try_direct_mtp_dspark_commit_batch(r, items, direct_used, err)) return true;
-    if (direct_used) return false;
+    if (try_direct_mtp_dspark_commit_batch(r, items, direct_used, err)) {
+        if (kCommitOracle && r.mtp != nullptr && commit_plan(*r.mtp, uint32_t(items.size())) != nullptr) {
+            static thread_local uint32_t s_commit_batch_cmp = 0u;
+            if (s_commit_batch_cmp < 3u) {
+                std::string werr;
+                if (r.card.dev().wait_chain(&werr, r.direct_mtp.config().chain_timeout_ms)) {
+                    r.direct_mtp_live.commit_inflight = 0u;
+                    if (direct_mtp_read_commit_kv_snapshot(r, items, direct_kv_snap, werr)) {
+                        oracle_commit_call = s_commit_batch_cmp++;
+                        oracle_commit_cmp  = true;
+                    }
+                }
+            }
+        }
+        if (!oracle_commit_cmp) return true;
+    }
+    if (!oracle_commit_cmp && direct_used) return false;
     MtpPlan* p = r.mtp == nullptr ? nullptr : commit_plan(*r.mtp, uint32_t(items.size()));
     if (p == nullptr) {
         return (err = "DSpark batch commit of " + std::to_string(items.size()) + " rows has no plan", false);
@@ -15378,7 +16672,15 @@ inline bool mtp_commit_batch(Rank& r, const std::vector<MtpCommitRow>& items, st
             slot_i[j] = -1;
         }
     }
-    return execute_on(r, p->driver, p->arena, in, collective_on(r, p->driver, p->arena), err);
+    if (!execute_on(r, p->driver, p->arena, in, collective_on(r, p->driver, p->arena), err)) return false;
+    if (oracle_commit_cmp && r.rank == 0u) {
+        std::array<std::vector<uint16_t>, 3> stepex_kv_snap{};
+        std::string serr;
+        if (direct_mtp_read_commit_kv_snapshot(r, items, stepex_kv_snap, serr)) {
+            direct_mtp_log_commit_oracle_diff(oracle_commit_call, items.size(), direct_kv_snap, stepex_kv_snap);
+        }
+    }
+    return true;
 }
 
 // Direct flat step input packing for a batched multi-slot DSpark draft launch (avoids per-row maps & merge_rows).
@@ -15436,15 +16738,52 @@ inline bool mtp_draft_batch_inputs(const MtpPlan& d, uint32_t hc, uint32_t slots
 // `n` hidden tap rows (`tap`, {n, taps x hidden} BF16) of chat slot `slot` from position `first` committed into
 // every stage's ring: one launch of the smallest commit plan holding them (at most the largest).
 inline bool mtp_commit(Rank& r, uint32_t slot, int32_t first, uint32_t n, const uint16_t* tap, std::string& err) {
+    static const bool kCommitOracleS = []() noexcept {
+        const char* v = std::getenv("BANZ_DSV41_DIRECT_MTP_ORACLE");
+        return v != nullptr && v[0] == '1';
+    }();
+    bool oracle_commit_cmp = false;
+    uint32_t oracle_commit_call = 0u;
+    std::vector<MtpCommitRow> oracle_items;
+    std::array<std::vector<uint16_t>, 3> direct_kv_snap{};
     bool direct_used = false;
-    if (try_direct_mtp_dspark_commit_single(r, slot, first, n, tap, direct_used, err)) return true;
-    if (direct_used) return false;
+    if (try_direct_mtp_dspark_commit_single(r, slot, first, n, tap, direct_used, err)) {
+        if (kCommitOracleS && r.mtp != nullptr && commit_plan(*r.mtp, n) != nullptr && n > 0u && tap != nullptr) {
+            static thread_local uint32_t s_commit_single_cmp = 0u;
+            if (s_commit_single_cmp < 3u) {
+                const size_t width = r.direct_mtp.dims().concat_hidden;
+                oracle_items.reserve(n);
+                for (uint32_t j = 0u; j < n; ++j) {
+                    oracle_items.push_back(MtpCommitRow{slot, first + int32_t(j), tap + size_t(j) * width});
+                }
+                std::string werr;
+                if (r.card.dev().wait_chain(&werr, r.direct_mtp.config().chain_timeout_ms)) {
+                    r.direct_mtp_live.commit_inflight = 0u;
+                    if (direct_mtp_read_commit_kv_snapshot(r, oracle_items, direct_kv_snap, werr)) {
+                        oracle_commit_call = s_commit_single_cmp++;
+                        oracle_commit_cmp  = true;
+                    }
+                }
+            }
+        }
+        if (!oracle_commit_cmp) return true;
+    }
+    if (!oracle_commit_cmp && direct_used) return false;
     MtpPlan* p = r.mtp == nullptr ? nullptr : commit_plan(*r.mtp, n);
     if (p == nullptr) return (err = "DSpark commit of " + std::to_string(n) + " rows has no plan", false);
     Inputs         in;
     const uint32_t hc = p->driver.graph().spec().residual.hc_mult;
-    return mtp_tables(r, *p, slot, err) && mtp_commit_inputs(*p, hc, slot, first, n, tap, in, err) &&
-           execute_on(r, p->driver, p->arena, in, collective_on(r, p->driver, p->arena), err);
+    const bool ok = mtp_tables(r, *p, slot, err) && mtp_commit_inputs(*p, hc, slot, first, n, tap, in, err) &&
+                    execute_on(r, p->driver, p->arena, in, collective_on(r, p->driver, p->arena), err);
+    if (ok && oracle_commit_cmp && r.rank == 0u) {
+        std::array<std::vector<uint16_t>, 3> stepex_kv_snap{};
+        std::string serr;
+        if (direct_mtp_read_commit_kv_snapshot(r, oracle_items, stepex_kv_snap, serr)) {
+            direct_mtp_log_commit_oracle_diff(oracle_commit_call, oracle_items.size(), direct_kv_snap,
+                                              stepex_kv_snap);
+        }
+    }
+    return ok;
 }
 
 // Every rank's draft logits shard (`shards` in rank order, kMtpDraftRows rows of its vocab shard, row major as
@@ -15677,19 +17016,41 @@ inline bool try_direct_mtp_dspark_draft_topk(Rank& r, uint32_t active_rows, cons
         return false;
     }
     r.direct_mtp.sync_kernel_epoch(r.card.dev().kernel_epoch());
+    auto drain_commit_on_decline = [&]() noexcept {
+        if (r.direct_mtp_live.commit_inflight != 0u) {
+            std::string werr;
+            (void)r.card.dev().wait_chain(&werr, r.direct_mtp.config().chain_timeout_ms);
+            r.direct_mtp_live.commit_inflight = 0u;
+        }
+    };
     const auto& cfg  = r.direct_mtp.config();
     const auto& dims = r.direct_mtp.dims();
-    if (!cfg.dspark_use_topk64 || k == 0u || k > dw::direct_mtp::kDirectMtpDSparkTopk64) return false;
-    if (meta.size() != 4u * size_t(active_rows) || list.size() != size_t(list_width) * active_rows) return false;
+    if (!cfg.dspark_use_topk64 || k == 0u || k > dw::direct_mtp::kDirectMtpDSparkTopk64) {
+        drain_commit_on_decline();
+        return false;
+    }
+    if (meta.size() != 4u * size_t(active_rows) || list.size() != size_t(list_width) * active_rows) {
+        drain_commit_on_decline();
+        return false;
+    }
 
     const uint32_t bucket = dw::direct_mtp::select_dspark_draft_bucket(active_rows, cfg.dspark_max_draft_rows);
-    if (bucket == 0u || !r.direct_mtp.has_dspark_draft_bucket(bucket)) return false;
+    if (bucket == 0u || !r.direct_mtp.has_dspark_draft_bucket(bucket)) {
+        drain_commit_on_decline();
+        return false;
+    }
 
-    // Single-slot invariant: `mla_qk_w256_bf16` (`batch=1`) shares one stage KV ring base across all rows in a call.
+    // Single-slot invariant: `mla_qk_w256_f32` (`batch=1`) shares one stage KV ring base across all rows in a call.
     const int32_t slot0 = row_slots[0];
-    if (slot0 < 0 || static_cast<uint32_t>(slot0) >= dims.kv_slots) return false;
+    if (slot0 < 0 || static_cast<uint32_t>(slot0) >= dims.kv_slots) {
+        drain_commit_on_decline();
+        return false;
+    }
     for (uint32_t j = 1u; j < active_rows; ++j) {
-        if (row_slots[j] != slot0) return false;
+        if (row_slots[j] != slot0) {
+            drain_commit_on_decline();
+            return false;
+        }
     }
 
     auto& live = r.direct_mtp_live;
@@ -15703,6 +17064,11 @@ inline bool try_direct_mtp_dspark_draft_topk(Rank& r, uint32_t active_rows, cons
     live.scratch_win_mask.assign(size_t(bucket) * win_cap, uint16_t{0xFF80u}); // BF16 -inf
     live.scratch_pre_mix.assign(size_t(bucket) * dims.hc_mult, 0.0f);
     for (uint32_t j = 0u; j < bucket; ++j) live.scratch_pre_mix[j] = 1.0f; // copy 0 = 1.0f (row-fastest)
+    live.scratch_id_comb.assign(size_t(bucket) * dims.hc_mult * dims.hc_mult, 0.0f);
+    for (uint32_t c = 0u; c < dims.hc_mult; ++c) {
+        const size_t base_c = size_t(c * dims.hc_mult + c) * bucket;
+        for (uint32_t j = 0u; j < bucket; ++j) live.scratch_id_comb[base_c + j] = 1.0f;
+    }
 
     for (uint32_t q = 0u; q < active_rows; ++q) {
         live.scratch_tok[q]   = tok_ids[q];
@@ -15720,11 +17086,12 @@ inline bool try_direct_mtp_dspark_draft_topk(Rank& r, uint32_t active_rows, cons
     }
 
     const std::vector<ct::Card::PutSlice> slices = {
-        {ws.token_ids_va, live.scratch_tok.data(),      live.scratch_tok.size() * sizeof(int32_t),      0ULL},
-        {ws.positions_va, live.scratch_pos.data(),      live.scratch_pos.size() * sizeof(int32_t),      0ULL},
-        {ws.row_slots_va, live.scratch_slots.data(),    live.scratch_slots.size() * sizeof(int32_t),    0ULL},
-        {ws.win_mask_va,  live.scratch_win_mask.data(), live.scratch_win_mask.size() * sizeof(uint16_t), 0ULL},
-        {ws.pre_mix_va,   live.scratch_pre_mix.data(),  live.scratch_pre_mix.size() * sizeof(float),    0ULL},
+        {ws.token_ids_va,   live.scratch_tok.data(),      live.scratch_tok.size() * sizeof(int32_t),      0ULL},
+        {ws.positions_va,   live.scratch_pos.data(),      live.scratch_pos.size() * sizeof(int32_t),      0ULL},
+        {ws.row_slots_va,   live.scratch_slots.data(),    live.scratch_slots.size() * sizeof(int32_t),    0ULL},
+        {ws.win_mask_va,    live.scratch_win_mask.data(), live.scratch_win_mask.size() * sizeof(uint16_t), 0ULL},
+        {ws.pre_mix_va,     live.scratch_pre_mix.data(),  live.scratch_pre_mix.size() * sizeof(float),    0ULL},
+        {ws.ffn_hc_comb_va, live.scratch_id_comb.data(),  live.scratch_id_comb.size() * sizeof(float),    0ULL},
     };
     std::string perr;
     if (!r.card.put_batch(slices, perr)) {

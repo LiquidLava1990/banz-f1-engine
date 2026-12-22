@@ -111,7 +111,42 @@ static inline int kw_bad(tensor src, tensor positions, tensor row_slots, tensor 
   return shape + ring + comp + (int)((unsigned)mode > 1u) != 0;
 }
 
+#ifdef KW_FP4
+// Mode 1 into FP4 pages (banz_dsv41_kv_fp4.h): src 512 wide holds latent rows, 128 wide index keys. The member that
+// starts at chunk 0 packs its whole rows; any other has nothing to do (the binder gives one member a row).
+static inline void kw_write_fp4(tensor src, tensor positions, tensor block_tables, tensor dst, int ratio) {
+  const int w     = KW_DIM(src, 0);
+  const int r     = KW_DIM(src, 1);
+  const int per   = w == 512 ? kvq_latent_rows(dst) : (w == 128 ? kvq_key_rows(dst) : 0);
+  const int bad   = (int)(per < 1) + (int)(per * ratio != 128) + (int)(KW_DIM(positions, 0) < r) +
+                    (int)(KW_DIM(block_tables, 0) < 1) + (int)(KW_DIM(block_tables, 1) < r) +
+                    (int)(KW_DIM(dst, 2) != 1);
+  const int5 begin = get_index_space_offset();
+  const int5 end   = begin + get_index_space_size();
+  const int  r_end = s_i32_min(end[1], r);
+  if (bad != 0 || begin[0] != 0 || begin[1] >= r_end) return;
+  const int ratio_sh = kw_ctz_pow2(ratio), per_sh = kw_ctz_pow2(per);
+  const int max_blk = KW_DIM(block_tables, 0), n_blk = KW_DIM(dst, 3);
+#pragma clang loop unroll(disable)
+  for (int row = begin[1]; row < r_end; ++row) {
+    const int5 to = kw_block_at(positions, block_tables, row, ratio, 1, ratio_sh, per, 1, per_sh, max_blk, n_blk);
+    if (to[3] < 0) continue;
+    if (w == 512) {
+      kvq_st_latent(src, row, dst, to[1], to[3], per);
+    } else {
+      kvq_st_key(src, row, dst, to[1], to[3], per);
+    }
+  }
+}
+#endif
+
 void main(tensor src, tensor positions, tensor row_slots, tensor block_tables, tensor dst, int mode, int ratio) {
+#ifdef KW_FP4
+  if (mode == 1) {
+    kw_write_fp4(src, positions, block_tables, dst, ratio);
+    return;
+  }
+#endif
   if (kw_bad(src, positions, row_slots, block_tables, dst, mode, ratio)) return;
   const int5 begin = get_index_space_offset();
   const int5 end   = begin + get_index_space_size();

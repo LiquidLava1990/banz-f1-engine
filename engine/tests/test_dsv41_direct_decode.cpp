@@ -2286,6 +2286,191 @@ void test_fanout_spin_then_park() {
     CHECK(result.load() == 1, "every worker must take every order exactly once, in order, rapid or idle");
 }
 
+// ============================================================================
+// Test 15: Super-Boost #2 — Disjoint TPC Core Bands + Smart Cache-Inv Flags
+// ============================================================================
+
+void test_disjoint_tpc_cores_and_smart_cache_inv() {
+    // 1. Env parsing defaults OFF (clean A/B) and turns ON when set to "1".
+    set_test_env("BANZ_DSV41_DD_DISJOINT_TPC_CORES", nullptr);
+    set_test_env("BANZ_DSV41_DD_SMART_CACHE_INV", nullptr);
+    set_test_env("BANZ_DSV41_DD_EP4_PP_DYNAMIC_SKIP", nullptr);
+    {
+        const auto c = DirectDecodeConfig::from_env();
+        CHECK(!c.disjoint_tpc_cores && !c.smart_cache_inv && !c.ep4_pp_dyn_skip,
+              "Super-Boost #2/#4 flags must default OFF");
+    }
+    set_test_env("BANZ_DSV41_DD_DISJOINT_TPC_CORES", "1");
+    set_test_env("BANZ_DSV41_DD_SMART_CACHE_INV", "1");
+    set_test_env("BANZ_DSV41_DD_EP4_PP_DYNAMIC_SKIP", "1");
+    {
+        const auto c = DirectDecodeConfig::from_env();
+        CHECK(c.disjoint_tpc_cores && c.smart_cache_inv && c.ep4_pp_dyn_skip,
+              "Super-Boost #2/#4 flags must enable from env");
+    }
+    set_test_env("BANZ_DSV41_DD_DISJOINT_TPC_CORES", nullptr);
+    set_test_env("BANZ_DSV41_DD_SMART_CACHE_INV", nullptr);
+    set_test_env("BANZ_DSV41_DD_EP4_PP_DYNAMIC_SKIP", nullptr);
+
+    auto op_tpc_mask = [](const ::ge::ChainOpSpec& op) -> uint32_t {
+        if (op.engine_group != ::ge::kScalGroupTpc) return 0u;
+        uint32_t boxes = 1u;
+        for (int d = 0; d < 5; ++d) {
+            const uint32_t g = op.tpc.grid_size[d];
+            const uint32_t b = op.tpc.box_size[d];
+            if (g <= 1u) continue;
+            const uint32_t c = (b <= 1u) ? g : ((g - 1u) / b + 1u);
+            boxes = std::min<uint32_t>(24u, boxes * c);
+        }
+        const uint32_t start = ((op.flags & ::ge::kChainOpExplicitTpcStart) != 0u) ? op.tpc_start_engine : 0u;
+        uint32_t mask = 0u;
+        for (uint32_t i = 0u; i < std::min<uint32_t>(boxes, 24u); ++i) {
+            mask |= (1u << ((start + i) % 24u));
+        }
+        return mask;
+    };
+    auto find_op_by_isa = [](const std::vector<::ge::ChainOpSpec>& ops, uint64_t isa, size_t skip = 0u) -> int {
+        size_t seen = 0u;
+        for (size_t i = 0u; i < ops.size(); ++i) {
+            if (ops[i].engine_group == ::ge::kScalGroupTpc && ops[i].tpc.kernel_text_hbm_va == isa) {
+                if (seen == skip) return static_cast<int>(i);
+                ++seen;
+            }
+        }
+        return -1;
+    };
+
+    EngineFixture fx;
+    const auto mb6 = make_synthetic_mme_bank(6u);
+    DirectDecodeAttnSramLayout attn_sram{};
+    std::string err;
+    CHECK(DirectDecodeAttnSramLayout::build(0x1000FFFFFD000000ULL, kDirectDecodeG2TotalSramBytes, 6u,
+                                            fx.dims, attn_sram, &err),
+          ("attn SRAM layout failed: " + err).c_str());
+
+    // 2. FFN-prep b=6: compare legacy pile-up (all on cores 0..5) vs disjoint core bands (0..5, 6..11, 12..17, 18, 19).
+    DirectDecodeConfig cfg_off{};
+    cfg_off.enabled = true;
+    DirectDecodeConfig cfg_on = cfg_off;
+    cfg_on.disjoint_tpc_cores = true;
+    cfg_on.smart_cache_inv    = true;
+
+    const auto ffn_off = detail_dag::build_ffn_prep_chain_ops(
+        2u, 6u, 0u, fx.dims, cfg_off, attn_sram, fx.kb, mb6, fx.layers[2], fx.ws, fx.ws.comm_rx_hbm_va);
+    const auto ffn_on = detail_dag::build_ffn_prep_chain_ops(
+        2u, 6u, 0u, fx.dims, cfg_on, attn_sram, fx.kb, mb6, fx.layers[2], fx.ws, fx.ws.comm_rx_hbm_va);
+
+    const int i_sh_off  = find_op_by_isa(ffn_off, fx.kb.shared_mid_f8.hbm_va);
+    const int i_rt_off  = find_op_by_isa(ffn_off, fx.kb.router_f32.hbm_va);
+    const int i_sk_off  = find_op_by_isa(ffn_off, fx.kb.hc_sinkhorn_f32.hbm_va);
+    const int i_rm_off  = find_op_by_isa(ffn_off, fx.kb.route_rmw_i32.hbm_va);
+    CHECK(i_sh_off >= 0 && i_rt_off >= 0 && i_sk_off >= 0 && i_rm_off >= 0, "legacy FFN ops missing");
+    CHECK(op_tpc_mask(ffn_off[size_t(i_sh_off)]) == 0x00003Fu &&
+              op_tpc_mask(ffn_off[size_t(i_rt_off)]) == 0x00003Fu &&
+              op_tpc_mask(ffn_off[size_t(i_sk_off)]) == 0x000001u &&
+              op_tpc_mask(ffn_off[size_t(i_rm_off)]) == 0x000001u,
+          "legacy FFN must preserve core 0..5 placement when flag is OFF");
+
+    const int i_sh_on = find_op_by_isa(ffn_on, fx.kb.shared_mid_f8.hbm_va);
+    const int i_rt_on = find_op_by_isa(ffn_on, fx.kb.router_f32.hbm_va);
+    const int i_sk_on = find_op_by_isa(ffn_on, fx.kb.hc_sinkhorn_f32.hbm_va);
+    const int i_rm_on = find_op_by_isa(ffn_on, fx.kb.route_rmw_i32.hbm_va);
+    CHECK(i_sh_on >= 0 && i_rt_on >= 0 && i_sk_on >= 0 && i_rm_on >= 0, "disjoint FFN ops missing");
+    const uint32_t m_sh = op_tpc_mask(ffn_on[size_t(i_sh_on)]);
+    const uint32_t m_rt = op_tpc_mask(ffn_on[size_t(i_rt_on)]);
+    const uint32_t m_sk = op_tpc_mask(ffn_on[size_t(i_sk_on)]);
+    const uint32_t m_rm = op_tpc_mask(ffn_on[size_t(i_rm_on)]);
+    CHECK(m_sh == (0x3Fu << 6u),  "shared_mid_f8 must run on cores 6..11");
+    CHECK(m_rt == (0x3Fu << 12u), "router_f32 must run on cores 12..17");
+    CHECK(m_sk == (1u << 18u),    "mhc_sinkhorn_f32 must run on core 18");
+    CHECK(m_rm == (1u << 19u),    "route_rmw_i32 set 0 must run on core 19");
+    CHECK((m_sh & m_rt) == 0u && (m_sh & m_sk) == 0u && (m_sh & m_rm) == 0u &&
+              (m_rt & m_sk) == 0u && (m_rt & m_rm) == 0u && (m_sk & m_rm) == 0u,
+          "all 4 parallel FFN small-grid branches must have zero core collisions");
+
+    // Smart cache-inv flag audit on FFN ops: router_f32 + mhc_sinkhorn skip D-cache; shared_mid_f8 keeps full inv.
+    CHECK((ffn_on[size_t(i_rt_on)].flags & ::ge::kChainOpSkipDcacheInv) != 0u,
+          "router_f32 must set kChainOpSkipDcacheInv when smart_cache_inv=1");
+    CHECK((ffn_on[size_t(i_sk_on)].flags & ::ge::kChainOpSkipDcacheInv) != 0u,
+          "mhc_sinkhorn must set kChainOpSkipDcacheInv when smart_cache_inv=1");
+    CHECK((ffn_on[size_t(i_sh_on)].flags & (::ge::kChainOpSkipDcacheInv | ::ge::kChainOpSkipDltCacheInv)) == 0u,
+          "shared_mid_f8 reads ffn_x_scale via scalar load and must keep full cache invalidation");
+    CHECK((ffn_off[size_t(i_rt_off)].flags & (::ge::kChainOpSkipDcacheInv | ::ge::kChainOpSkipDltCacheInv)) == 0u,
+          "smart_cache_inv=0 must leave all cache-inv skip flags clear");
+
+    // 3. TP4 4-set route_rmw_i32 must fan out across cores 19, 20, 21, 22 with zero overlap.
+    DirectDecodeDims dims_tp4 = fx.dims;
+    dims_tp4.moe_tp_sharded = true;
+    auto lw_tp4 = fx.layers[2];
+    lw_tp4.local_n_experts = 384u;
+    const auto ffn_tp4 = detail_dag::build_ffn_prep_chain_ops(
+        2u, 6u, 0u, dims_tp4, cfg_on, attn_sram, fx.kb, mb6, lw_tp4, fx.ws, fx.ws.comm_rx_hbm_va);
+    uint32_t route_union = 0u;
+    for (uint32_t s = 0u; s < 4u; ++s) {
+        const int idx = find_op_by_isa(ffn_tp4, fx.kb.route_rmw_i32.hbm_va, s);
+        CHECK(idx >= 0, "TP4 route_rmw_i32 set missing");
+        const uint32_t m = op_tpc_mask(ffn_tp4[size_t(idx)]);
+        CHECK(m == (1u << (19u + s)), "TP4 route_rmw_i32 set s must pin to core 19+s");
+        CHECK((route_union & m) == 0u, "TP4 route_rmw_i32 sets must not collide");
+        route_union |= m;
+    }
+
+    // 4. Attention b=6: wob_quant on 0..5, attn_glue M0 + mla_pv_oq on 6..17, mhc_sinkhorn on 18 (zero overlap).
+    const auto attn_on = detail_dag::build_attn_chain_ops(
+        2u, 6u, fx.dims, cfg_on, attn_sram, fx.kb, mb6, fx.layers[2], fx.ws, fx.ws.comm_rx_hbm_va, fx.ws.comm_tx_hbm_va);
+    const int i_ag0   = find_op_by_isa(attn_on, fx.kb.attn_glue_bf16.hbm_va, 0u);
+    const int i_pvoq  = find_op_by_isa(attn_on, fx.kb.mla_pv_oq_bf16.hbm_va, 0u);
+    const int i_wobq  = find_op_by_isa(attn_on, fx.kb.bf16_to_f8_row.hbm_va, 2u); // 0=normq, 1=woa_resc, 2=wob_quant
+    const int i_ask   = find_op_by_isa(attn_on, fx.kb.hc_sinkhorn_f32.hbm_va, 0u);
+    CHECK(i_ag0 >= 0 && i_pvoq >= 0 && i_wobq >= 0 && i_ask >= 0, "Attention ops missing");
+    CHECK(op_tpc_mask(attn_on[size_t(i_ag0)]) == (0xFFFu << 6u),  "attn_glue M0 must run on cores 6..17");
+    CHECK(op_tpc_mask(attn_on[size_t(i_pvoq)]) == (0xFFFu << 6u), "mla_pv_oq must run on cores 6..17");
+    CHECK(op_tpc_mask(attn_on[size_t(i_wobq)]) == 0x00003Fu,      "wob_quant must run on cores 0..5");
+    CHECK(op_tpc_mask(attn_on[size_t(i_ask)]) == (1u << 18u),     "attn mhc_sinkhorn must run on core 18");
+    CHECK((op_tpc_mask(attn_on[size_t(i_wobq)]) & op_tpc_mask(attn_on[size_t(i_ask)])) == 0u,
+          "wob_quant and attn mhc_sinkhorn must be on disjoint cores");
+
+    // 5. Paged Attention b=6 Mode 1 (!oa_fp8): kv_prep_fused splits heads across 24 boxes (0-ULP exact).
+    DirectDecodePagedAttnLayer pa{};
+    pa.mla_attn.kernel_text_hbm_va = 0x1001600200000000ULL;
+    pa.mla_attn.tensors.resize(11u);
+    auto lw_bf16_oa = fx.layers[2];
+    lw_bf16_oa.o_a_is_fp8 = false;
+    std::vector<::ge::ChainOpSpec> pre_off, post_off, pre_on, post_on;
+    detail_dag::build_paged_attn_chain_ops(2u, 6u, fx.dims, cfg_off, attn_sram, fx.kb, mb6, lw_bf16_oa, fx.ws, pa,
+                                           fx.ws.comm_rx_hbm_va, fx.ws.comm_tx_hbm_va, pre_off, post_off);
+    detail_dag::build_paged_attn_chain_ops(2u, 6u, fx.dims, cfg_on, attn_sram, fx.kb, mb6, lw_bf16_oa, fx.ws, pa,
+                                           fx.ws.comm_rx_hbm_va, fx.ws.comm_tx_hbm_va, pre_on, post_on);
+    const int i_kvp_off = find_op_by_isa(pre_off, fx.kb.kv_prep_fused_bf16.hbm_va);
+    const int i_kvp_on  = find_op_by_isa(pre_on, fx.kb.kv_prep_fused_bf16.hbm_va);
+    CHECK(i_kvp_off >= 0 && i_kvp_on >= 0, "kv_prep_fused missing");
+    CHECK(op_tpc_mask(pre_off[size_t(i_kvp_off)]) == 0x000FFFu, "legacy Mode 1 kv_prep_fused uses 12 cores");
+    CHECK(op_tpc_mask(pre_on[size_t(i_kvp_on)]) == 0xFFFFFFu,
+          "disjoint_tpc_cores=1 Mode 1 kv_prep_fused must split heads across all 24 cores");
+
+    // 6. Full DirectDecodeEngine init + step with BOTH flags ON across b=6 and b=8.
+    for (uint32_t rows : {6u, 8u}) {
+        const auto mb = make_synthetic_mme_bank(rows);
+        auto backend = DirectDecodeBackend::make_cpu_mock();
+        backend.read_route_meta_fn = [](const DirectDecodeBackend::RouteReadRequest&,
+                                        DirectDecodeBackend::RoutePublish& pub, std::string*) {
+            pub.n_cap8 = 9u;
+            return true;
+        };
+        auto roce_cb = [](uint64_t, uint64_t, size_t, std::string*) { return true; };
+        DirectDecodeEngine eng;
+        CHECK(eng.init(cfg_on, fx.dims, backend, fx.kb, mb, fx.layers, fx.ws, {}, roce_cb, {rows}, &err),
+              ("disjoint/smart_inv init failed: " + err).c_str());
+        DirectDecodeStepRequest req{};
+        req.bucket_rows = rows;
+        req.active_rows = rows;
+        req.world_size  = 4u;
+        DirectDecodeStepStats stats{};
+        CHECK(eng.try_step(req, &stats, &err), ("disjoint/smart_inv try_step failed: " + err).c_str());
+        CHECK(stats.rmw_moe_chains_run == 40u, "expected 40 RMW-MoE chains with Super-Boost #2 flags ON");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -2304,6 +2489,7 @@ int main() {
     RUN_TEST(test_stage_norm_q32_fold);
     RUN_TEST(test_inline_vmoe_ep4_and_tp4);
     RUN_TEST(test_fanout_spin_then_park);
+    RUN_TEST(test_disjoint_tpc_cores_and_smart_cache_inv);
 
     std::printf("\nSummary: %d passed, %d failed\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;

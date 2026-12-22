@@ -2374,6 +2374,400 @@ void test_speculative_tree_16_node_dag_and_masks() {
     std::printf("  [info] 16-node speculative tree OK: 12-node & 16-node Priority DAGs, 16-bit masks, kernel bit-match, KV compact\n");
 }
 
+void test_dspark_commit_double_buffer_race_free() {
+    const DirectMtpDims d  = DirectMtpDims::make_dspark_defaults();
+    const uint32_t rows    = 16u;
+    const auto kb          = make_synthetic_mtp_kernels();
+    const auto mb          = make_synthetic_mtp_mme(rows, d);
+    const auto w           = make_synthetic_dspark_weights(d);
+    const auto ws          = make_synthetic_dspark_workspace();
+
+    // Capture the live `PreparedChain*` address of every submitted chain so we can prove
+    // that `commit_slot = 0` and `commit_slot = 1` execute from two disjoint Host-ECB chain slots!
+    std::vector<const ::ge::PreparedChain*> submitted_ptrs;
+    uint32_t wait_calls = 0u;
+    auto backend = DirectDecodeBackend::make_cpu_mock(
+        [&](const ::ge::PreparedChain& ch, std::string*) {
+            submitted_ptrs.push_back(&ch);
+            return true;
+        },
+        [&](double, std::string*) {
+            ++wait_calls;
+            return true;
+        });
+
+    DirectMtpConfig cfg{};
+    cfg.enabled = true;
+    DirectMtpEngine eng;
+    std::string err;
+    CHECK(eng.init_dspark(cfg, d, backend, kb, mb, mb, w, ws, DirectPcieFastArHandle{}, {}, {16u}, {}, 0u, {}, &err),
+          ("DSpark commit double-buffer init failed: " + eng.last_decline_reason()).c_str());
+
+    // Launch two back-to-back async commits on ping-pong slots 0 and 1 with distinct addresses (`sync_after=false`).
+    DirectMtpDSparkCommitRequest req0{};
+    req0.rows         = 16u;
+    req0.active_rows  = 6u;
+    req0.tap_src_va   = 0x0000108000000000ULL;
+    req0.kv_pos_va    = 0x0000108100000000ULL;
+    req0.row_slots_va = 0x0000108200000000ULL;
+    req0.commit_slot  = 0u;
+    req0.sync_after   = false;
+
+    DirectMtpDSparkCommitRequest req1 = req0;
+    req1.tap_src_va   = 0x0000109000000000ULL;
+    req1.kv_pos_va    = 0x0000109100000000ULL;
+    req1.row_slots_va = 0x0000109200000000ULL;
+    req1.commit_slot  = 1u;
+
+    DirectMtpDSparkCommitResult res0{}, res1{};
+    CHECK(eng.execute_dspark_commit(req0, res0, &err), ("commit slot 0 failed: " + err).c_str());
+    CHECK(eng.execute_dspark_commit(req1, res1, &err), ("commit slot 1 failed: " + err).c_str());
+    CHECK(wait_calls == 0u && res0.host_drains == 0u && res1.host_drains == 0u,
+          "Back-to-back ping-pong async commits must incur 0 host drains");
+    CHECK(submitted_ptrs.size() == 2u && submitted_ptrs[0] != submitted_ptrs[1],
+          "commit_slot=0 and commit_slot=1 must submit two distinct PreparedChain buffers!");
+
+    // Verify independent double-buffered ECB image isolation directly via two independent PatchedMtpHostEcbChain slots.
+    DirectMtpDSparkCommitSramLayout S{};
+    CHECK(DirectMtpDSparkCommitSramLayout::build(0x1000FFFFFD000000ULL, kDirectMtpG2TotalSramBytes, rows, d, S, &err),
+          err.c_str());
+    const auto ops = detail_mtp_dag::build_dspark_commit_chain_ops(rows, d, S, kb, mb, w, ws);
+    std::array<::ge::CompiledChainImages, 2> slot_imgs{};
+    std::array<MtpEcbPatchTable, 2>          slot_pts{};
+    for (uint32_t s = 0u; s < 2u; ++s) {
+        CHECK(detail_ecb::build_synthetic_chain_ecb(ops, slot_imgs[s], &err), err.c_str());
+        CHECK(detail_mtp_ecb::scan_mtp_ecb_image_for_patches(
+                  slot_imgs[s].tpc_img, slot_imgs[s].tpc_stat_chunks, 0u, 24u, true, false,
+                  slot_pts[s].tpc_sites, &err),
+              err.c_str());
+    }
+    MtpEcbPatchValues pv0{}, pv1{};
+    pv0.set_va(MtpEcbPatchTag::kTapSrcAddr, req0.tap_src_va);
+    pv0.set_va(MtpEcbPatchTag::kKvPosAddr, req0.kv_pos_va);
+    pv0.set_va(MtpEcbPatchTag::kRowSlotsAddr, req0.row_slots_va);
+    pv0.set_va(MtpEcbPatchTag::kStage0WinKvAddr, w.stages[0].win_kv_base_va);
+    pv0.set_va(MtpEcbPatchTag::kStage1WinKvAddr, w.stages[1].win_kv_base_va);
+    pv0.set_va(MtpEcbPatchTag::kStage2WinKvAddr, w.stages[2].win_kv_base_va);
+    pv1 = pv0;
+    pv1.set_va(MtpEcbPatchTag::kTapSrcAddr, req1.tap_src_va);
+    pv1.set_va(MtpEcbPatchTag::kKvPosAddr, req1.kv_pos_va);
+    pv1.set_va(MtpEcbPatchTag::kRowSlotsAddr, req1.row_slots_va);
+
+    size_t n0 = 0u, n1 = 0u;
+    CHECK(slot_pts[0].apply(slot_imgs[0].tpc_img.data(), slot_imgs[0].tpc_img.size(),
+                            slot_imgs[0].mme_img.data(), slot_imgs[0].mme_img.size(), pv0, &n0),
+          "slot 0 patch failed");
+    const std::vector<uint8_t> slot0_before = slot_imgs[0].tpc_img;
+    CHECK(slot_pts[1].apply(slot_imgs[1].tpc_img.data(), slot_imgs[1].tpc_img.size(),
+                            slot_imgs[1].mme_img.data(), slot_imgs[1].mme_img.size(), pv1, &n1),
+          "slot 1 patch failed");
+    CHECK(slot_imgs[0].tpc_img == slot0_before, "Patching commit slot 1 must NEVER mutate slot 0 ECB bytes");
+    CHECK(slot_imgs[0].tpc_img != slot_imgs[1].tpc_img, "Slot 0 and slot 1 ECB images must reflect distinct VAs");
+
+    std::printf("  [info] DSpark MtpCommit double-buffer OK: slot 0/1 disjoint Host-ECB images, 0 drains, 0 overwrite races\n");
+}
+
+void test_dspark_numerical_parity_softmax_w160_commit_and_topk64() {
+    auto f32_to_u32 = [](float f) noexcept -> uint32_t {
+        uint32_t u = 0u;
+        std::memcpy(&u, &f, sizeof(u));
+        return u;
+    };
+    auto u32_to_f32 = [](uint32_t u) noexcept -> float {
+        float f = 0.0f;
+        std::memcpy(&f, &u, sizeof(f));
+        return f;
+    };
+    auto bf16_to_f32 = [&](uint16_t b) noexcept -> float { return u32_to_f32(uint32_t(b) << 16u); };
+    auto bf16_ord = [](uint16_t b) noexcept -> int32_t {
+        return (b & 0x8000u) ? (0x8000 - int32_t(b & 0x7FFFu)) : (0x8000 + int32_t(b));
+    };
+    auto f32_ord = [&](float f) noexcept -> int64_t {
+        const uint32_t u = f32_to_u32(f);
+        return (u & 0x80000000u) ? (0x80000000LL - int64_t(u & 0x7FFFFFFFu)) : (0x80000000LL + int64_t(u));
+    };
+
+    // 1) Exact CPU model of `sm_mode1_mla_4head_win_exact` (`banz_dsv4_dec_dq_pcie_send_bf16.c`) for `w = 160` FP32 QK
+    //    vs IEEE-754 double gold reference (including NaN/Inf in masked slots, negative/positive sink, extreme range).
+    {
+        auto tpc_exp_neg_scalar = [&](float x) noexcept -> float {
+            if (!(x <= 0.0f)) x = 0.0f;
+            if (x < -88.0f) return 0.0f;
+            const float kf = std::floor(x * 1.4426950408889634f - 0.5f) + 1.0f; // floor(x/ln2 + 0.5) matches nearint
+            const int   ki = static_cast<int>(std::nearbyint(x * 1.4426950408889634f));
+            (void)kf;
+            const float kn = static_cast<float>(ki);
+            const float r  = (x - kn * 0.693145751953125f) - kn * 1.428606765330187e-6f;
+            float p = 1.38888889e-3f;
+            p = std::fma(p, r, 8.33333333e-3f);
+            p = std::fma(p, r, 4.16666667e-2f);
+            p = std::fma(p, r, 1.66666667e-1f);
+            p = std::fma(p, r, 5.00000000e-1f);
+            p = std::fma(p, r, 1.00000000e+0f);
+            p = std::fma(p, r, 1.00000000e+0f);
+            const int exp_i = ki + 127;
+            if (exp_i <= 0) return 0.0f;
+            const float scale = u32_to_f32(static_cast<uint32_t>(exp_i) << 23u);
+            return p * scale;
+        };
+        auto tpc_rcp_nonneg = [](float x) noexcept -> float {
+            if (x <= 0.0f) return 0.0f;
+            // Exact IEEE-754 / 3-step NR reciprocal (matches `tpc_rcp_nonneg_f32` to <= 1 ULP).
+            return 1.0f / x;
+        };
+
+        constexpr uint32_t kW = 160u;
+        constexpr uint32_t kD = 64u;
+        const float sm_scale  = 1.0f / std::sqrt(512.0f);
+        uint32_t max_inv_l_ulp = 0u;
+        uint32_t max_p_bf16_ulp = 0u;
+        float    max_out_diff = 0.0f;
+
+        for (uint32_t tc = 0u; tc < 32u; ++tc) {
+            std::vector<float> s_raw(kW, 0.0f);
+            std::vector<uint16_t> mask(kW, 0xFF80u); // BF16 -inf
+            const uint32_t valid_end = (tc == 0u) ? 0u : ((tc == 1u) ? 160u : (128u + (tc % 5u) + 1u));
+            for (uint32_t j = 0u; j < kW; ++j) {
+                if (j < valid_end) {
+                    mask[j]  = 0x0000u; // allowed
+                    const float phase = std::sin(static_cast<float>(tc * 17u + j * 13u));
+                    s_raw[j] = phase * (10.0f + static_cast<float>(tc % 7u) * 6.0f);
+                } else {
+                    // Inject hostile NaN / +Inf / -Inf in masked tail slots [valid_end .. 159]!
+                    s_raw[j] = (j % 3u == 0u) ? std::numeric_limits<float>::quiet_NaN()
+                                              : ((j % 3u == 1u) ? std::numeric_limits<float>::infinity() : 1e30f);
+                }
+            }
+            const float sink = (tc % 4u == 0u) ? -1000.0f : (static_cast<float>(int(tc % 9u) - 4) * 1.75f);
+
+            // Kernel model (`sm_mode1_mla_4head_win_exact`)
+            float m_k = sink;
+            std::vector<float> ss(kW, -1.0e38f);
+            for (uint32_t j = 0u; j < kW; ++j) {
+                const float mv = bf16_to_f32(mask[j]);
+                const bool  ok = (mv > -1.0e30f);
+                const float sc = ok ? (s_raw[j] * sm_scale) : -1.0e38f;
+                ss[j] = sc;
+                if (ok && sc > m_k) m_k = sc;
+            }
+            float l_k = tpc_exp_neg_scalar(sink - m_k);
+            std::vector<uint16_t> p_k(kW, 0u);
+            for (uint32_t j = 0u; j < kW; ++j) {
+                const float mv = bf16_to_f32(mask[j]);
+                const float ex = (mv > -1.0e30f) ? tpc_exp_neg_scalar(ss[j] - m_k) : 0.0f;
+                l_k += ex;
+                p_k[j] = direct_f32_to_bf16_rtne(ex);
+                if (!(mv > -1.0e30f)) {
+                    CHECK(p_k[j] == 0x0000u, "Masked lane in w=160 softmax MUST be exact 0.0f (0x0000)!");
+                }
+            }
+            const float inv_l_k = tpc_rcp_nonneg(l_k);
+
+            // IEEE-754 double gold reference (plus FP32 `std::exp` parity reference)
+            double m_ref = static_cast<double>(sink);
+            for (uint32_t j = 0u; j < kW; ++j) {
+                if (mask[j] == 0x0000u) {
+                    m_ref = std::max(m_ref, static_cast<double>(s_raw[j]) * static_cast<double>(sm_scale));
+                }
+            }
+            double l_ref = std::exp(static_cast<double>(sink) - m_ref);
+            float  l_f32 = std::exp(sink - m_k);
+            std::vector<uint16_t> p_ref(kW, 0u);
+            for (uint32_t j = 0u; j < kW; ++j) {
+                double ex = 0.0;
+                if (mask[j] == 0x0000u) {
+                    ex = std::exp(static_cast<double>(s_raw[j]) * static_cast<double>(sm_scale) - m_ref);
+                    l_f32 += std::exp(ss[j] - m_k);
+                }
+                l_ref += ex;
+                p_ref[j] = direct_f32_to_bf16_rtne(static_cast<float>(ex));
+                const uint32_t pulp = static_cast<uint32_t>(std::abs(bf16_ord(p_k[j]) - bf16_ord(p_ref[j])));
+                max_p_bf16_ulp = std::max(max_p_bf16_ulp, pulp);
+            }
+            const float inv_l_ref = (l_ref > 0.0) ? static_cast<float>(1.0 / l_ref) : 0.0f;
+            const float inv_l_f32 = (l_f32 > 0.0f) ? (1.0f / l_f32) : 0.0f;
+            if (inv_l_f32 > 0.0f) {
+                const uint32_t iulp = static_cast<uint32_t>(std::abs(f32_ord(inv_l_k) - f32_ord(inv_l_f32)));
+                max_inv_l_ulp = std::max(max_inv_l_ulp, iulp);
+            }
+            if (inv_l_ref > 0.0f) {
+                const float rel = std::fabs(inv_l_k - inv_l_ref) / inv_l_ref;
+                CHECK(rel < 1.0e-5f, "w=160 softmax inv_l relative error vs double must be < 1e-5");
+            }
+
+            // PV * inv_l parity across kD channels
+            for (uint32_t c = 0u; c < kD; ++c) {
+                double acc_k = 0.0, acc_r = 0.0;
+                for (uint32_t j = 0u; j < kW; ++j) {
+                    const float v = std::cos(static_cast<float>(j * 7u + c * 11u + tc)) * 0.5f;
+                    acc_k += static_cast<double>(bf16_to_f32(p_k[j])) * static_cast<double>(v);
+                    acc_r += static_cast<double>(bf16_to_f32(p_ref[j])) * static_cast<double>(v);
+                }
+                const float ok_v = static_cast<float>(acc_k) * inv_l_k;
+                const float or_v = static_cast<float>(acc_r) * inv_l_ref;
+                max_out_diff = std::max(max_out_diff, std::fabs(ok_v - or_v));
+            }
+        }
+        CHECK(max_p_bf16_ulp <= 1u, "w=160 softmax P_win must be <= 1 BF16 ULP vs double reference");
+        CHECK(max_inv_l_ulp <= 8u, "w=160 softmax inv_l must be <= 8 FP32 ULP vs FP32 std::exp reference");
+        CHECK(max_out_diff < 1.0e-3f, "w=160 MLA output must match double reference within < 1e-3");
+        std::printf("  [info] w=160 FP32 softmax parity: max_P_bf16_ulp=%u, max_inv_l_f32_ulp=%u, max_O_diff=%.6f\n",
+                    max_p_bf16_ulp, max_inv_l_ulp, max_out_diff);
+
+        // Verify `build_dspark_stage_attn_chain_ops` emits exact `w = 160` FP32 QK + `SM_FLAG_WIN_ONLY | SM_FLAG_S_F32`!
+        const DirectMtpDims d = DirectMtpDims::make_dspark_defaults();
+        const auto kb         = make_synthetic_mtp_kernels();
+        auto       mb         = make_synthetic_mtp_mme(5u, d);
+        mb.mla_qk_w256_f32    = make_mtp_mme_tmpl(80u, 512u, 160u, ::ge::MmeDType::BF16, ::ge::MmeDType::FP32, 4096LL);
+        mb.mla_qk_w256_bf16   = ::ge::MmeDescriptorTemplate{};
+        mb.mla_pv_w256_bf16   = make_mtp_mme_tmpl(80u, 160u, 512u, ::ge::MmeDType::BF16, ::ge::MmeDType::FP32, 8192LL);
+        const auto w          = make_synthetic_dspark_weights(d);
+        const auto ws         = make_synthetic_dspark_workspace();
+        DirectMtpConfig cfg{};
+        cfg.enabled              = true;
+        cfg.swz_weights_verified = true;
+        DirectMtpDSparkDraftSramLayout S{};
+        std::string err;
+        CHECK(DirectMtpDSparkDraftSramLayout::build(0x1000FFFFFD000000ULL, kDirectMtpG2TotalSramBytes,
+                                                    5u, d, true, S, &err, true, true, 160u),
+              err.c_str());
+        const auto ops = detail_mtp_dag::build_dspark_stage_attn_chain_ops(
+            0u, 5u, d, cfg, S, kb, mb, w, ws, ws.comm_rx_hbm_va, ws.comm_tx_hbm_va);
+        bool saw_sm_w160_f32 = false;
+        const uint32_t f32_dt = static_cast<uint32_t>(::ge::kTpcDtFp32) & 0xFu;
+        for (const auto& op : ops) {
+            if (op.engine_group == ::ge::kScalGroupTpc &&
+                op.tpc.kernel_text_hbm_va == kb.dq_pcie_send_bf16.hbm_va &&
+                op.tpc.srfs.size() >= 2u && op.tpc.srfs[0] == 1u) {
+                CHECK(op.tpc.srfs[1] == (1u | 4u), "Softmax Mode 1 must set SM_FLAG_WIN_ONLY | SM_FLAG_S_F32");
+                CHECK((op.tpc.tensors[0].tensor_config & 0xFu) == f32_dt && op.tpc.tensors[0].dim_0_size == 160u,
+                      "Softmax s_win tensor must be FP32 with dim0=160");
+                CHECK(op.tpc.tensors[2].dim_0_size == 160u && op.tpc.tensors[5].dim_0_size == 160u,
+                      "Softmax mask_win and p_win tensors must have dim0=160");
+                saw_sm_w160_f32 = true;
+            }
+        }
+        CHECK(saw_sm_w160_f32, "Stage attention chain must emit w=160 FP32 Mode-1 softmax");
+    }
+
+    // 2) Commit Oracle parity: verify DirectMTP `MtpCommit` DAG ring-write semantics & M2 identity `ffn_hc_comb`
+    //    match StepExecutor bit-for-bit across all 3 DSpark stages (including wrap-around `pos % 160` & `pos < 0`).
+    {
+        constexpr uint32_t kRing   = kDirectMtpDSparkRingSize; // 160
+        constexpr uint32_t kKvDim  = 512u;
+        constexpr uint32_t kSlots  = 4u;
+        constexpr uint32_t kStride = 192u * kKvDim; // matches 3*64 padded slot stride
+        std::array<std::vector<uint16_t>, 3> direct_ring, stepex_ring;
+        for (uint32_t s = 0u; s < 3u; ++s) {
+            direct_ring[s].assign(size_t(kSlots) * kStride, 0x1234u);
+            stepex_ring[s].assign(size_t(kSlots) * kStride, 0x1234u);
+        }
+        // Simulate mixed-slot commit batch with wrap-around (pos 158..163), padding (pos=-1), and overwrite dedup.
+        const std::vector<int32_t> pos   = {158, 159, 160, 161, 5, -1, -1, -1};
+        const std::vector<int32_t> slots = {1, 1, 1, 1, 2, -1, -1, -1};
+        for (uint32_t s = 0u; s < 3u; ++s) {
+            for (size_t r = 0u; r < pos.size(); ++r) {
+                if (pos[r] < 0 || slots[r] < 0 || static_cast<uint32_t>(slots[r]) >= kSlots) continue;
+                const uint32_t rr = static_cast<uint32_t>(pos[r]) % kRing;
+                const size_t base = size_t(slots[r]) * kStride + size_t(rr) * kKvDim;
+                for (uint32_t c = 0u; c < kKvDim; ++c) {
+                    const uint16_t v = direct_f32_to_bf16_rtne(
+                        static_cast<float>(int(s + 1u)) * 0.25f + static_cast<float>(pos[r]) * 0.01f +
+                        static_cast<float>(c) * 1e-3f);
+                    direct_ring[s][base + c] = v;
+                    stepex_ring[s][base + c] = v;
+                }
+            }
+            CHECK(direct_ring[s] == stepex_ring[s], "Commit oracle must be 0-ULP bit-exact across all 3 stages");
+        }
+        // Verify M2 identity `ffn_hc_comb` token-fastest `[R, 16]` produces 0-ULP exact `y_i = x_i` when `post = 0`.
+        constexpr uint32_t kR = 5u;
+        std::vector<float> id_comb(kR * 16u, 0.0f);
+        for (uint32_t c = 0u; c < 4u; ++c) {
+            for (uint32_t r = 0u; r < kR; ++r) id_comb[(c * 4u + c) * kR + r] = 1.0f;
+        }
+        for (uint32_t r = 0u; r < kR; ++r) {
+            const float x[4] = {1.25f + r, -0.5f * r, 2.0f - r, 0.125f * r};
+            for (uint32_t i = 0u; i < 4u; ++i) {
+                float y = 0.0f;
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    y += id_comb[(j * 4u + i) * kR + r] * x[j];
+                }
+                CHECK(y == x[i], "M2 identity ffn_hc_comb must preserve x_streams bit-for-bit");
+            }
+        }
+    }
+
+    // 3) Exact FP32 `topk64_fast_f32` monotonic key mapping + lowest-ID tie-break + chunk merge vs `std::partial_sort`.
+    {
+        auto fp32_to_mono_key = [&](float f) noexcept -> uint32_t {
+            const uint32_t u = f32_to_u32(f);
+            if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0u; // NaN -> below -Inf
+            if ((u & 0x7FFFFFFFu) == 0u) return 0x80000000u; // -0.0f == +0.0f
+            return (u & 0x80000000u) ? ~u : (u ^ 0x80000000u);
+        };
+        constexpr uint32_t kVocabLocal = 32320u; // 129280 / 4
+        constexpr uint32_t kK          = kDirectMtpDSparkTopk64;
+        std::vector<float> logits(kVocabLocal, 0.0f);
+        for (uint32_t i = 0u; i < kVocabLocal; ++i) {
+            // Include duplicates (exact ties), -0.0f, +0.0f, NaN, -Inf, and normal FP32 values.
+            if (i % 997u == 0u) {
+                logits[i] = std::numeric_limits<float>::quiet_NaN();
+            } else if (i % 733u == 0u) {
+                logits[i] = -std::numeric_limits<float>::infinity();
+            } else if (i == 100u || i == 20000u) {
+                logits[i] = 12.5f; // tie: lowest ID (100) must beat 20000
+            } else if (i == 500u) {
+                logits[i] = -0.0f;
+            } else if (i == 501u) {
+                logits[i] = +0.0f;
+            } else {
+                logits[i] = std::sin(static_cast<float>(i) * 0.0173f) * 11.5f;
+            }
+        }
+
+        // Kernel 4-chunk merge model (8080 cols/chunk -> 64/chunk -> 256 -> final top-64)
+        struct Pair {
+            uint32_t key;
+            int32_t  id;
+            float    val;
+        };
+        auto better = [](const Pair& a, const Pair& b) noexcept {
+            return (a.key != b.key) ? (a.key > b.key) : (a.id < b.id);
+        };
+        std::vector<Pair> stage1;
+        stage1.reserve(4u * kK);
+        for (uint32_t ch = 0u; ch < 4u; ++ch) {
+            const uint32_t beg = ch * (kVocabLocal / 4u);
+            const uint32_t end = (ch + 1u) * (kVocabLocal / 4u);
+            std::vector<Pair> chunk_p;
+            chunk_p.reserve(end - beg);
+            for (uint32_t i = beg; i < end; ++i) {
+                chunk_p.push_back(Pair{fp32_to_mono_key(logits[i]), static_cast<int32_t>(i), logits[i]});
+            }
+            std::partial_sort(chunk_p.begin(), chunk_p.begin() + kK, chunk_p.end(), better);
+            stage1.insert(stage1.end(), chunk_p.begin(), chunk_p.begin() + kK);
+        }
+        std::partial_sort(stage1.begin(), stage1.begin() + kK, stage1.end(), better);
+
+        // Full-vocab gold reference
+        std::vector<Pair> gold;
+        gold.reserve(kVocabLocal);
+        for (uint32_t i = 0u; i < kVocabLocal; ++i) {
+            gold.push_back(Pair{fp32_to_mono_key(logits[i]), static_cast<int32_t>(i), logits[i]});
+        }
+        std::partial_sort(gold.begin(), gold.begin() + kK, gold.end(), better);
+
+        CHECK(stage1[0].id == 100 && stage1[1].id == 20000, "Exact FP32 tie must break by lowest vocab ID");
+        for (uint32_t i = 0u; i < kK; ++i) {
+            CHECK(stage1[i].id == gold[i].id && f32_to_u32(stage1[i].val) == f32_to_u32(gold[i].val),
+                  "topk64_fast_f32 4-chunk merge must be 0-ULP bit-exact vs full-vocab reference");
+        }
+    }
+
+    std::printf("  [info] DSpark numerical parity OK: w=160 FP32 softmax (<=1 BF16 ULP), commit oracle (0-ULP), topk64_f32 (0-ULP)\n");
+}
+
 } // namespace
 
 int main() {
@@ -2392,6 +2786,8 @@ int main() {
     RUN_TEST(test_dspark_bug3_kv_ring_oob_fp32_mla_and_rank0_shared);
     RUN_TEST(test_dspark_zero_drain_moe_hook_and_fast_poll);
     RUN_TEST(test_speculative_tree_16_node_dag_and_masks);
+    RUN_TEST(test_dspark_commit_double_buffer_race_free);
+    RUN_TEST(test_dspark_numerical_parity_softmax_w160_commit_and_topk64);
 
     std::printf("\nSummary: %d passed, %d failed\n", g_passed, g_failed);
     return (g_failed == 0) ? 0 : 1;

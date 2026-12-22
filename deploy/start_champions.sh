@@ -436,6 +436,40 @@ remove_container_cleanly() {
 
 MODE="${1:-all}"
 
+# One deploy at a time: two runs would remove each other's containers.
+lock_single_run() {
+  mkdir -p "${LOG_DIR}"
+  exec 9>"${LOG_DIR}/.start_champions.lock"
+  if ! flock -n 9; then
+    echo "FATAL: another start_champions.sh is running" >&2
+    exit 2
+  fi
+}
+
+# This file knows one fixed layout. Refuse to replace a newer live one (DeepSeek on 18275, another Qwen4 wrapper).
+refuse_live_layout_change() {
+  if [ "${BANZ_ALLOW_LAYOUT_CHANGE:-0}" = "1" ]; then return 0; fi
+  local running cname live
+  running="$(docker ps --format '{{.Names}}')"
+  if [[ "${MODE}" =~ ^(glm|all)$ ]] && grep -q '^banz-f1-dsv41-' <<< "${running}"; then
+    echo "FATAL: DeepSeek holds modules 0 to 3 and port 18275; set BANZ_ALLOW_LAYOUT_CHANGE=1 to replace it" >&2
+    exit 2
+  fi
+  [[ "${MODE}" =~ ^(qwen|all)$ ]] || return 0
+  for cname in $(grep -E '^banz-f1-qwen4-m[0-9]$' <<< "${running}" || true); do
+    live="$(docker inspect --format '{{json .Args}}' "${cname}")"
+    if [[ "${live}" != *"${QWEN_WRAP}"* ]]; then
+      echo "FATAL: ${cname} runs another wrapper than ${QWEN_WRAP}; use deploy/rolling_restart_qwen4.sh, or set BANZ_ALLOW_LAYOUT_CHANGE=1" >&2
+      exit 2
+    fi
+  done
+}
+
+if [ "${MODE}" != "preflight" ]; then
+  lock_single_run
+  refuse_live_layout_change
+fi
+
 start_glm_nodeb() {
   echo "=== Starting Node B GLM-5.3-Flash TP4 Champion on 0.0.0.0:18275 (modules 0,1,2,3, NUMA 0) ==="
   ensure_preflight_glm "${GLM_SERVER_BIN}"

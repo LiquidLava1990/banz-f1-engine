@@ -434,8 +434,10 @@ bool add_compact_experts(const ge::LayerGraph& graph, weights::DmaOps& ops, cons
                          WeightAddrs& out, uint64_t& owner_va, std::string* err);
 
 // Loads every TPC ELF of `elf_dir` into `reg` and uploads the kernels to `card`; the text arena goes to `arena`.
+// `fp4_kv`: the kernels that touch compressed KV load their FP4 page builds (dsv41_kv_quant.hpp) under the same names, so
+// no plan or binding changes.
 bool load_card_kernels(ge::DirectScalCard& card, const std::string& elf_dir, ge::TpcKernelRegistry& reg,
-                       ge::HbmAlloc& arena, std::string* err);
+                       ge::HbmAlloc& arena, std::string* err, bool fp4_kv = false);
 
 using CollectiveCb = std::function<bool(const OpDispatchRecord&, uint64_t, std::string*)>;
 

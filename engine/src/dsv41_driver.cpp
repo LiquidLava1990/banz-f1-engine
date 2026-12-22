@@ -10,6 +10,7 @@
 #include "banz/weight_upload.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cmath>
@@ -688,6 +689,14 @@ bool RankDriver::mtp_gemms(std::string* err) {
 bool RankDriver::share_kernels(const RankDriver& from, std::string* err) {
     if (exec_ == nullptr || from.exec_ == nullptr) return fail(err, "dsv41 driver: kernels shared before compile");
     if (&from != this) reg_ = from.reg_;  // the executor keeps its reference to reg_; only the slots change
+    if (opts_.graph == GraphKind::MtpDraft || opts_.graph == GraphKind::MtpCommit) {
+        if (const ge::TpcKernelSlot* bf16 = reg_.find(ge::kAttnDecodeSinkBf16MtpKernel);
+            bf16 != nullptr && bf16->loaded && bf16->hbm_va != 0ull) {
+            ge::TpcKernelImage img = bf16->image;
+            img.name               = ge::kAttnDecodeSinkKernel;
+            if (!reg_.register_image(img, bf16->hbm_va, err, nullptr)) return false;
+        }
+    }
     return true;
 }
 
@@ -987,13 +996,38 @@ bool upload_card_weights(ge::DirectScalCard& card, const CardUpload& up, const g
     return done || fail(err, "dsv41 upload: compact experts: " + why);
 }
 
+// The FP4 page builds in place of the BF16 kernels they were made from, in `reg` only (upload_tpc_registry_to_hbm places
+// them). A build with .rodata is refused: the card would run it without its tables.
+static bool load_fp4_kv_kernels(const std::string& elf_dir, ge::TpcKernelRegistry& reg, std::string* err) {
+    // Preserve the BF16 sink attention ELF for DSpark MTP stages, whose rings stay BF16 (read_split = false).
+    if (const ge::TpcKernelSlot* bf16 = reg.find(ge::kAttnDecodeSinkKernel);
+        bf16 != nullptr && bf16->loaded && !bf16->image.text_bytes.empty()) {
+        ge::TpcKernelImage mtp_img = bf16->image;
+        mtp_img.name               = ge::kAttnDecodeSinkBf16MtpKernel;
+        if (!reg.register_image(mtp_img, 0x1000ull, err, nullptr)) return false;
+    }
+    constexpr std::array<std::pair<const char*, const char*>, 3> kBuilds{{
+        {ge::kAttnDecodeSinkKernel, "mla_dsa_attn_decode_sink_fp4"},
+        {ge::kDsv41KvWriteKernel, "banz_dsv41_kv_write_fp4"},
+        {ge::kDsv41IdxScoreKernel, "banz_dsv41_idx_score_fp4"},
+    }};
+    for (const auto& [name, build] : kBuilds) {
+        const std::string path = elf_dir + "/" + build + ".o";
+        const auto        img  = ge::load_tpc_elf_text(path, name, /*reject_rodata=*/true);
+        if (!img.has_value()) return fail(err, "dsv41 kernels: " + path + " is missing or holds .rodata");
+        if (!reg.register_image(*img, 0x1000ull, err, nullptr)) return false;
+    }
+    return true;
+}
+
 bool load_card_kernels(ge::DirectScalCard& card, const std::string& elf_dir, ge::TpcKernelRegistry& reg,
-                       ge::HbmAlloc& arena, std::string* err) {
+                       ge::HbmAlloc& arena, std::string* err, bool fp4_kv) {
     size_t      loaded = 0u;
     std::string why;
     if (!reg.reload_from_dir(elf_dir, {}, 0x1000ull, &loaded, &why, nullptr)) {
         return fail(err, "dsv41 kernels: " + elf_dir + ": " + why);
     }
+    if (fp4_kv && !load_fp4_kv_kernels(elf_dir, reg, err)) return false;
     if (!ge::upload_tpc_registry_to_hbm(card, reg, arena, &why)) return fail(err, "dsv41 kernels: upload: " + why);
     return true;
 }

@@ -14,7 +14,7 @@
 // Hardware Hygiene: `.text < 16 KiB`, `.rodata == 0 B`, `.tpc_metadata[4] == 0x00` (0 SFU LUTs),
 // 0 VLM spills, explicit `cache_invalidate(SW_D | SW_RST_D_PREF)` on entry and `cache_flush(0)` on exit.
 
-#define Q4_ACCEPT_ABI_VERSION    1
+#define Q4_ACCEPT_ABI_VERSION    2
 #define Q4_ACCEPT_MAX_BLK_V1     8
 #define Q4_ACCEPT_MAX_BLK_V2     16
 #define Q4_ACCEPT_FLAG_EOS       (1 << 0)
@@ -58,6 +58,13 @@ static inline int q4_acc_is_eos(int tok, int e0, int e1, int e2, int e3) {
              : 0;
 }
 
+// Row r's drawn token: samp_tok holds the id itself, or its rank among the row's 64 candidates.
+static inline int q4_acc_tok(tensor samp_tok, tensor cand_ids, int mapped, int r) {
+  const int t = q4_acc_ld(samp_tok, r);
+  if (mapped == 0 || t < 0) return t;
+  return (t < 64) ? s_i32_ld_g(gen_addr(q4_acc_c2(t, r), cand_ids)) : -1;
+}
+
 void main(tensor verify_ids,
           tensor samp_tok,
           tensor ctrl_in,
@@ -68,9 +75,9 @@ void main(tensor verify_ids,
           tensor df2_bonus_out,
           tensor df2_cpos_out,
           tensor dev_cow_out,
+          tensor cand_ids,
           int vocab_size,
-          int reserved) {
-  (void)reserved;
+          int cand_mapped) {
   const int5 beg = get_index_space_offset();
   if (beg[0] != 0 || beg[1] != 0 || beg[2] != 0) return;
 
@@ -108,6 +115,7 @@ void main(tensor verify_ids,
   blk = q4_acc_imin(blk, (int)get_dim_size(df2_pos_out, 0));
   blk = q4_acc_imin(blk, (int)get_dim_size(df2_ids_out, 0));
   if (blk <= 0) return;
+  if (cand_mapped != 0 && ((int)get_dim_size(cand_ids, 0) < 64 || (int)get_dim_size(cand_ids, 1) < blk)) return;
 
   const int check_eos    = ((flags & Q4_ACCEPT_FLAG_EOS) != 0) ? 1 : 0;
   const int check_budget = ((flags & Q4_ACCEPT_FLAG_BUDGET) != 0) ? 1 : 0;
@@ -118,7 +126,7 @@ void main(tensor verify_ids,
   #pragma clang loop unroll(disable)
 #endif
   for (int r = 0; r + 1 < blk; ++r) {
-    const int t_tok = q4_acc_ld(samp_tok, r);
+    const int t_tok = q4_acc_tok(samp_tok, cand_ids, cand_mapped, r);
     const int v_tok = q4_acc_ld(verify_ids, r + 1);
     if (t_tok >= 0 && t_tok < vlim && t_tok == v_tok) {
       ++raw_acc;
@@ -126,7 +134,7 @@ void main(tensor verify_ids,
       break;
     }
   }
-  const int raw_bonus = q4_acc_ld(samp_tok, raw_acc - 1);
+  const int raw_bonus = q4_acc_tok(samp_tok, cand_ids, cand_mapped, raw_acc - 1);
 
   int acc         = 1;
   int bonus       = raw_bonus;
@@ -137,7 +145,7 @@ void main(tensor verify_ids,
   #pragma clang loop unroll(disable)
 #endif
   for (int k = 1; k <= raw_acc; ++k) {
-    const int tok = q4_acc_ld(samp_tok, k - 1);
+    const int tok = q4_acc_tok(samp_tok, cand_ids, cand_mapped, k - 1);
     acc         = k;
     bonus       = tok;
     emitted_cnt = k;

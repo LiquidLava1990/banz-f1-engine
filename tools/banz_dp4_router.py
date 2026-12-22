@@ -59,7 +59,7 @@ from dataclasses import dataclass, field
 from collections.abc import Callable
 from typing import Any
 from urllib.parse import urlsplit
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs
 
 import banz_router_v110 as v110
 
@@ -250,6 +250,7 @@ class RouterConfig:
     connect_timeout_s: float = 5.0
     read_timeout_s: float = 600.0
     first_byte_timeout_s: float | None = None
+    stranded_grace_s: float = 5.0  # a request without headers leaves a copy that stays down this long (0 = off)
     client_drain_timeout_s: float = 30.0
     shutdown_grace_s: float = 5.0
     max_connections: int = 256
@@ -367,12 +368,23 @@ class BackendState:
     kv_epoch: tuple[int, int, int] | None = None  # v1.11: (restarts, poison restarts, requests started) applied
     kv_epoch_now: tuple[int, int, int] | None = None  # v1.11: the same, last read from the copy's status
     kv: Any = None  # v1.11: the copy's KvView from its status (None until polled)
+    kv_epoch_got_at: float = 0.0  # when the last accepted status reply arrived
+    drain_until: float = 0.0  # no new requests before this time; a lease, so a dead deploy script cannot park a copy
+
+    @property
+    def draining(self) -> bool:
+        return time.monotonic() < self.drain_until
+
+    @property
+    def routable(self) -> bool:
+        return self.healthy and not self.draining
 
     def to_status_dict(self) -> dict[str, Any]:
         return {
             "index": self.index,
             "url": self.url,
             "healthy": self.healthy,
+            "draining": self.draining,
             "inflight": self.inflight,
             "requests_total": self.requests_total,
             "errors_total": self.errors_total,
@@ -1032,7 +1044,7 @@ class Dp4RouterState:
 
     def has_eligible_backend(self, *, exclude: set[int] | None = None) -> bool:
         return any(
-            b.healthy and (exclude is None or b.index not in exclude) for b in self.backends
+            b.routable and (exclude is None or b.index not in exclude) for b in self.backends
         )
 
     def _evict_expired_prefix(self, now: float) -> None:
@@ -1260,7 +1272,7 @@ class Dp4RouterState:
             if (
                 is_fresh
                 and 0 <= existing_idx < len(self.backends)
-                and self.backends[existing_idx].healthy
+                and self.backends[existing_idx].routable
             ):
                 return False
         self.prefix_lru[prefix_key] = (backend_index, now)
@@ -1324,7 +1336,7 @@ class Dp4RouterState:
         out = [
             self.backends[i]
             for i in idxs
-            if 0 <= i < len(self.backends) and ctx.allows(i) and self.backends[i].healthy
+            if 0 <= i < len(self.backends) and ctx.allows(i) and self.backends[i].routable
         ]
         if out:
             ctx.warm_seen = True
@@ -1384,7 +1396,7 @@ class Dp4RouterState:
         if self.cfg.prefix_ttl_s > 0 and (ctx.now - ts) > self.cfg.prefix_ttl_s:
             self.prefix_lru.pop(key, None)
             return None
-        if not ctx.allows(sticky_idx) or not self.backends[sticky_idx].healthy:
+        if not ctx.allows(sticky_idx) or not self.backends[sticky_idx].routable:
             return None
         sb = self.backends[sticky_idx]
         ctx.warm_seen = True
@@ -1502,7 +1514,7 @@ class Dp4RouterState:
             self._last_body_bytes.popitem(last=False)
 
     def _eligible_cards(self, ctx: _AcquireCtx) -> list[BackendState]:
-        return [b for b in self.backends if b.healthy and ctx.allows(b.index)]
+        return [b for b in self.backends if b.routable and ctx.allows(b.index)]
 
     def _pick_by_read_rank(self, pool: list[BackendState], prefer: set[int] | None = None) -> BackendState:
         """v1.10: a free slot and the shortest read queue first, then fewer requests, a warm prefix, round robin."""
@@ -1525,7 +1537,7 @@ class Dp4RouterState:
         for offset in range(n):
             idx = (self._rr_cursor + offset) % n
             b = self.backends[idx]
-            if b.healthy and ctx.allows(idx) and b.inflight == ctx.min_inflight:
+            if b.routable and ctx.allows(idx) and b.inflight == ctx.min_inflight:
                 self._rr_cursor = (idx + 1) % n
                 return b
         raise RuntimeError("No eligible backend selected in acquire_backend")
@@ -1557,7 +1569,7 @@ class Dp4RouterState:
         self.last_acquire_was_provisional = False
         self.last_provisional_affinity = None
         candidates = [
-            b for b in self.backends if b.healthy and (exclude is None or b.index not in exclude)
+            b for b in self.backends if b.routable and (exclude is None or b.index not in exclude)
         ]
         if not candidates:
             return None
@@ -1908,6 +1920,43 @@ async def _read_chunked_request_body(
         return 408, "request body timed out"
 
 
+DRAIN_PATH = "/admin/drain"
+DRAIN_MAX_S = 3600.0
+STRANDED_POLL_S = 0.25
+
+
+async def _read_response_head(
+    reader: asyncio.StreamReader,
+    backend: BackendState,
+    timeout_s: float,
+    stranded_grace_s: float,
+) -> tuple[bytes, list[tuple[str, str]]] | tuple[int, str]:
+    """Wait for response headers, but leave a copy that stays down for `stranded_grace_s` (0 = wait it out)."""
+    if stranded_grace_s <= 0:
+        return await _read_headers_block(reader, timeout_s, strict_names=False)
+    task = asyncio.create_task(_read_headers_block(reader, timeout_s, strict_names=False))
+    down_since: float | None = None
+    try:
+        while True:
+            try:
+                return await asyncio.wait_for(asyncio.shield(task), timeout=STRANDED_POLL_S)
+            except TimeoutError:
+                if task.done():
+                    return task.result()
+            if backend.healthy:
+                down_since = None
+                continue
+            now = time.monotonic()
+            down_since = now if down_since is None else down_since
+            if now - down_since >= stranded_grace_s:
+                raise ConnectionError("copy went down before its first byte")
+    finally:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await task
+
+
 async def _await_or_client_abort(
     coro: Any,
     client_watch: asyncio.Task[bytes],
@@ -2027,9 +2076,12 @@ class BanzDp4Router:
                 )
             if self._stop_event.is_set():
                 break
-            await self.probe_all_once()
-            self._maybe_answer_check()
-            self._maybe_kv_poll()
+            try:
+                await self.probe_all_once()
+                self._maybe_answer_check()
+                self._maybe_kv_poll()
+            except (asyncio.TimeoutError, ConnectionError, OSError, RuntimeError, ValueError, LookupError) as exc:
+                v110.log_stderr(f"[banz_dp4_router] health round failed, the next one still runs: {exc!r}")
 
     async def start(self, *, run_initial_probe: bool = True) -> None:
         self._stop_event.clear()
@@ -2065,6 +2117,29 @@ class BanzDp4Router:
                     timeout=max(0.25, self.cfg.shutdown_grace_s),
                 )
             self._server = None
+
+    async def _handle_drain(self, client_writer: asyncio.StreamWriter, method: str, target: str) -> None:
+        """POST /admin/drain?port=18284&secs=600 from this host: no new requests to that copy (secs=0 resumes)."""
+        peer = client_writer.get_extra_info("peername")
+        local = isinstance(peer, tuple) and bool(peer) and is_loopback_host(str(peer[0]))
+        query = parse_qs(urlsplit(target).query)
+        port = query.get("port", [""])[0]
+        secs = query.get("secs", ["600"])[0]
+        backend = next((b for b in self.state.backends if str(b.port) == port), None)
+        code, message = 200, ""
+        if method != "POST" or not local:
+            code, message = 403, "drain needs POST from this host"
+        elif backend is None:
+            code, message = 404, f"no copy on port {port[:16]!r}"
+        elif not _is_ascii_digits(secs):
+            code, message = 400, "secs must be a whole number"
+        elif secs.strip("0") and not self.state.has_eligible_backend(exclude={backend.index}):
+            code, message = 409, "refused: no other copy can take requests"
+        if backend is None or code != 200:
+            await _write_simple_response(client_writer, code, _error_payload(DRAIN_PATH, code, message))
+            return
+        backend.drain_until = time.monotonic() + min(float(secs), DRAIN_MAX_S)
+        await _write_simple_response(client_writer, 200, json.dumps(backend.to_status_dict()).encode("utf-8"))
 
     async def _handle_client(
         self,
@@ -2184,6 +2259,10 @@ class BanzDp4Router:
                         drain_timeout_s=2.0,
                     )
                     return
+
+            if path_only == DRAIN_PATH:
+                await self._handle_drain(client_writer, method, target)
+                return
 
             # Enforce route allowlist BEFORE sending 100-continue or buffering request body (P2-12).
             if path_only not in ("/health", "/ready", "/metrics"):
@@ -2488,8 +2567,8 @@ class BanzDp4Router:
                         if client_watch.done():
                             self.state.client_aborts_total += 1
                             return
-                        resp_head = await _read_headers_block(
-                            up_reader, first_byte_to, strict_names=False
+                        resp_head = await _read_response_head(
+                            up_reader, backend, first_byte_to, self.cfg.stranded_grace_s
                         )
                         if client_watch.done():
                             self.state.client_aborts_total += 1
@@ -2707,7 +2786,7 @@ class BanzDp4Router:
                 return True
             if not data:
                 await _drain_client(client_writer, drain_to)
-                return False
+                raise ConnectionError("upstream closed before the last chunk")
 
             n = len(data)
             pos = 0
@@ -2912,6 +2991,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
         type=float,
         default=None,
         help="Upstream response-header / first-byte timeout in seconds (default: --read-timeout; no retry after timeout)",
+    )
+    ap.add_argument(
+        "--stranded-grace",
+        type=float,
+        default=5.0,
+        help="Seconds a request without response headers stays on a copy that went down (default: 5, 0 = off)",
     )
     ap.add_argument(
         "--unhealthy-threshold",
@@ -3160,6 +3245,7 @@ def main(argv: list[str] | None = None) -> int:
         connect_timeout_s=args.connect_timeout,
         read_timeout_s=args.read_timeout,
         first_byte_timeout_s=args.first_byte_timeout,
+        stranded_grace_s=max(0.0, args.stranded_grace),
         client_drain_timeout_s=args.client_drain_timeout,
         max_connections=args.max_connections,
         max_body_bytes=args.max_body_bytes,

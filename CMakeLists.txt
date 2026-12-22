@@ -264,8 +264,26 @@ if(BANZ_BUILD_DECODE_ELFS)
             banz_dsv4_dec_mla_pv_oq_bf16
             banz_dsv4_dec_rmw_2op_f8
             banz_dsv4_dec_route_rmw_i32
+            banz_dsv4_tp4_sram_pack_qman
+            banz_dsv4_mxfp4_deq_tp4_batched_f8
+            banz_dsv4_sram_swiglu_f8
+            banz_dsv4_mxfp4_mme_reduce_f8
+            banz_dsv4_ep4_sram_pack_qman
+            banz_dsv4_mxfp4_deq_ep4_batched_f8
+            banz_dsv4_ep4_sram_swiglu_f8
+            banz_dsv4_ep4_mxfp4_mme_reduce_f8
+            banz_dsv4_dec_hc_stage_q32_bf16
+            banz_dsv4_dec_dq_sinkhorn_bf16
+            banz_dsv4_ep4_reduce_sinkhorn_f8
+            banz_dsv4_ep4_router_pack_qman
+            banz_dsv4_dd_kv_keylist
             banz_ondev_spec_verify_i32
             banz_dsv41_idx_k_gather_bf16
+            banz_dsv41_idx_k_gather_fp4
+            banz_dsv41_idx_score_fp4
+            banz_dsv41_kv_write_fp4
+            banz_dsv4_kv_gather_fp4
+            mla_dsa_attn_decode_sink_fp4
             banz_dsv41_idx_mme_reduce_bf16
             banz_dsv4_compact_b8_moe_f8
             banz_dsv4_compact_b8_route_i32
@@ -280,6 +298,7 @@ if(BANZ_BUILD_DECODE_ELFS)
             banz_dsv4_slice_shared_tp4
             banz_qwen4_df2_conv_res_norm_f8_bf16
             banz_qwen4_df2_split_topk_bf16
+            banz_qwen4_df2_topk16_bf16
             banz_qwen4_embed_rep4_norm_bf16
             banz_qwen4_gdn_tile4_cow_w2
             banz_qwen4_hc_gmean_f8sc_bf16
@@ -715,6 +734,22 @@ if(BANZ_BUILD_TESTS)
     target_compile_options(test_unified_kv_pool PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
     add_test(NAME test_unified_kv_pool COMMAND test_unified_kv_pool)
 
+    add_executable(test_dsv41_kv_pages engine/tests/test_dsv41_kv_pages.cpp)
+    target_include_directories(test_dsv41_kv_pages PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_dsv41_kv_pages PRIVATE banz_f1)
+    target_compile_options(test_dsv41_kv_pages PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME test_dsv41_kv_pages COMMAND test_dsv41_kv_pages)
+
+    add_executable(test_dsv41_kv_quant engine/tests/test_dsv41_kv_quant.cpp)
+    target_link_libraries(test_dsv41_kv_quant PRIVATE banz_f1)
+    target_compile_options(test_dsv41_kv_quant PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME test_dsv41_kv_quant COMMAND test_dsv41_kv_quant)
+
+    add_executable(test_dsv41_kv_host engine/tests/test_dsv41_kv_host.cpp)
+    target_link_libraries(test_dsv41_kv_host PRIVATE banz_f1)
+    target_compile_options(test_dsv41_kv_host PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME test_dsv41_kv_host COMMAND test_dsv41_kv_host)
+
     # e2 HANDOFF C3: the rank order all-reduce of the 1214 parity runs and the driver's collective callback.
     add_executable(test_rank_reduce engine/tests/test_rank_reduce.cpp)
     target_link_libraries(test_rank_reduce PRIVATE banz_f1)
@@ -1144,4 +1179,86 @@ if(BANZ_BUILD_TESTS)
     target_link_libraries(test_qwen4_roof_w1 PRIVATE banz_f1)
     target_compile_options(test_qwen4_roof_w1 PRIVATE -Wall -Wextra -Werror -O2)
     add_test(NAME qwen4_roof_w1 COMMAND test_qwen4_roof_w1)
+
+    add_executable(test_banz_dyn_hbm_qman
+        tests/test_banz_dyn_hbm_qman.cpp
+    )
+    target_link_libraries(test_banz_dyn_hbm_qman PRIVATE banz_f1)
+    target_compile_options(test_banz_dyn_hbm_qman PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME banz_dyn_hbm_qman COMMAND test_banz_dyn_hbm_qman)
+
+    add_executable(test_dsv41_tp4_pingpong
+        tests/test_dsv41_tp4_pingpong.cpp
+    )
+    target_include_directories(test_dsv41_tp4_pingpong PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_dsv41_tp4_pingpong PRIVATE banz_f1)
+    target_compile_options(test_dsv41_tp4_pingpong PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME dsv41_tp4_pingpong COMMAND test_dsv41_tp4_pingpong)
+
+    add_executable(test_dsv41_ep4_pingpong
+        tests/test_dsv41_ep4_pingpong.cpp
+    )
+    target_include_directories(test_dsv41_ep4_pingpong PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_dsv41_ep4_pingpong PRIVATE banz_f1)
+    target_compile_options(test_dsv41_ep4_pingpong PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME dsv41_ep4_pingpong COMMAND test_dsv41_ep4_pingpong)
+
+    add_executable(test_dsv41_fused_tpc_ops
+        tests/test_dsv41_fused_tpc_ops.cpp
+    )
+    target_include_directories(test_dsv41_fused_tpc_ops PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_dsv41_fused_tpc_ops PRIVATE banz_f1)
+    target_compile_options(test_dsv41_fused_tpc_ops PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME dsv41_fused_tpc_ops COMMAND test_dsv41_fused_tpc_ops)
+
+    add_executable(test_dsv41_single_chain_ar
+        tests/test_dsv41_single_chain_ar.cpp
+    )
+    target_include_directories(test_dsv41_single_chain_ar PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_dsv41_single_chain_ar PRIVATE banz_f1)
+    target_compile_options(test_dsv41_single_chain_ar PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME dsv41_single_chain_ar COMMAND test_dsv41_single_chain_ar)
+
+    add_executable(test_banz_dsv41_cp4_prefill_l8
+        tests/test_dsv41_cp4_prefill.cpp
+    )
+    target_include_directories(test_banz_dsv41_cp4_prefill_l8 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_banz_dsv41_cp4_prefill_l8 PRIVATE banz_f1)
+    target_compile_options(test_banz_dsv41_cp4_prefill_l8 PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME banz_dsv41_cp4_prefill_l8 COMMAND test_banz_dsv41_cp4_prefill_l8)
+
+    add_executable(test_dsv41_dd_mme_attn
+        tests/test_dsv41_dd_mme_attn.cpp
+    )
+    target_include_directories(test_dsv41_dd_mme_attn PRIVATE
+        ${CMAKE_CURRENT_SOURCE_DIR}/tools
+        ${CMAKE_CURRENT_SOURCE_DIR}
+    )
+    target_link_libraries(test_dsv41_dd_mme_attn PRIVATE banz_f1)
+    target_compile_options(test_dsv41_dd_mme_attn PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME dsv41_dd_mme_attn COMMAND test_dsv41_dd_mme_attn)
+
+    add_executable(test_dsv41_tp4_compact_moe
+        tests/test_dsv41_tp4_compact_moe.cpp
+    )
+    target_include_directories(test_dsv41_tp4_compact_moe PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_dsv41_tp4_compact_moe PRIVATE banz_f1)
+    target_compile_options(test_dsv41_tp4_compact_moe PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME dsv41_tp4_compact_moe COMMAND test_dsv41_tp4_compact_moe)
+
+    add_executable(test_dsv41_fp8_mme_attn
+        tests/test_dsv41_fp8_mme_attn.cpp
+    )
+    target_include_directories(test_dsv41_fp8_mme_attn PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_dsv41_fp8_mme_attn PRIVATE banz_f1)
+    target_compile_options(test_dsv41_fp8_mme_attn PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME dsv41_fp8_mme_attn COMMAND test_dsv41_fp8_mme_attn)
+
+    add_executable(test_dsv41_roce_ksob_ring128
+        tests/test_dsv41_roce_ksob_ring128.cpp
+    )
+    target_include_directories(test_dsv41_roce_ksob_ring128 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_dsv41_roce_ksob_ring128 PRIVATE banz_f1 pthread)
+    target_compile_options(test_dsv41_roce_ksob_ring128 PRIVATE -Wall -Wextra -Wpedantic -Werror -O2)
+    add_test(NAME dsv41_roce_ksob_ring128 COMMAND test_dsv41_roce_ksob_ring128)
 endif()

@@ -117,7 +117,7 @@ struct Qwen4DirectKernelNames {
 };
 
 // Shared ABI constants for `banz_qwen4_spec_accept_i32.o` (versioned INT32 control/result blocks).
-inline constexpr uint32_t kQwen4FusedSpecAbiVersion   = 1u;
+inline constexpr uint32_t kQwen4FusedSpecAbiVersion   = 2u;
 inline constexpr uint32_t kQwen4FusedSpecMaxBlk       = 8u;
 inline constexpr uint32_t kQwen4FusedSpecMaxBlkV2     = 16u;
 inline constexpr uint32_t kQwen4FusedSpecCtrlWords    = 28u;
@@ -843,7 +843,9 @@ enum class Qwen4PatchTag : uint16_t {
     kQsaKSparseSrf   = 20u,
     kPleStateAddr    = 21u,
     kConvTableAddr   = 22u,
-    kCount           = 23u,
+    kQsaIdxKRingAddr = 23u,
+    kQsaIdxKPoolAddr = 24u,
+    kCount           = 25u,
 };
 
 inline constexpr uint64_t kQ4EcbSentinelVaBase   = 0x0000A40000000000ULL;
@@ -888,9 +890,12 @@ struct Qwen4PatchValues {
     std::array<uint64_t, kLayers> qsa_k_scale{};
     std::array<uint64_t, kLayers> qsa_v_cache{};
     std::array<uint64_t, kLayers> qsa_v_scale{};
+    std::array<uint64_t, kLayers> qsa_idx_k_ring{};
+    std::array<uint64_t, kLayers> qsa_idx_k_pool{};
     bool has_gdn_conv_in  = false;
     bool has_gdn_conv_out = false;
     bool has_qsa_kv       = false;
+    bool has_qsa_idx_kv   = false;
 
     bool operator==(const Qwen4PatchValues&) const = default;
 
@@ -923,6 +928,13 @@ struct Qwen4PatchValues {
             qsa_v_cache[layer] = v_va;
             qsa_v_scale[layer] = vs_va;
             has_qsa_kv         = true;
+        }
+    }
+    void set_qsa_idx_kv(uint32_t layer, uint64_t ring_va, uint64_t pool_va) noexcept {
+        if (layer < kLayers) {
+            qsa_idx_k_ring[layer] = ring_va;
+            qsa_idx_k_pool[layer] = pool_va;
+            has_qsa_idx_kv        = true;
         }
     }
 
@@ -962,6 +974,18 @@ struct Qwen4PatchValues {
                 case Qwen4PatchTag::kQsaVScaleAddr:
                     if (has_qsa_kv && qsa_v_scale[layer_idx] != 0ULL) {
                         out_va = qsa_v_scale[layer_idx];
+                        return true;
+                    }
+                    return false;
+                case Qwen4PatchTag::kQsaIdxKRingAddr:
+                    if (has_qsa_idx_kv && qsa_idx_k_ring[layer_idx] != 0ULL) {
+                        out_va = qsa_idx_k_ring[layer_idx];
+                        return true;
+                    }
+                    return false;
+                case Qwen4PatchTag::kQsaIdxKPoolAddr:
+                    if (has_qsa_idx_kv && qsa_idx_k_pool[layer_idx] != 0ULL) {
+                        out_va = qsa_idx_k_pool[layer_idx];
                         return true;
                     }
                     return false;
@@ -2087,14 +2111,21 @@ struct Qwen4WorkspaceVas {
     std::function<::ge::TpcLaunchParams(uint32_t)> context_norm;
     std::function<std::vector<::ge::TpcLaunchParams>(uint32_t, uint32_t, bool)> context_store;
     std::function<std::vector<::ge::TpcLaunchParams>(uint32_t, uint32_t, bool, bool)> context_store_ex;
+    std::function<std::vector<::ge::TpcLaunchParams>(uint32_t, uint32_t, bool /*packed_kv*/)> context_store_per_slot;
     uint64_t conv_table_va = 0;
     uint64_t ssm_table_va = 0;
     std::function<::ge::TpcLaunchParams(uint32_t)> greedy_sampler;
+    std::function<::ge::TpcLaunchParams(uint32_t)> lm_head_fp8_post_scale;
+    std::function<::ge::TpcLaunchParams(uint32_t)> sampled_penalties;
+    std::function<::ge::TpcLaunchParams(uint32_t)> row_sampler;
+    std::function<bool(uint32_t, ::ge::TpcLaunchParams& /*scan*/, ::ge::TpcLaunchParams& /*merge*/)> row_top64;
+    std::function<::ge::TpcLaunchParams(uint32_t)> cand_sampler; // row sampler over the 64 candidates
+    uint64_t row_cand_ids_va = 0ULL;                             // INT32 [64, rows] merged candidate ids
     std::function<::ge::TpcLaunchParams(uint64_t, uint32_t, uint32_t, uint64_t,
                                        uint64_t, uint32_t, uint32_t, uint64_t)> head_norm;
     // Opt-in 1-SCAL-doorbell fused verify+accept+PLE-commit+5L-DFlash2 draft workspace VAs & emitter:
-    uint64_t samp_tok_va           = 0ULL; // INT32 [max_batch] verify greedy sampler output
-    uint64_t fused_spec_ctrl_va    = 0ULL; // INT32 [28] host-staged accept control block
+    uint64_t samp_tok_va           = 0ULL; // INT32 [max_batch] verify sampler output
+    uint64_t fused_spec_ctrl_va    = 0ULL; // INT32 [28..44] host-staged accept control block
     uint64_t fused_spec_out_va     = 0ULL; // INT32 [16] compact versioned accept output
     uint64_t fused_spec_cow_out_va = 0ULL; // INT32 [4]  device CoW indirection slot pointers
     uint64_t df2_meta_va           = 0ULL; // INT32 [4, 8] DF2 attention seq_meta
@@ -2108,6 +2139,12 @@ struct Qwen4WorkspaceVas {
                        uint32_t /*wait_accept_mask*/,
                        uint32_t /*wait_ple_mask*/,
                        uint32_t /*blk_rows*/)> fused_df2_draft_emitter;
+    std::function<bool(std::vector<::ge::ChainOpSpec>&,
+                       Qwen4SobTracker&,
+                       uint32_t /*wait_accept_mask*/,
+                       uint32_t /*wait_ple_mask*/,
+                       uint32_t /*blk_rows*/,
+                       bool /*per_slot_df2_ring*/)> fused_df2_draft_emitter_ex;
     // Wave-2B opt-in `kWaveMmeOp9` Rescaled-FP8 MME MoE session factory (per bucket rows):
     using Op9SessionFactory = std::function<bool(uint32_t /*rows*/,
                                                  Qwen4DirectOp9Session& /*out*/,
@@ -2183,17 +2220,26 @@ struct Qwen4StepRequest {
     bool greedy = false;
     bool fused_spec = false;
     bool short_qsa = false; // Wave-2A: 1-pass gated QSA when R in [4..8], dense, seq_len <= 1024 (-10 TPC ops)
+    bool row_sampled = false;       // On-card per-row sampling inside fused speculative chain
+    bool sampled_penalties = false; // In-chain per-row penalty masking before row_sampled
+    bool row_top64 = false;         // Draw from on-card Top-64 candidates (top_k 1..63)
+    bool df2_ring_per_slot = false; // Non-zero DF2 ring slot scatter (batched_dflash2_serve + slot > 0)
 
     uint32_t conv_index() const noexcept { return conv_slot == ~0u ? first_slot : conv_slot; }
 
     uint32_t chain_key() const noexcept {
-        return bucket_rows | ((tokens_per_sequence - 1u) << 8u) | (uint32_t(ingest_taps) << 26u) |
+        return bucket_rows | ((tokens_per_sequence - 1u) << 8u) |
+               (uint32_t(row_top64) << 14u) |
+               (uint32_t(df2_ring_per_slot) << 15u) |
                (uint32_t(unified_conv) << 16u) | (uint32_t(capture_taps) << 17u) |
                (uint32_t(greedy) << 18u) | (uint32_t(index_only) << 19u) |
                ((active_rows && active_rows != bucket_rows ? active_rows : 0u) << 20u) |
+               (uint32_t(ingest_taps) << 26u) |
                (uint32_t(is_spec_verify && qsa_k_sparse != 0u) << 27u) |
                (uint32_t(fused_spec) << 28u) |
-               (uint32_t(short_qsa) << 29u);
+               (uint32_t(short_qsa) << 29u) |
+               (uint32_t(row_sampled) << 30u) |
+               (uint32_t(sampled_penalties) << 31u);
     }
 
     uint32_t bucket_rows            = 0u;
@@ -3358,6 +3404,13 @@ inline std::vector<::ge::ChainOpSpec> build_full_decode_chain_ops(uint32_t rows,
                 const int32_t  m_iqk     = sob.alloc_mme();
                 ops.push_back(make_mme_op(&mb.qsa_idx_qk, S.mixed, lw.qsa_idx_qk_proj_va, S.qsa_idx_qk,
                                           wait_attn_in, m_iqk));
+                const uint64_t idx_ring_va = verify
+                    ? make_q4_sentinel_va(Qwen4PatchTag::kQsaIdxKRingAddr, static_cast<uint16_t>(li))
+                    : lw.qsa_idx_k_ring_va;
+                const uint64_t idx_pool_va = verify
+                    ? make_q4_sentinel_va(Qwen4PatchTag::kQsaIdxKPoolAddr, static_cast<uint16_t>(li))
+                    : lw.qsa_idx_k_pool_va;
+                const uint32_t idx_slot_cap = verify ? 1u : d.max_batch;
                 auto make_idx_tensors = [&](uint64_t pos_or_len_va) {
                     return std::vector<::ge::BlockTpcTensor>{
                         q4_make_tpc_tensor_2d(S.qsa_idx_qk, ::ge::kTpcDtBf16, d.qsa_idx_qk_dim, rows),
@@ -3365,10 +3418,10 @@ inline std::vector<::ge::ChainOpSpec> build_full_decode_chain_ops(uint32_t rows,
                         q4_make_tpc_tensor_1d(lw.qsa_idx_k_ln_va, ::ge::kTpcDtBf16, d.qsa_idx_head_dim),
                         q4_make_tpc_tensor_3d(S.qsa_idx_q_norm, ::ge::kTpcDtBf16, d.qsa_idx_head_dim,
                                               d.qsa_idx_heads, rows),
-                        q4_make_tpc_tensor_3d(lw.qsa_idx_k_ring_va, ::ge::kTpcDtBf16, d.qsa_idx_head_dim,
-                                              d.qsa_idx_kpool, d.max_batch),
-                        q4_make_tpc_tensor_3d(lw.qsa_idx_k_pool_va, ::ge::kTpcDtBf16, d.qsa_idx_head_dim,
-                                              max_pools, d.max_batch),
+                        q4_make_tpc_tensor_3d(idx_ring_va, ::ge::kTpcDtBf16, d.qsa_idx_head_dim,
+                                              d.qsa_idx_kpool, idx_slot_cap),
+                        q4_make_tpc_tensor_3d(idx_pool_va, ::ge::kTpcDtBf16, d.qsa_idx_head_dim,
+                                              max_pools, idx_slot_cap),
                         q4_make_tpc_tensor_1d(pos_or_len_va, ::ge::kTpcDtInt32, rows),
                         q4_make_tpc_tensor_1d(slots_sent, ::ge::kTpcDtInt32, rows),
                         q4_make_tpc_tensor_2d(ws.qsa_idx_scores_va, ::ge::kTpcDtBf16, max_pools, rows),
@@ -3910,9 +3963,11 @@ inline std::vector<::ge::ChainOpSpec> build_full_decode_chain_ops(uint32_t rows,
                     ops.push_back(make_mme_op(&mb.router, ws.tap_normalized, c.value, c.value_out, mme_wait, v));
                     kv_wait = SobTracker::mme_bit(k) | SobTracker::mme_bit(v);
                 }
-                auto stores = use_packed_kv
-                    ? ws.context_store_ex(i, rows, batch == 1, true)
-                    : ws.context_store(i, rows, batch == 1);
+                auto stores = (plan.df2_ring_per_slot && ws.context_store_per_slot)
+                    ? ws.context_store_per_slot(i, rows, use_packed_kv)
+                    : (use_packed_kv
+                        ? ws.context_store_ex(i, rows, batch == 1, true)
+                        : ws.context_store(i, rows, batch == 1));
                 if (stores.empty() || stores.size() > 4) return {};
                 uint32_t wait = kv_wait | ((prev_store >= 0) ? SobTracker::tpc_bit(prev_store) : 0u);
                 int32_t last_sig = -1;
@@ -3937,7 +3992,8 @@ inline std::vector<::ge::ChainOpSpec> build_full_decode_chain_ops(uint32_t rows,
 
     const bool use_lm_fp8 = ws.lm_head_w_f8_va != 0ULL && kb.slim_swiglu_f8.valid() &&
                             Qwen4MmeBank::tmpl_ready(mb.lm_head_f8);
-    const int32_t lm_signal = plan.greedy ? sob.alloc_mme() : -1;
+    const bool has_tail_sampler = plan.greedy || plan.row_sampled;
+    const int32_t lm_signal = has_tail_sampler ? sob.alloc_mme() : -1;
     if (use_lm_fp8) {
         const uint64_t lm_sc_va = (ws.lm_head_x_sc_va != 0ULL) ? ws.lm_head_x_sc_va : S.mixed_sc;
         const int32_t t_lmq = sob.alloc_tpc();
@@ -3954,18 +4010,62 @@ inline std::vector<::ge::ChainOpSpec> build_full_decode_chain_ops(uint32_t rows,
     } else {
         ops.push_back(make_mme_op(&mb.lm_head, S.mixed, ws.lm_head_w_va, logits_sent, wait_lm_in, lm_signal));
     }
-    if (plan.greedy) {
+    if (has_tail_sampler) {
         const int32_t samp_sig = plan.fused_spec ? sob.alloc_tpc() : -1;
-        auto tail = make_tpc_op_1d({}, {}, {}, rows, q4_active_tpcs(rows), SobTracker::mme_bit(lm_signal), samp_sig);
-        tail.tpc = ws.greedy_sampler(rows);
-        if (!tail.tpc.kernel_text_hbm_va || tail.tpc.srfs.size() != 11u) return {};
-        ops.push_back(std::move(tail));
+        if (plan.greedy) {
+            auto tail = make_tpc_op_1d({}, {}, {}, rows, q4_active_tpcs(rows), SobTracker::mme_bit(lm_signal), samp_sig);
+            tail.tpc = ws.greedy_sampler(rows);
+            if (!tail.tpc.kernel_text_hbm_va || tail.tpc.srfs.size() != 11u) return {};
+            ops.push_back(std::move(tail));
+        } else {
+            // Sampled path: optional 24-TPC FP8 LM-head post-scale -> optional per-row penalties -> per-row card sampler.
+            uint32_t wait_samp = SobTracker::mme_bit(lm_signal);
+            if (use_lm_fp8) {
+                if (!ws.lm_head_fp8_post_scale) return {};
+                const int32_t t_lmsc = sob.alloc_tpc();
+                auto op_sc = make_tpc_op_1d({}, {}, {}, 1u, 1u, wait_samp, t_lmsc);
+                op_sc.tpc = ws.lm_head_fp8_post_scale(rows);
+                if (!op_sc.tpc.kernel_text_hbm_va) return {};
+                ops.push_back(std::move(op_sc));
+                wait_samp = SobTracker::tpc_bit(t_lmsc);
+            }
+            if (plan.sampled_penalties) {
+                if (!ws.sampled_penalties) return {};
+                const int32_t t_pen = sob.alloc_tpc();
+                auto op_pen = make_tpc_op_1d({}, {}, {}, 1u, 1u, wait_samp, t_pen);
+                op_pen.tpc = ws.sampled_penalties(rows);
+                if (!op_pen.tpc.kernel_text_hbm_va) return {};
+                ops.push_back(std::move(op_pen));
+                wait_samp = SobTracker::tpc_bit(t_pen);
+            }
+            if (plan.row_top64) {
+                ::ge::TpcLaunchParams scan{}, merge{};
+                if (!ws.row_top64 || !ws.cand_sampler || !ws.row_cand_ids_va ||
+                    !ws.row_top64(rows, scan, merge)) {
+                    return {};
+                }
+                for (::ge::TpcLaunchParams* p : {&scan, &merge}) {
+                    if (!p->kernel_text_hbm_va) return {};
+                    const int32_t sig = sob.alloc_tpc();
+                    auto op = make_tpc_op_1d({}, {}, {}, 1u, 1u, wait_samp, sig);
+                    op.tpc = std::move(*p);
+                    ops.push_back(std::move(op));
+                    wait_samp = SobTracker::tpc_bit(sig);
+                }
+            } else if (!ws.row_sampler) {
+                return {};
+            }
+            auto tail = make_tpc_op_1d({}, {}, {}, rows, q4_active_tpcs(rows), wait_samp, samp_sig);
+            tail.tpc = plan.row_top64 ? ws.cand_sampler(rows) : ws.row_sampler(rows);
+            if (!tail.tpc.kernel_text_hbm_va) return {};
+            ops.push_back(std::move(tail));
+        }
         if (sec_counts != nullptr) {
             sec_counts->verify_ops = static_cast<uint32_t>(ops.size());
         }
         if (plan.fused_spec) {
             if (!kb.spec_accept_i32.valid() || !kb.ple_commit_bf16.valid() ||
-                !ws.fused_df2_draft_emitter || !ws.samp_tok_va ||
+                (!ws.fused_df2_draft_emitter && !ws.fused_df2_draft_emitter_ex) || !ws.samp_tok_va ||
                 !ws.fused_spec_ctrl_va || !ws.fused_spec_out_va || !ws.fused_spec_cow_out_va ||
                 !ws.df2_meta_va || !ws.df2_blk_pos_va || !ws.df2_blk_ids_va ||
                 !ws.df2_bonus_va || !ws.df2_cur_pos_va || !ws.df2_next_ids_va ||
@@ -3974,7 +4074,7 @@ inline std::vector<::ge::ChainOpSpec> build_full_decode_chain_ops(uint32_t rows,
             }
             const uint32_t ctrl_words =
                 (tokens > kQwen4FusedSpecMaxBlk) ? kQwen4FusedSpecCtrlWordsV2 : kQwen4FusedSpecCtrlWords;
-            // Stage 2: Pinned 1-TPC on-device greedy accept + CoW slot selector + DF2 metadata writer.
+            // Stage 2: Pinned 1-TPC on-device accept + CoW slot selector + DF2 metadata writer.
             const int32_t t_accept = sob.alloc_tpc();
             {
                 auto op_acc = make_tpc_op_nd(
@@ -3988,8 +4088,11 @@ inline std::vector<::ge::ChainOpSpec> build_full_decode_chain_ops(uint32_t rows,
                      q4_make_tpc_tensor_1d(ws.df2_blk_ids_va, ::ge::kTpcDtInt32, tokens),
                      q4_make_tpc_tensor_1d(ws.df2_bonus_va, ::ge::kTpcDtInt32, 1u),
                      q4_make_tpc_tensor_1d(ws.df2_cur_pos_va, ::ge::kTpcDtInt32, 1u),
-                     q4_make_tpc_tensor_1d(ws.fused_spec_cow_out_va, ::ge::kTpcDtInt32, kQwen4FusedSpecCowOutWords)},
-                    {d.vocab_size, 0u},
+                     q4_make_tpc_tensor_1d(ws.fused_spec_cow_out_va, ::ge::kTpcDtInt32, kQwen4FusedSpecCowOutWords),
+                     plan.row_top64
+                         ? q4_make_tpc_tensor_2d(ws.row_cand_ids_va, ::ge::kTpcDtInt32, 64u, tokens)
+                         : q4_make_tpc_tensor_1d(ws.dummy_va, ::ge::kTpcDtInt32, 16u)},
+                    {d.vocab_size, uint32_t(plan.row_top64)},
                     {1u, 1u, 1u}, {1u, 1u, 1u},
                     SobTracker::tpc_bit(samp_sig), t_accept);
                 op_acc.flags |= ::ge::kChainOpExplicitTpcStart;
@@ -4015,8 +4118,12 @@ inline std::vector<::ge::ChainOpSpec> build_full_decode_chain_ops(uint32_t rows,
             }
             const size_t ops_before_draft = ops.size();
             // Stage 4: 5-layer DFlash2 draft + head + on-card top-k merge + selection walk in the same chain.
-            if (!ws.fused_df2_draft_emitter(ops, sob, SobTracker::tpc_bit(t_accept),
-                                            SobTracker::tpc_bit(t_ple), tokens)) {
+            const bool draft_ok = ws.fused_df2_draft_emitter_ex
+                ? ws.fused_df2_draft_emitter_ex(ops, sob, SobTracker::tpc_bit(t_accept),
+                                                SobTracker::tpc_bit(t_ple), tokens, plan.df2_ring_per_slot)
+                : ws.fused_df2_draft_emitter(ops, sob, SobTracker::tpc_bit(t_accept),
+                                             SobTracker::tpc_bit(t_ple), tokens);
+            if (!draft_ok) {
                 return {};
             }
             if (sec_counts != nullptr) {
@@ -4077,9 +4184,13 @@ struct Qwen4DirectBackend {
                                const ::ge::ChainBuildOptions& opts,
                                ::ge::CompiledChainImages& out,
                                std::string* err) -> bool {
-            ::ge::ChainSyncConfig sync_cfg{};
-            if (!card.get_chain_sync_config(sync_cfg, err)) return false;
-            return ::ge::compile_chain_images(ops, sync_cfg, opts, out, err);
+            if constexpr (requires { card.compile_chain_images(ops, opts, out, err); }) {
+                return card.compile_chain_images(ops, opts, out, err);
+            } else {
+                ::ge::ChainSyncConfig sync_cfg{};
+                if (!card.get_chain_sync_config(sync_cfg, err)) return false;
+                return ::ge::compile_chain_images(ops, sync_cfg, opts, out, err);
+            }
         };
         b.launch_sync_fn = [&card](const ::ge::PreparedChain& ch, double timeout_ms, std::string* err) -> bool {
             return card.launch_chain_sync(ch, nullptr, err, timeout_ms);
@@ -4328,12 +4439,25 @@ public:
         return ready() && cfg_.fused_spec && is_qwen4_fused_spec_blk(rows) &&
                supports_ingest(rows) &&
                kernels_.spec_accept_i32.valid() && kernels_.ple_commit_bf16.valid() &&
-               static_cast<bool>(ws_.fused_df2_draft_emitter) &&
+               (static_cast<bool>(ws_.fused_df2_draft_emitter) ||
+                static_cast<bool>(ws_.fused_df2_draft_emitter_ex)) &&
                ws_.samp_tok_va != 0ULL && ws_.fused_spec_ctrl_va != 0ULL &&
                ws_.fused_spec_out_va != 0ULL && ws_.fused_spec_cow_out_va != 0ULL &&
                ws_.df2_meta_va != 0ULL && ws_.df2_blk_pos_va != 0ULL &&
                ws_.df2_blk_ids_va != 0ULL && ws_.df2_bonus_va != 0ULL &&
                ws_.df2_cur_pos_va != 0ULL && ws_.df2_next_ids_va != 0ULL;
+    }
+
+    bool supports_fused_spec_sampled(uint32_t rows,
+                                     bool with_penalties = false,
+                                     bool with_top64 = false) const noexcept {
+        return supports_fused_spec(rows) &&
+               static_cast<bool>(ws_.row_sampler) &&
+               (!uses_lm_head_fp8(rows) || static_cast<bool>(ws_.lm_head_fp8_post_scale)) &&
+               (!with_penalties || static_cast<bool>(ws_.sampled_penalties)) &&
+               (!with_top64 || (static_cast<bool>(ws_.row_top64) &&
+                                static_cast<bool>(ws_.cand_sampler) &&
+                                ws_.row_cand_ids_va != 0ULL));
     }
 
     bool supports_bucket(uint32_t rows) const noexcept {
@@ -4383,22 +4507,39 @@ public:
             (req.greedy && (!ws_.greedy_sampler || (req.logits_dst_va && req.logits_dst_va != ws_.logits_dst_va))))
             return false;
         if (req.index_only && (req.qsa_k_sparse || !supports_index(req.bucket_rows) ||
-                               (req.is_spec_verify && (block.sequences != 1u || req.first_slot != 0u))))
+                               (req.is_spec_verify && block.sequences != 1u)))
             return false;
         if (req.qsa_k_sparse && (req.qsa_k_sparse != dims_.qsa_idx_topk || !supports_index(req.bucket_rows)))
             return false;
-        if (!req.is_spec_verify) return !req.fused_spec && !req.capture_taps && !req.unified_conv && supports_bucket(req.bucket_rows);
+        if (!req.is_spec_verify) {
+            return !req.fused_spec && !req.row_sampled && !req.sampled_penalties && !req.row_top64 &&
+                   !req.df2_ring_per_slot && !req.capture_taps && !req.unified_conv &&
+                   supports_bucket(req.bucket_rows);
+        }
+        if (req.row_sampled && !req.fused_spec) return false;
+        if (req.sampled_penalties && !req.row_sampled) return false;
+        if (req.row_top64 && (!req.row_sampled || !ws_.row_top64 || !ws_.cand_sampler || !ws_.row_cand_ids_va)) {
+            return false;
+        }
+        if (req.df2_ring_per_slot && (!req.fused_spec || !ws_.fused_df2_draft_emitter_ex || !ws_.context_store_per_slot)) {
+            return false;
+        }
         if (req.fused_spec) {
-            if (!req.greedy || !req.capture_taps || !req.ingest_taps || !req.unified_conv ||
-                req.first_slot != 0u || block.sequences != 1u || !is_qwen4_fused_spec_blk(block.tokens) ||
-                req.bucket_rows != block.tokens || req.active_rows != block.tokens ||
-                !supports_fused_spec(req.bucket_rows)) {
+            const bool sampler_mode_ok =
+                (req.greedy && !req.row_sampled && !req.sampled_penalties && !req.row_top64 &&
+                 supports_fused_spec(req.bucket_rows)) ||
+                (!req.greedy && req.row_sampled &&
+                 (!req.logits_dst_va || req.logits_dst_va == ws_.logits_dst_va) &&
+                 supports_fused_spec_sampled(req.bucket_rows, req.sampled_penalties, req.row_top64));
+            if (!sampler_mode_ok || !req.capture_taps || !req.ingest_taps || !req.unified_conv ||
+                block.sequences != 1u || !is_qwen4_fused_spec_blk(block.tokens) ||
+                req.bucket_rows != block.tokens || req.active_rows != block.tokens) {
                 return false;
             }
         }
         if (block.tokens > 16u || block.tokens > dims_.cow_stride || !ws_.ple_save_va || !ws_.conv_table_va ||
             !ws_.ssm_table_va || !req.slot_ids_va ||
-            (req.qsa_k_sparse && (block.sequences != 1u || req.first_slot != 0u)) ||
+            (req.qsa_k_sparse && block.sequences != 1u) ||
             (req.capture_taps && !ws_.tap_va) ||
             (req.unified_conv && (block.sequences != 1u || dims_.gdn_conv_total_slots <= dims_.max_batch)))
             return false;
@@ -4600,6 +4741,12 @@ public:
             } else {
                 pv.set_qsa_kv(li, lw.qsa_k_int4_va + packed, lw.qsa_k_scale_va + scales,
                               lw.qsa_v_int4_va + packed, lw.qsa_v_scale_va + scales);
+                if (req.is_spec_verify && lw.qsa_idx_k_ring_va != 0ULL && lw.qsa_idx_k_pool_va != 0ULL) {
+                    const uint64_t max_pools = q4_ceil_div(dims_.max_seq, dims_.qsa_idx_kpool);
+                    const uint64_t ring_off  = slot * dims_.qsa_idx_kpool * dims_.qsa_idx_head_dim * sizeof(uint16_t);
+                    const uint64_t pool_off  = slot * max_pools * dims_.qsa_idx_head_dim * sizeof(uint16_t);
+                    pv.set_qsa_idx_kv(li, lw.qsa_idx_k_ring_va + ring_off, lw.qsa_idx_k_pool_va + pool_off);
+                }
             }
         }
         return pv;

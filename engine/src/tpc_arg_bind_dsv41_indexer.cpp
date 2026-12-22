@@ -4,6 +4,8 @@
 // as dense descriptors of the kernel's shape, the provider's pools, lists and candidate blocks as checked views.
 #include "tpc_arg_bind_rule.hpp"
 
+#include "banz/dsv41_kv_quant.hpp"
+
 #include <string>
 
 namespace banz::binders::detail {
@@ -51,11 +53,14 @@ const ge::OpIndexerPayload* indexer(Rule& r) {
     return ip;
 }
 
-// The index key pool of the layer's kv source (BF16 [128, B, 1, N], B a multiple of 8) and its block tables.
+// The index key pool of the layer's kv source (BF16 [128, B, 1, N], B a multiple of 8, or its FP4 pages, U8 [256,
+// lines, 1, pages]: dsv41_kv_quant.hpp) and its block tables.
 void key_views(Rule& r, uint32_t t) {
     const TensorArg* k = r.peek("keys");
     if (k == nullptr) return r.fail("tensor 'keys' needs a view (BF16 [128, B, 1, N] index key blocks)");
-    if (k->dtype != kBf16 || k->size[0] != 128u || k->size[1] < 8u || k->size[1] % 8u != 0u || k->size[2] != 1u) {
+    const bool fp4  = k->dtype == kU8 && k->size[0] == dsv41::kKvqLine && dsv41::kvq_key_rows(k->size[1]) > 0u;
+    const bool bf16 = k->dtype == kBf16 && k->size[0] == 128u && k->size[1] >= 8u && k->size[1] % 8u == 0u;
+    if ((!fp4 && !bf16) || k->size[2] != 1u) {
         return r.fail("view 'keys' is " + dims_text(*k) + "; the kernel needs BF16 [128, B (a multiple of 8), 1, N]");
     }
     r.view("keys");

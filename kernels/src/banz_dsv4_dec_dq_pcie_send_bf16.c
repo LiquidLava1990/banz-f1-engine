@@ -43,7 +43,7 @@
 //   1 flags   int    Mode 0: bit0 ADD_F32, bit1 ADD_BF16, bit2 RAW_F32, bit3 WRITE_SIG (on start[0]==0),
 //                            bit4 SIG_ONLY (1-TPC post-barrier flush + sig write), bit5 COL_INTERLEAVED,
 //                            bit6 USE_ALPHA
-//                    Mode 1: bit0 WIN_ONLY (skip comp 512), bit1 NO_SINK
+//                    Mode 1: bit0 WIN_ONLY (skip comp 512), bit1 NO_SINK, bit2 S_F32 (FP32 s_win)
 //   2 scale   float  Mode 0: optional alpha multiplier (`DQ_FLAG_USE_ALPHA`); Mode 1: softmax scale `1/sqrt(d)`
 //   3 param0  int    Mode 0: `n_parts >= 1` column partitions per row; Mode 1: `n_heads` (multiple of 4)
 //   4 param1  int    Mode 0: `sig_val` 32-bit ready flag value; Mode 1: `n_groups >= 1` head groups per query
@@ -71,6 +71,7 @@
 
 #define SM_FLAG_WIN_ONLY         (1 << 0)
 #define SM_FLAG_NO_SINK          (1 << 1)
+#define SM_FLAG_S_F32            (1 << 2)
 
 #define DQSM_SWAP_GRP                                                                        \
   (SW_GROUP0_EN | SW_GROUP1_EN | SW_DUAL_GROUP0_EN | SW_DUAL_GROUP1_EN | SW_DUAL_GROUP2_EN | \
@@ -321,6 +322,216 @@ static inline void dq_mode0_pcie_send(tensor raw_out,
   }
 }
 
+// Exact FP32/BF16 arbitrary-width (`1 <= win_w <= 256`, e.g. DSpark exact `w=160/192/256`)
+// window-only 4-head interleaved SRAM MLA softmax + `inv_l = 1/l`.
+// Uses Cody-Waite degree-6 `TPC_EXP_NEG_F32_QUAD` (<= 2 FP32 ULP, exact 0.0f for masked lanes)
+// and 3-iter NR `tpc_rcp_nonneg_f32` (<= 1 FP32 ULP), reusing `g_sm_ss[16]` (0 extra VLM!).
+static inline void sm_mode1_mla_4head_win_exact(tensor s_win,
+                                                tensor win_mask,
+                                                tensor attn_sink,
+                                                tensor p_win,
+                                                tensor inv_l_out,
+                                                const int win_w,
+                                                const int s_f32,
+                                                const int use_sink,
+                                                const int inv_is_2d,
+                                                const float scale_w,
+                                                const int n_heads,
+                                                const int n_groups,
+                                                const int h_per_g,
+                                                const int it_beg,
+                                                const int it_end,
+                                                const uchar256 m4,
+                                                const uchar256 m2,
+                                                const uchar256 m1) {
+  if (win_w <= 0 || win_w > 256) return;
+
+  const ushort128 ninf_u16  = (unsigned short)0xFF80u;
+  const float64   ninf_f32  = (float64)(uint64)0xFF800000u;
+  const ushort128 lid16     = read_lane_id_2b_b();
+
+  #pragma clang loop unroll(disable)
+  for (int item = it_beg; item < it_end; ++item) {
+    const int q        = (n_groups == 1) ? item : (item / n_groups);
+    const int grp      = (n_groups == 1) ? 0 : (item - q * n_groups);
+    const int h_beg    = grp * h_per_g;
+    const int h_end    = h_beg + h_per_g;
+    const int row_base = q * n_heads;
+
+    ushort128 m16_0;
+    if (win_w >= 128) {
+      m16_0 = v_u16_ld_tnsr_b((int5){0, q, 0, 0, 0}, win_mask);
+    } else {
+      m16_0 = v_u16_ld_tnsr_partial_b((int5){0, q, 0, 0, 0}, win_mask, (char)(win_w - 1), 0, 0);
+      m16_0 = v_u16_sel_less_u16_b(lid16, (unsigned short)win_w, m16_0, ninf_u16);
+    }
+    ushort128 m16_1 = ninf_u16;
+    if (win_w >= 256) {
+      m16_1 = v_u16_ld_tnsr_b((int5){128, q, 0, 0, 0}, win_mask);
+    } else if (win_w > 128) {
+      const int rem = win_w - 128;
+      m16_1 = v_u16_ld_tnsr_partial_b((int5){128, q, 0, 0, 0}, win_mask, (char)(rem - 1), 0, 0);
+      m16_1 = v_u16_sel_less_u16_b(lid16, (unsigned short)rem, m16_1, ninf_u16);
+    }
+
+    const float128 mf0 = convert_bfloat128_to_float128((bfloat128)m16_0, SW_LINEAR);
+    const float128 mf1 = convert_bfloat128_to_float128((bfloat128)m16_1, SW_LINEAR);
+    g_sm_mk[0] = (ushort128)mf0.v1;
+    g_sm_mk[1] = (ushort128)mf0.v2;
+    g_sm_mk[2] = (ushort128)mf1.v1;
+    g_sm_mk[3] = (ushort128)mf1.v2;
+
+    #pragma clang loop unroll(disable)
+    for (int h0 = h_beg; h0 < h_end; h0 += 4) {
+      const uint64 um0 = (uint64)g_sm_mk[0];
+      const uint64 um1 = (uint64)g_sm_mk[1];
+      const uint64 um2 = (uint64)g_sm_mk[2];
+      const uint64 um3 = (uint64)g_sm_mk[3];
+
+      // Pass 1: Load exact FP32 or BF16 scores [0..win_w), mask NaN/invalid to -inf, scale, local max.
+      #pragma clang loop unroll(disable)
+      for (int k = 0; k < 4; ++k) {
+        const int r = row_base + h0 + k;
+        float64 s0 = ninf_f32, s1 = ninf_f32, s2 = ninf_f32, s3 = ninf_f32;
+        if (s_f32) {
+          if (win_w >= 64) {
+            s0 = v_f32_ld_tnsr_b((int5){0, r, 0, 0, 0}, s_win);
+          } else {
+            s0 = v_f32_ld_tnsr_partial_b((int5){0, r, 0, 0, 0}, s_win, (char)(win_w - 1), 0, 0);
+          }
+          if (win_w >= 128) {
+            s1 = v_f32_ld_tnsr_b((int5){64, r, 0, 0, 0}, s_win);
+          } else if (win_w > 64) {
+            s1 = v_f32_ld_tnsr_partial_b((int5){64, r, 0, 0, 0}, s_win, (char)(win_w - 65), 0, 0);
+          }
+          if (win_w >= 192) {
+            s2 = v_f32_ld_tnsr_b((int5){128, r, 0, 0, 0}, s_win);
+          } else if (win_w > 128) {
+            s2 = v_f32_ld_tnsr_partial_b((int5){128, r, 0, 0, 0}, s_win, (char)(win_w - 129), 0, 0);
+          }
+          if (win_w >= 256) {
+            s3 = v_f32_ld_tnsr_b((int5){192, r, 0, 0, 0}, s_win);
+          } else if (win_w > 192) {
+            s3 = v_f32_ld_tnsr_partial_b((int5){192, r, 0, 0, 0}, s_win, (char)(win_w - 193), 0, 0);
+          }
+        } else {
+          const bfloat128 b0 = (win_w >= 128)
+                                   ? v_bf16_ld_tnsr_b((int5){0, r, 0, 0, 0}, s_win)
+                                   : v_bf16_ld_tnsr_partial_b((int5){0, r, 0, 0, 0}, s_win, (char)(win_w - 1), 0, 0);
+          const float128 f0 = convert_bfloat128_to_float128(b0, SW_LINEAR);
+          s0 = f0.v1;
+          s1 = f0.v2;
+          if (win_w > 128) {
+            const bfloat128 b1 =
+                (win_w >= 256)
+                    ? v_bf16_ld_tnsr_b((int5){128, r, 0, 0, 0}, s_win)
+                    : v_bf16_ld_tnsr_partial_b((int5){128, r, 0, 0, 0}, s_win, (char)(win_w - 129), 0, 0);
+            const float128 f1 = convert_bfloat128_to_float128(b1, SW_LINEAR);
+            s2 = f1.v1;
+            s3 = f1.v2;
+          }
+        }
+
+        s0 = v_f32_sel_geq_u32_b(um0, 0xE0000000u, ninf_f32, s0) * (float64)scale_w;
+        s1 = v_f32_sel_geq_u32_b(um1, 0xE0000000u, ninf_f32, s1) * (float64)scale_w;
+        s2 = v_f32_sel_geq_u32_b(um2, 0xE0000000u, ninf_f32, s2) * (float64)scale_w;
+        s3 = v_f32_sel_geq_u32_b(um3, 0xE0000000u, ninf_f32, s3) * (float64)scale_w;
+
+        g_sm_ss[4 * k + 0] = (bfloat128)s0;
+        g_sm_ss[4 * k + 1] = (bfloat128)s1;
+        g_sm_ss[4 * k + 2] = (bfloat128)s2;
+        g_sm_ss[4 * k + 3] = (bfloat128)s3;
+
+        g_sm_m[k] = v_f32_max_b(v_f32_max_b(s0, s1), v_f32_max_b(s2, s3));
+      }
+
+      // 4-head interleaved max reduction + attention sink fold.
+      float64 mv0 = g_sm_m[0], mv1 = g_sm_m[1], mv2 = g_sm_m[2], mv3 = g_sm_m[3];
+      DQSM_RED_MAX4(mv0, mv1, mv2, mv3, m4, m2, m1);
+
+      if (use_sink) {
+        const float64 sk0 = (float64)s_f32_ld_g(gen_addr((int5){h0 + 0, 0, 0, 0, 0}, attn_sink));
+        const float64 sk1 = (float64)s_f32_ld_g(gen_addr((int5){h0 + 1, 0, 0, 0, 0}, attn_sink));
+        const float64 sk2 = (float64)s_f32_ld_g(gen_addr((int5){h0 + 2, 0, 0, 0, 0}, attn_sink));
+        const float64 sk3 = (float64)s_f32_ld_g(gen_addr((int5){h0 + 3, 0, 0, 0, 0}, attn_sink));
+        mv0 = v_f32_max_b(mv0, v_f32_max_b(sk0, (float64)(-1.0e30f)));
+        mv1 = v_f32_max_b(mv1, v_f32_max_b(sk1, (float64)(-1.0e30f)));
+        mv2 = v_f32_max_b(mv2, v_f32_max_b(sk2, (float64)(-1.0e30f)));
+        mv3 = v_f32_max_b(mv3, v_f32_max_b(sk3, (float64)(-1.0e30f)));
+        float64 se0, se1, se2, se3;
+        TPC_EXP_NEG_F32_QUAD(sk0 - mv0, sk1 - mv1, sk2 - mv2, sk3 - mv3, se0, se1, se2, se3);
+        g_sm_se[0] = se0; g_sm_se[1] = se1; g_sm_se[2] = se2; g_sm_se[3] = se3;
+      } else {
+        mv0 = v_f32_max_b(mv0, (float64)(-1.0e30f));
+        mv1 = v_f32_max_b(mv1, (float64)(-1.0e30f));
+        mv2 = v_f32_max_b(mv2, (float64)(-1.0e30f));
+        mv3 = v_f32_max_b(mv3, (float64)(-1.0e30f));
+        g_sm_se[0] = (float64)0.0f; g_sm_se[1] = (float64)0.0f;
+        g_sm_se[2] = (float64)0.0f; g_sm_se[3] = (float64)0.0f;
+      }
+      g_sm_m[0] = mv0; g_sm_m[1] = mv1; g_sm_m[2] = mv2; g_sm_m[3] = mv3;
+
+      // Pass 2: Exact exp(s - m) -> mask exact 0.0f -> linear BF16 store [0..win_w) + partial sum.
+      #pragma clang loop unroll(disable)
+      for (int k = 0; k < 4; ++k) {
+        const int r       = row_base + h0 + k;
+        const float64 mv  = g_sm_m[k];
+        const float64 s0  = (float64)g_sm_ss[4 * k + 0];
+        const float64 s1  = (float64)g_sm_ss[4 * k + 1];
+        const float64 s2  = (float64)g_sm_ss[4 * k + 2];
+        const float64 s3  = (float64)g_sm_ss[4 * k + 3];
+
+        float64 p0, p1, p2, p3;
+        TPC_EXP_NEG_F32_QUAD(s0 - mv, s1 - mv, s2 - mv, s3 - mv, p0, p1, p2, p3);
+        p0 = v_f32_sel_geq_u32_b(um0, 0xE0000000u, (float64)0.0f, p0);
+        p1 = v_f32_sel_geq_u32_b(um1, 0xE0000000u, (float64)0.0f, p1);
+        p2 = v_f32_sel_geq_u32_b(um2, 0xE0000000u, (float64)0.0f, p2);
+        p3 = v_f32_sel_geq_u32_b(um3, 0xE0000000u, (float64)0.0f, p3);
+
+        g_sm_sum[k] = (p0 + p1) + (p2 + p3);
+
+        const bfloat128 pb0 = convert_float128_to_bfloat128((float128){p0, p1}, SW_LINEAR | SW_RHNE);
+        if (win_w >= 128) {
+          v_bf16_st_tnsr((int5){0, r, 0, 0, 0}, p_win, pb0, 0);
+        } else {
+          v_bf16_st_tnsr_partial((int5){0, r, 0, 0, 0}, p_win, pb0, (char)(win_w - 1), 0, 0);
+        }
+        if (win_w > 128) {
+          const bfloat128 pb1 = convert_float128_to_bfloat128((float128){p2, p3}, SW_LINEAR | SW_RHNE);
+          if (win_w >= 256) {
+            v_bf16_st_tnsr((int5){128, r, 0, 0, 0}, p_win, pb1, 0);
+          } else {
+            v_bf16_st_tnsr_partial((int5){128, r, 0, 0, 0}, p_win, pb1, (char)(win_w - 129), 0, 0);
+          }
+        }
+      }
+
+      // Interleaved 4-head sum reduction + sink add + exact 3-iter NR reciprocal `inv_l = 1 / l`.
+      float64 sv0 = g_sm_sum[0], sv1 = g_sm_sum[1], sv2 = g_sm_sum[2], sv3 = g_sm_sum[3];
+      DQSM_RED_SUM4(sv0, sv1, sv2, sv3, m4, m2, m1);
+      sv0 = v_f32_max_b(sv0 + g_sm_se[0], (float64)1.0e-30f);
+      sv1 = v_f32_max_b(sv1 + g_sm_se[1], (float64)1.0e-30f);
+      sv2 = v_f32_max_b(sv2 + g_sm_se[2], (float64)1.0e-30f);
+      sv3 = v_f32_max_b(sv3 + g_sm_se[3], (float64)1.0e-30f);
+
+      const float64 il0 = tpc_rcp_nonneg_f32(sv0);
+      const float64 il1 = tpc_rcp_nonneg_f32(sv1);
+      const float64 il2 = tpc_rcp_nonneg_f32(sv2);
+      const float64 il3 = tpc_rcp_nonneg_f32(sv3);
+
+      const int r0 = row_base + h0;
+      const int5 d0 = inv_is_2d ? (int5){0, r0 + 0, 0, 0, 0} : (int5){r0 + 0, 0, 0, 0, 0};
+      const int5 d1 = inv_is_2d ? (int5){0, r0 + 1, 0, 0, 0} : (int5){r0 + 1, 0, 0, 0, 0};
+      const int5 d2 = inv_is_2d ? (int5){0, r0 + 2, 0, 0, 0} : (int5){r0 + 2, 0, 0, 0, 0};
+      const int5 d3 = inv_is_2d ? (int5){0, r0 + 3, 0, 0, 0} : (int5){r0 + 3, 0, 0, 0, 0};
+      v_f32_st_tnsr_partial(d0, inv_l_out, il0, 0, 0, 0);
+      v_f32_st_tnsr_partial(d1, inv_l_out, il1, 0, 0, 0);
+      v_f32_st_tnsr_partial(d2, inv_l_out, il2, 0, 0, 0);
+      v_f32_st_tnsr_partial(d3, inv_l_out, il3, 0, 0, 0);
+    }
+  }
+}
+
 static inline void sm_mode1_mla_4head(tensor s_win,
                                       tensor s_comp,
                                       tensor win_mask,
@@ -351,6 +562,8 @@ static inline void sm_mode1_mla_4head(tensor s_win,
 
   const int win_only  = (flags & SM_FLAG_WIN_ONLY) ? 1 : 0;
   const int use_sink  = (flags & SM_FLAG_NO_SINK) ? 0 : 1;
+  const int s_f32     = (flags & SM_FLAG_S_F32) ? 1 : 0;
+  const int win_w     = (int)get_dim_size(s_win, 0);
   const int inv_is_2d = ((int)get_dim_size(inv_l_out, 1) > 1) ? 1 : 0;
 
   const float kl_w           = scale_w * TPC_LOG2E_F32;
@@ -361,6 +574,13 @@ static inline void sm_mode1_mla_4head(tensor s_win,
   const uchar256 m4 = (uchar256)((128u + (g ^ 4u)) * 0x01010101u);
   const uchar256 m2 = (uchar256)((128u + (g ^ 2u)) * 0x01010101u);
   const uchar256 m1 = (uchar256)((128u + (g ^ 1u)) * 0x01010101u);
+
+  if (win_only && (s_f32 || win_w != 256)) {
+    sm_mode1_mla_4head_win_exact(s_win, win_mask, attn_sink, p_win, inv_l_out,
+                                 win_w, s_f32, use_sink, inv_is_2d, scale_w,
+                                 n_heads, n_groups, h_per_g, it_beg, it_end, m4, m2, m1);
+    return;
+  }
 
   #pragma clang loop unroll(disable)
   for (int item = it_beg; item < it_end; ++item) {

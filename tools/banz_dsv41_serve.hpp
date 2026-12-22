@@ -7,6 +7,7 @@
 #pragma once
 
 #include "banz_dsv41_batch_sched.hpp"
+#include "banz_dsv41_kv_host.hpp"
 #include "banz_dsv41_vision.hpp"
 #include "banz_dsv41_mtp.hpp"
 #include "banz_glm53_p3_helpers.hpp"
@@ -31,6 +32,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -196,6 +198,32 @@ public:
         (void)moves;
         (void)err;
         return true;
+    }
+    // Shared KV pages (BANZ_UNIFIED_KV_POOL=1); with a slice a slot nothing is ever short. kv_pages_short: the pages
+    // missing before a chat of `tokens` fits on any slot. kv_reserve: the slot keeps its first `keep` tokens' pages and
+    // holds `tokens`. kv_release: the slot's KV is dead.
+    virtual uint32_t kv_pages_short(uint32_t tokens) const {
+        (void)tokens;
+        return 0u;
+    }
+    virtual bool kv_reserve(uint32_t slot_id, uint32_t keep, uint32_t tokens, std::string& err) {
+        (void)slot_id;
+        (void)keep;
+        (void)tokens;
+        (void)err;
+        return true;
+    }
+    virtual void kv_release(uint32_t slot_id) { (void)slot_id; }
+    // Host RAM tier of the pages (BANZ_DSV41_HOST_KV_GIB), nullptr without one. Its copies ride on every order;
+    // kv_host_pump moves them on when no step runs. kv_page: the card page behind page `p` of a slot.
+    virtual kvhost::Store* kv_host() { return nullptr; }
+    virtual bool kv_host_pump(std::string& err) {
+        (void)err;
+        return true;
+    }
+    virtual uint32_t kv_page(uint32_t slot_id, uint32_t p) const {
+        (void)slot_id;
+        return p;
     }
     // Maximum safe truncation depth (ring - window) for bit-exact in-HBM prefix reuse; 0 disables reuse.
     virtual uint32_t max_prefix_truncate_room() const { return 0u; }
@@ -2131,6 +2159,7 @@ public:
           slot_prompt_end_logits_(sched_.max_slots()),
           slot_device_len_(sched_.max_slots(), 0u),
           slot_ck_(sched_.max_slots()),
+          slot_idle_seq_(sched_.max_slots(), 0ULL),
           radix_checkpoints_(inbox.checkpoints_enabled()),
           last_hb_(Clock::now()) {}
 
@@ -2161,7 +2190,8 @@ public:
     void set_on_timing(std::function<void(const RequestTiming&)> cb) { on_timing_ = std::move(cb); }
 
     bool run() {
-        while (inbox_.wait_activity(!sched_.empty() || !pending_.empty())) {
+        while (inbox_.wait_activity(!sched_.empty() || !pending_.empty() || !restoring_.empty() ||
+                                    (host_ != nullptr && host_->pending()))) {
             if (!tick()) return false;
         }
         return true;
@@ -2201,6 +2231,8 @@ public:
         }
         last_plan_ = plan;
         if (plan.empty()) {
+            std::string host_err;
+            if (host_ != nullptr && host_->pending() && !stepper_.kv_host_pump(host_err)) return fail_all(host_err);
             emit_queued_heartbeats(false);
             return true;
         }
@@ -2245,6 +2277,9 @@ public:
         }
         if (!apply_decode_outputs(rows, logits, greedy_tokens, topk_rows)) return false;
         if (!apply_prefill_outputs(plan, rows, logits, greedy_tokens, pf_logit_idx)) return false;
+        for (uint32_t sid = 0u; host_ != nullptr && sid < sched_.max_slots(); ++sid) {
+            if (sched_.slot(sid).state != sched::SlotState::kFree) save_chat(sid, false);
+        }
         emit_queued_heartbeats(false);
         ++steps_;
         return true;
@@ -2252,7 +2287,7 @@ public:
 
     const sched::BatchScheduler& scheduler() const noexcept { return sched_; }
     const sched::StepPlan&       last_plan() const noexcept { return last_plan_; }
-    size_t                       pending_count() const noexcept { return pending_.size(); }
+    size_t                       pending_count() const noexcept { return pending_.size() + restoring_.size(); }
     uint64_t                     steps() const noexcept { return steps_; }
     uint64_t                     completed() const noexcept { return completed_; }
 
@@ -2277,6 +2312,16 @@ private:
         uint64_t             parent_checkpoint_id  = 0ULL;
         bool                 has_parent_checkpoint = false;
         std::string          vision_stage;
+        banz::dsv41::vision_cpu::OverrideRows vision{};  // prepare_ids
+        std::vector<int32_t>                  match_ids{};
+    };
+
+    // A request whose chat is on its way back from host RAM into `slot`, its first `tokens` tokens.
+    struct Restoring {
+        PendingReq pending{};
+        uint32_t   slot      = 0u;
+        uint32_t   tokens    = 0u;
+        bool       cancelled = false;
     };
 
     struct SlotCheckpoint {
@@ -2284,7 +2329,6 @@ private:
         uint32_t prompt_tokens    = 0u;
         uint64_t checkpoint_bytes = 0ULL;
         uint64_t last_used_seq    = 0ULL;
-        bool     offloaded        = false;
     };
 
     void clear_slot_prefix_state(uint32_t sid) {
@@ -2295,6 +2339,166 @@ private:
         slot_prompt_end_logits_[sid].clear();
         slot_device_len_[sid]        = 0u;
         slot_ck_[sid]                = SlotCheckpoint{};
+        if (host_ != nullptr) host_->release(sid, 0u);
+        stepper_.kv_release(sid);
+    }
+
+    // The tokens request `req` may put on the card: its prompt, its whole reply and one verify block, inside the
+    // context limit. All of it is reserved at admission, so a running chat never waits for a page.
+    uint32_t kv_room(const p3::StdioGenerateReq& req) const noexcept {
+        constexpr uint64_t kVerifyRoom = 16u;
+        const uint64_t     want        = uint64_t(req.prompt_ids.size()) + uint64_t(req.max_tokens) + kVerifyRoom;
+        return static_cast<uint32_t>(std::min<uint64_t>(want, sched_.max_positions()));
+    }
+
+    // The idle chat to drop next: the least recently used, one whose tokens start `prompt` last; -1 when none is idle.
+    int32_t idle_victim(const std::vector<int32_t>& prompt) const noexcept {
+        constexpr uint32_t        kSharedPrefix = 64u;
+        int32_t                   best          = -1;
+        std::pair<bool, uint64_t> best_key{};
+        for (uint32_t i = 0u; i < sched_.max_slots(); ++i) {
+            if (!slot_open(i) || slot_tokens_[i].empty()) continue;
+            const std::pair<bool, uint64_t> key{common_prefix_len(slot_tokens_[i], prompt) >= kSharedPrefix,
+                                                slot_idle_seq_[i]};
+            if (best >= 0 && !(key < best_key)) continue;
+            best     = static_cast<int32_t>(i);
+            best_key = key;
+        }
+        return best;
+    }
+
+    // Room for `req` whatever slot it lands on; idle chats give their pages back until it fits. False while running
+    // chats hold the rest: the request waits for one to finish.
+    bool make_kv_room(const p3::StdioGenerateReq& req) {
+        const uint32_t need = kv_room(req);
+        while (stepper_.kv_pages_short(need) > 0u) {
+            const int32_t victim = idle_victim(req.prompt_ids);
+            if (victim < 0) return false;
+            evict_slot_checkpoint_internal(static_cast<uint32_t>(victim), "lru");
+            clear_slot_prefix_state(static_cast<uint32_t>(victim));
+        }
+        return true;
+    }
+
+    // A finished chat keeps the pages its tokens fill for its next turn and gives back the rest of its reply room.
+    void trim_kv(uint32_t sid) {
+        const uint32_t len = std::max(slot_device_len_[sid], static_cast<uint32_t>(slot_tokens_[sid].size()));
+        std::string    why;
+        if (!stepper_.kv_reserve(sid, len, len, why)) clear_slot_prefix_state(sid);
+        slot_idle_seq_[sid] = ++idle_seq_;
+        save_chat(sid, true);
+    }
+
+    // True when slot `i` may take another chat now: free, not being restored, and read by no copy to host RAM.
+    bool slot_open(uint32_t i) const noexcept {
+        return sched_.slot(i).state == sched::SlotState::kFree && !slot_restoring_[i] &&
+               (host_ == nullptr || !host_->busy(i));
+    }
+    uint32_t open_slots() const noexcept {
+        uint32_t n = 0u;
+        for (uint32_t i = 0u; i < sched_.max_slots(); ++i) n += slot_open(i) ? 1u : 0u;
+        return n;
+    }
+
+    // Queues what the host tier lacks of slot `sid`'s chat: its full pages and, once it `ended`, the windows it can resume
+    // from: its own end, and its prompt's end for a client that sends the next turn without the reply's reasoning. A
+    // rejected draft may have fed rows past the chat's end into the rings.
+    void save_chat(uint32_t sid, bool ended) {
+        constexpr uint32_t          kRejectedRows = 16u;
+        const std::vector<int32_t>& ids           = slot_tokens_[sid];
+        if (host_ == nullptr || ids.empty()) return;
+        host_->save_pages(sid, ids, [this, sid](uint32_t p) { return stepper_.kv_page(sid, p); });
+        if (!ended) return;
+        const uint32_t fed = static_cast<uint32_t>(ids.size()) + kRejectedRows;
+        host_->save_window(sid, static_cast<uint32_t>(ids.size()), fed);
+        host_->save_window(sid, slot_cached_prompt_len_[sid], fed);
+    }
+
+    // The longest prefix of `ids` an idle chat still holds on the card.
+    uint32_t card_prefix(const std::vector<int32_t>& ids) const noexcept {
+        constexpr uint32_t kMinPrefix = 64u;
+        uint32_t           best       = 0u;
+        for (uint32_t i = 0u; i < sched_.max_slots(); ++i) {
+            uint32_t lcp = 0u, trunc = 0u;
+            bool     exact = false;
+            if (try_match_slot(i, ids, stepper_.max_prefix_truncate_room(), kMinPrefix, lcp, trunc, exact)) {
+                best = std::max(best, lcp);
+            }
+        }
+        return best;
+    }
+
+    // Takes `pr` when host RAM holds at least two pages more of its chat than the card does: the pages come back into a
+    // free slot while running chats keep stepping, and finish_restores admits it. False: admit it now.
+    bool start_restore(PendingReq& pr) {
+        constexpr uint32_t kMinGain = 2u * kvhost::kPageTokens;
+        if (host_ == nullptr) return false;
+        if (!prepare_ids(pr)) return true;  // answered: its images do not encode
+        const uint32_t             plen = static_cast<uint32_t>(pr.match_ids.size());
+        const kvhost::Store::Match m    = host_->find(pr.match_ids, plen > 0u ? plen - 1u : 0u);
+        if (m.tokens < card_prefix(pr.match_ids) + kMinGain) return false;
+        const int32_t picked = pick_cold_slot_affinity(pr.req.slot_affinity);
+        if (picked < 0) return false;
+        const uint32_t sid = static_cast<uint32_t>(picked);
+        evict_slot_checkpoint_internal(sid, "lru");
+        clear_slot_prefix_state(sid);
+        std::string why;
+        if (!stepper_.kv_reserve(sid, 0u, kv_room(pr.req), why) || !stepper_.reset_slot(sid, why)) {
+            std::fprintf(stderr, "[WARN] host KV restore of request %llu: %s\n",
+                         static_cast<unsigned long long>(pr.req.id), why.c_str());
+            return false;
+        }
+        host_->restore(sid, m, [this, sid](uint32_t p) { return stepper_.kv_page(sid, p); });
+        slot_restoring_[sid] = true;
+        restoring_.push_back(Restoring{std::move(pr), sid, m.tokens, false});
+        return true;
+    }
+
+    // Admits every request whose chat is back on the card: its slot now looks like an idle chat's, so the ordinary
+    // prefix match resumes it there. A cancelled one gives its pages back.
+    bool finish_restores() {
+        for (size_t i = 0u; i < restoring_.size();) {
+            if (!host_->restored(restoring_[i].slot)) {
+                ++i;
+                continue;
+            }
+            Restoring at = std::move(restoring_[i]);
+            restoring_.erase(restoring_.begin() + std::ptrdiff_t(i));
+            slot_restoring_[at.slot] = false;
+            if (at.cancelled) {
+                clear_slot_prefix_state(at.slot);
+                continue;
+            }
+            const std::vector<int32_t>& ids = at.pending.match_ids;
+            slot_tokens_[at.slot].assign(ids.begin(), ids.begin() + std::ptrdiff_t(at.tokens));
+            slot_device_len_[at.slot] = at.tokens;
+            slot_idle_seq_[at.slot]   = ++idle_seq_;
+            std::fprintf(stderr, "[KV_HOST] slot=%u restored=%u/%zu\n", at.slot, at.tokens, ids.size());
+            if (!admit_one(std::move(at.pending))) return false;
+        }
+        return true;
+    }
+
+    bool cancel_restoring(uint64_t id) {
+        for (Restoring& at : restoring_) {
+            if (at.cancelled || at.pending.req.id != id) continue;
+            p3::StdioStats st{};
+            st.prompt_tokens = at.pending.req.prompt_ids.size();
+            emit_cancel(id, at.pending.req.is_v2_enqueue, false, st);
+            at.cancelled = true;  // copies into its pages may still run: finish_restores frees them after
+            return true;
+        }
+        return false;
+    }
+
+    // Takes slot `sid`'s chat off the card when host RAM can bring all of it back; the host bytes it holds, else 0.
+    uint64_t offload_chat(uint32_t sid) {
+        if (host_ == nullptr || !slot_open(sid)) return 0u;
+        const uint64_t bytes = host_->kept_bytes(sid, static_cast<uint32_t>(slot_tokens_[sid].size()));
+        if (bytes == 0u) return 0u;
+        evicted_ck_tombstones_.insert(slot_ck_[sid].checkpoint_id);
+        clear_slot_prefix_state(sid);
+        return bytes;
     }
 
     void evict_slot_checkpoint_internal(uint32_t sid, const char* reason) {
@@ -2337,9 +2541,12 @@ private:
             if (found_sid >= 0) {
                 const uint32_t sid = static_cast<uint32_t>(found_sid);
                 if (pe.is_idle && pe.offload_ddr) {
-                    const uint64_t bytes = slot_ck_[sid].checkpoint_bytes;
-                    slot_ck_[sid].offloaded = true;
-                    wire_.put(p3::format_slot_offloaded_jsonl(pe.checkpoint_id, bytes, pe.cmd_seq, pe.has_cmd_seq));
+                    const uint64_t bytes = offload_chat(sid);
+                    wire_.put(bytes > 0u
+                                  ? p3::format_slot_offloaded_jsonl(pe.checkpoint_id, bytes, pe.cmd_seq, pe.has_cmd_seq)
+                                  : p3::format_cmd_error_jsonl("checkpoint_id " + std::to_string(pe.checkpoint_id) +
+                                                                   " stays on the card: host RAM does not hold all of it",
+                                                               pe.cmd_seq, pe.has_cmd_seq, false));
                 } else {
                     if (sched_.slot(sid).state == sched::SlotState::kFree) {
                         clear_slot_prefix_state(sid);
@@ -2370,7 +2577,7 @@ private:
 
     void process_cancels() {
         for (const uint64_t id : inbox_.drain_cancels()) {
-            if (cancel_pending(id) || cancel_active(id)) inbox_.clear_cancel(id);
+            if (cancel_pending(id) || cancel_restoring(id) || cancel_active(id)) inbox_.clear_cancel(id);
         }
     }
 
@@ -2399,13 +2606,14 @@ private:
     }
 
     bool admit_pending() {
+        if (!finish_restores()) return false;
         p3::StdioGenerateReq incoming;
         uint64_t             parent_ck  = 0ULL;
         bool                 has_parent = false;
         std::string          vis_stage;
         bool                 had_incoming = false;
         while (inbox_.try_next(incoming, &parent_ck, &has_parent, &vis_stage)) {
-            pending_.push_back(PendingReq{std::move(incoming), parent_ck, has_parent, std::move(vis_stage)});
+            pending_.push_back(PendingReq{std::move(incoming), parent_ck, has_parent, std::move(vis_stage), {}, {}});
             vis_stage.clear();
             had_incoming = true;
         }
@@ -2426,12 +2634,13 @@ private:
                 pending_.pop_front();
                 continue;
             }
-            if (sched_.free_count() == 0u) {
+            if (open_slots() == 0u || !make_kv_room(r)) {
                 blocked_new = had_incoming;
                 break;
             }
             PendingReq moved = std::move(pending_.front());
             pending_.pop_front();
+            if (start_restore(moved)) continue;
             if (!admit_one(std::move(moved))) return false;
         }
         if (blocked_new) emit_queued_heartbeats(true);
@@ -2492,29 +2701,22 @@ private:
     int32_t pick_cold_slot_affinity(int32_t requested_affinity) const noexcept {
         if (requested_affinity >= 0 && static_cast<uint32_t>(requested_affinity) < sched_.max_slots()) {
             const uint32_t idx = static_cast<uint32_t>(requested_affinity);
-            if (sched_.slot(idx).state == sched::SlotState::kFree && slot_ck_[idx].checkpoint_id == 0ULL) {
+            if (slot_open(idx) && slot_ck_[idx].checkpoint_id == 0ULL) {
                 return requested_affinity;
             }
         }
+        // The slot that gives up least: an empty one, then a chat without a checkpoint, then a checkpoint; of its kind the
+        // least recently used.
+        int32_t                          victim_sid = -1;
+        std::tuple<bool, bool, uint64_t> victim_key{};
         for (uint32_t i = 0u; i < sched_.max_slots(); ++i) {
-            if (sched_.slot(i).state == sched::SlotState::kFree && slot_ck_[i].checkpoint_id == 0ULL) {
-                return static_cast<int32_t>(i);
-            }
-        }
-        // All free slots currently hold pinned checkpoints: choose LRU victim (offloaded preferred first).
-        int32_t  victim_sid       = -1;
-        bool     victim_offloaded = false;
-        uint64_t victim_seq       = std::numeric_limits<uint64_t>::max();
-        for (uint32_t i = 0u; i < sched_.max_slots(); ++i) {
-            if (sched_.slot(i).state != sched::SlotState::kFree) continue;
-            const SlotCheckpoint& sc = slot_ck_[i];
-            if (victim_sid < 0 ||
-                (sc.offloaded && !victim_offloaded) ||
-                (sc.offloaded == victim_offloaded && sc.last_used_seq < victim_seq)) {
-                victim_sid       = static_cast<int32_t>(i);
-                victim_offloaded = sc.offloaded;
-                victim_seq       = sc.last_used_seq;
-            }
+            if (!slot_open(i)) continue;
+            const bool                             pinned = slot_ck_[i].checkpoint_id != 0ULL;
+            const std::tuple<bool, bool, uint64_t> key{pinned, !slot_tokens_[i].empty(),
+                                                       pinned ? slot_ck_[i].last_used_seq : slot_idle_seq_[i]};
+            if (victim_sid >= 0 && !(key < victim_key)) continue;
+            victim_sid = static_cast<int32_t>(i);
+            victim_key = key;
         }
         return victim_sid;
     }
@@ -2538,34 +2740,37 @@ private:
             }
         }
         evicted_ck_tombstones_.erase(ck_id);
-        slot_ck_[sid]              = SlotCheckpoint{ck_id, plen, 0ULL, ++ck_lru_seq_, false};
+        slot_ck_[sid]              = SlotCheckpoint{ck_id, plen, 0ULL, ++ck_lru_seq_};
         ar.stats.checkpoint_id     = ck_id;
         ar.stats.checkpoint_tokens = plen;
         ar.stats.checkpoint_bytes  = 0ULL;
         ar.stats.spec_compatible   = true;
     }
 
-    bool admit_one(PendingReq pending_req) {
-        p3::StdioGenerateReq req       = std::move(pending_req.req);
-        banz::dsv41::vision_cpu::OverrideRows vis_rows{};
-        if (!pending_req.vision_stage.empty()) {
+    // Encodes the request's images, once, and gives the ids its chat is matched by. Answers the request and returns false
+    // when an image does not encode.
+    bool prepare_ids(PendingReq& pr) {
+        if (!pr.match_ids.empty()) return true;
+        const auto refuse = [&](const std::string& why) {
+            wire_.put(p3::format_error_jsonl(pr.req.id, why, pr.req.is_v2_enqueue));
+            return false;
+        };
+        if (!pr.vision_stage.empty()) {
             std::vector<int8_t> vtypes;
             std::string         verr;
-            if (vision_ == nullptr) {
-                wire_.put(p3::format_error_jsonl(req.id, "vision tower not enabled on runner", req.is_v2_enqueue));
-                return true;
-            }
-            if (!vision_->encode_stage_file(pending_req.vision_stage, &vis_rows, &vtypes, &verr)) {
-                wire_.put(p3::format_error_jsonl(req.id, "vision encode: " + verr, req.is_v2_enqueue));
-                return true;
-            }
-            if (vis_rows.n_tokens != req.prompt_ids.size()) {
-                wire_.put(p3::format_error_jsonl(req.id, "vision stage token count mismatch", req.is_v2_enqueue));
-                return true;
-            }
+            if (vision_ == nullptr) return refuse("vision tower not enabled on runner");
+            if (!vision_->encode_stage_file(pr.vision_stage, &pr.vision, &vtypes, &verr)) return refuse("vision encode: " + verr);
+            if (pr.vision.n_tokens != pr.req.prompt_ids.size()) return refuse("vision stage token count mismatch");
         }
-        const std::vector<int32_t> match_ids =
-            vis_rows.n_tokens == 0u ? req.prompt_ids : vis_rows.match_ids(req.prompt_ids);
+        pr.match_ids = pr.vision.n_tokens == 0u ? pr.req.prompt_ids : pr.vision.match_ids(pr.req.prompt_ids);
+        return true;
+    }
+
+    bool admit_one(PendingReq pending_req) {
+        if (!prepare_ids(pending_req)) return true;
+        p3::StdioGenerateReq                  req       = std::move(pending_req.req);
+        banz::dsv41::vision_cpu::OverrideRows vis_rows  = std::move(pending_req.vision);
+        std::vector<int32_t>                  match_ids = std::move(pending_req.match_ids);
         const uint64_t       hint_ck   = pending_req.has_parent_checkpoint ? pending_req.parent_checkpoint_id
                                                                            : req.checkpoint_id;
         const uint64_t explicit_save_ck = (pending_req.has_parent_checkpoint && req.has_checkpoint_id &&
@@ -2627,7 +2832,7 @@ private:
                 exact_hit  = best_exact;
             }
         }
-        if (radix_checkpoints_ && resume_pos == 0u) {
+        if ((radix_checkpoints_ || host_ != nullptr) && resume_pos == 0u) {
             affinity = pick_cold_slot_affinity(req.slot_affinity);
         }
         uint32_t                 sid = 0u;
@@ -2635,6 +2840,14 @@ private:
                                                    req.prefill_budget_tokens, affinity, &sid, resume_pos);
         if (st != sched::AdmitStatus::kOk) {
             wire_.put(p3::format_error_jsonl(req.id, "request admission rejected", req.is_v2_enqueue));
+            return true;
+        }
+        std::string kv_err;
+        if (host_ != nullptr) host_->release(sid, resume_pos);
+        if (!stepper_.kv_reserve(sid, resume_pos, kv_room(req), kv_err)) {
+            clear_slot_prefix_state(sid);
+            sched_.release(sid);
+            wire_.put(p3::format_error_jsonl(req.id, kv_err, req.is_v2_enqueue));
             return true;
         }
         if (radix_checkpoints_ && slot_ck_[sid].checkpoint_id != 0ULL) {
@@ -2792,6 +3005,18 @@ private:
         }
     }
 
+    // Slot `sid` goes on after its first slot_tokens_ tokens. The n-gram look back takes the prompt's own ids: slot_tokens_
+    // names image positions by content (match ids below 0), which no n-gram table holds.
+    bool resume(uint32_t sid, std::string& err) {
+        const size_t n = slot_tokens_[sid].size(), keep = std::min(n, kTailTokens);
+        const auto   tail = std::span<const int32_t>(active_[sid].req.prompt_ids).subspan(n - keep, keep);
+        if (!stepper_.resume_slot(sid, tail, n, slot_resume_clear_mtp_[sid], err)) return false;
+        slot_device_len_[sid]       = static_cast<uint32_t>(n);
+        slot_needs_resume_[sid]     = false;
+        slot_resume_clear_mtp_[sid] = false;
+        return true;
+    }
+
     bool reset_new_prefills(const sched::StepPlan& plan, std::string& err) {
         for (const sched::ScheduledPrefill& pf : plan.prefills) {
             if (pf.needs_reset) {
@@ -2801,30 +3026,12 @@ private:
                 slot_prompt_end_logits_[pf.slot_id].clear();
                 slot_device_len_[pf.slot_id]        = 0u;
                 if (!stepper_.reset_slot(pf.slot_id, err)) return false;
-            } else if (slot_needs_resume_[pf.slot_id]) {
-                const std::vector<int32_t>& toks = slot_tokens_[pf.slot_id];
-                const size_t keep = std::min(toks.size(), kTailTokens);
-                std::span<const int32_t> tail(toks.data() + (toks.size() - keep), keep);
-                if (!stepper_.resume_slot(pf.slot_id, tail, toks.size(), slot_resume_clear_mtp_[pf.slot_id], err)) {
-                    return false;
-                }
-                slot_device_len_[pf.slot_id]       = static_cast<uint32_t>(toks.size());
-                slot_needs_resume_[pf.slot_id]     = false;
-                slot_resume_clear_mtp_[pf.slot_id] = false;
+            } else if (slot_needs_resume_[pf.slot_id] && !resume(pf.slot_id, err)) {
+                return false;
             }
         }
         for (const sched::ScheduledDecode& dec : plan.decodes) {
-            if (slot_needs_resume_[dec.slot_id]) {
-                const std::vector<int32_t>& toks = slot_tokens_[dec.slot_id];
-                const size_t keep = std::min(toks.size(), kTailTokens);
-                std::span<const int32_t> tail(toks.data() + (toks.size() - keep), keep);
-                if (!stepper_.resume_slot(dec.slot_id, tail, toks.size(), slot_resume_clear_mtp_[dec.slot_id], err)) {
-                    return false;
-                }
-                slot_device_len_[dec.slot_id]       = static_cast<uint32_t>(toks.size());
-                slot_needs_resume_[dec.slot_id]     = false;
-                slot_resume_clear_mtp_[dec.slot_id] = false;
-            }
+            if (slot_needs_resume_[dec.slot_id] && !resume(dec.slot_id, err)) return false;
         }
         return true;
     }
@@ -3257,6 +3464,7 @@ private:
         }
         active_[sid] = ActiveReq{};
         sched_.release(sid);
+        trim_kv(sid);
         if (count_done) {
             ++completed_;
             if (on_complete_) on_complete_();
@@ -3265,7 +3473,7 @@ private:
 
     void emit_queued_heartbeats(bool force) {
         bool has_waiting_prefill = false;
-        if (pending_.empty()) {
+        if (pending_.empty() && restoring_.empty()) {
             for (uint32_t sid = 0u; sid < sched_.max_slots(); ++sid) {
                 const sched::SlotInfo& sl = sched_.slot(sid);
                 if (sl.state == sched::SlotState::kPrefill && !sl.cancelled && active_[sid].v2_frame) {
@@ -3293,6 +3501,10 @@ private:
         for (const PendingReq& pr : pending_) {
             if (pr.req.is_v2_enqueue) wire_.put(p3::format_progress_v2_jsonl(pr.req.id, 0u, true));
         }
+        for (const Restoring& at : restoring_) {
+            const p3::StdioGenerateReq& req = at.pending.req;
+            if (req.is_v2_enqueue && !at.cancelled) wire_.put(p3::format_progress_v2_jsonl(req.id, 0u, true));
+        }
     }
 
     bool fail_all(const std::string& err) {
@@ -3316,6 +3528,11 @@ private:
             wire_.put(p3::format_error_jsonl(pending_.front().req.id, msg, pending_.front().req.is_v2_enqueue));
             pending_.pop_front();
         }
+        for (const Restoring& at : restoring_) {
+            const p3::StdioGenerateReq& req = at.pending.req;
+            if (!at.cancelled) wire_.put(p3::format_error_jsonl(req.id, msg, req.is_v2_enqueue));
+        }
+        restoring_.clear();
         return false;
     }
 
@@ -3332,6 +3549,11 @@ private:
     std::vector<std::vector<float>>   slot_prompt_end_logits_;
     std::vector<uint32_t>             slot_device_len_;
     std::vector<SlotCheckpoint>       slot_ck_;
+    std::vector<uint64_t>             slot_idle_seq_;  // when each slot last went idle (trim_kv), older first out
+    uint64_t                          idle_seq_              = 0ULL;
+    kvhost::Store*                    host_                  = stepper_.kv_host();  // nullptr: no host RAM tier
+    std::vector<bool>                 slot_restoring_        = std::vector<bool>(sched_.max_slots(), false);
+    std::vector<Restoring>            restoring_;
     bool                              radix_checkpoints_     = false;
     uint32_t                          min_checkpoint_tokens_ = 2u;
     uint64_t                          next_checkpoint_id_    = 1ULL;

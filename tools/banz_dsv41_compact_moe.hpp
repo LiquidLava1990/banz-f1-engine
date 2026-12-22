@@ -1027,6 +1027,98 @@ inline void collect_tight_m_routed_fast(const int32_t* topk_ids,
     out_routed.resize(n_out);
 }
 
+// Multi-chunk routed token collector for Layer-Major prefill (unpacks each local expert ONCE
+// across C chunks of `chunk_rows`, skipping padded tail rows cleanly so their slot_row stays -1).
+inline uint32_t collect_tight_m_routed_multi_chunk_into(const int32_t* topk_ids,
+                                                        const float* topk_w,
+                                                        uint32_t num_chunks,
+                                                        uint32_t chunk_rows,
+                                                        const uint32_t* chunk_active_rows,
+                                                        uint32_t top_k,
+                                                        uint32_t rank,
+                                                        uint32_t world,
+                                                        uint32_t n_local,
+                                                        uint32_t* __restrict__ tm_cnt_p,
+                                                        TightMRoutedItem* __restrict__ dst) noexcept {
+    if (topk_ids == nullptr || topk_w == nullptr || chunk_active_rows == nullptr ||
+        num_chunks == 0u || chunk_rows == 0u || top_k == 0u || world == 0u || n_local == 0u) {
+        return 0u;
+    }
+    const bool pow2_world = (world & (world - 1u)) == 0u;
+    const uint32_t w_mask = world - 1u;
+    const uint32_t w_shift = pow2_world ? static_cast<uint32_t>(__builtin_ctz(world)) : 0u;
+    uint32_t n_out = 0u;
+    for (uint32_t c = 0u; c < num_chunks; ++c) {
+        const uint32_t act = std::min(chunk_active_rows[c], chunk_rows);
+        const uint32_t row_base = c * chunk_rows;
+        if (pow2_world) {
+            for (uint32_t t = 0u; t < act; ++t) {
+                const uint32_t g_tok   = row_base + t;
+                const uint32_t base_tk = g_tok * top_k;
+                for (uint32_t k = 0u; k < top_k; ++k) {
+                    const uint32_t tk = base_tk + k;
+                    const int32_t eid = topk_ids[tk];
+                    if (eid < 0) continue;
+                    const uint32_t ueid = static_cast<uint32_t>(eid);
+                    if ((ueid & w_mask) != rank) continue;
+                    const uint32_t l = ueid >> w_shift;
+                    if (l >= n_local) continue;
+                    ++tm_cnt_p[l];
+                    dst[n_out++] = TightMRoutedItem{tk, static_cast<int32_t>(g_tok), topk_w[tk], l};
+                }
+            }
+        } else {
+            for (uint32_t t = 0u; t < act; ++t) {
+                const uint32_t g_tok   = row_base + t;
+                const uint32_t base_tk = g_tok * top_k;
+                for (uint32_t k = 0u; k < top_k; ++k) {
+                    const uint32_t tk = base_tk + k;
+                    const int32_t eid = topk_ids[tk];
+                    if (eid < 0) continue;
+                    const uint32_t ueid = static_cast<uint32_t>(eid);
+                    if ((ueid % world) != rank) continue;
+                    const uint32_t l = ueid / world;
+                    if (l >= n_local) continue;
+                    ++tm_cnt_p[l];
+                    dst[n_out++] = TightMRoutedItem{tk, static_cast<int32_t>(g_tok), topk_w[tk], l};
+                }
+            }
+        }
+    }
+    return n_out;
+}
+
+// Optional multi-chunk buffer overlay for Layer-Major prefill (`BANZ_DSV41_LAYER_MAJOR_PREFILL=1`).
+// Runs ONE Tight-M Dual-MME Quad-SRAM pass over `num_chunks * chunk_rows` tokens so all local experts
+// unpack ONCE per layer instead of once per chunk.
+struct MultiChunkMoeExecArgs {
+    uint32_t        total_rows         = 0u;
+    uint32_t        cap                = 0u;
+    uint32_t        num_chunks         = 0u;
+    uint32_t        chunk_rows         = 0u;
+    const uint32_t* chunk_active_rows  = nullptr; // [num_chunks]
+    const int32_t*  host_topk_ids      = nullptr; // [total_rows * top_k]
+    const float*    host_topk_w        = nullptr; // [total_rows * top_k]
+    uint64_t        ffn_in_q8_va       = 0ULL;    // BF16 [total_rows, hidden]
+    uint64_t        x_bkt_va           = 0ULL;    // BF16 [cap, hidden]
+    uint64_t        x_f8_va            = 0ULL;    // FP8  [cap, hidden]
+    uint64_t        act_f8_va          = 0ULL;    // FP8  [cap, inter] (may alias x_f8_va)
+    uint64_t        x_row_scale_va     = 0ULL;    // FP32 [cap]
+    uint64_t        act_row_scale_va   = 0ULL;    // FP32 [cap]
+    uint64_t        moe_gu_va          = 0ULL;    // BF16 [cap, 2*inter]
+    uint64_t        moe_act_va         = 0ULL;    // BF16 [cap, inter]
+    uint64_t        moe_rout_va        = 0ULL;    // BF16 [cap, hidden]
+    uint64_t        bkt_tok_va         = 0ULL;    // I32  [cap]
+    uint64_t        ovf_tok_va         = 0ULL;    // bkt_tok_va + align_up_256(cap * 4)
+    uint64_t        ovf_w_va           = 0ULL;    // ovf_tok_va + align_up_256(cap * 4)
+    uint64_t        route_w_va         = 0ULL;
+    uint64_t        slot_row_va        = 0ULL;    // I32  [total_rows, top_k]
+    uint64_t        dummy_sc_va        = 0ULL;    // FP32 [1]
+    uint32_t*       out_packed_rows    = nullptr;
+    uint32_t*       out_active_experts = nullptr;
+    bool            force_sync_chain   = false;
+};
+
 // Build contiguous Tight-M bucket plan for all active local/replica slots (`counts[0..n_slots-1]`).
 // Zero-count experts are skipped completely; active experts are rounded up to {8, 16, 32, 64, 128, 256}
 // (splitting counts > max_bucket into max_bucket chunks + a tight-bucketed tail), sorted descending
@@ -6132,7 +6224,8 @@ struct CompactMoeCache {
     }
 
     bool run_layer(::ge::DirectScalCard& dev, RankDriver& d, const CompactMoePlanIndex& pi, int32_t lid,
-                   uint32_t rank, uint32_t world, uint32_t active_rows, std::string* err) {
+                   uint32_t rank, uint32_t world, uint32_t active_rows, std::string* err,
+                   const MultiChunkMoeExecArgs* mc = nullptr) {
         static const bool prof_on = []() { const char* v = std::getenv("BANZ_DSV41_PROF_STEP"); return v && v[0] == '1'; }();
         static const bool async_main_chain = []() noexcept {
             const char* v = std::getenv("BANZ_DSV41_COMPACT_MOE_ASYNC");
@@ -6190,11 +6283,43 @@ struct CompactMoeCache {
         const uint32_t n_slots = lp.n_local + (rep_slots != nullptr ? static_cast<uint32_t>(rep_slots->size()) : 0u);
         const bool has_merged_eplb_scales = (merged_sc != nullptr && merged_sc->total_slots >= n_slots);
         const uint32_t eff_n_local = has_merged_eplb_scales ? n_slots : lp.n_local;
-        const bool try_tight_m = pi.tight_m_ready && compact_moe_tight_m_on(lp.rows);
-        const bool can_async_main = async_main_chain && dev.has_async_chain();
+        struct LayerBufOverlay {
+            uint32_t rows             = 0u;
+            uint32_t cap              = 0u;
+            uint64_t ffn_in_q8_va     = 0ULL;
+            uint64_t x_bkt_va         = 0ULL;
+            uint64_t x_f8_va          = 0ULL;
+            uint64_t act_f8_va        = 0ULL;
+            uint64_t x_row_scale_va   = 0ULL;
+            uint64_t act_row_scale_va = 0ULL;
+            uint64_t moe_gu_va        = 0ULL;
+            uint64_t moe_act_va       = 0ULL;
+            uint64_t moe_rout_va      = 0ULL;
+            uint64_t bkt_tok_va       = 0ULL;
+            uint64_t ovf_tok_va       = 0ULL;
+            uint64_t ovf_w_va         = 0ULL;
+            uint64_t route_w_va       = 0ULL;
+            uint64_t slot_row_va      = 0ULL;
+            uint64_t dummy_sc_va      = 0ULL;
+        };
+        const LayerBufOverlay lb = (mc != nullptr)
+            ? LayerBufOverlay{mc->total_rows, mc->cap, mc->ffn_in_q8_va, mc->x_bkt_va, mc->x_f8_va,
+                              mc->act_f8_va, mc->x_row_scale_va, mc->act_row_scale_va, mc->moe_gu_va,
+                              mc->moe_act_va, mc->moe_rout_va, mc->bkt_tok_va, mc->ovf_tok_va,
+                              mc->ovf_w_va, mc->route_w_va, mc->slot_row_va, mc->dummy_sc_va}
+            : LayerBufOverlay{lp.rows, lp.cap, lp.ffn_in_q8_va, lp.x_bkt_va, lp.x_f8_va,
+                              lp.act_f8_va, lp.x_row_scale_va, lp.act_row_scale_va, lp.moe_gu_va,
+                              lp.moe_act_va, lp.moe_rout_va, lp.bkt_tok_va, lp.ovf_tok_va,
+                              lp.ovf_w_va, lp.route_w_va, lp.slot_row_va, lp.dummy_sc_va};
+        const bool try_tight_m = pi.tight_m_ready && ((mc != nullptr) || compact_moe_tight_m_on(lb.rows));
+        if (mc != nullptr && !try_tight_m) {
+            if (err != nullptr) *err = "compact_moe: multi-chunk mode requires tight_m_ready";
+            return false;
+        }
+        const bool can_async_main = (mc == nullptr || !mc->force_sync_chain) && async_main_chain && dev.has_async_chain();
 
-        const size_t n_tk = size_t(lp.rows) * size_t(lp.top_k);
-        const uint32_t eff_rows = std::min(active_rows, lp.rows);
+        const size_t n_tk = size_t(lb.rows) * size_t(lp.top_k);
+        const uint32_t eff_rows = (mc != nullptr) ? lb.rows : std::min(active_rows, lb.rows);
         const size_t n_eff_tk = size_t(eff_rows) * size_t(lp.top_k);
         const size_t ids_bytes = n_eff_tk * sizeof(int32_t);
         const size_t w_bytes   = n_eff_tk * sizeof(float);
@@ -6259,7 +6384,7 @@ struct CompactMoeCache {
         // (double-buffered 24-TPC SwiGLU + 15-op/19-op unpack static wave).
         // Fail-closed when VMoE A2 repacked weights are active (`fp8_scales.unpack_va` swapped
         // to `banz_dsv4_mxfp4_unpack_sram_f8_a2.o`) so A2 nibbles are never mis-decoded!
-        if (compact_b8_ondev_on() && pi.use_fp8 && !eplb_active_cfg &&
+        if (mc == nullptr && compact_b8_ondev_on() && pi.use_fp8 && !eplb_active_cfg &&
             lp.rows >= compact_b8_min_rows() && lp.rows <= compact_b8_max_rows() &&
             eff_rows == lp.rows && lp.top_k > 0u) {
             if (is_fp8_a2_active(d)) {
@@ -6311,7 +6436,11 @@ struct CompactMoeCache {
         };
         const int32_t* topk_ids_ptr = nullptr;
         const float*   topk_w_ptr   = nullptr;
-        if (dev.scratch_host_ptr() != nullptr && dev.scratch_dev_va() != 0ULL && w_off + w_bytes <= dev.scratch_bytes()) {
+        if (mc != nullptr) {
+            reset_host_buffers();
+            topk_ids_ptr = mc->host_topk_ids;
+            topk_w_ptr   = mc->host_topk_w;
+        } else if (dev.scratch_host_ptr() != nullptr && dev.scratch_dev_va() != 0ULL && w_off + w_bytes <= dev.scratch_bytes()) {
             uint64_t tgt = 0u;
             if (!dev.submit_pdma_async(::ge::kPdmaDev2Host, dev.scratch_dev_va(), lp.topk_ids_va, ids_bytes,
                                        &tgt, err) ||
@@ -6366,7 +6495,33 @@ struct CompactMoeCache {
             if (h_tm_routed.size() < n_eff_tk) h_tm_routed.resize(n_eff_tk);
             TightMRoutedItem* const r_dst = h_tm_routed.data();
             size_t h_tm_routed_cnt = 0u;
-            if (rep_slots != nullptr) {
+            if (mc != nullptr) {
+                if (rep_slots != nullptr) {
+                    uint32_t r_out = 0u;
+                    for (uint32_t c = 0u; c < mc->num_chunks; ++c) {
+                        const uint32_t act = std::min(mc->chunk_active_rows[c], mc->chunk_rows);
+                        if (act == 0u) continue;
+                        const uint32_t row_base = c * mc->chunk_rows;
+                        const size_t tk_base = size_t(row_base) * size_t(top_k);
+                        eplb_router.route_layer(
+                            static_cast<uint32_t>(lid), rank, topk_ids_ptr + tk_base, topk_w_ptr + tk_base,
+                            act, top_k, m_exp,
+                            [&](uint32_t tk_local, uint32_t tok_local, uint32_t /*eid*/, uint32_t local_slot, float w) {
+                                if (local_slot < n_slots) {
+                                    ++tm_cnt_p[local_slot];
+                                    r_dst[r_out++] = TightMRoutedItem{
+                                        static_cast<uint32_t>(tk_base) + tk_local,
+                                        static_cast<int32_t>(row_base + tok_local), w, local_slot};
+                                }
+                            });
+                    }
+                    h_tm_routed_cnt = static_cast<size_t>(r_out);
+                } else {
+                    h_tm_routed_cnt = static_cast<size_t>(collect_tight_m_routed_multi_chunk_into(
+                        topk_ids_ptr, topk_w_ptr, mc->num_chunks, mc->chunk_rows, mc->chunk_active_rows,
+                        top_k, own.rank, own.world, n_local, tm_cnt_p, r_dst));
+                }
+            } else if (rep_slots != nullptr) {
                 uint32_t r_out = 0u;
                 eplb_router.route_layer(
                     static_cast<uint32_t>(lid), rank, topk_ids_ptr, topk_w_ptr, eff_rows, top_k, m_exp,
@@ -6389,14 +6544,19 @@ struct CompactMoeCache {
                 }
             }
 
-            const bool use_small_m8 = (compact_moe_small_m8_on() && lp.rows <= 96u) || (lp.m_exp >= lp.rows);
+            const bool use_small_m8 = (mc == nullptr) &&
+                                      ((compact_moe_small_m8_on() && lb.rows <= 96u) || (lp.m_exp >= lb.rows));
             const uint8_t eff_tight_m_mask =
                 use_small_m8 ? pi.tight_m_mask : static_cast<uint8_t>(pi.tight_m_mask & kTightMNoM4Mask);
 
-            if (build_tight_m_plan(n_slots, lp.cap, eff_tight_m_mask, tm_cnt_p, h_tm_plan,
+            if (build_tight_m_plan(n_slots, lb.cap, eff_tight_m_mask, tm_cnt_p, h_tm_plan,
                                    has_merged_eplb_scales ? 0u : lp.n_local)) {
                 const uint32_t total_rows = h_tm_plan.total_packed_rows;
                 const uint32_t n_eg       = h_tm_plan.active_experts;
+                if (mc != nullptr) {
+                    if (mc->out_packed_rows != nullptr) *mc->out_packed_rows = total_rows;
+                    if (mc->out_active_experts != nullptr) *mc->out_active_experts = n_eg;
+                }
                 if (prof_on && rank == 0u) {
                     ++p_tm_layers;
                     p_tm_rows  += total_rows;
@@ -6407,7 +6567,7 @@ struct CompactMoeCache {
                     auto pt2 = prof_on && rank == 0u ? std::chrono::steady_clock::now() : pt1;
                     if (prof_on && rank == 0u) p_route += pms(pt1, pt2);
                     const size_t b_sr = n_tk * sizeof(int32_t);
-                    if (!copy_h2d(dev, lp.slot_row_va, slot_row_p, b_sr, err)) return false;
+                    if (!copy_h2d(dev, lb.slot_row_va, slot_row_p, b_sr, err)) return false;
                     auto pt3 = prof_on && rank == 0u ? std::chrono::steady_clock::now() : pt2;
                     if (prof_on && rank == 0u) p_h2d += pms(pt2, pt3);
                     finish_layer_epilogue();
@@ -6453,16 +6613,16 @@ struct CompactMoeCache {
                 // Coalesce [bkt_tok | route_w | bkt_exp] into ONE contiguous 256B-aligned H2D PDMA
                 // at `lp.bkt_tok_va` (which has 3 * align_up_256(cap * 4) contiguous bytes across
                 // bkt_tok_va / ovf_tok_va / ovf_w_va), cutting 4 PDMA doorbells/layer -> 2.
-                const uint64_t cap_b      = detail::align_up_256(uint64_t(lp.cap) * sizeof(int32_t));
+                const uint64_t cap_b      = detail::align_up_256(uint64_t(lb.cap) * sizeof(int32_t));
                 const size_t   tm_off_w   = static_cast<size_t>(detail::align_up_256(b_tok));
                 const size_t   tm_off_exp = tm_off_w + static_cast<size_t>(detail::align_up_256(b_w));
                 const size_t   tm_meta_b  = tm_off_exp + b_exp;
                 const bool     pack_meta_h2d =
-                    (lp.ovf_tok_va == lp.bkt_tok_va + cap_b) &&
-                    (lp.ovf_w_va == lp.ovf_tok_va + cap_b) &&
+                    (lb.ovf_tok_va == lb.bkt_tok_va + cap_b) &&
+                    (lb.ovf_w_va == lb.ovf_tok_va + cap_b) &&
                     (static_cast<uint64_t>(tm_meta_b) <= 3ULL * cap_b);
-                const uint64_t tm_w_base_va   = pack_meta_h2d ? (lp.bkt_tok_va + tm_off_w) : lp.route_w_va;
-                const uint64_t tm_exp_base_va = pack_meta_h2d ? (lp.bkt_tok_va + tm_off_exp) : lp.ovf_tok_va;
+                const uint64_t tm_w_base_va   = pack_meta_h2d ? (lb.bkt_tok_va + tm_off_w) : lb.route_w_va;
+                const uint64_t tm_exp_base_va = pack_meta_h2d ? (lb.bkt_tok_va + tm_off_exp) : lb.ovf_tok_va;
 
                 const size_t off_w   = pack_meta_h2d ? tm_off_w : ((b_tok + 63u) & ~size_t(63u));
                 const size_t off_exp = pack_meta_h2d ? tm_off_exp : ((off_w + b_w + 63u) & ~size_t(63u));
@@ -6481,21 +6641,21 @@ struct CompactMoeCache {
                     std::memcpy(sb + off_sr, slot_row_p, b_sr);
                     __atomic_thread_fence(__ATOMIC_RELEASE);
                     if (pack_meta_h2d) {
-                        if (!dev.submit_pdma_async(::ge::kPdmaHost2Dev, lp.bkt_tok_va, dev.scratch_dev_va(),
+                        if (!dev.submit_pdma_async(::ge::kPdmaHost2Dev, lb.bkt_tok_va, dev.scratch_dev_va(),
                                                    tm_meta_b, &h2d_tgt, err) ||
-                            !dev.submit_pdma_async(::ge::kPdmaHost2Dev, lp.slot_row_va,
+                            !dev.submit_pdma_async(::ge::kPdmaHost2Dev, lb.slot_row_va,
                                                    dev.scratch_dev_va() + off_sr, b_sr, &h2d_tgt, err)) {
                             return false;
                         }
                     } else {
-                        if (!dev.submit_pdma_async(::ge::kPdmaHost2Dev, lp.bkt_tok_va, dev.scratch_dev_va(), b_tok,
+                        if (!dev.submit_pdma_async(::ge::kPdmaHost2Dev, lb.bkt_tok_va, dev.scratch_dev_va(), b_tok,
                                                    &h2d_tgt, err) ||
-                            !dev.submit_pdma_async(::ge::kPdmaHost2Dev, lp.route_w_va, dev.scratch_dev_va() + off_w,
+                            !dev.submit_pdma_async(::ge::kPdmaHost2Dev, lb.route_w_va, dev.scratch_dev_va() + off_w,
                                                    b_w, &h2d_tgt, err) ||
-                            !dev.submit_pdma_async(::ge::kPdmaHost2Dev, lp.slot_row_va,
+                            !dev.submit_pdma_async(::ge::kPdmaHost2Dev, lb.slot_row_va,
                                                    dev.scratch_dev_va() + off_sr, b_sr, &h2d_tgt, err) ||
                             (b_exp > 0u &&
-                             !dev.submit_pdma_async(::ge::kPdmaHost2Dev, lp.ovf_tok_va,
+                             !dev.submit_pdma_async(::ge::kPdmaHost2Dev, lb.ovf_tok_va,
                                                     dev.scratch_dev_va() + off_exp, b_exp, &h2d_tgt, err))) {
                             return false;
                         }
@@ -6534,7 +6694,7 @@ struct CompactMoeCache {
                 // for small-batch decode (`rows <= 128`) by keeping ping-pong `gu_sram[2]` + `act_f8_sram[2]`
                 // hot in 48 MiB SRAM alongside the 45 MiB Quad-SRAM weight slots.
                 bool can_rmw3op_layer = false;
-                if (compact_moe_rmw3op_on() && pi.use_fp8 && lp.rmw_sram_ready && lp.rows <= 128u &&
+                if (mc == nullptr && compact_moe_rmw3op_on() && pi.use_fp8 && lp.rmw_sram_ready && lb.rows <= 128u &&
                     use_batch_rescale && compact_moe_fused_mid_on() &&
                     (lp.inter & 255u) == 0u && lp.inter <= 6144u &&
                     lp.act_row_scale_va >= lp.x_row_scale_va &&
@@ -6780,19 +6940,19 @@ struct CompactMoeCache {
                     };
 
                     auto up_a_va = [&](const TightMChunk& ch) noexcept -> uint64_t {
-                        return pi.use_fp8 ? (lp.x_f8_va + uint64_t(ch.row_off) * lp.hidden)
-                                          : (lp.x_bkt_va + uint64_t(ch.row_off) * h_row_bytes);
+                        return pi.use_fp8 ? (lb.x_f8_va + uint64_t(ch.row_off) * lp.hidden)
+                                          : (lb.x_bkt_va + uint64_t(ch.row_off) * h_row_bytes);
                     };
                     auto up_c_va = [&](const TightMChunk& ch, bool is_w3) noexcept -> uint64_t {
-                        return lp.moe_gu_va + uint64_t(ch.row_off) * up_row_bytes +
+                        return lb.moe_gu_va + uint64_t(ch.row_off) * up_row_bytes +
                                (is_w3 ? uint64_t(lp.inter) * 2ULL : 0ULL);
                     };
                     auto dn_a_va = [&](const TightMChunk& ch) noexcept -> uint64_t {
-                        return pi.use_fp8 ? (lp.act_f8_va + uint64_t(ch.row_off) * lp.inter)
-                                          : (lp.moe_act_va + uint64_t(ch.row_off) * act_row_bytes);
+                        return pi.use_fp8 ? (lb.act_f8_va + uint64_t(ch.row_off) * lp.inter)
+                                          : (lb.moe_act_va + uint64_t(ch.row_off) * act_row_bytes);
                     };
                     auto dn_c_va = [&](const TightMChunk& ch) noexcept -> uint64_t {
-                        return lp.moe_rout_va + uint64_t(ch.row_off) * h_row_bytes;
+                        return lb.moe_rout_va + uint64_t(ch.row_off) * h_row_bytes;
                     };
 
                     uint8_t used_bmask = 0u;
@@ -6915,9 +7075,9 @@ struct CompactMoeCache {
                             for (uint32_t si = 0u; si < k_runs; ++si) {
                                 const TightMRescaleRun& r = h_tm_rs_runs[si];
                                 const uint64_t io_va = is_up
-                                    ? (lp.moe_gu_va + uint64_t(r.row_off) * up_row_bytes)
-                                    : (lp.moe_rout_va + uint64_t(r.row_off) * h_row_bytes);
-                                const uint64_t rs_va = (is_up ? lp.x_row_scale_va : lp.act_row_scale_va) +
+                                    ? (lb.moe_gu_va + uint64_t(r.row_off) * up_row_bytes)
+                                    : (lb.moe_rout_va + uint64_t(r.row_off) * h_row_bytes);
+                                const uint64_t rs_va = (is_up ? lb.x_row_scale_va : lb.act_row_scale_va) +
                                                        uint64_t(r.row_off) * sizeof(float);
                                 uint32_t alloc_tpcs  = n_tpc;
                                 int32_t explicit_tpc = -1;
@@ -6942,7 +7102,7 @@ struct CompactMoeCache {
                                     fill_tight_m_batched_rescale_params_into(
                                         dst, gather_va, gather_hash, gather_small_vlm,
                                         io_va, col_base_va, col_stride_elems, eff_n_local,
-                                        exp_va, rs_va, lp.dummy_sc_va, n_dim, r.rows, alloc_tpcs,
+                                        exp_va, rs_va, lb.dummy_sc_va, n_dim, r.rows, alloc_tpcs,
                                         /*skip_invalid_store=*/!is_up);
                                 } else {
                                     const EplbLayerReplicaSlot& rs = (*rep_slots)[r.e_id - lp.n_local];
@@ -6992,9 +7152,9 @@ struct CompactMoeCache {
                         for (uint32_t si = 0u; si < k_spans; ++si) {
                             const RsSpan& sp = spans[si];
                             const uint64_t io_va = is_up
-                                ? (lp.moe_gu_va + uint64_t(sp.row_off) * up_row_bytes)
-                                : (lp.moe_rout_va + uint64_t(sp.row_off) * h_row_bytes);
-                            const uint64_t rs_va = (is_up ? lp.x_row_scale_va : lp.act_row_scale_va) +
+                                ? (lb.moe_gu_va + uint64_t(sp.row_off) * up_row_bytes)
+                                : (lb.moe_rout_va + uint64_t(sp.row_off) * h_row_bytes);
+                            const uint64_t rs_va = (is_up ? lb.x_row_scale_va : lb.act_row_scale_va) +
                                                    uint64_t(sp.row_off) * sizeof(float);
                             uint64_t cs_va = 0ULL;
                             if (sp.e_id < lp.n_local) {
@@ -7035,24 +7195,24 @@ struct CompactMoeCache {
                         built_rs_ops += k_spans;
                     };
 
-                    const uint64_t sub_tok_va    = lp.bkt_tok_va + uint64_t(span_base_row) * sizeof(int32_t);
+                    const uint64_t sub_tok_va    = lb.bkt_tok_va + uint64_t(span_base_row) * sizeof(int32_t);
                     const uint64_t sub_w_va      = tm_w_base_va + uint64_t(span_base_row) * sizeof(float);
-                    const uint64_t sub_x_bkt_va  = lp.x_bkt_va + uint64_t(span_base_row) * h_row_bytes;
-                    const uint64_t sub_x_f8_va   = lp.x_f8_va + uint64_t(span_base_row) * lp.hidden;
-                    const uint64_t sub_x_rs_va   = lp.x_row_scale_va + uint64_t(span_base_row) * sizeof(float);
-                    const uint64_t sub_gu_va     = lp.moe_gu_va + uint64_t(span_base_row) * up_row_bytes;
-                    const uint64_t sub_act_va    = lp.moe_act_va + uint64_t(span_base_row) * act_row_bytes;
-                    const uint64_t sub_act_f8_va = lp.act_f8_va + uint64_t(span_base_row) * lp.inter;
-                    const uint64_t sub_act_rs_va = lp.act_row_scale_va + uint64_t(span_base_row) * sizeof(float);
+                    const uint64_t sub_x_bkt_va  = lb.x_bkt_va + uint64_t(span_base_row) * h_row_bytes;
+                    const uint64_t sub_x_f8_va   = lb.x_f8_va + uint64_t(span_base_row) * lp.hidden;
+                    const uint64_t sub_x_rs_va   = lb.x_row_scale_va + uint64_t(span_base_row) * sizeof(float);
+                    const uint64_t sub_gu_va     = lb.moe_gu_va + uint64_t(span_base_row) * up_row_bytes;
+                    const uint64_t sub_act_va    = lb.moe_act_va + uint64_t(span_base_row) * act_row_bytes;
+                    const uint64_t sub_act_f8_va = lb.act_f8_va + uint64_t(span_base_row) * lp.inter;
+                    const uint64_t sub_act_rs_va = lb.act_row_scale_va + uint64_t(span_base_row) * sizeof(float);
 
                     const bool use_fused_gat_f8 = pi.use_fp8 && compact_moe_fused_gather_f8_on() &&
                                                   gather_va != 0ULL &&
                                                   (lp.hidden & 255u) == 0u && lp.hidden <= 6144u;
                     const bool use_fused_mid_tm = use_batch_rescale && compact_moe_fused_mid_on() &&
                                                   (lp.inter & 255u) == 0u && lp.inter <= 6144u &&
-                                                  lp.act_row_scale_va >= lp.x_row_scale_va &&
-                                                  ((lp.act_row_scale_va - lp.x_row_scale_va) & 3ULL) == 0ULL &&
-                                                  ((lp.act_row_scale_va - lp.x_row_scale_va) / sizeof(float)) <= 0xFFFFFFFFULL;
+                                                  lb.act_row_scale_va >= lb.x_row_scale_va &&
+                                                  ((lb.act_row_scale_va - lb.x_row_scale_va) & 3ULL) == 0ULL &&
+                                                  ((lb.act_row_scale_va - lb.x_row_scale_va) / sizeof(float)) <= 0xFFFFFFFFULL;
 
                     auto emit_tight_fused_mid = [&]() {
                         const uint32_t n_tpc = std::clamp<uint32_t>(dev.chain_num_tpc(), 1u, 32u);
@@ -7077,10 +7237,10 @@ struct CompactMoeCache {
                         uint32_t t_cursor = 0u;
                         for (uint32_t si = 0u; si < k_runs; ++si) {
                             const TightMRescaleRun& r = h_tm_rs_runs[si];
-                            const uint64_t r_gu_va  = lp.moe_gu_va + uint64_t(r.row_off) * up_row_bytes;
-                            const uint64_t r_af8_va = lp.act_f8_va + uint64_t(r.row_off) * lp.inter;
-                            const uint64_t r_xrs_va = lp.x_row_scale_va + uint64_t(r.row_off) * sizeof(float);
-                            const uint64_t r_ars_va = lp.act_row_scale_va + uint64_t(r.row_off) * sizeof(float);
+                            const uint64_t r_gu_va  = lb.moe_gu_va + uint64_t(r.row_off) * up_row_bytes;
+                            const uint64_t r_af8_va = lb.act_f8_va + uint64_t(r.row_off) * lp.inter;
+                            const uint64_t r_xrs_va = lb.x_row_scale_va + uint64_t(r.row_off) * sizeof(float);
+                            const uint64_t r_ars_va = lb.act_row_scale_va + uint64_t(r.row_off) * sizeof(float);
                             const uint64_t r_rw_va  = tm_w_base_va + uint64_t(r.row_off) * sizeof(float);
 
                             uint32_t alloc_tpcs  = n_tpc;
@@ -7113,7 +7273,7 @@ struct CompactMoeCache {
                                 fill_fused_up_swiglu_q32_f8_params_into(
                                     dst, gather_va, gather_hash, gather_small_vlm,
                                     r_gu_va, rs.up_c_scale_va, 2u * lp.inter, 1u,
-                                    lp.dummy_sc_va, r_af8_va, r_xrs_va, r_ars_va, r_rw_va,
+                                    lb.dummy_sc_va, r_af8_va, r_xrs_va, r_ars_va, r_rw_va,
                                     lp.inter, r.rows, 0u, /*mode6_flags=*/1u, alloc_tpcs);
                             }
                             if (k_runs > n_tpc && n_tpc >= 2u) {
@@ -7129,19 +7289,19 @@ struct CompactMoeCache {
                         if (use_fused_gat_f8) {
                             const uint32_t gat_tpcs   = std::clamp<uint32_t>(dev.chain_num_tpc(), 1u, 32u);
                             const bool     skip_pad   = use_fused_mid_tm && use_batch_rescale;
-                            fill_fused_gather_f8_params_into(begin_tpc_pipe(TilePipe::kOff, 0u), lp.ffn_in_q8_va,
-                                                             lp.rows, sub_tok_va, sub_x_f8_va, sub_x_rs_va,
-                                                             lp.dummy_sc_va, lp.hidden, span_rows,
+                            fill_fused_gather_f8_params_into(begin_tpc_pipe(TilePipe::kOff, 0u), lb.ffn_in_q8_va,
+                                                             lb.rows, sub_tok_va, sub_x_f8_va, sub_x_rs_va,
+                                                             lb.dummy_sc_va, lp.hidden, span_rows,
                                                              /*skip_inv_store=*/skip_pad,
                                                              /*enable_blk8_cyclic=*/true, gat_tpcs);
                         } else {
-                            fill_gather_params_into(begin_tpc_pipe(TilePipe::kOff, 0u), lp.ffn_in_q8_va, lp.rows,
-                                                    sub_tok_va, sub_x_bkt_va, lp.dummy_sc_va, lp.hidden, span_rows);
+                            fill_gather_params_into(begin_tpc_pipe(TilePipe::kOff, 0u), lb.ffn_in_q8_va, lb.rows,
+                                                    sub_tok_va, sub_x_bkt_va, lb.dummy_sc_va, lp.hidden, span_rows);
                             if (pi.use_fp8) {
                                 fill_bf16_to_f8_quant_params_into(begin_tpc_pipe(TilePipe::kOff, 0u),
                                                                   fp8_scales.row_va, fp8_scales.row_hash,
                                                                   fp8_scales.row_small_vlm, sub_x_bkt_va, sub_x_f8_va,
-                                                                  sub_x_rs_va, lp.dummy_sc_va, lp.hidden, span_rows);
+                                                                  sub_x_rs_va, lb.dummy_sc_va, lp.hidden, span_rows);
                             }
                         }
                     }
@@ -7795,7 +7955,7 @@ struct CompactMoeCache {
                                 fill_bf16_to_f8_quant_params_into(begin_tpc_pipe(TilePipe::kOff, 0u),
                                                                   fp8_scales.row_va, fp8_scales.row_hash,
                                                                   fp8_scales.row_small_vlm, sub_act_va, sub_act_f8_va,
-                                                                  sub_act_rs_va, lp.dummy_sc_va, lp.inter, span_rows);
+                                                                  sub_act_rs_va, lb.dummy_sc_va, lp.inter, span_rows);
                             }
                         }
                     }
@@ -8246,9 +8406,9 @@ struct CompactMoeCache {
                 }
 
                 if (!can_async_h2d) {
-                    if (!copy_h2d(dev, lp.bkt_tok_va, h_bkt_tok.data(), b_tok, err)) return false;
+                    if (!copy_h2d(dev, lb.bkt_tok_va, h_bkt_tok.data(), b_tok, err)) return false;
                     if (!copy_h2d(dev, tm_w_base_va, h_bkt_w.data(), b_w, err)) return false;
-                    if (!copy_h2d(dev, lp.slot_row_va, slot_row_p, b_sr, err)) return false;
+                    if (!copy_h2d(dev, lb.slot_row_va, slot_row_p, b_sr, err)) return false;
                     if (b_exp > 0u && !copy_h2d(dev, tm_exp_base_va, h_tm_bkt_exp.data(), b_exp, err)) return false;
                 }
 
@@ -8260,7 +8420,7 @@ struct CompactMoeCache {
                     // Lever 1: Persistent Template ECB Wave-Loop (Path A on stock SCAL + ARC v17 auto-probe;
                     // enabled automatically for small-batch decode rows <= 128 via BANZ_DSV41_COMPACT_MOE_DECODE_WAVE=1
                     // and globally via BANZ_DSV41_COMPACT_MOE_ARC_WAVE=1).
-                    if (compact_moe_use_arc_wave_for(lp.rows) && can_async_main && !h_tm_ops.empty()) {
+                    if (mc == nullptr && compact_moe_use_arc_wave_for(lb.rows) && can_async_main && !h_tm_ops.empty()) {
                         const auto& det = arc_v17_bridge.probe_once(&dev);
                         if (!arc_wave_logged && rank == 0u) {
                             arc_wave_logged = true;
@@ -8472,6 +8632,12 @@ struct CompactMoeCache {
                 return true;
             }
 
+            if (mc != nullptr) {
+                if (err != nullptr) {
+                    *err = "compact_moe: multi-chunk Tight-M plan exceeded slab cap=" + std::to_string(lb.cap);
+                }
+                return false;
+            }
             // Fail-closed fallback: total_packed_rows exceeded `lp.cap`; replay collected routed tokens
             // directly into the fixed-bucket `lp.chain` + `ovf_ops` buffers without double-routing EPLB.
             if (lp.cap < lp.n_local * lp.m_exp) {

@@ -414,14 +414,54 @@ static inline void f8r_post_mme_rescale(tensor t_in,
   }
 }
 
+// Mode 4: grouped post-MME rescale (mode 1) + Q32 + row FP8 (mode 3) in one launch, no intermediate store.
+// t_in BF16 [K, R], t_col_scale FP32 [K], t_in_row_scale FP32 [R, 2]: columns [0, K/2) use group 0.
+static inline void f8r_rescale_q32_rows(tensor t_in, tensor t_out, tensor t_row_scale, tensor t_col_scale,
+                                        tensor t_in_row_scale, const int K, const int rows) {
+  if ((K & 255) != 0 || K > F8R_VLM_MAX_K || (int)get_dim_size(t_col_scale, 0) < K) return;
+  const int5 beg    = get_index_space_offset();
+  const int5 end    = beg + get_index_space_size();
+  const int r_e     = s_i32_min(end[0], rows);
+  const int n_half  = K >> 8;
+  const uint64 g8   = read_lane_id_4b_b() & 7u;
+  const uchar256 m4 = (uchar256)((128u + (g8 ^ 4u)) * 0x01010101u);
+  const uchar256 m2 = (uchar256)((128u + (g8 ^ 2u)) * 0x01010101u);
+  const uchar256 m1 = (uchar256)((128u + (g8 ^ 1u)) * 0x01010101u);
+  #pragma clang loop unroll(disable)
+  for (int row = s_i32_max(beg[0], 0); row < r_e; ++row) {
+    bfloat128 vmax = (bfloat128)(bf16)0.0f;
+    #pragma clang loop unroll(disable)
+    for (int vi = 0; vi < 2 * n_half; ++vi) {
+      const int col       = vi << 7;
+      const int grp       = (vi >= n_half) ? 1 : 0;
+      const float64 rs    = (float64)s_f32_ld_g(gen_addr((int5){row, grp, 0, 0, 0}, t_in_row_scale));
+      const float64 cs0   = v_f32_ld_tnsr_b((int5){col, 0, 0, 0, 0}, t_col_scale, 0);
+      const float64 cs1   = v_f32_ld_tnsr_b((int5){col + 64, 0, 0, 0, 0}, t_col_scale, 0);
+      const float128 f    = convert_bfloat128_to_float128(
+          v_bf16_ld_tnsr_b((int5){col, row, 0, 0, 0}, t_in, SW_L0CS), SW_LINEAR);
+      const bfloat128 y   = convert_float128_to_bfloat128(
+          (float128){(f.v1 * cs0) * rs, (f.v2 * cs1) * rs}, SW_LINEAR | SW_RHNE);
+      const bfloat128 q   = f8r_sanitize_bf16(f8r_q32_chunk(y, m4, m2, m1));
+      g_bf16_row[vi]      = q;
+      vmax                = v_bf16_max_b(vmax, v_bf16_abs_b(q));
+    }
+    const float64 isc = f8r_finalize_row_scale(t_row_scale, row, 0, vmax);
+    #pragma clang loop unroll(disable)
+    for (int vi = 0; vi < 2 * n_half; vi += 2) {
+      f8r_store_f8_256(t_out, vi << 7, row, 0, g_bf16_row[vi], g_bf16_row[vi + 1], isc);
+    }
+  }
+}
+
 void main(tensor t_in,
           tensor t_out,
           tensor t_row_scale,
           tensor t_col_scale,
+          tensor t_in_row_scale,
           int mode,
           int num_rows,
           int num_cols) {
-  if (mode < 0 || mode > 3) {
+  if (mode < 0 || mode > 4) {
     return;
   }
 
@@ -453,6 +493,11 @@ void main(tensor t_in,
     if (max_b <= 0) {
       return;
     }
+  }
+
+  if (mode == 4) {
+    f8r_rescale_q32_rows(t_in, t_out, t_row_scale, t_col_scale, t_in_row_scale, cols, rows);
+    return;
   }
 
   if (mode == 1 || mode == 2) {

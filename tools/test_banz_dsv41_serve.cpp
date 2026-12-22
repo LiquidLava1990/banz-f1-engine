@@ -364,6 +364,7 @@ void test_radix_checkpoints_pin_reuse_evict_lru() {
           "radix lru: slot 0 keeps 99, slot 1 now holds checkpoint 100");
 
     // 6) `evict_idle_slot` (offload_to_ddr=true) + `evict_slot` commands (live, tombstoned, invalid, unknown).
+    // Without a host RAM tier nothing is offloaded, and the runner says so instead of answering slot_offloaded.
     frames.clear();
     inbox.line("{\"cmd\":\"evict_idle_slot\",\"checkpoint_id\":100,\"slot_affinity\":1,\"offload_to_ddr\":true,\"cmd_seq\":20}");
     inbox.line("{\"cmd\":\"evict_slot\",\"checkpoint_id\":99,\"cmd_seq\":21}");
@@ -371,14 +372,14 @@ void test_radix_checkpoints_pin_reuse_evict_lru() {
     inbox.line("{\"cmd\":\"evict_slot\",\"checkpoint_id\":0,\"cmd_seq\":23}"); // invalid wildcard 0
     inbox.line("{\"cmd\":\"evict_slot\",\"checkpoint_id\":77777,\"cmd_seq\":24}"); // unknown
     check(loop.tick(), "radix evict: tick processes queued evict commands");
-    check(any_frame_has(frames, "\"event\":\"slot_offloaded\"", "\"checkpoint_id\":100") &&
-              any_frame_has(frames, "\"event\":\"slot_offloaded\"", "\"cmd_seq\":20"),
-          "radix evict_idle_slot: acks with slot_offloaded and cmd_seq=20");
+    check(any_frame_has(frames, "\"event\":\"error\"", "\"cmd_seq\":20") &&
+              !any_frame_has(frames, "\"event\":\"slot_offloaded\"", "\"checkpoint_id\":100"),
+          "radix evict_idle_slot: refused with cmd_seq=20 while host RAM holds nothing of the chat");
     check(any_frame_has(frames, "\"event\":\"slot_evicted\"", "\"checkpoint_id\":99") &&
               any_frame_has(frames, "\"event\":\"slot_evicted\"", "\"cmd_seq\":21"),
           "radix evict_slot: live checkpoint 99 acked with slot_evicted and cmd_seq=21");
     check(loop.slot_checkpoint_id(0u) == 0ULL && loop.slot_checkpoint_id(1u) == 100ULL,
-          "radix evict_slot: slot 0 cleared while offloaded slot 1 retains id 100");
+          "radix evict_slot: slot 0 cleared while slot 1 keeps id 100 and its KV");
     check(any_frame_has(frames, "\"event\":\"slot_evicted\"", "\"checkpoint_id\":3") &&
               any_frame_has(frames, "\"event\":\"slot_evicted\"", "\"cmd_seq\":22"),
           "radix evict_slot: already LRU-evicted tombstone 3 acked idempotently");
@@ -396,6 +397,75 @@ void test_radix_checkpoints_pin_reuse_evict_lru() {
           "radix post-evict: evicted checkpoint 99 misses and resets slot 0");
     check(any_frame_has(frames, "\"event\":\"done\"", "\"prefix_prefill_skipped\":false"),
           "radix post-evict: done reports prefix_prefill_skipped=false after eviction");
+}
+
+// A stepper with a host RAM tier whose copies are done by the next order.
+class FakeHostStepper final : public sv::BatchStepper {
+public:
+    banz::dsv41::kvhost::Store        store;
+    std::vector<uint64_t>             resumed_at;
+    std::vector<std::vector<int32_t>> tails;
+
+    FakeHostStepper() { store.init(2u, 64u, 5u, 2176u, 4u); }
+    banz::dsv41::kvhost::Store* kv_host() override { return &store; }
+    uint32_t kv_page(uint32_t slot_id, uint32_t p) const override { return slot_id * 64u + p; }
+    bool     kv_host_pump(std::string&) override { return finish_copies(); }
+    uint32_t max_prefix_truncate_room() const override { return 1024u; }
+    uint64_t free_hbm_bytes() const override { return 48ull << 30; }
+    bool     reset_slot(uint32_t, std::string&) override { return true; }
+    bool     resume_slot(uint32_t, std::span<const int32_t> tail, uint64_t committed, bool, std::string&) override {
+        resumed_at.push_back(committed);
+        tails.emplace_back(tail.begin(), tail.end());
+        return true;
+    }
+    bool step_batch(const std::vector<sv::BatchRow>& rows, uint32_t, bool, std::vector<std::vector<float>>& logits_out,
+                    std::string&) override {
+        logits_out.assign(rows.size(), {});
+        for (size_t i = 0u; i < rows.size(); ++i) {
+            if (!rows[i].want_logits) continue;
+            logits_out[i].assign(kVocab, 0.0f);
+            logits_out[i][size_t(rows[i].token + 1) % kVocab] = 10.0f;
+        }
+        return finish_copies();
+    }
+
+private:
+    bool finish_copies() {
+        store.retire({store.queues()[0].end(), store.queues()[1].end()});
+        return true;
+    }
+};
+
+// Three chats on two slots: the first is evicted, and its next turn comes back from host RAM instead of a full prefill.
+void test_host_tier_brings_a_chat_back() {
+    std::vector<std::string>        frames;
+    sv::Wire                        wire([&](const std::string& l) { frames.push_back(l); });
+    sv::Inbox                       inbox(wire, true, false);
+    FakeHostStepper                 stepper;
+    banz::dsv41::sched::SchedConfig cfg{};
+    cfg.max_slots     = 2u;
+    cfg.max_positions = 1024u;
+    sv::BatchLoop loop(stepper, wire, inbox, kVocab, cfg);
+    const auto    prompt = [](int32_t seed) {
+        std::vector<int32_t> ids(300u);
+        for (size_t i = 0u; i < ids.size(); ++i) ids[i] = (int32_t(i) * 7 + seed) % 50 + 10;
+        return ids;
+    };
+    for (int32_t chat = 0; chat < 3; ++chat) {
+        inbox.line(enqueue_v2(uint64_t(chat) + 1u, prompt(chat), 2u));
+        drain_loop(loop);
+    }
+    check(stepper.resumed_at.empty() && stepper.store.stats().saved_pages == 6u, "host tier: two full pages a chat are saved");
+    frames.clear();
+    std::vector<int32_t> next = prompt(0);
+    next.insert(next.end(), {70, 71, 72, 73});
+    inbox.line(enqueue_v2(9u, next, 2u));
+    drain_loop(loop);
+    check(stepper.store.stats().restores == 1u && stepper.resumed_at == std::vector<uint64_t>{256u},
+          "host tier: the evicted chat resumes at its last full page");
+    check(!stepper.tails.empty() && std::equal(stepper.tails[0].begin(), stepper.tails[0].end(), next.begin() + 249),
+          "host tier: the n-gram look back is the prompt's own tokens");
+    check(any_frame_has(frames, "\"event\":\"done\"", "\"cached_tokens\":256"), "host tier: done reports 256 cached tokens");
 }
 
 // Fake BatchStepper spying on BatchRow tree metadata, compact_tree_kv calls, and rollback calls.
@@ -709,12 +779,14 @@ void test_serve_tree_branch_a_and_b_and_conf_gate() {
 } // namespace
 
 int main() {
+    ::setenv("BANZ_DSV41_PREFIX_REUSE", "1", 1);  // read once, by the first match of a prompt over 64 tokens
     test_greedy_length();
     test_eos_and_cancel();
     test_bounds_and_failure();
     test_thinking_and_sampling();
     test_inbox();
     test_radix_checkpoints_pin_reuse_evict_lru();
+    test_host_tier_brings_a_chat_back();
     test_serve_tree_branch_a_and_b_and_conf_gate();
     std::printf("test_banz_dsv41_serve: %d checks, %d failures\n", g_checks, g_fails);
     return g_fails == 0 ? 0 : 1;

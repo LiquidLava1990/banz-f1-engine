@@ -149,6 +149,16 @@ inline bool dense_fp8_ffn_dual_f8_on() noexcept {
     return v != nullptr && std::strcmp(v, "1") == 0;
 }
 
+// Opt-in Plan B: Boot-time TP4 Shared-Expert weight sharding (`I=2304 -> I=576`/rank) for
+// StepExecutor (`BANZ_DSV41_STEP_SHARED_TP4=1`, default 0 for clean A/B). Slices into a dedicated
+// side table via `banz_dsv4_slice_shared_tp4.o` without mutating replicated `entries` (so
+// DirectDecode and CP4 prefill remain 100% untouched).
+inline bool step_shared_tp4_on() noexcept {
+    if (!dense_fp8_on()) return false;
+    const char* v = std::getenv("BANZ_DSV41_STEP_SHARED_TP4");
+    return v != nullptr && std::strcmp(v, "1") == 0;
+}
+
 inline bool dense_fp8_skip_in_quant_on() noexcept {
     return dense_fp8_skip_in_quant_only_on() || dense_fp8_fuse_qb_rope_on() ||
            dense_fp8_fuse_shdown_combine_on();
@@ -647,12 +657,13 @@ struct DenseFp8Cache {
     };
 
     struct ShdownCombineInfo {
-        bool     active       = false;
-        int32_t  layer_idx    = -1;
-        uint64_t row_scale_va = 0ULL;
-        uint64_t col_scale_va = 0ULL;
-        uint32_t dim          = 0u;
-        uint32_t rows         = 0u;
+        bool     active             = false;
+        int32_t  layer_idx          = -1;
+        uint64_t row_scale_va       = 0ULL;
+        uint64_t col_scale_va       = 0ULL;
+        uint64_t shared_va_override = 0ULL; // Optional disjoint sh_out VA (Plan A)
+        uint32_t dim                = 0u;
+        uint32_t rows               = 0u;
     };
 
     struct SkipQuantPlan {
@@ -762,6 +773,10 @@ struct DenseFp8Cache {
             if (!info.active || tp.tensors.size() < 6u || tp.srfs.empty()) return;
             tp.tensors[0] = ::ge::make_tpc_tensor_2d(info.row_scale_va, ::ge::kTpcDtFp32, info.rows, 1u);
             tp.tensors[1] = ::ge::make_tpc_tensor_2d(info.col_scale_va, ::ge::kTpcDtFp32, info.dim, 1u);
+            if (info.shared_va_override != 0ULL) {
+                tp.tensors[4].base_addr_low  = static_cast<uint32_t>(info.shared_va_override & 0xFFFFFFFFULL);
+                tp.tensors[4].base_addr_high = static_cast<uint32_t>(info.shared_va_override >> 32u);
+            }
             tp.srfs[0]   |= 32u;
         }
     };
@@ -771,6 +786,11 @@ struct DenseFp8Cache {
     uint64_t       skip_quant_logged_rows_mask  = 0ULL;
 
     std::unordered_map<std::string, WeightEntry>                        entries;
+    std::unordered_map<std::string, WeightEntry>                        shared_tp4_entries;
+    std::vector<::ge::HbmAlloc>                                         shared_tp4_slabs;
+    bool                                                                shared_tp4_ready = false;
+    uint32_t                                                            shared_tp4_world = 0u;
+    uint32_t                                                            shared_tp4_rank  = 0u;
     std::unordered_map<MmeKey, DualMmeTemplates, MmeKeyHash>            mme_templates;
     std::unordered_map<OpChainKey, ::ge::PreparedChain, OpChainKeyHash> op_chains;
     std::unordered_map<uint64_t, SkipQuantPlan>                         skip_quant_plans;
@@ -807,6 +827,161 @@ struct DenseFp8Cache {
 
     const WeightEntry* find(int32_t layer_idx, std::string_view op_name) const {
         return find(dense_fp8_op_key(layer_idx, op_name));
+    }
+
+    const WeightEntry* find_shared_tp4(int32_t layer_idx, std::string_view op_name) const {
+        if (!shared_tp4_ready) return nullptr;
+        const auto it = shared_tp4_entries.find(dense_fp8_op_key(layer_idx, op_name));
+        return it == shared_tp4_entries.end() ? nullptr : &it->second;
+    }
+
+    // Idempotent boot/lazy TP4 slicer for StepExecutor shared-expert weights (`I -> I/world`).
+    // Slices all unsliced `L<lid>.dsv4_shared_up` / `L<lid>.dsv4_shared_down` pairs in `entries`
+    // (covering both backbone L0..L39 and MTP L40..L42) via `banz_dsv4_slice_shared_tp4.o` into
+    // `shared_tp4_entries` without mutating replicated `entries`.
+    bool ensure_shared_tp4(::ge::DirectScalCard& dev,
+                           const std::string& elfs_dir,
+                           uint32_t rank,
+                           uint32_t world,
+                           std::string* err = nullptr) {
+        if (!step_shared_tp4_on() || !ready || world != 4u || rank >= world || !dev.is_open()) {
+            return false;
+        }
+        struct PendingLayer {
+            int32_t     lid      = -1;
+            std::string up_key;
+            std::string dn_key;
+            WeightEntry up_src{};
+            WeightEntry dn_src{};
+            uint32_t    i_loc    = 0u;
+            uint64_t    up_w_off = 0ULL;
+            uint64_t    up_s_off = 0ULL;
+            uint64_t    dn_w_off = 0ULL;
+        };
+        std::vector<PendingLayer> todo;
+        uint64_t total_bytes = 0ULL;
+        for (const auto& [k, up_e] : entries) {
+            const size_t dot = k.find('.');
+            if (dot == std::string::npos || dot < 2u || k[0] != 'L') continue;
+            if (std::string_view(k).substr(dot + 1u) != "dsv4_shared_up") continue;
+            if (shared_tp4_entries.find(k) != shared_tp4_entries.end()) continue;
+            char* endp = nullptr;
+            const long lid_l = std::strtol(k.c_str() + 1u, &endp, 10);
+            if (endp == nullptr || *endp != '.' || lid_l < 0L) continue;
+            const int32_t lid = static_cast<int32_t>(lid_l);
+            const std::string dn_key = dense_fp8_op_key(lid, "dsv4_shared_down");
+            const auto dit = entries.find(dn_key);
+            if (dit == entries.end()) continue;
+            const WeightEntry& dn_e = dit->second;
+            if (up_e.groups != 1u || dn_e.groups != 1u) continue;
+            if (up_e.k == 0u || (up_e.k & 255u) != 0u || dn_e.n != up_e.k) continue;
+            if (dn_e.k == 0u || up_e.n != 2u * dn_e.k) continue;
+            if ((dn_e.k % (world * 32u)) != 0u) continue;
+            const uint32_t i_loc = dn_e.k / world;
+            PendingLayer pl{};
+            pl.lid      = lid;
+            pl.up_key   = k;
+            pl.dn_key   = dn_key;
+            pl.up_src   = up_e;
+            pl.dn_src   = dn_e;
+            pl.i_loc    = i_loc;
+            pl.up_w_off = total_bytes;
+            total_bytes += detail::align_up_256(uint64_t(up_e.k) * uint64_t(2u * i_loc));
+            pl.up_s_off = total_bytes;
+            total_bytes += detail::align_up_256(uint64_t(2u * i_loc) * sizeof(float));
+            pl.dn_w_off = total_bytes;
+            total_bytes += detail::align_up_256(uint64_t(i_loc) * uint64_t(dn_e.n));
+            todo.push_back(std::move(pl));
+        }
+        if (todo.empty()) {
+            return shared_tp4_ready;
+        }
+        RoceFp32Kernel slice_kern{};
+        std::string lerr;
+        if (!load_roce_kernel_file(dev, elfs_dir, "banz_dsv4_slice_shared_tp4.o", slice_kern, lerr)) {
+            if (err != nullptr) *err = "step_shared_tp4: " + lerr;
+            return shared_tp4_ready;
+        }
+        struct KernGuard {
+            ::ge::DirectScalCard& d;
+            RoceFp32Kernel&       k;
+            ~KernGuard() noexcept {
+                if (d.is_open() && k.text_alloc.valid()) d.free_hbm(k.text_alloc);
+            }
+        } kguard{dev, slice_kern};
+
+        ::ge::HbmAlloc slab = dev.alloc_hbm(total_bytes, err);
+        if (!slab.valid()) {
+            return shared_tp4_ready;
+        }
+        const uint64_t sbase = slab.dev_va;
+        const uint32_t n_tpc = std::clamp<uint32_t>(dev.chain_num_tpc(), 1u, 24u);
+        auto make_slice_tpc = [&](uint32_t mode, uint32_t h_dim, uint32_t full_inter, uint32_t i_loc,
+                                  uint64_t src_w, uint64_t dst_w, uint64_t src_s, uint64_t dst_s) {
+            ::ge::TpcLaunchParams p{};
+            p.kernel_text_hbm_va = slice_kern.dev_va();
+            p.code_hash          = slice_kern.code_hash;
+            p.small_vlm          = slice_kern.small_vlm;
+            p.grid_size[0]       = n_tpc;
+            p.box_size[0]        = 1u;
+            if (mode == 0u) {
+                p.tensors.push_back(::ge::make_tpc_tensor_2d(src_w, ::ge::kTpcDtUint8, h_dim, 2u * full_inter));
+                p.tensors.push_back(::ge::make_tpc_tensor_2d(dst_w, ::ge::kTpcDtUint8, h_dim, 2u * i_loc));
+                p.tensors.push_back(::ge::make_tpc_tensor_2d(src_s, ::ge::kTpcDtFp32, 2u * full_inter, 1u));
+                p.tensors.push_back(::ge::make_tpc_tensor_2d(dst_s, ::ge::kTpcDtFp32, 2u * i_loc, 1u));
+            } else {
+                p.tensors.push_back(::ge::make_tpc_tensor_2d(src_w, ::ge::kTpcDtUint8, full_inter, h_dim));
+                p.tensors.push_back(::ge::make_tpc_tensor_2d(dst_w, ::ge::kTpcDtUint8, i_loc, h_dim));
+                p.tensors.push_back(::ge::make_tpc_tensor_2d(src_w, ::ge::kTpcDtFp32, 1u, 1u));
+                p.tensors.push_back(::ge::make_tpc_tensor_2d(dst_w, ::ge::kTpcDtFp32, 1u, 1u));
+            }
+            p.srfs = {mode, rank, world, full_inter};
+            return p;
+        };
+
+        bool ok = true;
+        for (const PendingLayer& pl : todo) {
+            const auto p0 = make_slice_tpc(0u, pl.up_src.k, pl.dn_src.k, pl.i_loc,
+                                           pl.up_src.weight_f8_va, sbase + pl.up_w_off,
+                                           pl.up_src.c_scale_va, sbase + pl.up_s_off);
+            const auto p1 = make_slice_tpc(1u, pl.dn_src.n, pl.dn_src.k, pl.i_loc,
+                                           pl.dn_src.weight_f8_va, sbase + pl.dn_w_off,
+                                           0ULL, 0ULL);
+            if (!dev.launch_tpc_sync(p0, nullptr, err) || !dev.launch_tpc_sync(p1, nullptr, err)) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) {
+            dev.free_hbm(slab);
+            return shared_tp4_ready;
+        }
+        shared_tp4_slabs.push_back(slab);
+        for (const PendingLayer& pl : todo) {
+            WeightEntry ue = pl.up_src;
+            ue.weight_f8_va = sbase + pl.up_w_off;
+            ue.c_scale_va   = sbase + pl.up_s_off;
+            ue.n            = 2u * pl.i_loc;
+            ue.in_place     = false;
+            shared_tp4_entries[pl.up_key] = std::move(ue);
+
+            WeightEntry de = pl.dn_src;
+            de.weight_f8_va = sbase + pl.dn_w_off;
+            de.k            = pl.i_loc;
+            de.in_place     = false;
+            shared_tp4_entries[pl.dn_key] = std::move(de);
+        }
+        shared_tp4_ready = !shared_tp4_entries.empty();
+        shared_tp4_world = world;
+        shared_tp4_rank  = rank;
+        if (rank == 0u) {
+            std::fprintf(stderr,
+                         "[INFO] dsv41 step_shared_tp4: sliced %zu layers (I=%u -> %u/rank, %.2f MiB HBM, total_entries=%zu)\n",
+                         todo.size(), todo[0].dn_src.k, todo[0].i_loc,
+                         static_cast<double>(total_bytes) / (1024.0 * 1024.0),
+                         shared_tp4_entries.size());
+        }
+        return shared_tp4_ready;
     }
 
     bool has_op(int32_t layer_idx, std::string_view op_name) const {
@@ -2421,11 +2596,14 @@ struct DenseFp8Cache {
                                          uint64_t external_shdown_rs_va = 0ULL,
                                          bool external_ffn_dual_f8_ready = false,
                                          const std::unordered_map<int32_t, std::pair<uint64_t, uint64_t>>*
-                                             ext_ffn_dual_f8_by_layer = nullptr) {
+                                             ext_ffn_dual_f8_by_layer = nullptr,
+                                         uint64_t external_shdown_out_va = 0ULL,
+                                         bool disable_shdown_combine = false,
+                                         bool disable_ffn_dual_f8 = false) {
         const bool do_skip_in        = dense_fp8_skip_in_quant_only_on();
         const bool do_qb_rope        = dense_fp8_fuse_qb_rope_on();
         const bool do_shdown_combine = dense_fp8_fuse_shdown_combine_on();
-        const bool do_ffn_dual_f8    = dense_fp8_ffn_dual_f8_on();
+        const bool do_ffn_dual_f8    = !disable_ffn_dual_f8 && dense_fp8_ffn_dual_f8_on();
         if (!do_skip_in && !do_qb_rope && !do_shdown_combine) return nullptr;
         if (!ready || !kernels_ready || row_va == 0ULL) return nullptr;
         if (!dev.is_open() || !dev.has_qman_chain_sync() || !bufs.tpc_params_cb || !bufs.mme_addrs_cb) {
@@ -2489,7 +2667,7 @@ struct DenseFp8Cache {
 
         // Auto fail-closed check when caller has not explicitly informed us about TP4 Direct-RX ownership
         // of `moe_combine_shared` (`direct_rx_combine_mode < 0`).
-        bool eff_shdown_combine   = do_shdown_combine && (combine_va != 0ULL);
+        bool eff_shdown_combine   = !disable_shdown_combine && do_shdown_combine && (combine_va != 0ULL);
         bool defer_comb_direct_rx = (direct_rx_combine_mode > 0);
         if (eff_shdown_combine && direct_rx_combine_mode < 0 && d.graph().world_size() == 4u) {
             const char* rfp = std::getenv("BANZ_DSV41_ROCE_FP32");
@@ -2540,6 +2718,8 @@ struct DenseFp8Cache {
             pkey = mix_u64(pkey, ext_sig);
         }
         pkey = mix_u64(pkey, external_shdown_rs_va);
+        pkey = mix_u64(pkey, external_shdown_out_va);
+        pkey = mix_u64(pkey, disable_shdown_combine ? 1ULL : 0ULL);
         pkey = mix_u64(pkey, row_va);
         pkey = mix_u64(pkey, kvp_va);
         pkey = mix_u64(pkey, hc_norm_va);
@@ -3467,9 +3647,9 @@ struct DenseFp8Cache {
                 }
 
                 uint64_t sh_rs_va = 0ULL;
-                if (dn_claimed) {
+                if (external_shdown_rs_va != 0ULL) {
                     sh_rs_va = external_shdown_rs_va;
-                } else {
+                } else if (!dn_claimed) {
                     SkipQuantConsumer& existing_dn = pi.consumers[rec.dispatch_idx];
                     if (existing_dn.active && existing_dn.skip_input_quant && existing_dn.row_scale_va != 0ULL) {
                         sh_rs_va = existing_dn.row_scale_va;
@@ -3481,12 +3661,13 @@ struct DenseFp8Cache {
                 if (sh_rs_va == 0ULL) continue;
 
                 ShdownCombineInfo shc{};
-                shc.active       = true;
-                shc.layer_idx    = rec.layer_idx;
-                shc.row_scale_va = sh_rs_va;
-                shc.col_scale_va = dn_we->c_scale_va;
-                shc.dim          = dn_we->n;
-                shc.rows         = rows;
+                shc.active             = true;
+                shc.layer_idx          = rec.layer_idx;
+                shc.row_scale_va       = sh_rs_va;
+                shc.col_scale_va       = dn_we->c_scale_va;
+                shc.shared_va_override = external_shdown_out_va;
+                shc.dim                = dn_we->n;
+                shc.rows               = rows;
                 pi.shdown_combines[crec.dispatch_idx]      = shc;
                 pi.shdown_combine_by_layer[rec.layer_idx]  = shc;
 
@@ -3663,7 +3844,15 @@ struct DenseFp8Cache {
             for (auto& extra : extra_weight_scale_allocs) {
                 if (extra.valid()) dev.free_hbm(extra);
             }
+            for (auto& slab : shared_tp4_slabs) {
+                if (slab.valid()) dev.free_hbm(slab);
+            }
         }
+        shared_tp4_slabs.clear();
+        shared_tp4_entries.clear();
+        shared_tp4_ready = false;
+        shared_tp4_world = 0u;
+        shared_tp4_rank  = 0u;
         scratch_alloc            = ::ge::HbmAlloc{};
         scratch_a_f8_va          = 0ULL;
         scratch_row_scale_va     = 0ULL;
@@ -3768,4 +3957,5 @@ using ::banz::dsv41::make_tpc_tensor_2d_strided;
 using ::banz::dsv41::make_tpc_tensor_3d_strided;
 using ::banz::dsv41::make_tpc_tensor_4d_dense;
 using ::banz::dsv41::should_inline_expand;
+using ::banz::dsv41::step_shared_tp4_on;
 } // namespace banz::dsv41_weights

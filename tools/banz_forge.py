@@ -98,11 +98,11 @@ MME_BATCH_ROWS_P7: Tuple[int, ...] = (
 )
 SHORTLIST_VOCAB_SIZE: int = 32768
 CANONICAL_KV_BLOCK_TOKENS: int = 128
-# 170 mapped kernels on disk, 4 diagnostic companions and 31 runner variants in kernels/src, plus 7 standalone kernels.
-ELF_CATALOG_TOTAL: int = 205
+# 185 mapped kernels on disk, 4 diagnostic companions and 36 runner variants in kernels/src, plus 7 standalone kernels.
+ELF_CATALOG_TOTAL: int = 225
 ELF_CATALOG_TOTAL_W16: int = 85
 ELF_CATALOG_TOTAL_W20: int = 98
-ELF_CATALOG_TOTAL_W23: int = 212
+ELF_CATALOG_TOTAL_W23: int = 232
 DEFAULT_TPC_KERNELS_DIR = REPO_ROOT / "tpc_kernels"
 
 # Standalone Direct-SCAL TPC-C kernels in tpc_kernels/.
@@ -335,6 +335,8 @@ OP_TO_KERNEL: Dict[str, Tuple[str, str]] = {
                                    "DFlash2 fused residual RMSNorm and FP8 quantization"),
     "qwen4_df2_split_topk": ("banz_qwen4_df2_split_topk_bf16.c",
                              "DFlash2 2D-grid fused split top-k draft kernel"),
+    "qwen4_df2_topk16": ("banz_qwen4_df2_topk16_bf16.c",
+                         "DFlash2 zero-spill Top-16 draft selection kernel"),
     "qwen4_embed_rep4_norm": ("banz_qwen4_embed_rep4_norm_bf16.c",
                               "Qwen4 fused embedding replicate-4 and RMSNorm"),
     "qwen4_gdn_tile4_cow_w2": ("banz_qwen4_gdn_tile4_cow_w2.c",
@@ -373,6 +375,34 @@ OP_TO_KERNEL: Dict[str, Tuple[str, str]] = {
                               "Fused decode FP8 dequant + PCIe Fast-AR send (Mode 0) and 4-head SRAM MLA Softmax + inv_l (Mode 1)"),
     "dsv4_dec_hc_fused": ("banz_dsv4_dec_hc_fused_fp8.c",
                           "Fused decode mHC post-scatter + next-pre collapse + RMSNorm + FP8_143 quant + row_scale"),
+    "dsv4_dec_hc_stage_q32": ("banz_dsv4_dec_hc_stage_q32_bf16.c",
+                              "Fused decode mHC post-scatter + MS + pre-collapse + RMSNorm + Q32 + FP8_143"),
+    "dsv4_dec_dq_sinkhorn": ("banz_dsv4_dec_dq_sinkhorn_bf16.c",
+                             "Fused decode o_b FP8 dequant send + 4-stream mHC Sinkhorn"),
+    "dsv4_ep4_reduce_sinkhorn": ("banz_dsv4_ep4_reduce_sinkhorn_f8.c",
+                                 "Fused EP4 MoE down reduce + shared epilogue + 4-stream mHC Sinkhorn"),
+    "dsv4_ep4_router_pack_qman": ("banz_dsv4_ep4_router_pack_qman.c",
+                                  "Fused 24-TPC DeepSeek-V4.1 router top-k + EP4 SRAM MoE pack + HBM QMAN patcher"),
+    "dsv4_dd_kv_keylist": ("banz_dsv4_dd_kv_keylist.c",
+                           "DeepSeek-V4.1 direct-decode KV keylist builder"),
+    "dsv4_ep4_sram_pack_qman": ("banz_dsv4_ep4_sram_pack_qman.c",
+                                "DeepSeek-V4.1 EP4 SRAM MoE pack + HBM QMAN patcher"),
+    "dsv4_mxfp4_deq_ep4_batched_f8": ("banz_dsv4_mxfp4_deq_ep4_batched_f8.c",
+                                      "DeepSeek-V4.1 EP4 batched MXFP4 to FP8_143 SRAM dequantizer"),
+    "dsv4_ep4_sram_swiglu_f8": ("banz_dsv4_ep4_sram_swiglu_f8.c",
+                                "DeepSeek-V4.1 EP4 SRAM SwiGLU + FP8_143 activation quantizer"),
+    "dsv4_ep4_mxfp4_mme_reduce_f8": ("banz_dsv4_ep4_mxfp4_mme_reduce_f8.c",
+                                     "DeepSeek-V4.1 EP4 MXFP4 MME weighted scatter-reduce"),
+    "dsv4_tp4_sram_pack_qman": ("banz_dsv4_tp4_sram_pack_qman.c",
+                                "DeepSeek-V4.1 TP4 SRAM MoE pack + HBM QMAN patcher"),
+    "dsv4_mxfp4_deq_tp4_batched_f8": ("banz_dsv4_mxfp4_deq_tp4_batched_f8.c",
+                                      "DeepSeek-V4.1 TP4 batched MXFP4 to FP8_143 SRAM dequantizer"),
+    "dsv4_sram_swiglu_f8": ("banz_dsv4_sram_swiglu_f8.c",
+                            "DeepSeek-V4.1 TP4 SRAM SwiGLU + FP8_143 activation quantizer"),
+    "dsv4_mxfp4_mme_reduce_f8": ("banz_dsv4_mxfp4_mme_reduce_f8.c",
+                                 "DeepSeek-V4.1 TP4 MXFP4 MME weighted scatter-reduce"),
+    "dsv4_moe_combine_tp4_f32": ("banz_dsv4_moe_combine_tp4_f32.c",
+                                 "DeepSeek-V4.1 TP4 FP32 MoE combine kernel"),
     "dsv4_dec_mla_pv_oq": ("banz_dsv4_dec_mla_pv_oq_bf16.c",
                            "Fused decode MLA P*V online merge + inv_l + inverse RoPE + 2-group FP8_143 quant"),
     "dsv4_dec_rmw_2op": ("banz_dsv4_dec_rmw_2op_f8.c",
@@ -395,6 +425,26 @@ NOGO_COMPANION_KERNELS: Dict[str, str] = {
 # Runner-only builds of a mapped op kernel: same op and answers, a faster build one runner loads by name.
 # File -> (parent kernel file in OP_TO_KERNEL, description). Not an op of their own, so specs never require them.
 RUNNER_VARIANT_KERNELS: Dict[str, Tuple[str, str]] = {
+    "mla_dsa_attn_decode_sink_fp4.c": (
+        "mla_dsa_attn_decode_sink_bf16.c",
+        "DeepSeek V4.1 decode attention over FP4 KV pages; banz_dsv41_runner with BANZ_DSV41_KV_QUANT=1",
+    ),
+    "banz_dsv41_kv_write_fp4.c": (
+        "banz_dsv41_kv_write_bf16.c",
+        "DeepSeek V4.1 KV write into FP4 pages; banz_dsv41_runner with BANZ_DSV41_KV_QUANT=1",
+    ),
+    "banz_dsv4_kv_gather_fp4.c": (
+        "banz_dsv4_kv_gather_bf16.c",
+        "DeepSeek V4.1 prefill KV gather from FP4 pages; banz_dsv41_runner with BANZ_DSV41_KV_QUANT=1",
+    ),
+    "banz_dsv41_idx_score_fp4.c": (
+        "banz_dsv41_idx_score_bf16.c",
+        "DeepSeek V4.1 index scores over FP4 pages; banz_dsv41_runner with BANZ_DSV41_KV_QUANT=1",
+    ),
+    "banz_dsv41_idx_k_gather_fp4.c": (
+        "banz_dsv41_idx_k_gather_bf16.c",
+        "DeepSeek V4.1 index key gather from FP4 pages; banz_dsv41_runner with BANZ_DSV41_KV_QUANT=1",
+    ),
     "banz_splitkv_int4_attn_glm_bf16.c": (
         "banz_splitkv_int4_attn_bf16.c",
         "GLM-only split-KV INT4 attention build (D=512, shared latent K==V, 4 token turbo run); "
@@ -1425,7 +1475,19 @@ DAY1_DSV41_ENV_LEVERS: Dict[str, Dict[str, Any]] = {
     },
     "BANZ_UNIFIED_KV_POOL": {
         "default": "0", "opt_in_only": True, "opt_in_value": "1",
-        "description": "Enable model-agnostic unified HBM paged KV pool with CoW prefix sharing and host slab spillover",
+        "description": "DeepSeek V4.1: chat slots share one pool of 128 token KV pages instead of a full context slice each",
+    },
+    "BANZ_DSV41_KV_POOL_TOKENS": {
+        "default": "", "opt_in_only": True, "opt_in_value": "1310720",
+        "description": "Tokens in the BANZ_UNIFIED_KV_POOL page pool (unset: max_seqs x kv_tokens); at least one full context",
+    },
+    "BANZ_DSV41_KV_QUANT": {
+        "default": "0", "opt_in_only": True, "opt_in_value": "1",
+        "description": "DeepSeek V4.1: store compressed KV as the model's own FP4 codes, 890 bytes a token instead of 3,200",
+    },
+    "BANZ_DSV41_HOST_KV_GIB": {
+        "default": "0", "opt_in_only": True, "opt_in_value": "64",
+        "description": "DeepSeek V4.1: GiB of pinned host RAM that keep evicted chats' KV pages (0 off, at most 64)",
     },
     "BANZ_UNIFIED_KV_TAIL_BORROW": {
         "default": "0", "opt_in_only": True, "opt_in_value": "1",

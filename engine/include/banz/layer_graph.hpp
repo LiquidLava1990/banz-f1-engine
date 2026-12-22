@@ -126,7 +126,9 @@ inline constexpr std::array<const char*, kCanonicalTpcKernelCount> kCanonicalTpc
 
 // The attention decode kernel and its sink variant (one more input: FP32 sink logits per local head).
 inline constexpr const char* kAttnDecodeKernel     = "mla_dsa_attn_decode_bf16";
-inline constexpr const char* kAttnDecodeSinkKernel = "mla_dsa_attn_decode_sink_bf16";
+inline constexpr const char* kAttnDecodeSinkKernel        = "mla_dsa_attn_decode_sink_bf16";
+// Preserved BF16 sink attention ELF slot for DSpark MTP BF16 rings when backbone uses FP4 KV pages.
+inline constexpr const char* kAttnDecodeSinkBf16MtpKernel = "mla_dsa_attn_decode_sink_bf16_mtp";
 // FP8 E4M3 fake quant of BF16 activations with one ue8m0 scale per 32 values (model.py act_quant).
 inline constexpr const char* kFp8FakeQuantB32Kernel = "fp8_fake_quant_b32_bf16";
 inline constexpr uint32_t    kFp8FakeQuantBlock     = 32u;

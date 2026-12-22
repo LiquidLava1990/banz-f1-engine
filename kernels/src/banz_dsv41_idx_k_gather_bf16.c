@@ -124,11 +124,17 @@ static inline uint64 idx_kg_red_or_u32(uint64 x, uchar256 m4, uchar256 m2, uchar
   return x;
 }
 
+#ifdef IDX_KG_FP4  // keys_pool U8 [256, lines, 1, pages]: bsz and kvq_tab are the gather's
+#define IDX_KG_KEY_DIM KVQ_LINE
+#define IDX_KG_LD_KEY(PB, BOFF) kvq_ld_key(keys_pool, (BOFF), (PB), bsz, kvq_tab)
+#else
+#define IDX_KG_KEY_DIM 128
 #ifdef __TPC__
 #define IDX_KG_LD_KEY(PB, BOFF) \
   v_bf16_ld_tnsr_b((int5){0, (BOFF), 0, (PB), 0}, keys_pool, SW_L0CS)
 #else
 #define IDX_KG_LD_KEY(PB, BOFF) v_bf16_ld_tnsr_b((int5){0, (BOFF), 0, (PB), 0}, keys_pool)
+#endif
 #endif
 
 #define IDX_KG_RESOLVE(J_VAL, V_OUT, PB_OUT, BOFF_OUT)                                       \
@@ -180,11 +186,16 @@ static void idx_kg_run_gather(tensor keys_pool,
                               int bt_row,
                               int flags) {
   if (s_start < 0 || s_tile <= 0) return;
+#ifdef IDX_KG_FP4
+  const int bsz      = kvq_key_rows(keys_pool);
+  const bfloat128 kvq_tab = kvq_table(KVQ_KEY_HALF);
+#else
   const int bsz      = (int)get_dim_size(keys_pool, 1);
+#endif
   const int num_blks = (int)get_dim_size(keys_pool, 3);
   const int mb       = (int)get_dim_size(block_tables, 0);
   const int bt_rows  = (int)get_dim_size(block_tables, 1);
-  if ((int)get_dim_size(keys_pool, 0) != 128 || bsz < 1 || num_blks < 1 || mb < 1 || bt_rows < 1) {
+  if ((int)get_dim_size(keys_pool, 0) != IDX_KG_KEY_DIM || bsz < 1 || num_blks < 1 || mb < 1 || bt_rows < 1) {
     return;
   }
   if ((int)get_dim_size(k_out, 0) != 128 || (int)get_dim_size(k_out, 1) < s_tile) return;

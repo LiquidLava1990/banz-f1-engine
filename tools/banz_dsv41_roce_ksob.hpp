@@ -74,8 +74,8 @@ inline constexpr size_t   kKsobDefaultSlotBytes       = kKsobDefaultSlotMiB * 10
 inline constexpr size_t   kKsobDefaultMinBytes        = 4096u; // In-chain HW kSob floor (unlocks b=1 10-20 KiB & MtpDraft 50 KiB)
 inline constexpr uint32_t kKsobDefaultSingleLinkBytes = 65536u; // 64 KiB: b=1 (10/20 KiB) 1L (6 LBW), b=8/96/2048 (>=80 KiB) 3L (18 LBW, 37.5 GB/s/peer)
 inline constexpr size_t   kKsobDefaultNoHostWaitMaxBytes = 64u * 1024u * 1024u; // 64 MiB: b=1..2048 & MtpDraft use pre_sig + HW CG early retirement
-inline constexpr size_t   kKsobDefaultRsAgMinBytes        = 262144u; // 256 KiB: b=1..24 use 1-hop DirectFullMesh; b=48/64/96/2048 use 2-phase RS+AG
-inline constexpr size_t   kKsobDefaultFusedReduceMaxBytes = 524288u; // 512 KiB: covers b<=24 BF16 & FP32-via-BF16 (and b=48 if RS_AG_MIN_BYTES>=512 KiB) Direct-RX Fused Reduce
+inline constexpr size_t   kKsobDefaultRsAgMinBytes        = 262144u; // 256 KiB: b=1..24 use 1-hop DirectFullMesh + Fused Reduce; b=32/40/48/64/96/2048 use 2-phase RS+AG (2x less wire, 4x less reduce)
+inline constexpr size_t   kKsobDefaultFusedReduceMaxBytes = 524288u; // 512 KiB: covers b<=24 BF16 & FP32-via-BF16 (and larger if RS_AG_MIN_BYTES explicitly raised) Direct-RX Fused Reduce
 inline constexpr size_t   kKsobDefaultTxStageMaxBytes = 524288u; // 512 KiB: b=1/8/24 & MtpDraft EDMA-stage src->tx_bank[bank] for RX-only wait_target=n_active
 inline constexpr size_t   kKsobDefaultMaxPayloadBytes = 64u * 1024u * 1024u; // 64 MiB: unlocks multi-chunk b=2048 (20 MiB BF16 / 40 MiB FP32)
 inline constexpr uint32_t kKsobDefaultSplitFfnMinRows = 64u; // Min rows for SPLIT_FFN=2 override (activates b=64/96/2048, keeps b=48 at 1 phase)
@@ -255,7 +255,7 @@ inline bool roce_ksob_rs_ag_on() noexcept {
 }
 
 // Minimum payload byte threshold for in-chain kSob RS+AG (`BANZ_DSV41_ROCE_KSOB_RS_AG_MIN_BYTES`,
-// default `262144` = 256 KiB). Payloads below this threshold use 1-hop DirectFullMesh.
+// default `262144` = 256 KiB). Payloads below this threshold (`b=1..24`, `<= 240 KiB`) use 1-hop DirectFullMesh.
 inline size_t roce_ksob_rs_ag_min_bytes() noexcept {
     const char* v = std::getenv("BANZ_DSV41_ROCE_KSOB_RS_AG_MIN_BYTES");
     if (v == nullptr || v[0] == '\0' || v[0] < '0' || v[0] > '9') return kKsobDefaultRsAgMinBytes;
@@ -329,9 +329,9 @@ inline bool roce_ksob_fused_reduce_on() noexcept {
 }
 
 // Maximum payload byte size eligible for Direct-RX Fused RoCE AllReduce
-// (`BANZ_DSV41_ROCE_FUSED_REDUCE_MAX_BYTES`, default `262144` = 256 KiB).
-// Covers `b <= 24` BF16 (`<= 245 KiB`) and `b <= 12` FP32 (`<= 245 KiB`) cleanly while keeping
-// larger batch payloads (`b=48` `480 KiB`+) on 2-phase RS+AG inside unbroken StepExecutor chains.
+// (`BANZ_DSV41_ROCE_FUSED_REDUCE_MAX_BYTES`, default `524288` = 512 KiB).
+// Covers `b <= 24` BF16 (`<= 240 KiB`) and FP32-via-BF16 cleanly while keeping
+// larger batch payloads (`b=32/40/48` `>= 320 KiB`) on 2-phase RS+AG (`RS_AG_MIN_BYTES=262144`).
 // Set to `0` to disable Direct-RX Fused Reduce for all non-empty payloads.
 inline size_t roce_ksob_fused_reduce_max_bytes() noexcept {
     const char* v = std::getenv("BANZ_DSV41_ROCE_FUSED_REDUCE_MAX_BYTES");
@@ -650,6 +650,77 @@ struct KsobSmallRingHbmBudget {
     uint64_t tx_bytes    = 0ULL;
     uint64_t total_bytes = 0ULL;
 };
+
+// Computes usable NIC DB FIFO credits for a power-of-2 FIFO depth, honoring the 1-entry ring
+// sentinel, hardware +1 CI lag guard (`kG2DbFifoValidatedExtraGuard`), and validated wave cap (61).
+inline constexpr uint32_t ksob_usable_db_fifo_credits(uint32_t fifo_max_entries) noexcept {
+    constexpr uint32_t kGuard = 1u + banz::inchain_roce::kG2DbFifoValidatedExtraGuard;
+    if (fifo_max_entries < 4u || (fifo_max_entries & (fifo_max_entries - 1u)) != 0u ||
+        fifo_max_entries <= kGuard) {
+        return 0u;
+    }
+    const uint32_t avail = fifo_max_entries - kGuard;
+    return (avail < banz::inchain_roce::kG2DbFifoValidatedWaveCap)
+               ? avail
+               : banz::inchain_roce::kG2DbFifoValidatedWaveCap;
+}
+
+// Polls/spins on a single endpoint's hardware `fifo_ci_ptr` until `needed_entries` DB FIFO credits
+// are available (exact match to `wait_db_fifo_credits` in the per-call kSob path).
+template <typename AbortPred>
+inline bool wait_single_ep_db_fifo_credits(uint32_t hw_nic,
+                                           uint32_t fifo_max_entries,
+                                           uint32_t live_pi,
+                                           const volatile uint32_t* ci_ptr,
+                                           uint32_t needed_entries,
+                                           double timeout_ms,
+                                           AbortPred&& is_aborted,
+                                           std::string* abort_msg_fn_err,
+                                           bool& out_waited,
+                                           std::string* err) {
+    if (ci_ptr == nullptr) return true;
+    const uint32_t usable_cap = ksob_usable_db_fifo_credits(fifo_max_entries);
+    if (usable_cap == 0u) {
+        if (err != nullptr) {
+            *err = "prepare_inchain_ar_batch: invalid NIC DB FIFO size on hw_nic " +
+                   std::to_string(hw_nic);
+        }
+        return false;
+    }
+    const uint32_t eff_need = (needed_entries == 0u) ? 1u
+                                                     : ((needed_entries > usable_cap) ? usable_cap : needed_entries);
+    if (banz::inchain_roce::has_db_fifo_credit_fast(fifo_max_entries, live_pi, *ci_ptr, eff_need)) {
+        return true;
+    }
+    out_waited = true;
+    const double clamped_ms = (std::isfinite(timeout_ms) && timeout_ms > 0.0)
+                                  ? std::min(timeout_ms, 1.0e9)
+                                  : 2000.0;
+    const auto deadline = std::chrono::steady_clock::now() +
+                          std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                              std::chrono::duration<double, std::milli>(clamped_ms));
+    uint32_t spins = 0u;
+    for (;;) {
+        const uint32_t live_ci = *ci_ptr;
+        if (banz::inchain_roce::has_db_fifo_credit_fast(fifo_max_entries, live_pi, live_ci, eff_need)) {
+            return true;
+        }
+        if (is_aborted()) {
+            if (err != nullptr && abort_msg_fn_err != nullptr) *err = *abort_msg_fn_err;
+            return false;
+        }
+        if ((++spins & 0x3Fu) == 0u && std::chrono::steady_clock::now() >= deadline) {
+            if (err != nullptr) {
+                *err = "prepare_inchain_ar_batch: timed out waiting for " + std::to_string(eff_need) +
+                       " NIC DB FIFO credits on hw_nic " + std::to_string(hw_nic) +
+                       " (pi=" + std::to_string(live_pi) + " ci=" + std::to_string(live_ci) +
+                       " max=" + std::to_string(fifo_max_entries) + ")";
+            }
+            return false;
+        }
+        cpu_relax();
+    }
+}
 
 inline constexpr KsobSmallRingHbmBudget compute_small_ring128_hbm_budget(
     uint32_t world_size = kKsobWorldSize,
@@ -2678,6 +2749,361 @@ public:
         const uint64_t wire_bytes64    = static_cast<uint64_t>(numel) * wire_elem_bytes;
         return wire_bytes64 > 0ULL && wire_bytes64 <= rx_slot_bytes_ && wire_bytes64 <= fused_reduce_max_bytes_ &&
                (!use_bf16_wire || wire_bytes64 <= bf16_tx_slot_bytes_);
+    }
+
+    // Returns the contiguous inter-peer RX byte stride (`peer_va[1] - peer_va[0]`) for a single-chunk
+    // BF16 deferred Direct-RX AllReduce of `numel` elements, or 0 if ineligible.
+    uint64_t deferred_bf16_peer_stride_bytes(size_t numel) const noexcept {
+        if (!ready() || !fused_reduce_enabled_ || world_size_ != kKsobWorldSize) return 0ULL;
+        bool   use_rs_ag       = false;
+        size_t max_chunk_elems = 0u;
+        if (!resolve_plan_for_payload(/*is_fp32=*/false, numel, use_rs_ag, max_chunk_elems, nullptr)) return 0ULL;
+        if (use_rs_ag || numel > max_chunk_elems) return 0ULL;
+        const uint64_t wire_bytes64 = static_cast<uint64_t>(numel) * sizeof(uint16_t);
+        if (wire_bytes64 == 0ULL || wire_bytes64 > rx_slot_bytes_ || wire_bytes64 > fused_reduce_max_bytes_) {
+            return 0ULL;
+        }
+        const bool is_small =
+            ksob_detail::select_ksob_small_ring128(wire_bytes64, /*is_rs_ag=*/false, small_ring128_active_);
+        return is_small ? static_cast<uint64_t>(kKsobSmallSlotBytes) : static_cast<uint64_t>(rx_slot_bytes_);
+    }
+
+    // Snapshot of immutable hardware resources needed to compile `ChainOpKind::kRoceInChainAr`
+    // ops directly inside a multi-layer `PreparedChain` (`BANZ_DSV41_DD_SINGLE_CHAIN_AR=1`).
+    struct KsobInChainHardwareSpec {
+        uint32_t rank                       = 0u;
+        uint32_t world_size                 = 0u;
+        uint32_t sm_dcore                   = 1u;
+        uint32_t provisioned_links          = 0u;
+        uint32_t single_link_bytes          = kKsobDefaultSingleLinkBytes;
+        bool     small_ring128_ready        = false;
+        bool     tx_sync_cfg                = true;
+        bool     has_rwq                    = false;
+        uint32_t num_endpoints              = 0u; // (world_size - 1) * provisioned_links
+        uint32_t min_fifo_usable_credits    = 0u; // Minimum usable DB FIFO credits across endpoints (<= 61)
+        std::array<uint64_t, kKsobMaxActiveEndpoints> ep_db_fifo_lbw64{};
+        std::array<uint32_t, kKsobMaxActiveEndpoints> ep_db_dw1{};
+        std::array<uint32_t, kKsobMaxActiveEndpoints> ep_peer_rank{};
+        std::array<uint32_t, kKsobMaxActiveEndpoints> ep_link_idx{};
+        std::array<uint16_t, kKsobSmallNumBanks>                   small_sob_id{};
+        std::array<uint64_t, kKsobSmallNumBanks>                   small_sob_lbw64{};
+        std::array<std::array<uint64_t, kKsobWorldSize>, kKsobSmallNumBanks> small_rx_va{};
+        uint64_t small_rx_peer_stride_bytes = kKsobSmallSlotBytes;
+        RoceFp32Kernel bf16_reduce_kernel{};
+
+        bool valid() const noexcept {
+            return small_ring128_ready && world_size == kKsobWorldSize && rank < kKsobWorldSize &&
+                   provisioned_links > 0u && num_endpoints >= (kKsobWorldSize - 1u);
+        }
+    };
+
+    // Per-AR dynamic Host-ECB patch values returned by `prepare_inchain_ar_batch` after staging
+    // all SQ/RQ WQEs in host ring memory with a single trailing release fence.
+    struct KsobInChainArSlotPatch {
+        uint32_t bank          = 0u; // Small-ring bank index [0..127]
+        uint16_t rx_sob_id     = 0u; // SM1 SOB ID for `bank`
+        uint16_t wait_target   = 0u; // num_doorbells (RX-only) or 2*num_doorbells (TX+RX)
+        uint64_t rx_sob_lbw64  = 0ULL;
+        uint32_t num_doorbells = 0u;
+        std::array<uint32_t, kKsobMaxActiveEndpoints> dw0{};
+        std::array<uint64_t, kKsobWorldSize>                       rank_rx_va{};
+        uint64_t peers_base_va = 0ULL; // Contiguous 3-peer RX base VA for Direct-RX hc_fused_fp8
+    };
+
+    // Exports hardware endpoint/SOB addresses for compiling in-chain `ChainOpKind::kRoceInChainAr`
+    // mega-chains. Fails closed unless `small_ring128` is active on a TP4 mesh.
+    bool export_inchain_hw_spec(KsobInChainHardwareSpec& out) const noexcept {
+        out = KsobInChainHardwareSpec{};
+        if (!ready() || !small_ring128_active_ || world_size_ != kKsobWorldSize ||
+            rank_ >= kKsobWorldSize || provisioned_links_ == 0u || endpoints_.empty() ||
+            endpoints_.size() > kKsobMaxActiveEndpoints) {
+            return false;
+        }
+        out.rank                       = rank_;
+        out.world_size                 = world_size_;
+        out.sm_dcore                   = sync_hw_.sm_dcore;
+        out.provisioned_links          = provisioned_links_;
+        out.single_link_bytes          = single_link_bytes_;
+        out.small_ring128_ready        = small_ring128_active_;
+        out.tx_sync_cfg                = tx_sync_;
+        out.has_rwq                    = has_rwq_;
+        out.num_endpoints              = static_cast<uint32_t>(endpoints_.size());
+        out.small_rx_peer_stride_bytes = kKsobSmallSlotBytes;
+        out.bf16_reduce_kernel         = bf16_kernel_;
+        uint32_t min_usable = std::numeric_limits<uint32_t>::max();
+        for (size_t i = 0u; i < endpoints_.size(); ++i) {
+            const auto& ep = endpoints_[i];
+            out.ep_db_fifo_lbw64[i] = ep.db_fifo_lbw_addr;
+            out.ep_db_dw1[i]        = (static_cast<uint32_t>(ep.hw_nic & 0xFFu) << 24u) |
+                                      (ep.qp_num & 0x00FFFFFFu);
+            out.ep_peer_rank[i]     = ep.peer_rank;
+            out.ep_link_idx[i]      = ep.link_idx;
+            const uint32_t u = ksob_detail::ksob_usable_db_fifo_credits(ep.fifo_max_entries);
+            if (u > 0u && u < min_usable) min_usable = u;
+        }
+        out.min_fifo_usable_credits =
+            (min_usable == std::numeric_limits<uint32_t>::max()) ? 0u : min_usable;
+        for (uint32_t b = 0u; b < kKsobSmallNumBanks; ++b) {
+            out.small_sob_id[b]    = sync_hw_.small_sob_id[b];
+            out.small_sob_lbw64[b] = sync_hw_.small_sob_lbw64[b];
+            for (uint32_t r = 0u; r < kKsobWorldSize; ++r) {
+                out.small_rx_va[b][r] = local_small_rx_va_[b][r];
+            }
+        }
+        return out.valid();
+    }
+
+    // Pre-stages `num_ars` consecutive small-ring128 BF16 AllReduces in host SWQ/RWQ ring memory
+    // ahead of launching one unbroken `PreparedChain` containing `num_ars` `kRoceInChainAr` ops.
+    // Advances `small_ring_` and `endpoints_[].wqe_pi` atomically as the single source of truth so
+    // any interleaved host-submitted kSob AllReduces (e.g. `idx_allreduce`) stay 100% coherent.
+    bool prepare_inchain_ar_batch(const uint64_t* src_vas,
+                                  const uint64_t* dst_vas,
+                                  uint32_t num_ars,
+                                  size_t elems_bf16,
+                                  bool direct_rx_mode,
+                                  std::vector<KsobInChainArSlotPatch>& out_patches,
+                                  std::string* err = nullptr,
+                                  double timeout_ms = 30000.0) {
+        out_patches.clear();
+        auto fail_collective = [&](const std::string& msg) -> bool {
+            if (mesh_ != nullptr) mesh_->signal_abort(rank_, msg);
+            poisoned_ = true;
+            if (err != nullptr) *err = msg;
+            return false;
+        };
+        if (!ready() || !small_ring128_active_) {
+            if (err != nullptr) *err = "prepare_inchain_ar_batch requires ready small_ring128";
+            return false;
+        }
+        if (split_inflight_active_) {
+            return fail_collective("prepare_inchain_ar_batch: split kSob allreduce still inflight");
+        }
+        if (num_ars == 0u || num_ars > kKsobSmallNumBanks || src_vas == nullptr || dst_vas == nullptr ||
+            elems_bf16 == 0u) {
+            if (err != nullptr) *err = "prepare_inchain_ar_batch: invalid num_ars, buffers, or elems";
+            return false;
+        }
+        const uint64_t wire_bytes64 = static_cast<uint64_t>(elems_bf16) * sizeof(uint16_t);
+        if (wire_bytes64 == 0ULL || wire_bytes64 > kKsobSmallMaxBytes) {
+            if (err != nullptr) *err = "prepare_inchain_ar_batch: payload exceeds 64 KiB small_ring128 limit";
+            return false;
+        }
+        const uint32_t wire_bytes = static_cast<uint32_t>(wire_bytes64);
+        const uint32_t active_links = banz::inchain_roce::select_adaptive_links_per_peer(
+            wire_bytes, provisioned_links_, single_link_bytes_);
+        const uint32_t n_eps = (world_size_ - 1u) * active_links;
+        if (n_eps == 0u || n_eps > endpoints_.size() || n_eps > kKsobMaxActiveEndpoints) {
+            if (err != nullptr) *err = "prepare_inchain_ar_batch: active endpoint count out of range";
+            return false;
+        }
+
+        std::array<uint32_t, banz::kG2LinksPerPeer> stripe_off{};
+        std::array<uint32_t, banz::kG2LinksPerPeer> stripe_len{};
+        if (!ksob_detail::compute_stripes(wire_bytes, sizeof(uint16_t), active_links, stripe_off, stripe_len)) {
+            if (err != nullptr) *err = "prepare_inchain_ar_batch: failed to stripe BF16 payload";
+            return false;
+        }
+
+        // Verify all `num_ars` banks in `small_ring128` are retired before writing WQEs.
+        // Because `num_ars <= 80 < 128`, non-overlapping back-to-back steps incur 0 wrap waits.
+        uint64_t need_wait_tgt = 0ULL;
+        for (uint32_t k = 0u; k < num_ars; ++k) {
+            const uint32_t bank = static_cast<uint32_t>((small_ring_.ring_call_seq + k) & kKsobSmallBankMask);
+            if (small_ring_.inflight_target[bank] > need_wait_tgt) {
+                need_wait_tgt = small_ring_.inflight_target[bank];
+            }
+        }
+        if (need_wait_tgt != 0ULL && card_ != nullptr && card_->is_open()) {
+            const uint64_t hw_done = (sync_hw_.cg_host_fence_ctr != nullptr)
+                                         ? __atomic_load_n(sync_hw_.cg_host_fence_ctr, __ATOMIC_ACQUIRE)
+                                         : 0ULL;
+            if (hw_done >= need_wait_tgt) {
+                retire_inflight_up_to(hw_done);
+            } else {
+                std::string werr;
+                if (!card_->wait_compute_cg(need_wait_tgt, timeout_ms, &werr)) {
+                    return fail_collective("prepare_inchain_ar_batch: bank wrap wait failed: " + werr);
+                }
+                ++ring_telemetry_.ring_wrap_waits;
+                ++step_ring_telemetry_.ring_wrap_waits;
+                retire_inflight_up_to(need_wait_tgt);
+            }
+        }
+
+        // Ensure sufficient NIC DB FIFO credits for all `num_ars` doorbells in this mega-chain,
+        // polling/spinning on hardware `*ep.fifo_ci_ptr` for retired credits from prior steps
+        // (e.g. `bucket=1` 80 small_calls immediately before `bucket=6`) just like `wait_db_fifo_credits`.
+        uint32_t min_ep_usable = std::numeric_limits<uint32_t>::max();
+        for (uint32_t i = 0u; i < n_eps; ++i) {
+            const auto& ep = endpoints_[i];
+            if (ep.swq_ring == nullptr || ep.wq_depth < num_ars) {
+                if (err != nullptr) *err = "prepare_inchain_ar_batch: endpoint SWQ missing or wq_depth < num_ars";
+                return false;
+            }
+            const uint32_t u = ksob_detail::ksob_usable_db_fifo_credits(ep.fifo_max_entries);
+            if (u > 0u && u < min_ep_usable) min_ep_usable = u;
+        }
+        // If a mega-chain exceeds the single-window FIFO cap, drain any prior inflight compute CG first
+        // so the NIC FIFO is completely empty before advancing `fifo_pi` past a full ring cycle.
+        if (min_ep_usable != std::numeric_limits<uint32_t>::max() && num_ars > min_ep_usable &&
+            inflight_target_ != 0ULL && card_ != nullptr && card_->is_open()) {
+            const uint64_t hw_done = (sync_hw_.cg_host_fence_ctr != nullptr)
+                                         ? __atomic_load_n(sync_hw_.cg_host_fence_ctr, __ATOMIC_ACQUIRE)
+                                         : 0ULL;
+            if (hw_done < inflight_target_) {
+                std::string werr;
+                if (!card_->wait_compute_cg(inflight_target_, timeout_ms, &werr)) {
+                    return fail_collective("prepare_inchain_ar_batch: pre-wave CG drain failed: " + werr);
+                }
+            }
+            retire_inflight_up_to(inflight_target_);
+        }
+        bool any_db_fifo_waited = false;
+        for (uint32_t i = 0u; i < n_eps; ++i) {
+            const auto& ep = endpoints_[i];
+            if (ep.fifo_ci_ptr == nullptr) continue;
+            if (ep.port_state == nullptr || !ep.port_state->ready) {
+                return fail_collective("prepare_inchain_ar_batch: port state unavailable for hw_nic " +
+                                       std::to_string(ep.hw_nic));
+            }
+            const uint32_t live_pi = ep.port_state->fifo_pi;
+            std::string abort_str;
+            auto is_aborted = [&]() -> bool {
+                if (mesh_ != nullptr && mesh_->aborted.load(std::memory_order_acquire)) {
+                    abort_str = mesh_->abort_summary();
+                    return true;
+                }
+                return false;
+            };
+            std::string ferr;
+            if (!ksob_detail::wait_single_ep_db_fifo_credits(
+                    ep.hw_nic, ep.fifo_max_entries, live_pi, ep.fifo_ci_ptr, num_ars,
+                    timeout_ms, is_aborted, &abort_str, any_db_fifo_waited, &ferr)) {
+                return fail_collective(ferr.empty() ? "prepare_inchain_ar_batch: NIC DB FIFO credit wait failed" : ferr);
+            }
+        }
+        if (any_db_fifo_waited) {
+            ++ring_telemetry_.db_fifo_waits;
+            ++step_ring_telemetry_.db_fifo_waits;
+        }
+
+        out_patches.resize(num_ars);
+        for (uint32_t k = 0u; k < num_ars; ++k) {
+            const uint64_t src_va = src_vas[k];
+            const uint64_t dst_va = dst_vas[k];
+            if (src_va == 0ULL || dst_va == 0ULL) {
+                if (err != nullptr) *err = "prepare_inchain_ar_batch: null src_va or dst_va";
+                return false;
+            }
+            bool eff_tx_sync = false;
+            if (!direct_rx_mode) {
+                std::string tx_err;
+                if (!banz::inchain_roce::resolve_ksob_effective_tx_sync(
+                        tx_sync_, has_rwq_, src_va, dst_va, wire_bytes64, eff_tx_sync, &tx_err)) {
+                    if (err != nullptr) *err = tx_err;
+                    return false;
+                }
+            }
+            const uint32_t bank            = small_ring_.next_bank();
+            const uint32_t local_sob_lbw27 = sync_hw_.small_sob_lbw27[bank];
+            const bool     rq_tx_sync      = (!direct_rx_mode) && eff_tx_sync;
+
+            KsobInChainArSlotPatch& p = out_patches[k];
+            p.bank          = bank;
+            p.rx_sob_id     = sync_hw_.small_sob_id[bank];
+            p.rx_sob_lbw64  = sync_hw_.small_sob_lbw64[bank];
+            p.num_doorbells = n_eps;
+            p.wait_target   = static_cast<uint16_t>(rq_tx_sync ? (2u * n_eps) : n_eps);
+
+            for (uint32_t i = 0u; i < n_eps; ++i) {
+                auto&          ep   = endpoints_[i];
+                const uint32_t slot = ep.wqe_pi & ep.wq_mask;
+                const uint32_t li   = ep.link_idx;
+                const uint32_t off  = stripe_off[li];
+                const uint32_t len  = stripe_len[li];
+
+                const banz::G2NicSqWqe sq = banz::inchain_roce::make_ksob_linear_sq_wqe(
+                    slot,
+                    src_va + static_cast<uint64_t>(off),
+                    ep.small_peer_rx_va[bank] + static_cast<uint64_t>(off),
+                    len,
+                    ep.small_peer_sob_lbw27[bank],
+                    /*ack_req=*/true);
+                banz::inchain_roce::write_sq_wqe_burst(&ep.swq_ring[slot], sq);
+
+                if (ep.rwq_ring != nullptr) {
+                    const banz::G2NicRqWqe rq = banz::inchain_roce::make_ksob_linear_rq_wqe(
+                        slot, len, rq_tx_sync, local_sob_lbw27);
+                    banz::inchain_roce::write_rq_wqe_burst(&ep.rwq_ring[slot], rq);
+                }
+
+                const uint32_t next_pi = (slot + 1u) & ep.wq_mask;
+                ep.wqe_pi              = next_pi;
+                p.dw0[i]               = next_pi & banz::inchain_roce::kG2MaxWqePi;
+            }
+
+            DeferredReduceInfo dinfo{};
+            fill_deferred_reduce_info(bank, src_va, /*is_bf16=*/true, /*is_small_ring=*/true, dinfo);
+            for (uint32_t r = 0u; r < kKsobWorldSize; ++r) {
+                p.rank_rx_va[r] = dinfo.rank_va[r];
+            }
+            p.peers_base_va = dinfo.peer_va[0];
+
+            if (mesh_ != nullptr) {
+                mesh_->record_call_telemetry(rank_, call_seq_, bank, wire_bytes64, active_links);
+            }
+            small_ring_.bank_cycle[bank]   += 1ULL;
+            small_ring_.ring_call_seq      += 1ULL;
+            call_seq_                      += 1ULL;
+            ++ring_telemetry_.small_ring_calls;
+            ++step_ring_telemetry_.small_ring_calls;
+            ++step_fused_stats_.total_calls;
+            ++total_fused_stats_.total_calls;
+            if (direct_rx_mode) {
+                ++step_fused_stats_.defer_candidates;
+                ++total_fused_stats_.defer_candidates;
+                ++step_fused_stats_.fused_total;
+                ++total_fused_stats_.fused_total;
+            }
+        }
+
+        // Advance host-side DB FIFO producer mirror cleanly and flush all staged WQEs to RAM.
+        for (uint32_t i = 0u; i < n_eps; ++i) {
+            auto& ep = endpoints_[i];
+            if (ep.port_state != nullptr) {
+                ep.port_state->fifo_pi =
+                    (ep.port_state->fifo_pi + num_ars) & (ep.fifo_max_entries - 1u);
+            }
+        }
+        ksob_detail::store_release_fence();
+        return true;
+    }
+
+    // Signals an immediate mesh-wide abort when an external caller (e.g. single-chain mega-chain
+    // launch or hook failure) aborts before/during a collective step so peer ranks never stall
+    // waiting on NIC DB FIFO credits or kSob signals.
+    void signal_external_abort(const std::string& reason) noexcept {
+        if (mesh_ != nullptr) {
+            mesh_->signal_abort(rank_, reason.empty() ? std::string("external collective abort") : reason);
+        }
+        poisoned_ = true;
+    }
+
+    // Records the submitted `compute0` completion-group target for all banks used by one
+    // in-chain mega-chain launch so subsequent wrap checks retire accurately.
+    void record_inchain_ar_batch_target(const std::vector<KsobInChainArSlotPatch>& patches,
+                                        uint64_t submitted_target) noexcept {
+        if (submitted_target == 0ULL || patches.empty()) return;
+        promote_pending_deferred_banks(submitted_target);
+        for (const auto& p : patches) {
+            if (p.bank < kKsobSmallNumBanks) {
+                small_ring_.inflight_target[p.bank]  = submitted_target;
+                small_ring_.deferred_pending[p.bank] = false;
+            }
+        }
+        if (submitted_target > inflight_target_) inflight_target_ = submitted_target;
+        has_inflight_ = true;
     }
 
     // Executes TP4 deterministic BF16 AllReduce (`mixer_allreduce`, canonical `(((r0+r1)+r2)+r3)`

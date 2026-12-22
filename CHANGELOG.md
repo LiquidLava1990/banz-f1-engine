@@ -2,6 +2,22 @@
 
 All notable changes to `banz-f1-engine` are documented in this file.
 
+## [v1.3.0] - DeepSeek-V4.1-Flash EP4 Champion, Qwen4 W4C+W4D Fused Spec (`524K`), FP4 MLA KV + Host Offload & Self-Healing DP4 Router
+
+### Added
+- **DeepSeek-V4.1-Flash 4-Card EP4 Champion Stack:**
+  - Merged `CORE_PLUS_SINKHORN` fused TPC ops (`banz_dsv4_dec_hc_stage_q32_bf16`, `banz_dsv4_dec_dq_sinkhorn_bf16`, `banz_dsv4_ep4_reduce_sinkhorn_f8`, `banz_dsv4_ep4_router_pack_qman`), `1-Chain In-Chain RoCE AR v3` (`ChainOpKind::kRoceInChainAr`), Dynamic Paged KV Pool (`2.34 GiB/card` sizing fix), 50 MHz hardware profiler, and `deploy/dsv41/best_config.env` (`BANZ_DSV41_MME_IDX=0`, `EPLB=0`).
+  - Live silicon verified: **`156.7 tok/s`** 1U exact code, **`143.8 tok/s`** 1U exact math, **`357.5 tok/s`** 8U coherent decode, **`3,736.6 tok/s`** 8K cold prefill, **`109K+`** recall PASS, **`12.79 GiB/card`** free HBM, and multi-turn **Vision Turn-1/Turn-2 PASS**.
+- **Audited 0-Spill FP4 MLA KV Kernels & 64 GiB Host-RAM KV Offload:**
+  - Added 5 audited `0`-spill bit-exact FP4 MLA KV kernels (`banz_dsv41_idx_k_gather_fp4`, `banz_dsv41_idx_score_fp4`, `banz_dsv41_kv_write_fp4`, `banz_dsv4_kv_gather_fp4`, `mla_dsa_attn_decode_sink_fp4`) and host-RAM KV offload (`tools/banz_dsv41_kv_host.hpp`), with opt-in flags defaulting to `0` cleanly, plus multi-turn Vision Turn-2 fix (`109/109` CTests + ASan/UBSan + TSan PASS).
+- **Qwen4-35B-A3B W4C+W4D Fused Speculative Decode (`524K` Context, Vision PASS):**
+  - Sampled + any-slot + long-context fused speculative decode (`W4C`) plus drafter fix, Top-64, and `0`-spill Top-16 kernel (`banz_qwen4_df2_topk16_bf16.c`, `W4D`).
+  - Live DP4 silicon verified: **`357.3 tok/s`** greedy math, **`305.9 tok/s`** sampled math, **`256.5 tok/s`** sampled code, **`524K`** served context, and Vision PASS.
+- **Self-Healing DP4 Router & Keeper:**
+  - Upgraded `tools/banz_dp4_router.py`, `tools/banz_router_v110.py`, `scripts/banz_keeper.py`, `deploy/start_champions.sh`, and `deploy/rolling_restart_qwen4.sh` with `5s` dead-worker failover, drain-before-restart, `240s` DeepSeek boot grace, and `tools/test_router_self_heal.py`.
+
+---
+
 ## [v1.2.0] - PreparedChain v2 DAG, Auto-SRAM, MME B2B No-EB, GLM-5.3 +45% TP4 Lift & Qwen4 140 t/s Bare Decode
 
 ### Added

@@ -7,7 +7,7 @@
 
 **Bare-metal LLM inference engine for Intel Gaudi 2. Zero PyTorch. Zero vLLM. Zero SynapseAI.**
 
-Banz F1 replaces the entire Python/PyTorch/SynapseAI serving stack with a vertically integrated C++20 single-CCB `PreparedChain v2` compiler (`24-SOB SM1` barrier collapse), **113 LUT-free Gaudi 2 TPC-C kernels**, volatile user-space custom MME Engine ARC ABI v5 (`fw_v1.7` "ARC Turbo"), automatic eFuse slow-TPC binning, direct `900 Gbps/card` RoCEv2 collectives, DFlash2 speculative decoding, zero-host-sync single-chain sparse DSA decode + 4-token quartet SplitKV-INT4, on-card CoW penalty masking, and a Rust OpenAI & Anthropic HTTP/SSE server. On **1x Intel Gaudi 2** (`131K` served context) it delivers **`142.9 tok/s`** bare `B=1`, up to **`376.7 tok/s` overall / `506.8 tok/s` answer** live HTTP (`xhigh` thinking + DFlash2), **`925.5 tok/s`** bare (`635.5 tok/s` live HTTP) at `B=16`, and **`1,342.8 tok/s`** bare at `B=32`; on **4x Intel Gaudi 2 TP4** (`256K` served context, GLM-5.3-Flash) it delivers **`81.8 tok/s`** bare / **`204-238 tok/s`** live DFlash2 solo, **`562.7 tok/s`** at `B=16`, **`796.1 tok/s`** at `B=32`, and **`212.4 tok/s` at 4K (`10.1x`) / `195.8 tok/s` at 8K (`9.60x`)** sparse decode at `B=16`, with **`0/8` uncorrected volatile ECC** and **`100.0%`** bit-exact parity verified on live silicon.
+Banz F1 replaces the entire Python/PyTorch/SynapseAI serving stack with a vertically integrated C++20 single-CCB `PreparedChain v2` compiler (`24-SOB SM1` barrier collapse), LUT-free Gaudi 2 TPC-C kernels, volatile user-space custom MME Engine ARC ABI v5 (`fw_v1.7` "ARC Turbo"), automatic eFuse slow-TPC binning, direct `900 Gbps/card` 1-Chain In-Chain RoCEv2 collectives, DFlash2 / MTP fused speculative decoding, Dynamic Paged KV Pool + optional FP4 MLA KV & 64 GiB host-RAM KV offload, on-card CoW penalty masking, self-healing DP4 routing, and a Rust HTTP/SSE server. On **4x Intel Gaudi 2 EP4** (**DeepSeek-V4.1-Flash**) it delivers **`156.7 tok/s`** 1-user exact code, **`143.8 tok/s`** 1-user exact math, **`357.5 tok/s`** 8-user coherent decode, **`3,736.6 tok/s`** 8K cold prefill, **`109K+`** recall PASS, **`12.79 GiB/card`** free HBM, and multi-turn Vision Turn-1/Turn-2 PASS; on **1x Intel Gaudi 2 DP4** (**Qwen4-35B-A3B**, **`524K`** served context, Vision PASS) it delivers **`357.3 tok/s`** greedy math, **`305.9 tok/s`** sampled math, and **`256.5 tok/s`** sampled code with fused speculative decode (`142.9 tok/s` bare `B=1`, `925.5 tok/s` bare `B=16`, `1,342.8 tok/s` bare `B=32`); on **4x Intel Gaudi 2 TP4** (**GLM-5.3-Flash**, `256K` context) it delivers **`81.8 tok/s`** bare / **`204-238 tok/s`** live DFlash2 solo, **`796.1 tok/s`** at `B=32`, and **`212.4 tok/s`** at 4K / **`195.8 tok/s`** at 8K sparse decode, all with **`0/8` uncorrected volatile ECC** and **`100.0%`** bit-exact parity on live silicon.
 
 > Looking only for the standalone graph compiler, native MME descriptor codegen, 113 TPC-C kernels, `fw_v1.7` ARC ABI v5 firmware, and RoCEv2 collective runtime? See **[banz-gaudi-compiler](https://github.com/LiquidLava1990/banz-gaudi-compiler)**.
 
@@ -29,26 +29,38 @@ Banz F1 replaces the entire Python/PyTorch/SynapseAI serving stack with a vertic
 
 Measured directly on real Intel Gaudi 2 silicon (`96 GiB HBM2E/card`, `2.45 TB/s` peak HBM2E bandwidth, `0/8` uncorrected volatile ECC).
 
-### 1. Served Context & Bare-Metal Silicon Roofline Summary
+### 1. Served Context & Live Champion Silicon Summary
 
-| Capability / Model | Topology / Target | Verified Silicon Result |
+| Capability / Model | Topology / Target | Verified Live Silicon Result |
 | :--- | :--- | :--- |
-| **Qwen4-35B-A3B (FP8) Served Context** | 1x Intel Gaudi 2 (TP1) | **`131K` served context** (`12/12` exact NIAH 4K-64K + `8/8` Suite A = **`20/20` PASS**) |
+| **DeepSeek-V4.1-Flash (EP4 Champion)** | 4x Intel Gaudi 2 (EP4) | **`156.7 tok/s`** 1U exact code, **`143.8 tok/s`** 1U exact math, **`357.5 tok/s`** 8U coherent, **`3,736.6 tok/s`** 8K cold prefill, **`109K+`** recall PASS, **`12.79 GiB/card`** free HBM, **Vision Turn-1/Turn-2 PASS** |
+| **Qwen4-35B-A3B (DP4 Champion)** | 1x Intel Gaudi 2/worker (DP4) | **`357.3 tok/s`** greedy math, **`305.9 tok/s`** sampled math, **`256.5 tok/s`** sampled code, **`524K`** served context, **Vision PASS**, self-healing DP4 router (`5s` failover) |
 | **GLM-5.3-Flash (FP8) Served Context** | 4x Intel Gaudi 2 (TP4) | **`256K` served context** (`6/6` verbatim 32K/64K NIAH, `12/12` localization 4K-64K + `8/8` Suite A) |
 | **Zero-Firmware Wave MME (42L GLM Shapes)** | Gaudi 2 MME + HBM2E | **`2,248.7 GB/s` (`91.8%` Gaudi 2 HBM2E roof)** |
 | **Volatile Custom MME ARC ABI v5 (`fw_v1.7` "ARC Turbo")** | `4,092 B` user-space ARC | **Cached CQ4 CI + O(1) pow2 stride + WaveLoop + Even/Odd 2-MME**, `51/51` SIM, `209/209` verifier, `100%` bit-exact, **`0/8` ECC** |
-| **Native 182-Dword MME Compiler & TPC ELFs** | CPU + Gaudi 2 Silicon | **`16/16` embedded golden shapes** (7 geometries, `0` `[SKIP]`), **`113/113` LUT-free ELFs** (`meta4=0x00`, `rodata=0`) |
+| **Native 182-Dword MME Compiler & TPC ELFs** | CPU + Gaudi 2 Silicon | **`16/16` embedded golden shapes** (7 geometries, `0` `[SKIP]`), LUT-free ELFs (`meta4=0x00`, `rodata=0`, `0` spills incl. 5 FP4 MLA KV kernels) |
 
-### 2. Concurrency Scaling (`B=1/C=1`, `B=8/C=8`, `C=12`, `B=16`, `B=32`, and 4K/8K Long Context)
+### 2. Live Champion Benchmarks (DeepSeek-V4.1-Flash EP4, Qwen4-35B-A3B DP4, GLM-5.3-Flash TP4)
 
-#### Qwen4-35B-A3B (1x Intel Gaudi 2 TP1, FP8, `131K` Context, Wave-29 `v1.8` + `fw_v1.7`)
+#### DeepSeek-V4.1-Flash (4x Intel Gaudi 2 EP4, `CORE_PLUS_SINKHORN` + `1-Chain In-Chain RoCE AR v3` + Dynamic Paged KV Pool)
+
+| Workload | Mode / Configuration | Verified Live Silicon Result | Notes |
+| :--- | :--- | :--- | :--- |
+| **1-User Exact Code** | Live EP4 (`MME_IDX=0`, `EPLB=0`) | **`156.7 tok/s`** | `1-Chain In-Chain RoCE AR v3` + `CORE_PLUS_SINKHORN` |
+| **1-User Exact Math** | Live EP4 (`MME_IDX=0`, `EPLB=0`) | **`143.8 tok/s`** | Bit-exact decode, 50 MHz hardware profiler |
+| **8-User Concurrent Decode** | Live EP4 multi-user serving | **`357.5 tok/s`** | Coherent 8-user aggregate throughput |
+| **8K Cold Prefill** | Live EP4 cold unseen prompt | **`3,736.6 tok/s`** | Dynamic Paged KV Pool (`2.34 GiB/card` sizing fix) |
+| **Long-Context Recall & Memory** | Live EP4 serving | **`109K+` recall PASS** | **`12.79 GiB/card` free HBM**; optional FP4 MLA KV + 64 GiB host-RAM KV offload (`0`-spill kernels, default off) |
+| **Multimodal Vision** | Live EP4 multi-turn Vision | **Turn-1 / Turn-2 PASS** | Fixed multi-turn Vision state + image handling |
+
+#### Qwen4-35B-A3B (1x Intel Gaudi 2 TP1 / DP4, FP8, `524K` Context, W4C+W4D Fused Spec + Self-Healing DP4 Router)
 
 | Concurrency | Mode | Verified Silicon Throughput | Latency / Notes |
 | :--- | :--- | :--- | :--- |
+| **`B=1` Live Fused Spec (W4C+W4D)** | Greedy math / Sampled math / Sampled code | **`357.3 tok/s`** greedy math / **`305.9 tok/s`** sampled math / **`256.5 tok/s`** sampled code | Any-slot + long-ctx fused spec, Top-64 + `0`-spill Top-16 drafter, **`524K`** ctx, **Vision PASS** |
 | **`B=1` (Bare `K=0`)** | Fused TPC PR-MoE + Split-K=2 | **`142.9 tok/s`** (`6.998 ms/tok`) | Single-stream non-spec decode; fail-closed `v5-slim` guard |
-| **`B=1` (Live HTTP + DFlash2)** | `xhigh` thinking + DFlash2 (`auto`) | **`376.7 tok/s`** overall / **`506.8 tok/s`** JSON answer (`353.5 tok/s` Python answer, `236.8 tok/s` hard thinking-only) | `124-139 ms` TTFT on live HTTP serving |
 | **`B=8`** | Concurrent decode (bare / live HTTP) | **`655.3 tok/s`** bare (`12.21 ms`) / **`492.1-515.0 tok/s`** live HTTP/card | On-card 24-TPC CoW penalty masking (`2.30x` vs host penalty) |
-| **`B=16`** | Concurrent decode (bare / live HTTP) | **`925.5 tok/s`** bare (`17.29 ms`) / **`635.5-637.7 tok/s`** live HTTP/card | `fw_v1.7` ARC Turbo + WaveLoop + PreQuant (`~1,907 tok/s` on 3 cards) |
+| **`B=16`** | Concurrent decode (bare / live HTTP) | **`925.5 tok/s`** bare (`17.29 ms`) / **`635.5-637.7 tok/s`** live HTTP/card | `fw_v1.7` ARC Turbo + WaveLoop + PreQuant (`DP4` self-healing router) |
 | **`B=32`** | Peak single-card decode (bare) | **`1,342.8 tok/s`** (`23.83 ms/step`, **`+59.0%`** vs `fw_v1.3`) | `fw_v1.7` Even/Odd 2-MME + WaveLoop on 1x Gaudi 2 |
 
 #### GLM-5.3-Flash (4x Intel Gaudi 2 TP4, FP8, `256K` Context, Wave-29 `v1.8` + `fw_v1.7` + Direct RoCEv2)

@@ -26,6 +26,8 @@
 
 #include "banz_dsv41_compact_moe.hpp"
 
+#include "banz/dsv41_kv_quant.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -714,7 +716,9 @@ struct MmeIndexerCache {
         if (kernels_tried) return false;
         kernels_tried = true;
 
-        if (!load_one(dev, d, elfs_dir, "banz_dsv41_idx_k_gather_bf16", kMmeIndexerKGatherFile,
+        const bool fp4 = kv_quant_on();
+        if (!load_one(dev, d, elfs_dir, fp4 ? "banz_dsv41_idx_k_gather_fp4" : "banz_dsv41_idx_k_gather_bf16",
+                      fp4 ? "banz_dsv41_idx_k_gather_fp4.o" : kMmeIndexerKGatherFile,
                       k_kgather, kg_borrowed, kg_va, kg_hash, kg_sv, err) ||
             !load_one(dev, d, elfs_dir, "banz_dsv41_idx_mme_reduce_bf16", kMmeIndexerReduceFile,
                       k_reduce, red_borrowed, red_va, red_hash, red_sv, err)) {

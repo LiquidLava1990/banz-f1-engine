@@ -180,7 +180,7 @@ bool upload_tpc_registry_to_hbm(DirectScalCard& card,
     };
     std::vector<PendingKernel> pending;
     uint64_t total_bytes = 0ull;
-    for (const char* kname : kCanonicalTpcKernels) {
+    const auto enqueue_slot = [&](const char* kname) {
         const TpcKernelSlot* slot = reg.find(kname);
         if (slot != nullptr && slot->loaded && !slot->image.text_bytes.empty()) {
             PendingKernel pk{};
@@ -189,7 +189,11 @@ bool upload_tpc_registry_to_hbm(DirectScalCard& card,
             total_bytes = align_up_u64(total_bytes + pk.image.text_bytes.size(), 256ull);
             pending.push_back(std::move(pk));
         }
+    };
+    for (const char* kname : kCanonicalTpcKernels) {
+        enqueue_slot(kname);
     }
+    enqueue_slot(kAttnDecodeSinkBf16MtpKernel);
     if (pending.empty() || total_bytes == 0ull) {
         return true;
     }

@@ -141,6 +141,20 @@ inline bool ep4_pingpong_slim_qman_on() noexcept {
     return raw != nullptr && std::strcmp(raw, "1") == 0;
 }
 
+// Opt-in dynamic empty-stage TPC skip (`BANZ_DSV41_DD_EP4_PP_DYNAMIC_SKIP=1`, default OFF):
+// appends 512B device-patched HBM TPC QMAN triggers (256B NOP guard pad + 256B patchable slot) for every
+// W13 deq, W2 deq, and SwiGLU wave. Empty stages `s >= n_act` execute pure NOPs (0 TPC launches, 0 EB=1)
+// while static ECB `MSG_LONG` preserves exact cumulative SOB target counts.
+inline bool ep4_pingpong_dynamic_skip_on() noexcept {
+    const char* raw = std::getenv("BANZ_DSV41_DD_EP4_PP_DYNAMIC_SKIP");
+    return raw != nullptr && std::strcmp(raw, "1") == 0;
+}
+
+inline constexpr uint32_t kEp4PingPongTpcTrigPadBytes   = 256u;
+inline constexpr uint32_t kEp4PingPongTpcTrigPatchBytes = 256u;
+inline constexpr uint32_t kEp4PingPongTpcTrigStageBytes =
+    kEp4PingPongTpcTrigPadBytes + kEp4PingPongTpcTrigPatchBytes; // 512 B per TPC trigger stage
+
 // ============================================================================
 // Dual-Bank 45.00 MiB SRAM Layout (Prefers Disjoint Placement Behind Attn SRAM)
 // ============================================================================
@@ -322,19 +336,23 @@ struct Ep4PingPongWorkspaceLayout {
 // ============================================================================
 
 struct Ep4PingPongKernelNames {
-    static constexpr const char* kPackQman      = "banz_dsv4_ep4_sram_pack_qman";
-    static constexpr const char* kDeqBatchedF8  = "banz_dsv4_mxfp4_deq_ep4_batched_f8";
-    static constexpr const char* kDeqFastF8     = "banz_dsv4_mxfp4_deq_ep4_fast_f8";
-    static constexpr const char* kDeqFastSwzF8  = "banz_dsv4_mxfp4_deq_ep4_fast_swz_f8";
-    static constexpr const char* kSramSwigluF8  = "banz_dsv4_ep4_sram_swiglu_f8";
-    static constexpr const char* kMmeReduceF8   = "banz_dsv4_ep4_mxfp4_mme_reduce_f8";
+    static constexpr const char* kPackQman        = "banz_dsv4_ep4_sram_pack_qman";
+    static constexpr const char* kDeqBatchedF8    = "banz_dsv4_mxfp4_deq_ep4_batched_f8";
+    static constexpr const char* kDeqFastF8       = "banz_dsv4_mxfp4_deq_ep4_fast_f8";
+    static constexpr const char* kDeqFastSwzF8    = "banz_dsv4_mxfp4_deq_ep4_fast_swz_f8";
+    static constexpr const char* kSramSwigluF8    = "banz_dsv4_ep4_sram_swiglu_f8";
+    static constexpr const char* kMmeReduceF8     = "banz_dsv4_ep4_mxfp4_mme_reduce_f8";
+    static constexpr const char* kRouterPackQman  = "banz_dsv4_ep4_router_pack_qman";
+    static constexpr const char* kReduceSinkhorn  = "banz_dsv4_ep4_reduce_sinkhorn_f8";
 };
 
 struct Ep4PingPongKernels {
-    DirectDecodeKernelEntry pack_qman;      // banz_dsv4_ep4_sram_pack_qman (14T, 2 SRF)
-    DirectDecodeKernelEntry deq_batched_f8; // banz_dsv4_mxfp4_deq_ep4_batched_f8 (5T, 2 SRF)
-    DirectDecodeKernelEntry sram_swiglu_f8; // banz_dsv4_ep4_sram_swiglu_f8 (8T, 4 SRF)
-    DirectDecodeKernelEntry mme_reduce_f8;  // banz_dsv4_ep4_mxfp4_mme_reduce_f8 (9T, 2 SRF)
+    DirectDecodeKernelEntry pack_qman;          // banz_dsv4_ep4_sram_pack_qman (14T, 2 SRF)
+    DirectDecodeKernelEntry deq_batched_f8;     // banz_dsv4_mxfp4_deq_ep4_batched_f8 (5T, 2 SRF)
+    DirectDecodeKernelEntry sram_swiglu_f8;     // banz_dsv4_ep4_sram_swiglu_f8 (8T, 4 SRF)
+    DirectDecodeKernelEntry mme_reduce_f8;      // banz_dsv4_ep4_mxfp4_mme_reduce_f8 (9T, 2 SRF)
+    DirectDecodeKernelEntry router_pack_qman;   // optional fused router + pack_qman (16T, 7 SRF)
+    DirectDecodeKernelEntry reduce_sinkhorn_f8; // optional fused reduce + sinkhorn (16T, 7 SRF)
 
     bool complete() const noexcept {
         return pack_qman.valid() && deq_batched_f8.valid() &&
@@ -439,6 +457,11 @@ struct Ep4PingPongQmanPlan {
     std::array<std::array<uint32_t, 2>, kEp4PingPongMaxW13Stages> w13_size{};
     std::array<std::array<uint32_t, 2>, kEp4PingPongMaxW2Stages>  w2_off{};
     std::array<std::array<uint32_t, 2>, kEp4PingPongMaxW2Stages>  w2_size{};
+    std::array<uint32_t, kEp4PingPongMaxW13Stages>                w13_tpc_off{};
+    std::array<uint32_t, kEp4PingPongMaxW2Stages>                 w2_tpc_off{};
+    uint32_t                                                      swiglu_a_tpc_off = 0u;
+    uint32_t                                                      swiglu_b_tpc_off = 0u;
+    uint32_t                                                      tpc_trig_size    = 0u;
     std::vector<uint8_t>                                          qman_init_bytes;
     std::array<uint32_t, kEp4PingPongCfgU32Count>                 cfg_u32{};
     uint32_t                                                      k_sram        = kEp4PingPongDefaultKSram;
@@ -447,12 +470,14 @@ struct Ep4PingPongQmanPlan {
     uint32_t                                                      swiglu_wave_a = ep4_pingpong_swiglu_wave_a(kEp4PingPongDefaultKSram);
     uint32_t                                                      swiglu_wave_b = ep4_pingpong_swiglu_wave_b(kEp4PingPongDefaultKSram);
     bool                                                          slim_qman     = false;
+    bool                                                          dynamic_skip  = false;
     bool                                                          valid         = false;
 
     // `ep_strided = true` (default): live EP4 pack (`gid % world == rank, local_e = gid / world`).
     // `ep_strided = false`: contiguous EP4 (`gid in [rank*96, (rank+1)*96), local_e = gid - rank*96`).
     // `k_sram_override == 0`: reads `BANZ_DSV41_DD_EP4_PP_KSRAM` (default 18; supports 8..36 even).
     // `slim_qman_override < 0`: reads `BANZ_DSV41_DD_EP4_PP_SLIM_QMAN` (default 0).
+    // `dynamic_skip_override < 0`: reads `BANZ_DSV41_DD_EP4_PP_DYNAMIC_SKIP` (default 0).
     static bool build(const ::ge::MmeDescriptorTemplate& w13_tmpl,
                       const ::ge::MmeDescriptorTemplate& w2_tmpl,
                       const Ep4PingPongWorkspaceVas& ws,
@@ -463,7 +488,8 @@ struct Ep4PingPongQmanPlan {
                       bool ep_strided = true,
                       uint32_t world_size = kEp4PingPongWorldSize,
                       uint32_t k_sram_override = 0u,
-                      int slim_qman_override = -1) {
+                      int slim_qman_override = -1,
+                      int dynamic_skip_override = -1) {
         out = Ep4PingPongQmanPlan{};
         auto fail = [err](std::string msg) {
             if (err != nullptr) *err = std::move(msg);
@@ -556,11 +582,16 @@ struct Ep4PingPongQmanPlan {
         };
         if (!check_deltas(st_w13, "w13_cap8") || !check_deltas(st_w2, "w2_cap8")) return false;
 
-        // Default stage offsets [0..107] to -1 (inactive).
+        // Default stage offsets [0..107] and dynamic TPC trigger offsets [140..195] to -1 (inactive).
         out.cfg_u32.fill(0u);
         for (uint32_t i = 0u; i < 108u; ++i) {
             out.cfg_u32[i] = static_cast<uint32_t>(-1);
         }
+        for (uint32_t i = 140u; i <= 195u; ++i) {
+            out.cfg_u32[i] = static_cast<uint32_t>(-1);
+        }
+        const bool use_dyn_skip =
+            (dynamic_skip_override < 0) ? ep4_pingpong_dynamic_skip_on() : (dynamic_skip_override != 0);
 
         std::vector<uint8_t> buf;
         buf.reserve(static_cast<size_t>(ws.qman_hbm_bytes));
@@ -591,6 +622,40 @@ struct Ep4PingPongQmanPlan {
                 append_stage(tmpl, out.w2_off[p][e], out.w2_size[p][e], slots_u32);
                 out.cfg_u32[(e == 0u ? 72u : 90u) + p] = slots_u32;
             }
+        }
+        if (use_dyn_skip) {
+            std::vector<uint8_t> tpc_trig_tmpl;
+            tpc_trig_tmpl.reserve(kEp4PingPongTpcTrigStageBytes);
+            for (uint32_t i = 0u; i < kEp4PingPongTpcTrigPadBytes / 8u; ++i) {
+                ::ge::append_qman_nop(tpc_trig_tmpl, /*eng_barrier=*/false, /*msg_barrier=*/false, /*swtc=*/false);
+            }
+            for (uint32_t i = 0u; i < kEp4PingPongTpcTrigPatchBytes / 8u; ++i) {
+                ::ge::append_qman_nop(tpc_trig_tmpl, /*eng_barrier=*/false, /*msg_barrier=*/true, /*swtc=*/false);
+            }
+            auto append_tpc_trig = [&](uint32_t& out_stage_off, uint32_t& out_patch_u32_off) {
+                const uint32_t aligned = static_cast<uint32_t>(
+                    dd_align_up(buf.size(), ::ge::kDynHbmQmanOffsetAlignBytes));
+                if (aligned > buf.size()) buf.resize(aligned, 0u);
+                out_stage_off     = aligned;
+                out_patch_u32_off = (aligned + kEp4PingPongTpcTrigPadBytes) / 4u;
+                buf.insert(buf.end(), tpc_trig_tmpl.begin(), tpc_trig_tmpl.end());
+            };
+            for (uint32_t s = 0u; s < n_w13; ++s) {
+                uint32_t patch_u32 = 0u;
+                append_tpc_trig(out.w13_tpc_off[s], patch_u32);
+                out.cfg_u32[140u + s] = patch_u32;
+            }
+            for (uint32_t p = 0u; p < n_w2; ++p) {
+                uint32_t patch_u32 = 0u;
+                append_tpc_trig(out.w2_tpc_off[p], patch_u32);
+                out.cfg_u32[176u + p] = patch_u32;
+            }
+            uint32_t swa_u32 = 0u, swb_u32 = 0u;
+            append_tpc_trig(out.swiglu_a_tpc_off, swa_u32);
+            append_tpc_trig(out.swiglu_b_tpc_off, swb_u32);
+            out.cfg_u32[194u] = swa_u32;
+            out.cfg_u32[195u] = swb_u32;
+            out.tpc_trig_size = kEp4PingPongTpcTrigStageBytes;
         }
         const size_t padded_total = static_cast<size_t>(dd_align_up(buf.size(), ::ge::kDynHbmQmanOffsetAlignBytes));
         buf.resize(padded_total, 0u);
@@ -640,6 +705,8 @@ struct Ep4PingPongQmanPlan {
         out.cfg_u32[134u] = rank;
         out.cfg_u32[135u] = world_size;                                            // 4
         out.cfg_u32[136u] = ep_strided ? 1u : 0u;
+        out.cfg_u32[137u] = use_dyn_skip ? 1u : 0u;
+        out.cfg_u32[196u] = wave_a;
 
         out.k_sram          = k_sram;
         out.n_w13_stages    = n_w13;
@@ -647,6 +714,7 @@ struct Ep4PingPongQmanPlan {
         out.swiglu_wave_a   = wave_a;
         out.swiglu_wave_b   = wave_b;
         out.slim_qman       = use_slim;
+        out.dynamic_skip    = use_dyn_skip;
         out.qman_init_bytes = std::move(buf);
         out.valid           = true;
         return true;
@@ -769,46 +837,90 @@ inline std::vector<::ge::ChainOpSpec> build_ffn_ep4_pingpong_chain_ops(uint32_t 
     const uint32_t M      = kEp4PingPongMCap;
     const uint32_t J      = kEp4PingPongTopk;
 
+    const bool inline_hc = (direct_decode_uses_fast_ar(rows) ? cfg.inline_hc_small_b : cfg.inline_hc_large_b) &&
+                           DirectDecodeMmeBank::tmpl_ready(mb.hc_proj_bf16) && lw.hc_ffn_fn_va != 0ULL &&
+                           lw.hc_ffn_scale_va != 0ULL && lw.hc_ffn_base_va != 0ULL;
+    const bool fold_stage = inline_hc && cfg.fused_tpc_ops && kb.hc_stage_q32.valid() &&
+                            (d.hidden_size % 256u) == 0u &&
+                            fp8_scale_planes_ok(ws.ffn_x_fp8_va, ws.ffn_x_scale_va, d.hidden_size, rows);
+    const bool use_fused_router_pack = cfg.fused_router_pack && pk.router_pack_qman.valid() && K >= 3u;
+    const bool use_fused_reduce_sink = cfg.fused_sinkhorn && pk.reduce_sinkhorn_f8.valid();
+
     FfnStageOptions fo{};
     fo.with_shared_expert = with_shared_expert;
+    fo.defer_shared_tail  = with_shared_expert && cfg.late_shared && sram.disjoint_from_attn;
     fo.emit_route         = false;
+    fo.emit_router        = !use_fused_router_pack;
+    fo.emit_sinkhorn      = !use_fused_reduce_sink;
     fo.want_fp8_codes     = true; // Ranks 1..3 must emit ffn_x_fp8 + ffn_x_scale for pack_qman
     std::vector<::ge::ChainOpSpec> ops = build_ffn_stage_ops(rows, rank, d, cfg, S, kb, mb, lw, ws, comm_rx_va, fo);
-    ops.reserve(ops.size() + 2u * n_w13 + 2u * n_w2 + 6u);
+    ops.reserve(ops.size() + 2u * n_w13 + 2u * n_w2 + 8u);
 
-    // 1. On-device EP4 filter + dedup + activation gather + HBM MME QMAN patch + sticky overflow latch.
-    //    Reads/writes HBM only -> overlaps 100% with shared_down + mhc_sinkhorn.
+    // 1. On-device [fused Router TopK +] EP4 filter + dedup + activation gather + HBM MME QMAN patch.
     {
-        const bool     use_act = (pw.tok_active_va != 0ULL);
-        const uint32_t q_u32   = static_cast<uint32_t>(pw.qman_hbm_bytes / sizeof(uint32_t));
-        std::vector<::ge::BlockTpcTensor> t = {
-            dd_make_tpc_tensor_2d(ws.ffn_x_fp8_va, ::ge::kTpcDtFp8_143, H, rows),
-            dd_make_tpc_tensor_2d(ws.topk_idx_va, ::ge::kTpcDtInt32, J, rows),
-            dd_make_tpc_tensor_2d(ws.topk_w_va, ::ge::kTpcDtFp32, J, rows),
-            dd_make_tpc_tensor_1d(ws.ffn_x_scale_va, ::ge::kTpcDtFp32, rows),
-            dd_make_tpc_tensor_1d(use_act ? pw.tok_active_va : ws.rope_pos_va, ::ge::kTpcDtInt32, rows),
-            dd_make_tpc_tensor_3d(pw.moe_x_exp_va, ::ge::kTpcDtFp8_143, H, M, K),
-            dd_make_tpc_tensor_2d(pw.exp_cnt_va, ::ge::kTpcDtInt32, 64u, K),
-            dd_make_tpc_tensor_2d(pw.exp_tw_va, ::ge::kTpcDtFp32, 64u, K),
-            dd_make_tpc_tensor_2d(pw.exp_sx_va, ::ge::kTpcDtFp32, 64u, K),
-            dd_make_tpc_tensor_3d(pw.tok_em_va, ::ge::kTpcDtInt32, 64u, J, rows),
-            dd_make_tpc_tensor_2d(pw.exp_meta_va, ::ge::kTpcDtInt32, 64u, 2u),
-            dd_make_tpc_tensor_1d(pw.qman_hbm_va, ::ge::kTpcDtInt32, q_u32),
-            dd_make_tpc_tensor_1d(pw.cfg_u32_va, ::ge::kTpcDtInt32, kEp4PingPongCfgU32Count),
-            dd_make_tpc_tensor_1d(pw.overflow_flag_va, ::ge::kTpcDtInt32, 64u),
-        };
-        // Strictly dependency-only wait: wait on `kFfnT2_Topk` + the exact SOB that produced
-        // `ffn_x_fp8` (`kFfnT0_Norm` when folded via `hc_norm_q32`, else `kFfnT5_NormQ`).
-        const bool inline_hc = (direct_decode_uses_fast_ar(rows) ? cfg.inline_hc_small_b : cfg.inline_hc_large_b) &&
-                               DirectDecodeMmeBank::tmpl_ready(mb.hc_proj_bf16) && lw.hc_ffn_fn_va != 0ULL &&
-                               lw.hc_ffn_scale_va != 0ULL && lw.hc_ffn_base_va != 0ULL;
-        const bool fold_q32 = inline_hc && stage_norm_q32_foldable(cfg, kb, ws.ffn_x_fp8_va, ws.ffn_x_scale_va,
-                                                                   d.hidden_size, rows);
-        const uint32_t wait_pack =
-            tpc_sob_bit(kFfnT2_Topk) | tpc_sob_bit(fold_q32 ? kFfnT0_Norm : kFfnT5_NormQ);
-        ops.push_back(make_tpc_op(pk.pack_qman, std::move(t), {0u /*l_off*/, use_act ? 1u : 0u},
-                                  kDirectDecodeDefaultTpcCores, kDirectDecodeDefaultTpcCores,
-                                  wait_pack, kEp4PpT6_PackQman));
+        const bool     use_act  = (pw.tok_active_va != 0ULL);
+        const uint32_t q_u32    = static_cast<uint32_t>(pw.qman_hbm_bytes / sizeof(uint32_t));
+        const bool     fold_q32 = fold_stage ||
+                                  (inline_hc && stage_norm_q32_foldable(cfg, kb, ws.ffn_x_fp8_va, ws.ffn_x_scale_va,
+                                                                        d.hidden_size, rows));
+        const uint32_t norm_sob = tpc_sob_bit(fold_q32 ? kFfnT0_Norm : kFfnT5_NormQ);
+        if (use_fused_router_pack) {
+            const uint64_t bias_vl_va = (lw.gate_bias_vl_va != 0ULL) ? lw.gate_bias_vl_va : lw.gate_bias_va;
+            const uint64_t is_img_va  = (ws.is_image_va != 0ULL) ? ws.is_image_va : ws.rope_pos_va;
+            const uint32_t use_vl     = (lw.gate_bias_vl_va != 0ULL && lw.gate_bias_vl_va != lw.gate_bias_va) ? 1u : 0u;
+            std::vector<::ge::BlockTpcTensor> t = {
+                dd_make_tpc_tensor_2d(ws.ffn_x_fp8_va, ::ge::kTpcDtFp8_143, H, rows),
+                dd_make_tpc_tensor_2d(S.router_logits, ::ge::kTpcDtFp32, d.num_routed_experts, rows),
+                dd_make_tpc_tensor_1d(lw.gate_bias_va, ::ge::kTpcDtFp32, d.num_routed_experts),
+                dd_make_tpc_tensor_1d(bias_vl_va, ::ge::kTpcDtFp32, d.num_routed_experts),
+                dd_make_tpc_tensor_1d(is_img_va, ::ge::kTpcDtInt32, rows),
+                dd_make_tpc_tensor_1d(ws.ffn_x_scale_va, ::ge::kTpcDtFp32, rows),
+                dd_make_tpc_tensor_1d(use_act ? pw.tok_active_va : ws.rope_pos_va, ::ge::kTpcDtInt32, rows),
+                dd_make_tpc_tensor_3d(pw.moe_x_exp_va, ::ge::kTpcDtFp8_143, H, M, K),
+                dd_make_tpc_tensor_2d(pw.exp_cnt_va, ::ge::kTpcDtInt32, 64u, K),
+                dd_make_tpc_tensor_2d(pw.exp_tw_va, ::ge::kTpcDtFp32, 64u, K),
+                dd_make_tpc_tensor_2d(pw.exp_sx_va, ::ge::kTpcDtFp32, 64u, K),
+                dd_make_tpc_tensor_3d(pw.tok_em_va, ::ge::kTpcDtInt32, 64u, J, rows),
+                dd_make_tpc_tensor_2d(pw.exp_meta_va, ::ge::kTpcDtInt32, 64u, 2u),
+                dd_make_tpc_tensor_1d(pw.qman_hbm_va, ::ge::kTpcDtInt32, q_u32),
+                dd_make_tpc_tensor_1d(pw.cfg_u32_va, ::ge::kTpcDtInt32, kEp4PingPongCfgU32Count),
+                dd_make_tpc_tensor_1d(pw.overflow_flag_va, ::ge::kTpcDtInt32, 64u),
+            };
+            std::vector<uint32_t> srfs = {
+                0u /*l_off*/,
+                use_act ? 1u : 0u,
+                d.topk,
+                dd_f32_bits(1.0f / d.gate_temp),
+                dd_f32_bits(d.route_scale),
+                use_vl,
+                1u /*renorm*/,
+            };
+            const uint32_t wait_pack = mme_sob_bit(kFfnM0_Router) | norm_sob;
+            ops.push_back(make_tpc_op(pk.router_pack_qman, std::move(t), std::move(srfs),
+                                      kDirectDecodeDefaultTpcCores, kDirectDecodeDefaultTpcCores,
+                                      wait_pack, kEp4PpT6_PackQman));
+        } else {
+            std::vector<::ge::BlockTpcTensor> t = {
+                dd_make_tpc_tensor_2d(ws.ffn_x_fp8_va, ::ge::kTpcDtFp8_143, H, rows),
+                dd_make_tpc_tensor_2d(ws.topk_idx_va, ::ge::kTpcDtInt32, J, rows),
+                dd_make_tpc_tensor_2d(ws.topk_w_va, ::ge::kTpcDtFp32, J, rows),
+                dd_make_tpc_tensor_1d(ws.ffn_x_scale_va, ::ge::kTpcDtFp32, rows),
+                dd_make_tpc_tensor_1d(use_act ? pw.tok_active_va : ws.rope_pos_va, ::ge::kTpcDtInt32, rows),
+                dd_make_tpc_tensor_3d(pw.moe_x_exp_va, ::ge::kTpcDtFp8_143, H, M, K),
+                dd_make_tpc_tensor_2d(pw.exp_cnt_va, ::ge::kTpcDtInt32, 64u, K),
+                dd_make_tpc_tensor_2d(pw.exp_tw_va, ::ge::kTpcDtFp32, 64u, K),
+                dd_make_tpc_tensor_2d(pw.exp_sx_va, ::ge::kTpcDtFp32, 64u, K),
+                dd_make_tpc_tensor_3d(pw.tok_em_va, ::ge::kTpcDtInt32, 64u, J, rows),
+                dd_make_tpc_tensor_2d(pw.exp_meta_va, ::ge::kTpcDtInt32, 64u, 2u),
+                dd_make_tpc_tensor_1d(pw.qman_hbm_va, ::ge::kTpcDtInt32, q_u32),
+                dd_make_tpc_tensor_1d(pw.cfg_u32_va, ::ge::kTpcDtInt32, kEp4PingPongCfgU32Count),
+                dd_make_tpc_tensor_1d(pw.overflow_flag_va, ::ge::kTpcDtInt32, 64u),
+            };
+            const uint32_t wait_pack = tpc_sob_bit(kFfnT2_Topk) | norm_sob;
+            ops.push_back(make_tpc_op(pk.pack_qman, std::move(t), {0u /*l_off*/, use_act ? 1u : 0u},
+                                      kDirectDecodeDefaultTpcCores, kDirectDecodeDefaultTpcCores,
+                                      wait_pack, kEp4PpT6_PackQman));
+        }
     }
 
     auto push_deq_w13 = [&](uint32_t stage, uint32_t wait_mask, int32_t sig_slot) {
@@ -819,10 +931,20 @@ inline std::vector<::ge::ChainOpSpec> build_ffn_ep4_pingpong_chain_ops(uint32_t 
             dd_make_tpc_tensor_2d(pw.exp_meta_va, ::ge::kTpcDtInt32, 64u, 2u),
             dd_make_tpc_tensor_3d(sram.bank[stage & 1u], ::ge::kTpcDtFp8_143, H, 2u * I, kEp4PingPongW13Batch),
         };
-        ops.push_back(make_tpc_op(pk.deq_batched_f8, std::move(t),
-                                  {stage * kEp4PingPongW13Batch, kEp4PingPongW13Batch},
-                                  kDirectDecodeDefaultTpcCores, kDirectDecodeDefaultTpcCores,
-                                  wait_mask, sig_slot));
+        // Stage 0 flushes D/L/T after pack_qman wrote exp_meta; follow-on stages read only immutable weights + exp_meta.
+        const uint8_t inv_flag = (stage > 0u)
+                                     ? dd_smart_inv_flag(cfg.smart_cache_inv, ::ge::kChainOpSkipDltCacheInv)
+                                     : 0u;
+        ::ge::ChainOpSpec op = make_tpc_op(pk.deq_batched_f8, std::move(t),
+                                           {stage * kEp4PingPongW13Batch, kEp4PingPongW13Batch},
+                                           kDirectDecodeDefaultTpcCores, kDirectDecodeDefaultTpcCores,
+                                           wait_mask, sig_slot, /*pin_tpc0=*/false, -1, inv_flag);
+        if (plan.dynamic_skip) {
+            op.flags            |= ::ge::kChainOpDynHbmTpcTrigger;
+            op.dyn_tpc_qman_off  = plan.w13_tpc_off[stage];
+            op.dyn_tpc_qman_size = plan.tpc_trig_size;
+        }
+        ops.push_back(std::move(op));
     };
 
     auto push_deq_w2 = [&](uint32_t stage, uint32_t wait_mask, int32_t sig_slot) {
@@ -833,13 +955,21 @@ inline std::vector<::ge::ChainOpSpec> build_ffn_ep4_pingpong_chain_ops(uint32_t 
             dd_make_tpc_tensor_2d(pw.exp_meta_va, ::ge::kTpcDtInt32, 64u, 2u),
             dd_make_tpc_tensor_3d(sram.bank[stage & 1u], ::ge::kTpcDtFp8_143, I, H, kEp4PingPongW2Batch),
         };
-        ops.push_back(make_tpc_op(pk.deq_batched_f8, std::move(t),
-                                  {stage * kEp4PingPongW2Batch, kEp4PingPongW2Batch},
-                                  kDirectDecodeDefaultTpcCores, kDirectDecodeDefaultTpcCores,
-                                  wait_mask, sig_slot));
+        const uint8_t inv_flag = dd_smart_inv_flag(cfg.smart_cache_inv, ::ge::kChainOpSkipDltCacheInv);
+        ::ge::ChainOpSpec op = make_tpc_op(pk.deq_batched_f8, std::move(t),
+                                           {stage * kEp4PingPongW2Batch, kEp4PingPongW2Batch},
+                                           kDirectDecodeDefaultTpcCores, kDirectDecodeDefaultTpcCores,
+                                           wait_mask, sig_slot, /*pin_tpc0=*/false, -1, inv_flag);
+        if (plan.dynamic_skip) {
+            op.flags            |= ::ge::kChainOpDynHbmTpcTrigger;
+            op.dyn_tpc_qman_off  = plan.w2_tpc_off[stage];
+            op.dyn_tpc_qman_size = plan.tpc_trig_size;
+        }
+        ops.push_back(std::move(op));
     };
 
-    auto push_swiglu = [&](uint32_t k_off, uint32_t k_chunk, uint32_t wait_mask, int32_t sig_slot) {
+    auto push_swiglu = [&](uint32_t k_off, uint32_t k_chunk, uint32_t wait_mask, int32_t sig_slot,
+                           int32_t explicit_start_tpc, uint32_t dyn_trig_off) {
         std::vector<::ge::BlockTpcTensor> t = {
             dd_make_tpc_tensor_3d(pw.moe_y_w13_va, ::ge::kTpcDtBf16, 2u * I, M, K),
             dd_make_tpc_tensor_2d(lw.fp4_cs13_va, ::ge::kTpcDtFp32, 2u * I, E),
@@ -850,9 +980,16 @@ inline std::vector<::ge::ChainOpSpec> build_ffn_ep4_pingpong_chain_ops(uint32_t 
             dd_make_tpc_tensor_3d(pw.moe_act_exp_va, ::ge::kTpcDtFp8_143, I, M, K),
             dd_make_tpc_tensor_2d(pw.exp_as_va, ::ge::kTpcDtFp32, 64u, K),
         };
-        ops.push_back(make_tpc_op_3d(pk.sram_swiglu_f8, std::move(t),
-                                     {dd_f32_bits(d.swiglu_limit), k_off, k_chunk, 1u /*apply_q32*/},
-                                     k_chunk, 1u, 1u, 1u, 1u, 1u, wait_mask, sig_slot));
+        ::ge::ChainOpSpec op = make_tpc_op_3d(pk.sram_swiglu_f8, std::move(t),
+                                              {dd_f32_bits(d.swiglu_limit), k_off, k_chunk, 1u /*apply_q32*/},
+                                              k_chunk, 1u, 1u, 1u, 1u, 1u, wait_mask, sig_slot,
+                                              /*pin_tpc0=*/false, explicit_start_tpc);
+        if (plan.dynamic_skip) {
+            op.flags            |= ::ge::kChainOpDynHbmTpcTrigger;
+            op.dyn_tpc_qman_off  = dyn_trig_off;
+            op.dyn_tpc_qman_size = plan.tpc_trig_size;
+        }
+        ops.push_back(std::move(op));
     };
 
     // 2. W13 Dual-Bank Ping-Pong Loop (`n_w13 = k_sram` even stages x 1 expert).
@@ -885,8 +1022,16 @@ inline std::vector<::ge::ChainOpSpec> build_ffn_ep4_pingpong_chain_ops(uint32_t 
 
         // Emit SwiGLU Wave A (slots `0..wave_a-1`) right after `mme_w13[wave_a + 1]`.
         if (s == wave_a + 1u) {
-            push_swiglu(0u, wave_a, mme_sob_bit(kEp4PpM6_W13WaveA), kEp4PpT9_SwigluA);
+            const int32_t swa_start = dd_disjoint_tpc_start(cfg.disjoint_tpc_cores && wave_a <= 12u, 12u);
+            push_swiglu(0u, wave_a, mme_sob_bit(kEp4PpM6_W13WaveA), kEp4PpT9_SwigluA,
+                        swa_start, plan.swiglu_a_tpc_off);
         }
+    }
+
+    // Rank-0 late shared tail: `shared_up` already completed under W13, so `shared_mid` never fences
+    // `router`/`pack_qman`, and `shared_down` runs in the in-order MME queue before the last W2 stage.
+    if (fo.defer_shared_tail) {
+        append_shared_tail_ops(ops, rows, d, S, kb, mb, lw, ws, kFfnM1_SharedUp, kFfnT1_Swiglu, kFfnM3_SharedDn);
     }
 
     // 3. W2 Dual-Bank Ping-Pong Loop (`n_w2 = k_sram / 2` stages x 2 experts) + SwiGLU Wave B.
@@ -918,7 +1063,9 @@ inline std::vector<::ge::ChainOpSpec> build_ffn_ep4_pingpong_chain_ops(uint32_t 
 
         // Emit SwiGLU Wave B (slots `wave_a..k_sram-1`) right after `mme_w2[1]` (overlapped with `mme_w2[0..1]`).
         if (p == 1u) {
-            push_swiglu(wave_a, wave_b, mme_sob_bit(kEp4PpM7_Done), kEp4PpT10_SwigluB);
+            const int32_t swb_start = dd_disjoint_tpc_start(cfg.disjoint_tpc_cores && wave_b <= 6u, 18u);
+            push_swiglu(wave_a, wave_b, mme_sob_bit(kEp4PpM7_Done), kEp4PpT10_SwigluB,
+                        swb_start, plan.swiglu_b_tpc_off);
         }
     }
 
@@ -933,20 +1080,56 @@ inline std::vector<::ge::ChainOpSpec> build_ffn_ep4_pingpong_chain_ops(uint32_t 
         // Strictly dependency-only final wait: `kEp4PpM7_Done` is signaled by `mme_w2[n_w2 - 1]`
         // after `finish_eng_barrier=true`, strictly behind every earlier W2 stage and `shared_down`
         // in the single force-ordered MME LowerQM stream (saves 2 redundant SOB waits/layer).
-        const uint32_t wait_final = mme_sob_bit(kEp4PpM7_Done);
-        std::vector<::ge::BlockTpcTensor> t = {
-            dd_make_tpc_tensor_3d(pw.moe_y_w2_va, ::ge::kTpcDtBf16, H, M, K),
-            dd_make_tpc_tensor_2d(lw.fp4_cs2_va, ::ge::kTpcDtFp32, H, E),
-            dd_make_tpc_tensor_2d(pw.exp_as_va, ::ge::kTpcDtFp32, 64u, K),
-            dd_make_tpc_tensor_3d(pw.tok_em_va, ::ge::kTpcDtInt32, 64u, J, rows),
-            dd_make_tpc_tensor_2d(pw.exp_meta_va, ::ge::kTpcDtInt32, 64u, 2u),
-            dd_make_tpc_tensor_2d(comm_tx_va, ::ge::kTpcDtBf16, H, rows),
-            dd_make_tpc_tensor_2d(ws.se_out_hbm_va, ::ge::kTpcDtBf16, H, rows),
-            dd_make_tpc_tensor_1d(ws.se_hs_hbm_va, ::ge::kTpcDtFp32, rows),
-            dd_make_tpc_tensor_1d(lw.shared_down_s_va, ::ge::kTpcDtFp32, H),
-        };
-        ops.push_back(make_tpc_op(pk.mme_reduce_f8, std::move(t), {g_shift, red_flags},
-                                  grid0, dd_active_tpcs(grid0), wait_final, -1));
+        if (use_fused_reduce_sink) {
+            const uint32_t wait_final = mme_sob_bit(kEp4PpM7_Done) |
+                                        (inline_hc ? mme_sob_bit(kFfnM2_HcProj) : 0u);
+            const uint64_t sc_va = inline_hc ? lw.hc_ffn_scale_va : ws.hc_ms_va;
+            const uint64_t bs_va = inline_hc ? lw.hc_ffn_base_va  : ws.hc_ms_va;
+            std::vector<::ge::BlockTpcTensor> t = {
+                dd_make_tpc_tensor_3d(pw.moe_y_w2_va, ::ge::kTpcDtBf16, H, M, K),
+                dd_make_tpc_tensor_2d(lw.fp4_cs2_va, ::ge::kTpcDtFp32, H, E),
+                dd_make_tpc_tensor_2d(pw.exp_as_va, ::ge::kTpcDtFp32, 64u, K),
+                dd_make_tpc_tensor_3d(pw.tok_em_va, ::ge::kTpcDtInt32, 64u, J, rows),
+                dd_make_tpc_tensor_2d(pw.exp_meta_va, ::ge::kTpcDtInt32, 64u, 2u),
+                dd_make_tpc_tensor_2d(comm_tx_va, ::ge::kTpcDtBf16, H, rows),
+                dd_make_tpc_tensor_2d(ws.se_out_hbm_va, ::ge::kTpcDtBf16, H, rows),
+                dd_make_tpc_tensor_1d(ws.se_hs_hbm_va, ::ge::kTpcDtFp32, rows),
+                dd_make_tpc_tensor_1d(lw.shared_down_s_va, ::ge::kTpcDtFp32, H),
+                dd_make_tpc_tensor_2d(ws.hc_raw_mixes_va, ::ge::kTpcDtFp32, rows, 24u),
+                dd_make_tpc_tensor_1d(ws.hc_ms_va, ::ge::kTpcDtFp32, rows),
+                dd_make_tpc_tensor_1d(sc_va, ::ge::kTpcDtFp32, 3u),
+                dd_make_tpc_tensor_1d(bs_va, ::ge::kTpcDtFp32, 24u),
+                dd_make_tpc_tensor_2d(ws.pre_mix_va, ::ge::kTpcDtFp32, rows, d.hc_mult),
+                dd_make_tpc_tensor_2d(ws.ffn_hc_post_va, ::ge::kTpcDtFp32, rows, d.hc_mult),
+                dd_make_tpc_tensor_2d(ws.ffn_hc_comb_va, ::ge::kTpcDtFp32, rows, d.hc_mult * d.hc_mult),
+            };
+            std::vector<uint32_t> srfs = {
+                g_shift,
+                red_flags | (inline_hc ? 16u : 0u),
+                dd_f32_bits(d.hc_rms_eps),
+                dd_f32_bits(d.hc_pre_eps),
+                dd_f32_bits(d.hc_sinkhorn_eps),
+                dd_f32_bits(d.hc_post_mult),
+                d.hc_sinkhorn_iters,
+            };
+            ops.push_back(make_tpc_op(pk.reduce_sinkhorn_f8, std::move(t), std::move(srfs),
+                                      grid0, dd_active_tpcs(grid0), wait_final, -1));
+        } else {
+            const uint32_t wait_final = mme_sob_bit(kEp4PpM7_Done);
+            std::vector<::ge::BlockTpcTensor> t = {
+                dd_make_tpc_tensor_3d(pw.moe_y_w2_va, ::ge::kTpcDtBf16, H, M, K),
+                dd_make_tpc_tensor_2d(lw.fp4_cs2_va, ::ge::kTpcDtFp32, H, E),
+                dd_make_tpc_tensor_2d(pw.exp_as_va, ::ge::kTpcDtFp32, 64u, K),
+                dd_make_tpc_tensor_3d(pw.tok_em_va, ::ge::kTpcDtInt32, 64u, J, rows),
+                dd_make_tpc_tensor_2d(pw.exp_meta_va, ::ge::kTpcDtInt32, 64u, 2u),
+                dd_make_tpc_tensor_2d(comm_tx_va, ::ge::kTpcDtBf16, H, rows),
+                dd_make_tpc_tensor_2d(ws.se_out_hbm_va, ::ge::kTpcDtBf16, H, rows),
+                dd_make_tpc_tensor_1d(ws.se_hs_hbm_va, ::ge::kTpcDtFp32, rows),
+                dd_make_tpc_tensor_1d(lw.shared_down_s_va, ::ge::kTpcDtFp32, H),
+            };
+            ops.push_back(make_tpc_op(pk.mme_reduce_f8, std::move(t), {g_shift, red_flags},
+                                      grid0, dd_active_tpcs(grid0), wait_final, -1));
+        }
     }
 
     return ops;
