@@ -114,17 +114,23 @@ static int idx_tile_groups(int t, int row, int C, int use_cand, tensor bt, tenso
 
 // Oct u (tree T = u / 8, oct o = u % 8) of heads h0 .. h0 + hn - 1 into g_oct[8 u + i].
 static void idx_oct_phase(int h0, int hn, tensor keys) {
-  for (int u = 0; u < 16; ++u) {
-    const int so = 2 * (u & 7) + (u >> 3), hb = so >> 3, off = so & 7;
-    const float128 k0 = idx_leaf(0, hb, off, keys), k1 = idx_leaf(1, hb, off, keys);
-    const float128 k2 = idx_leaf(2, hb, off, keys), k3 = idx_leaf(3, hb, off, keys);
-    const float128 k4 = idx_leaf(4, hb, off, keys), k5 = idx_leaf(5, hb, off, keys);
-    const float128 k6 = idx_leaf(6, hb, off, keys), k7 = idx_leaf(7, hb, off, keys);
-    for (int i = 0; i < hn; ++i) {
-      const float64 q1 = g_q1[h0 + i], q2 = g_q2[h0 + i];
-      g_oct[8 * u + i] = idx_fold_hi(idx_dot_part(q1, q2, k0), idx_dot_part(q1, q2, k1), idx_dot_part(q1, q2, k2),
-                                     idx_dot_part(q1, q2, k3), idx_dot_part(q1, q2, k4), idx_dot_part(q1, q2, k5),
-                                     idx_dot_part(q1, q2, k6), idx_dot_part(q1, q2, k7));
+#pragma clang loop unroll(disable)
+  for (int T = 0; T < 2; ++T) {
+#pragma clang loop unroll(disable)
+    for (int o = 0; o < 8; ++o) {
+      const int u = 8 * T + o;
+      const int so = 2 * o + T, hb = so >> 3, off = so & 7;
+      const float128 k0 = idx_leaf(0, hb, off, keys), k1 = idx_leaf(1, hb, off, keys);
+      const float128 k2 = idx_leaf(2, hb, off, keys), k3 = idx_leaf(3, hb, off, keys);
+      const float128 k4 = idx_leaf(4, hb, off, keys), k5 = idx_leaf(5, hb, off, keys);
+      const float128 k6 = idx_leaf(6, hb, off, keys), k7 = idx_leaf(7, hb, off, keys);
+      #pragma clang loop unroll(disable)
+      for (int i = 0; i < hn; ++i) {
+        const float64 q1 = g_q1[h0 + i], q2 = g_q2[h0 + i];
+        g_oct[8 * u + i] = idx_fold_hi(idx_dot_part(q1, q2, k0), idx_dot_part(q1, q2, k1), idx_dot_part(q1, q2, k2),
+                                       idx_dot_part(q1, q2, k3), idx_dot_part(q1, q2, k4), idx_dot_part(q1, q2, k5),
+                                       idx_dot_part(q1, q2, k6), idx_dot_part(q1, q2, k7));
+      }
     }
   }
 }
@@ -138,6 +144,7 @@ static inline float64 idx_tree(int T, int i) {
 
 // Adds heads h0 .. h0 + hn - 1 in order: bf16 dot, relu, times the bf16 weight, bf16, FP32 sum.
 static float128 idx_cross_phase(float128 acc, int h0, int hn) {
+#pragma clang loop unroll(disable)
   for (int i = 0; i < hn; ++i) {
     float128 d;
     d.v1 = idx_tree(0, i);
@@ -182,6 +189,7 @@ static void idx_score_tile_at(int t, int row, int base_h, int C, int H, int use_
   float128 acc;
   acc.v1 = 0.0f;
   acc.v2 = 0.0f;
+  #pragma clang loop unroll(disable)
   for (int h0 = 0; nv > 0 && h0 < H; h0 += 8) {
     const int hn = H - h0 < 8 ? H - h0 : 8;
     idx_oct_phase(base_h + h0, hn, keys);
@@ -203,11 +211,6 @@ static void idx_score_tile(int t, int row, int C, int H, int use_cand, tensor bt
 // Uses a single non-unrolled loop over T=0..1, step=0..7 so code size stays compact (~75 KiB) in TPC I-cache
 // while computing bit-exact idx_fold_lo(p0..p7) in-place across g_oct[0..127] with 4x fewer HBM key loads.
 static void idx_score_tile_4rows(int t, int r0, int H, tensor keys, tensor scores) {
-  static const int kU[8]    = {0, 4, 2, 6, 1, 5, 3, 7};
-  static const int kMode[8] = {0, 1, 0, 2, 0, 1, 0, 3};
-  static const int kDst[8]  = {0, 0, 32, 0, 32, 32, 64, 0};
-  static const int kS1[8]   = {0, 0, 0, 32, 0, 0, 0, 32};
-  static const int kS2[8]   = {0, 0, 0, 0, 0, 0, 0, 64};
   const int total_h = 4 * H;
   g_nv = 128;
 #pragma clang loop unroll(disable)
@@ -215,13 +218,21 @@ static void idx_score_tile_4rows(int t, int r0, int H, tensor keys, tensor score
     const int base = T * 32;
 #pragma clang loop unroll(disable)
     for (int step = 0; step < 8; ++step) {
-      const int u = 8 * T + kU[step];
-      const int so = 2 * (u & 7) + (u >> 3), hb = so >> 3, off = so & 7;
+      int u_rev = 0, mode = 0, d_off = 0, s1_off = 0, s2_off = 0;
+      if (step == 1) { u_rev = 4; mode = 1; }
+      else if (step == 2) { u_rev = 2; d_off = 32; }
+      else if (step == 3) { u_rev = 6; mode = 2; s1_off = 32; }
+      else if (step == 4) { u_rev = 1; d_off = 32; }
+      else if (step == 5) { u_rev = 5; mode = 1; d_off = 32; }
+      else if (step == 6) { u_rev = 3; d_off = 64; }
+      else if (step == 7) { u_rev = 7; mode = 3; s1_off = 32; s2_off = 64; }
+      const int so = 2 * u_rev + T, hb = so >> 3, off = so & 7;
       const float128 k0 = idx_leaf(0, hb, off, keys), k1 = idx_leaf(1, hb, off, keys);
       const float128 k2 = idx_leaf(2, hb, off, keys), k3 = idx_leaf(3, hb, off, keys);
       const float128 k4 = idx_leaf(4, hb, off, keys), k5 = idx_leaf(5, hb, off, keys);
       const float128 k6 = idx_leaf(6, hb, off, keys), k7 = idx_leaf(7, hb, off, keys);
-      const int mode = kMode[step], dst = base + kDst[step], s1 = base + kS1[step], s2 = base + kS2[step];
+      const int dst = base + d_off, s1 = base + s1_off, s2 = base + s2_off;
+      #pragma clang loop unroll(disable)
       for (int i = 0; i < total_h; ++i) {
         const float64 q1 = g_q1[i], q2 = g_q2[i];
         const float64 p = idx_fold_hi(idx_dot_part(q1, q2, k0), idx_dot_part(q1, q2, k1), idx_dot_part(q1, q2, k2),
@@ -240,11 +251,13 @@ static void idx_score_tile_4rows(int t, int r0, int H, tensor keys, tensor score
       }
     }
   }
+  #pragma clang loop unroll(disable)
   for (int k = 0; k < 4; ++k) {
     const int base_h = k * H;
     float128 acc;
     acc.v1 = 0.0f;
     acc.v2 = 0.0f;
+    #pragma clang loop unroll(disable)
     for (int h = 0; h < H; ++h) {
       float128 d;
       d.v1 = g_oct[base_h + h];
@@ -368,17 +381,7 @@ void main(tensor q, tensor w, tensor positions, tensor block_tables, tensor keys
         }
       }
       if (!all_ok || min_C < 128) {
-        for (int k = 0; k < 4; ++k) {
-          const int nb = (C4[k] + 7) / 8;
-          const int need = use_cand ? (8 * (nb < mc ? nb : mc) + 127) / 128 : (C4[k] + 127) / 128;
-          if (pos4[k] < 0 || need > st || off[0] >= tn4[k]) continue;
-          idx_stage_row(row + k, H, w_scale, q, w);
-          for (int t = off[0]; t < tn4[k]; ++t) {
-            idx_score_tile(t, row + k, C4[k], H, use_cand, block_tables, cand, keys, scores);
-          }
-        }
-        row += 4;
-        continue;
+        break; // Handled uniformly by the single-row tail loop below (cuts duplicate inline .text < 64 KiB)
       }
       for (int k = 0; k < 4; ++k) idx_stage_row_at(row + k, k * H, H, w_scale, q, w);
       for (int t = off[0]; t < max_tn; ++t) {
@@ -387,6 +390,7 @@ void main(tensor q, tensor w, tensor positions, tensor block_tables, tensor keys
         if (grouped) {
           idx_score_tile_4rows(t, row, H, keys, scores);
         } else {
+          #pragma clang loop unroll(disable)
           for (int k = 0; k < 4; ++k) {
             if (t < tn4[k]) idx_score_tile_at(t, row + k, k * H, C4[k], H, use_cand, block_tables, cand, keys, scores);
           }

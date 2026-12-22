@@ -1767,7 +1767,27 @@ struct VmoeCache {
     KernelSlot                                   vmoe_kern{};
     KernelSlot                                   vmoe_f8_kern{};
     KernelSlot                                   unpack_f8_kern{};
+    // Optional VMoE A2 split two-ELF mode (borrowed VAs from DirectDecodeLiveState when weights
+    // are boot-repacked in-place to A2 layout via `BANZ_DSV41_DD_VMOE_A2=1`, backbone only).
+    bool                                         a2_mode         = false;
+    uint64_t                                     vmoe_a2_m0_va   = 0ULL;
+    uint64_t                                     vmoe_a2_m0_hash = 0ULL;
+    bool                                         vmoe_a2_m0_svlm = false;
+    uint64_t                                     vmoe_a2_m1_va   = 0ULL;
+    uint64_t                                     vmoe_a2_m1_hash = 0ULL;
+    bool                                         vmoe_a2_m1_svlm = false;
     HotFp8Bank                                   hot_bank{};
+
+    void enable_a2_mode(uint64_t m0_va, uint64_t m0_hash, bool m0_svlm,
+                        uint64_t m1_va, uint64_t m1_hash, bool m1_svlm) noexcept {
+        a2_mode         = (m0_va != 0ULL && m1_va != 0ULL);
+        vmoe_a2_m0_va   = m0_va;
+        vmoe_a2_m0_hash = m0_hash;
+        vmoe_a2_m0_svlm = m0_svlm;
+        vmoe_a2_m1_va   = m1_va;
+        vmoe_a2_m1_hash = m1_hash;
+        vmoe_a2_m1_svlm = m1_svlm;
+    }
     uint64_t                                     kern_epoch    = 0ULL;
     ::ge::HbmAlloc                               scratch_alloc{};
     uint64_t                                     scratch_bytes = 0ULL;
@@ -1986,6 +2006,13 @@ struct VmoeCache {
         free_kernel(dev, vmoe_kern);
         free_kernel(dev, plan_kern);
         kern_epoch       = 0ULL;
+        a2_mode          = false;
+        vmoe_a2_m0_va    = 0ULL;
+        vmoe_a2_m0_hash  = 0ULL;
+        vmoe_a2_m0_svlm  = false;
+        vmoe_a2_m1_va    = 0ULL;
+        vmoe_a2_m1_hash  = 0ULL;
+        vmoe_a2_m1_svlm  = false;
         logged_rows_mask.fill(0ULL);
     }
 
@@ -2271,13 +2298,14 @@ struct VmoeCache {
             b0 = 4u;
             b1 = sl.max_ae;
         }
-        const bool use_fp8 = vmoe_fp8_mac_on() && is_swz && (hidden <= 8192u) && (vmoe_f8_kern.va != 0ULL);
+        const bool use_a2  = a2_mode && (hidden == 5120u) && (inter == 2304u) && (vmoe_a2_m0_va != 0ULL);
+        const bool use_fp8 = !use_a2 && vmoe_fp8_mac_on() && is_swz && (hidden <= 8192u) && (vmoe_f8_kern.va != 0ULL);
         const bool use_hot = use_fp8 && (hot_layer != nullptr) && hot_bank.active();
         const KernelSlot& ks = use_fp8 ? vmoe_f8_kern : vmoe_kern;
         ::ge::TpcLaunchParams p{};
-        p.kernel_text_hbm_va = ks.va;
-        p.code_hash          = ks.code_hash;
-        p.small_vlm          = ks.small_vlm;
+        p.kernel_text_hbm_va = use_a2 ? vmoe_a2_m0_va : ks.va;
+        p.code_hash          = use_a2 ? vmoe_a2_m0_hash : ks.code_hash;
+        p.small_vlm          = use_a2 ? vmoe_a2_m0_svlm : ks.small_vlm;
         p.grid_size[0]       = grid0;
         p.grid_size[1]       = grid1;
         p.box_size[0]        = b0;
@@ -2292,6 +2320,12 @@ struct VmoeCache {
         p.tensors.push_back(binders::to_block(binders::tensor_2d(scratch_va + sl.active_w_off, ::ge::kTpcDtFp32, sl.max_slots, n_local)));
         p.tensors.push_back(binders::to_block(binders::tensor_1d(scratch_va + sl.meta_out_off, ::ge::kTpcDtInt32, kVmoeMetaInts)));
         p.tensors.push_back(binders::to_block(binders::tensor_3d(scratch_va + sl.mid_off, ::ge::kTpcDtBf16, inter, sl.max_slots, sl.max_ae)));
+        if (use_a2) {
+            const uint32_t flags = kVmoeFlagQ32Act | kVmoeFlagMulWInMid |
+                                   (use_flat ? (kVmoeFlagBalancedN | (n_tpc << kVmoeWorkerCountShift)) : 0u);
+            p.srfs = {rows, flags, float_bits(kVmoeSwigluLimit)};
+            return p;
+        }
         if (use_fp8) {
             if (use_hot) {
                 const uint32_t bound_slots = hot_bank.bound_slot_count();
@@ -2334,13 +2368,14 @@ struct VmoeCache {
         const bool     use_balanced = (g0 > n_tpc) && ((g0 % n_tpc) != 0u) && (n_tpc > 0u) && (n_tpc <= 255u);
         const uint32_t grid0        = use_balanced ? n_tpc : g0;
         const uint32_t box0         = use_balanced ? 1u : std::max<uint32_t>(1u, (g0 + n_tpc - 1u) / n_tpc);
-        const bool use_fp8          = vmoe_fp8_mac_on() && is_swz && (inter <= 8192u) && (vmoe_f8_kern.va != 0ULL);
+        const bool use_a2           = a2_mode && (hidden == 5120u) && (inter == 2304u) && (vmoe_a2_m1_va != 0ULL);
+        const bool use_fp8          = !use_a2 && vmoe_fp8_mac_on() && is_swz && (inter <= 8192u) && (vmoe_f8_kern.va != 0ULL);
         const bool use_hot          = use_fp8 && (hot_layer != nullptr) && hot_bank.active();
         const KernelSlot& ks        = use_fp8 ? vmoe_f8_kern : vmoe_kern;
         ::ge::TpcLaunchParams p{};
-        p.kernel_text_hbm_va = ks.va;
-        p.code_hash          = ks.code_hash;
-        p.small_vlm          = ks.small_vlm;
+        p.kernel_text_hbm_va = use_a2 ? vmoe_a2_m1_va : ks.va;
+        p.code_hash          = use_a2 ? vmoe_a2_m1_hash : ks.code_hash;
+        p.small_vlm          = use_a2 ? vmoe_a2_m1_svlm : ks.small_vlm;
         p.grid_size[0]       = grid0;
         p.grid_size[1]       = 1u;
         p.box_size[0]        = box0;
@@ -2355,6 +2390,14 @@ struct VmoeCache {
         p.tensors.push_back(binders::to_block(binders::tensor_2d(scratch_va + sl.active_w_off, ::ge::kTpcDtFp32, sl.max_slots, n_local)));
         p.tensors.push_back(binders::to_block(binders::tensor_1d(scratch_va + sl.meta_out_off, ::ge::kTpcDtInt32, kVmoeMetaInts)));
         p.tensors.push_back(binders::to_block(binders::tensor_2d(moe_y_va, ::ge::kTpcDtFp32, hidden, rows)));
+        if (use_a2) {
+            const bool use_m1_split_rem = use_balanced && vmoe_m1_split_rem_on() && (rows >= 2u);
+            const uint32_t flags = kVmoeFlagMulWInMid |
+                                   (use_balanced ? (kVmoeFlagBalancedN | (n_tpc << kVmoeWorkerCountShift)) : 0u) |
+                                   (use_m1_split_rem ? kVmoeFlagM1SplitRem : 0u);
+            p.srfs = {rows, flags};
+            return p;
+        }
         if (use_fp8) {
             if (use_hot) {
                 const uint32_t bound_slots = hot_bank.bound_slot_count();

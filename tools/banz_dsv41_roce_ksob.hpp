@@ -32,6 +32,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bitset>
 #include <chrono>
 #include <cmath>
 #include <condition_variable>
@@ -58,8 +59,14 @@
 namespace banz::dsv41 {
 
 inline constexpr uint32_t kKsobWorldSize              = 4u;
-inline constexpr uint32_t kKsobNumBanks               = 16u; // 16-bank ring (eliminates bank_wait_us under RS+AG async)
+inline constexpr uint32_t kKsobNumBanks               = 16u; // 16-bank large/RS+AG/multi-chunk ring
 inline constexpr uint32_t kKsobBankMask               = kKsobNumBanks - 1u;
+inline constexpr uint32_t kKsobSmallNumBanks          = 128u; // Dedicated 128-bank small-message (<= 64 KiB) ring
+inline constexpr uint32_t kKsobSmallBankMask          = kKsobSmallNumBanks - 1u;
+inline constexpr uint32_t kKsobMaxBanks               = kKsobSmallNumBanks;
+inline constexpr size_t   kKsobSmallMaxBytes          = 65536u; // 64 KiB small-message ring ceiling
+inline constexpr size_t   kKsobSmallSlotBytes         = 65536u; // 64 KiB/peer/bank (24 MiB RX + 8 MiB TX = 32 MiB HBM)
+inline constexpr uint32_t kKsobSmallMinWqDepth        = 256u;   // Safe WQE headroom >= 2x small ring depth
 inline constexpr size_t   kKsobMinSlotMiB             = 1u;
 inline constexpr size_t   kKsobDefaultSlotMiB         = 3u;
 inline constexpr size_t   kKsobMaxSlotMiB             = 64u;
@@ -77,15 +84,39 @@ inline constexpr uint32_t kKsobSobSlotOffset          = 16u;  // Disjoint from C
 inline constexpr uint32_t kKsobMonSlotOffset          = 16u;  // Disjoint from CrossStream/Wave/EDMA(0..15), PChain(top 26)
 inline constexpr uint32_t kKsobPchainTopSobs          = 24u;  // DirectScalCard::ChainSyncState top 24 SOBs
 inline constexpr uint32_t kKsobPchainTopMons          = 26u;  // DirectScalCard::ChainSyncState top 26 monitors
+// Minimum SM1 SOB pool size for combined Large-16 (16 RX + 1 pre + 16 AG) + Small-128 (128 RX + 1 pre)
+// plus low-16 and top-24 guards: 40 + 16 + 1 + 16 + 128 + 1 = 202 SOBs.
+inline constexpr uint32_t kKsobSmallMinSobPoolSize    =
+    kKsobSobSlotOffset + kKsobPchainTopSobs + kKsobNumBanks + 1u + kKsobNumBanks + kKsobSmallNumBanks + 1u;
 inline constexpr uint8_t  kKsobFenceId                = 60u;  // Disjoint from kChainFenceId(63), Wave(62), Compute1Wave(61)
 inline constexpr uint32_t kKsobForbiddenSobLbw        = 0xFC107FE0u;
 inline constexpr size_t   kKsobMaxCachedCcbs          = 1024u; // Covers 64 active shapes x 16 banks without exhausting SCAL shared pools
+inline constexpr size_t   kKsobSmallMaxCachedCcbs     = 2048u; // Dedicated cache headroom for 128-bank small-message shapes (16 shapes x 128 banks)
 inline constexpr std::chrono::seconds kKsobMeshWait{60};
 
 static_assert((kKsobNumBanks >= 2u) && ((kKsobNumBanks & (kKsobNumBanks - 1u)) == 0u),
               "DSv4.1 kSob bank count must be a power of 2 >= 2");
+static_assert((kKsobSmallNumBanks >= 2u) && ((kKsobSmallNumBanks & (kKsobSmallNumBanks - 1u)) == 0u) &&
+                  (kKsobSmallNumBanks <= 255u),
+              "DSv4.1 kSob small-ring bank count must be a power of 2 in [2..128]");
+static_assert((kKsobSmallSlotBytes == 65536u) && ((kKsobSmallSlotBytes % 256u) == 0u),
+              "DSv4.1 kSob small-ring slot must be 64 KiB and 256B-aligned");
+static_assert(kKsobSmallMinSobPoolSize == 202u,
+              "DSv4.1 kSob combined large+small SOB pool minimum must be 202 SOBs");
 static_assert(kKsobFenceId < 61u && kKsobFenceId != static_cast<uint8_t>(::ge::kChainFenceId),
               "DSv4.1 kSob fence_id must be disjoint from existing Scheduler-ARC fences (61..63)");
+
+enum class KsobRingClass : uint8_t {
+    kLarge16  = 0u, // Legacy 16-bank ring for large (> 64 KiB), multi-chunk, or RS+AG collectives
+    kSmall128 = 1u, // Dedicated 128-bank ring for <= 64 KiB DirectFullMesh decode collectives
+};
+
+// Opt-in lever: `BANZ_DSV41_ROCE_KSOB_SMALL_RING128=1` enables the dedicated 128-bank small-message
+// (<= 64 KiB) kSob ring class alongside the existing 16-bank large/RS+AG ring (default `0` for A/B).
+inline bool roce_ksob_small_ring128_on() noexcept {
+    const char* v = std::getenv("BANZ_DSV41_ROCE_KSOB_SMALL_RING128");
+    return v != nullptr && std::strcmp(v, "1") == 0;
+}
 
 // Opt-in lever: `BANZ_DSV41_ROCE_KSOB=1` enables the in-chain hardware kSob RoCEv2 driver.
 // Unset, empty, `0`, or any other value returns `false` so existing host-doorbell RoCE is untouched.
@@ -139,6 +170,7 @@ struct KsobInflightToken {
     bool     is_rs_ag           = false;
     bool     is_tx_staged       = false;
     bool     is_deferred_reduce = false;
+    bool     is_small_ring      = false;
     bool     effective_tx_sync  = true;
     uint32_t bank              = 0u;
     uint32_t active_links      = 0u;
@@ -362,21 +394,34 @@ struct KsobFusedReduceStats {
     uint32_t fused_moe        = 0u;
 };
 
+// Zero-wait ring telemetry counters tracking actual blocking stalls vs non-blocking bank reuse
+// across the 16-bank large ring and dedicated 128-bank small-message ring.
+struct KsobRingTelemetryStats {
+    uint64_t ring_wrap_waits   = 0ULL; // Actual local CG wait or peer barrier spin on self-bank reuse
+    uint64_t small_ring_calls  = 0ULL; // Chunks dispatched on dedicated 128-bank small-message ring
+    uint64_t large_ring_calls  = 0ULL; // Chunks dispatched on 16-bank large/RS+AG/multi-chunk ring
+    uint64_t alias_waits       = 0ULL; // Actual waits triggered by overlapping VA alias hazards
+    uint64_t db_fifo_waits     = 0ULL; // Actual spins waiting for NIC DB FIFO credits
+    uint64_t ccb_cache_misses  = 0ULL; // Newly compiled CCB entries (large + small caches)
+    uint64_t bank_reuse_checks = 0ULL; // Calls where bank_cycle >= 1 (ready or waited)
+};
+
 // Metadata returned by `*_maybe_defer` when Direct-RX Fused RoCE AllReduce is active.
 // All peer RDMA WRITEs for `bank` are strictly ordered before the next `compute0` op via the
 // wait-only CCB's `FENCE_WAIT` + `DISPATCH_BARRIER`. Callers may bind `rank_va[0..world-1]` in
 // canonical rank order (`rank_va[local_rank] == src_va`) for 0-ULP bit-exactness across all ranks,
 // or `src_va` + `peer_va[0..n_peers-1]` in ascending peer rank order.
 struct DeferredReduceInfo {
-    bool     active     = false;
-    bool     is_bf16    = false;
-    uint32_t world      = 0u;
-    uint32_t local_rank = 0u;
-    uint32_t n_peers    = 0u;
-    uint32_t bank       = 0u;
-    uint64_t src_va     = 0ULL;
+    bool     active        = false;
+    bool     is_bf16       = false;
+    uint32_t world         = 0u;
+    uint32_t local_rank    = 0u;
+    uint32_t n_peers       = 0u;
+    uint32_t bank          = 0u;
+    uint64_t src_va        = 0ULL;
     uint64_t peer_va[7]{};
     uint64_t rank_va[8]{};
+    bool     is_small_ring = false;
 
     void reset() noexcept { *this = DeferredReduceInfo{}; }
 };
@@ -590,6 +635,251 @@ inline bool compute_stripes(uint32_t payload_bytes,
     return true;
 }
 
+// Lockstep class selector identical across all 4 ranks: routes <= 64 KiB single-chunk
+// DirectFullMesh traffic to the dedicated 128-bank small ring when active; all > 64 KiB,
+// multi-chunk, and RS+AG traffic stays on the existing 16-bank large ring.
+inline constexpr bool select_ksob_small_ring128(uint64_t total_wire_bytes,
+                                                bool is_rs_ag,
+                                                bool small_ring128_active) noexcept {
+    return small_ring128_active && !is_rs_ag && total_wire_bytes > 0ULL &&
+           total_wire_bytes <= static_cast<uint64_t>(kKsobSmallMaxBytes);
+}
+
+struct KsobSmallRingHbmBudget {
+    uint64_t rx_bytes    = 0ULL;
+    uint64_t tx_bytes    = 0ULL;
+    uint64_t total_bytes = 0ULL;
+};
+
+inline constexpr KsobSmallRingHbmBudget compute_small_ring128_hbm_budget(
+    uint32_t world_size = kKsobWorldSize,
+    uint32_t num_banks  = kKsobSmallNumBanks,
+    size_t   slot_bytes = kKsobSmallSlotBytes) noexcept {
+    const uint64_t peer_slots = (world_size > 1u) ? static_cast<uint64_t>(world_size - 1u) : 0ULL;
+    const uint64_t rx = static_cast<uint64_t>(num_banks) * peer_slots * static_cast<uint64_t>(slot_bytes);
+    const uint64_t tx = static_cast<uint64_t>(num_banks) * static_cast<uint64_t>(slot_bytes);
+    return KsobSmallRingHbmBudget{rx, tx, rx + tx};
+}
+
+static_assert(compute_small_ring128_hbm_budget().rx_bytes == 24ULL * 1024ULL * 1024ULL,
+              "Small 128-bank RX arena must be exactly 24 MiB");
+static_assert(compute_small_ring128_hbm_budget().tx_bytes == 8ULL * 1024ULL * 1024ULL,
+              "Small 128-bank TX arena must be exactly 8 MiB");
+static_assert(compute_small_ring128_hbm_budget().total_bytes == 32ULL * 1024ULL * 1024ULL,
+              "Small 128-bank total HBM budget must be exactly 32 MiB");
+
+struct KsobSmallRingSobLayout {
+    bool     valid           = false;
+    uint32_t min_pool_sobs   = kKsobSmallMinSobPoolSize;
+    uint32_t small_sob_first = 0u;
+    uint32_t small_sob_last  = 0u;
+    uint32_t small_pre_sob   = 0u;
+    std::array<uint16_t, kKsobSmallNumBanks> sob_id{};
+    std::array<uint64_t, kKsobSmallNumBanks> sob_lbw64{};
+    std::array<uint32_t, kKsobSmallNumBanks> sob_lbw27{};
+    std::array<uint32_t, kKsobSmallNumBanks> sob_lbu32{};
+    uint16_t pre_sob_id      = 0u;
+    uint64_t pre_sob_lbw64   = 0ULL;
+    uint32_t pre_sob_lbw27   = 0u;
+    uint32_t pre_sob_lbu32   = 0u;
+    const char* reject_reason = nullptr;
+};
+
+// Pure fail-closed validator & address planner for the dedicated 128-bank small-message SOB slice.
+// Layout inside SM1 `network_gp_sos_2` (base = `pool_base_idx`):
+//   - [0 .. 15]   : 16 low-guard SOBs (CrossStream / Wave)
+//   - [16 .. 31]  : 16 Large-16 RX SOBs
+//   - [32]        : 1 Large-16 pre_sob
+//   - [33 .. 48]  : 16 Large-16 AG SOBs
+//   - [49 .. 176] : 128 Small-128 RX SOBs
+//   - [177]       : 1 Small-128 independent pre_sob
+//   - [size-24 .. size-1] : 24 top-guard SOBs (PChain)
+// Requires `pool_size >= 202`, all IDs <= 8191, same 2048-SOB monitor group, valid LBW27, and no
+// forbidden LBW address.
+inline bool validate_and_plan_small_ring128_sobs(uint32_t sm_dcore,
+                                                 uint32_t pool_base_idx,
+                                                 uint32_t pool_size,
+                                                 KsobSmallRingSobLayout& out) noexcept {
+    out = KsobSmallRingSobLayout{};
+    out.min_pool_sobs = kKsobSmallMinSobPoolSize;
+    if (sm_dcore > banz::inchain_roce::kG2MaxDcoreIndex) {
+        out.reject_reason = "sm_dcore exceeds Gaudi 2 DCORE limit";
+        return false;
+    }
+    if (pool_size < kKsobSmallMinSobPoolSize) {
+        out.reject_reason = "SM1 SOB pool smaller than 202 SOBs required for combined 16+128 rings";
+        return false;
+    }
+    if (pool_base_idx > banz::inchain_roce::kG2MaxSobId) {
+        out.reject_reason = "pool_base_idx exceeds Gaudi 2 SOB ID limit (8191)";
+        return false;
+    }
+    const uint32_t large_sob_first = pool_base_idx + kKsobSobSlotOffset;
+    const uint32_t small_sob_first = large_sob_first + (2u * kKsobNumBanks) + 1u;
+    const uint32_t small_sob_last  = small_sob_first + (kKsobSmallNumBanks - 1u);
+    const uint32_t small_pre_sob   = small_sob_last + 1u;
+    const uint32_t top_guard_start = pool_base_idx + (pool_size - kKsobPchainTopSobs);
+    if (small_pre_sob >= top_guard_start) {
+        out.reject_reason = "small-ring SOB slice overlaps top-24 PChain guard";
+        return false;
+    }
+    if (small_pre_sob > banz::inchain_roce::kG2MaxSobId) {
+        out.reject_reason = "small-ring SOB index exceeds Gaudi 2 8191 SOB ID limit";
+        return false;
+    }
+    if ((large_sob_first >> banz::inchain_roce::kG2SobBankGroupShift) !=
+        (small_pre_sob >> banz::inchain_roce::kG2SobBankGroupShift)) {
+        out.reject_reason = "small-ring SOBs cross 2048-SOB monitor group boundary";
+        return false;
+    }
+
+    for (uint32_t b = 0u; b < kKsobSmallNumBanks; ++b) {
+        const uint16_t sid = static_cast<uint16_t>(small_sob_first + b);
+        out.sob_id[b]      = sid;
+        if (!banz::inchain_roce::compute_sm_sob_addrs(
+                sm_dcore, sid, out.sob_lbw64[b], out.sob_lbw27[b], out.sob_lbu32[b]) ||
+            !banz::inchain_roce::validate_remote_sob_lbw27(out.sob_lbw27[b]) ||
+            out.sob_lbu32[b] == kKsobForbiddenSobLbw) {
+            out               = KsobSmallRingSobLayout{};
+            out.min_pool_sobs = kKsobSmallMinSobPoolSize;
+            out.reject_reason = "invalid or forbidden small-ring RX SOB LBW address";
+            return false;
+        }
+    }
+    out.pre_sob_id = static_cast<uint16_t>(small_pre_sob);
+    if (!banz::inchain_roce::compute_sm_sob_addrs(
+            sm_dcore, out.pre_sob_id, out.pre_sob_lbw64, out.pre_sob_lbw27, out.pre_sob_lbu32) ||
+        !banz::inchain_roce::validate_remote_sob_lbw27(out.pre_sob_lbw27) ||
+        out.pre_sob_lbu32 == kKsobForbiddenSobLbw) {
+        out               = KsobSmallRingSobLayout{};
+        out.min_pool_sobs = kKsobSmallMinSobPoolSize;
+        out.reject_reason = "invalid or forbidden small-ring pre_sob LBW address";
+        return false;
+    }
+
+    out.small_sob_first = small_sob_first;
+    out.small_sob_last  = small_sob_last;
+    out.small_pre_sob   = small_pre_sob;
+    out.valid           = true;
+    return true;
+}
+
+template <uint32_t NBanks>
+struct KsobRingTracking {
+    static_assert((NBanks >= 2u) && ((NBanks & (NBanks - 1u)) == 0u),
+                  "KsobRingTracking bank count must be a power of 2 >= 2");
+    static constexpr uint32_t kNumBanks = NBanks;
+    static constexpr uint32_t kBankMask = NBanks - 1u;
+
+    uint64_t                     ring_call_seq = 0ULL;
+    std::array<uint64_t, NBanks> inflight_target{};
+    std::array<uint64_t, NBanks> inflight_dst_lo{};
+    std::array<uint64_t, NBanks> inflight_dst_hi{};
+    std::array<uint64_t, NBanks> inflight_src_lo{};
+    std::array<uint64_t, NBanks> inflight_src_hi{};
+    std::array<bool, NBanks>     inflight_tx_unsynced{};
+    std::array<uint64_t, NBanks> inflight_call_seq{};
+    std::array<bool, NBanks>     deferred_pending{};
+    std::array<uint64_t, NBanks> bank_cycle{};
+
+    void reset_inflight() noexcept {
+        inflight_target.fill(0ULL);
+        inflight_dst_lo.fill(0ULL);
+        inflight_dst_hi.fill(0ULL);
+        inflight_src_lo.fill(0ULL);
+        inflight_src_hi.fill(0ULL);
+        inflight_tx_unsynced.fill(false);
+        inflight_call_seq.fill(0ULL);
+        deferred_pending.fill(false);
+    }
+
+    void reset_all() noexcept {
+        ring_call_seq = 0ULL;
+        reset_inflight();
+        bank_cycle.fill(0ULL);
+    }
+
+    uint32_t next_bank() const noexcept {
+        return static_cast<uint32_t>(ring_call_seq & kBankMask);
+    }
+
+    bool any_inflight() const noexcept {
+        for (uint32_t b = 0u; b < NBanks; ++b) {
+            if (inflight_target[b] != 0ULL) return true;
+        }
+        return false;
+    }
+
+    bool any_deferred_pending() const noexcept {
+        for (uint32_t b = 0u; b < NBanks; ++b) {
+            if (deferred_pending[b]) return true;
+        }
+        return false;
+    }
+
+    uint64_t max_target() const noexcept {
+        uint64_t tgt = 0ULL;
+        for (uint32_t b = 0u; b < NBanks; ++b) {
+            if (inflight_target[b] > tgt) tgt = inflight_target[b];
+        }
+        return tgt;
+    }
+};
+
+// Common VA/source-overlap hazard scanner using `std::bitset<kKsobMaxBanks>` (`128` bits) so
+// bank indices >= 32 (`32..127`) never shift a 32-bit integer or invoke undefined behavior.
+template <uint32_t NBanks>
+inline void scan_ring_hazards(KsobRingTracking<NBanks>& ring,
+                              KsobRingClass ring_class,
+                              KsobRingClass target_class,
+                              uint32_t target_bank,
+                              uint64_t src_va,
+                              uint64_t src_hi,
+                              uint64_t dst_va,
+                              uint64_t dst_hi,
+                              bool no_host_wait_active,
+                              bool compute_force_order,
+                              bool split_inflight_active,
+                              uint64_t global_call_seq,
+                              uint64_t& self_need_tgt,
+                              uint64_t& alias_need_tgt,
+                              std::bitset<kKsobMaxBanks>& unsynced_src_barrier_mask) noexcept {
+    static_assert(NBanks <= kKsobMaxBanks, "Ring bank count exceeds hazard bitset capacity");
+    for (uint32_t ob = 0u; ob < NBanks; ++ob) {
+        const uint64_t otgt = ring.inflight_target[ob];
+        if (otgt == 0ULL) continue;
+        const bool same_slot = (ring_class == target_class) && (ob == target_bank);
+        if (!no_host_wait_active && !same_slot && otgt > alias_need_tgt) {
+            const uint64_t o_lo = ring.inflight_dst_lo[ob];
+            const uint64_t o_hi = ring.inflight_dst_hi[ob];
+            if (va_ranges_overlap(o_lo, o_hi, src_va, src_hi) ||
+                va_ranges_overlap(o_lo, o_hi, dst_va, dst_hi)) {
+                alias_need_tgt = otgt;
+            }
+        }
+        if (ring.inflight_tx_unsynced[ob] &&
+            va_ranges_overlap(ring.inflight_src_lo[ob], ring.inflight_src_hi[ob], dst_va, dst_hi)) {
+            // On force-ordered compute0, if at least one full-mesh kSob AllReduce (with hardware
+            // FENCE_WAIT across all ranks) has executed strictly between `ob` and `global_call_seq`,
+            // every peer causally completed `ob`'s FENCE_WAIT (proving our requester NIC finished
+            // DMA-reading `ob`'s source VA) strictly before our intervening FENCE_WAIT unblocked.
+            const bool causally_retired =
+                !same_slot && compute_force_order && !split_inflight_active &&
+                (global_call_seq >= ring.inflight_call_seq[ob] + 2ULL);
+            if (causally_retired) {
+                ring.inflight_tx_unsynced[ob] = false;
+            } else {
+                if (same_slot) {
+                    if (otgt > self_need_tgt) self_need_tgt = otgt;
+                } else {
+                    if (otgt > alias_need_tgt) alias_need_tgt = otgt;
+                }
+                unsynced_src_barrier_mask.set(ob);
+            }
+        }
+    }
+}
+
 // Per-collective 4-rank rendezvous mesh exchanging ping-pong RX HBM VAs and 27-bit SOB LBW
 // offsets across ranks, with two-phase unanimous fail-closed consensus and per-bank cross-rank
 // generation barriers preventing premature RDMA writes into peers' active `rx_arena[bank]`.
@@ -601,27 +891,32 @@ struct KsobMesh {
     uint32_t                phase2_arrived = 0u;
     bool                    phase1_all_ok  = true;
     bool                    phase2_all_ok  = true;
-    uint32_t                ref_links             = 0u;
-    size_t                  ref_slot_bytes        = 0u;
-    size_t                  ref_min_bytes         = 0u;
-    size_t                  ref_max_bytes         = 0u;
-    uint32_t                ref_single_link_bytes = 0u;
-    size_t                  ref_rs_ag_min_bytes   = 0u;
-    bool                    ref_rs_ag_ready       = false;
-    size_t                  ref_tx_stage_max_bytes = 0u;
-    bool                    ref_tx_stage_ready    = false;
-    size_t                  ref_bf16_tx_slot_bytes = 0u;
-    bool                    ref_bf16_wire_ready   = false;
+    uint32_t                ref_links               = 0u;
+    size_t                  ref_slot_bytes          = 0u;
+    size_t                  ref_min_bytes           = 0u;
+    size_t                  ref_max_bytes           = 0u;
+    uint32_t                ref_single_link_bytes   = 0u;
+    size_t                  ref_rs_ag_min_bytes     = 0u;
+    bool                    ref_rs_ag_ready         = false;
+    size_t                  ref_tx_stage_max_bytes  = 0u;
+    bool                    ref_tx_stage_ready      = false;
+    size_t                  ref_bf16_tx_slot_bytes  = 0u;
+    bool                    ref_bf16_wire_ready     = false;
+    bool                    ref_small_ring128_ready = false;
     std::string             first_err;
 
-    // rx_bank_va[dst_rank][bank][src_rank]
+    // rx_bank_va[dst_rank][bank][src_rank] (Large-16 ring)
     uint64_t rx_bank_va[kKsobWorldSize][kKsobNumBanks][kKsobWorldSize]{};
+    // small_rx_bank_va[dst_rank][bank][src_rank] (Small-128 ring, 64 KiB/peer/bank)
+    uint64_t small_rx_bank_va[kKsobWorldSize][kKsobSmallNumBanks][kKsobWorldSize]{};
     // bf16_ag_va[dst_rank] (fixed RS+AG BF16 wire destination buffer per rank)
     uint64_t bf16_ag_va[kKsobWorldSize]{};
-    // sob_lbw27[dst_rank][bank] (DirectFullMesh & RS phase)
+    // sob_lbw27[dst_rank][bank] (Large-16 DirectFullMesh & RS phase)
     uint32_t sob_lbw27[kKsobWorldSize][kKsobNumBanks]{};
-    // sob_ag_lbw27[dst_rank][bank] (dedicated AG phase SOB for 2-phase RS+AG)
+    // sob_ag_lbw27[dst_rank][bank] (Large-16 dedicated AG phase SOB for 2-phase RS+AG)
     uint32_t sob_ag_lbw27[kKsobWorldSize][kKsobNumBanks]{};
+    // small_sob_lbw27[dst_rank][bank] (Small-128 disjoint RX SOBs)
+    uint32_t small_sob_lbw27[kKsobWorldSize][kKsobSmallNumBanks]{};
 
     // Sealed once init finishes or aborts so subsequent sessions never collide with an old mesh.
     std::atomic<bool> sealed{false};
@@ -629,31 +924,63 @@ struct KsobMesh {
     // Per-rank monotonic bank completion watermarks, lock-free HW CG early-retirement state,
     // RS+AG peer dst_va rendezvous slots, and runtime diagnostics.
     struct alignas(64) RankSyncSlot {
-        std::array<std::atomic<uint64_t>, kKsobNumBanks> done_cycle{};
+        std::array<std::atomic<uint64_t>, kKsobNumBanks>      done_cycle{};
         // Published inflight completion target for `bank` at cycle `inflight_cycle[bank]`.
         // Allows peer ranks to observe hardware GPU completion of `bank` in ~5 ns via `hw_cg_ctr`
         // without waiting for this rank's CPU thread to enter its next AllReduce.
-        std::array<std::atomic<uint64_t>, kKsobNumBanks> inflight_target{};
-        std::array<std::atomic<uint64_t>, kKsobNumBanks> inflight_cycle{};
-        std::atomic<const volatile uint64_t*>            hw_cg_ctr{nullptr};
-        std::atomic<uint32_t>                            hw_cg_readers{0u};
+        std::array<std::atomic<uint64_t>, kKsobNumBanks>      inflight_target{};
+        std::array<std::atomic<uint64_t>, kKsobNumBanks>      inflight_cycle{};
+        // Independent 128-bank small-message ring synchronization slots.
+        std::array<std::atomic<uint64_t>, kKsobSmallNumBanks> small_done_cycle{};
+        std::array<std::atomic<uint64_t>, kKsobSmallNumBanks> small_inflight_target{};
+        std::array<std::atomic<uint64_t>, kKsobSmallNumBanks> small_inflight_cycle{};
+        std::atomic<const volatile uint64_t*>                 hw_cg_ctr{nullptr};
+        std::atomic<uint32_t>                                 hw_cg_readers{0u};
         struct alignas(64) RsAgSlot {
             std::atomic<uint64_t> dst_va{0ULL};
             std::atomic<uint64_t> numel_elem{0ULL};
             std::atomic<uint64_t> seq{std::numeric_limits<uint64_t>::max()};
         };
-        std::array<RsAgSlot, kKsobNumBanks>              rs_ag_slot{};
-        alignas(64) std::atomic<uint64_t>                call_seq{0ULL};
-        std::atomic<uint64_t>                            last_bytes{0ULL};
-        std::atomic<uint32_t>                            last_bank{0u};
-        std::atomic<uint32_t>                            active_links{0u};
-        std::atomic<uint32_t>                            in_barrier{0u};
+        std::array<RsAgSlot, kKsobNumBanks>                   rs_ag_slot{};
+        alignas(64) std::atomic<uint64_t>                     call_seq{0ULL};
+        std::atomic<uint64_t>                                 last_bytes{0ULL};
+        std::atomic<uint32_t>                                 last_bank{0u};
+        std::atomic<uint32_t>                                 active_links{0u};
+        std::atomic<uint32_t>                                 in_barrier{0u};
     };
     std::array<RankSyncSlot, kKsobWorldSize> rank_sync{};
     alignas(64) std::atomic<bool>            aborted{false};
     alignas(64) std::atomic<int32_t>         abort_rank{-1};
     mutable std::mutex                       abort_mu;
     std::string                              abort_reason;
+
+    static constexpr uint32_t ring_bank_count(KsobRingClass rc) noexcept {
+        return (rc == KsobRingClass::kSmall128) ? kKsobSmallNumBanks : kKsobNumBanks;
+    }
+
+    static std::atomic<uint64_t>& done_cycle_atom(RankSyncSlot& slot,
+                                                  uint32_t bank,
+                                                  KsobRingClass rc) noexcept {
+        return (rc == KsobRingClass::kSmall128) ? slot.small_done_cycle[bank] : slot.done_cycle[bank];
+    }
+
+    static const std::atomic<uint64_t>& done_cycle_atom(const RankSyncSlot& slot,
+                                                        uint32_t bank,
+                                                        KsobRingClass rc) noexcept {
+        return (rc == KsobRingClass::kSmall128) ? slot.small_done_cycle[bank] : slot.done_cycle[bank];
+    }
+
+    static std::atomic<uint64_t>& inflight_target_atom(RankSyncSlot& slot,
+                                                       uint32_t bank,
+                                                       KsobRingClass rc) noexcept {
+        return (rc == KsobRingClass::kSmall128) ? slot.small_inflight_target[bank] : slot.inflight_target[bank];
+    }
+
+    static std::atomic<uint64_t>& inflight_cycle_atom(RankSyncSlot& slot,
+                                                      uint32_t bank,
+                                                      KsobRingClass rc) noexcept {
+        return (rc == KsobRingClass::kSmall128) ? slot.small_inflight_cycle[bank] : slot.inflight_cycle[bank];
+    }
 
     void note_fail_locked(bool& flag, const std::string& msg) {
         flag = false;
@@ -669,6 +996,15 @@ struct KsobMesh {
                 it.store(0ULL, std::memory_order_relaxed);
             }
             for (auto& ic : slot.inflight_cycle) {
+                ic.store(0ULL, std::memory_order_relaxed);
+            }
+            for (auto& dc : slot.small_done_cycle) {
+                dc.store(0ULL, std::memory_order_relaxed);
+            }
+            for (auto& it : slot.small_inflight_target) {
+                it.store(0ULL, std::memory_order_relaxed);
+            }
+            for (auto& ic : slot.small_inflight_cycle) {
                 ic.store(0ULL, std::memory_order_relaxed);
             }
             for (auto& rs : slot.rs_ag_slot) {
@@ -705,40 +1041,49 @@ struct KsobMesh {
     }
 
     // Publishes `rank`'s inflight CG completion target for `bank` at cycle `cycle` (where
-    // `cycle` is the post-increment `bank_cycle_[bank]` that `wait_bank_generation_barrier`
+    // `cycle` is the post-increment `bank_cycle[bank]` that `wait_bank_generation_barrier`
     // will later query). Only called once the final CCB consuming `bank` has been submitted.
-    void publish_bank_inflight(uint32_t rank, uint32_t bank, uint64_t cycle, uint64_t target) noexcept {
-        if (rank >= kKsobWorldSize || bank >= kKsobNumBanks || cycle == 0ULL || target == 0ULL) return;
+    void publish_bank_inflight(uint32_t rank,
+                               uint32_t bank,
+                               uint64_t cycle,
+                               uint64_t target,
+                               KsobRingClass rc = KsobRingClass::kLarge16) noexcept {
+        if (rank >= kKsobWorldSize || bank >= ring_bank_count(rc) || cycle == 0ULL || target == 0ULL) return;
         auto& slot = rank_sync[rank];
-        slot.inflight_cycle[bank].store(0ULL, std::memory_order_release);
-        slot.inflight_target[bank].store(target, std::memory_order_release);
-        slot.inflight_cycle[bank].store(cycle, std::memory_order_release);
+        inflight_cycle_atom(slot, bank, rc).store(0ULL, std::memory_order_release);
+        inflight_target_atom(slot, bank, rc).store(target, std::memory_order_release);
+        inflight_cycle_atom(slot, bank, rc).store(cycle, std::memory_order_release);
     }
 
-    void clear_bank_inflight(uint32_t rank, uint32_t bank) noexcept {
-        if (rank >= kKsobWorldSize || bank >= kKsobNumBanks) return;
+    void clear_bank_inflight(uint32_t rank,
+                             uint32_t bank,
+                             KsobRingClass rc = KsobRingClass::kLarge16) noexcept {
+        if (rank >= kKsobWorldSize || bank >= ring_bank_count(rc)) return;
         auto& slot = rank_sync[rank];
-        slot.inflight_cycle[bank].store(0ULL, std::memory_order_release);
-        slot.inflight_target[bank].store(0ULL, std::memory_order_release);
+        inflight_cycle_atom(slot, bank, rc).store(0ULL, std::memory_order_release);
+        inflight_target_atom(slot, bank, rc).store(0ULL, std::memory_order_release);
     }
 
     // Wait-free ~5 ns hardware check: returns true iff `peer`'s compute0 CG host fence counter
     // has already passed `peer`'s published completion target for `(bank, expected_cycle)`.
-    bool try_observe_peer_hw_bank_done(uint32_t peer, uint32_t bank, uint64_t expected_cycle) noexcept {
-        if (peer >= kKsobWorldSize || bank >= kKsobNumBanks || expected_cycle == 0ULL) return false;
+    bool try_observe_peer_hw_bank_done(uint32_t peer,
+                                       uint32_t bank,
+                                       uint64_t expected_cycle,
+                                       KsobRingClass rc = KsobRingClass::kLarge16) noexcept {
+        if (peer >= kKsobWorldSize || bank >= ring_bank_count(rc) || expected_cycle == 0ULL) return false;
         auto& slot = rank_sync[peer];
         // Pre-check cycle and counter pointer with plain acquire loads before bumping `hw_cg_readers`
         // so spinning threads never cause cross-core LOCK XADD cache-line bouncing.
-        if (slot.inflight_cycle[bank].load(std::memory_order_acquire) != expected_cycle) return false;
+        if (inflight_cycle_atom(slot, bank, rc).load(std::memory_order_acquire) != expected_cycle) return false;
         if (slot.hw_cg_ctr.load(std::memory_order_acquire) == nullptr) return false;
         slot.hw_cg_readers.fetch_add(1u, std::memory_order_seq_cst);
         const volatile uint64_t* ctr = slot.hw_cg_ctr.load(std::memory_order_seq_cst);
         bool done = false;
         if (ctr != nullptr) {
-            const uint64_t cyc1 = slot.inflight_cycle[bank].load(std::memory_order_acquire);
+            const uint64_t cyc1 = inflight_cycle_atom(slot, bank, rc).load(std::memory_order_acquire);
             if (cyc1 == expected_cycle) {
-                const uint64_t tgt = slot.inflight_target[bank].load(std::memory_order_acquire);
-                const uint64_t cyc2 = slot.inflight_cycle[bank].load(std::memory_order_acquire);
+                const uint64_t tgt  = inflight_target_atom(slot, bank, rc).load(std::memory_order_acquire);
+                const uint64_t cyc2 = inflight_cycle_atom(slot, bank, rc).load(std::memory_order_acquire);
                 if (cyc2 == expected_cycle && tgt != 0ULL) {
                     const uint64_t hw_val = __atomic_load_n(ctr, __ATOMIC_ACQUIRE);
                     if (hw_val != 0xFFFFFFFFFFFFFFFFULL && hw_val >= tgt) {
@@ -917,9 +1262,12 @@ struct KsobMesh {
 
     // Monotonically publishes that `rank` has finished local `compute0` consumption of `bank`
     // through cycle `completed_cycle - 1` (`done_cycle[bank] >= completed_cycle`). Idempotent.
-    void mark_bank_done(uint32_t rank, uint32_t bank, uint64_t completed_cycle) noexcept {
-        if (rank >= kKsobWorldSize || bank >= kKsobNumBanks || completed_cycle == 0ULL) return;
-        auto&    atom = rank_sync[rank].done_cycle[bank];
+    void mark_bank_done(uint32_t rank,
+                        uint32_t bank,
+                        uint64_t completed_cycle,
+                        KsobRingClass rc = KsobRingClass::kLarge16) noexcept {
+        if (rank >= kKsobWorldSize || bank >= ring_bank_count(rc) || completed_cycle == 0ULL) return;
+        auto&    atom = done_cycle_atom(rank_sync[rank], bank, rc);
         uint64_t cur  = atom.load(std::memory_order_relaxed);
         while (cur < completed_cycle &&
                !atom.compare_exchange_weak(cur, completed_cycle,
@@ -945,23 +1293,28 @@ struct KsobMesh {
                                            uint32_t bank,
                                            uint64_t expected_cycle,
                                            uint32_t world,
-                                           double timeout_ms) const {
-        const uint32_t w          = std::min<uint32_t>(world, kKsobWorldSize);
-        const uint32_t prev_bank  = (bank + kKsobNumBanks - 1u) & kKsobBankMask;
+                                           double timeout_ms,
+                                           KsobRingClass rc = KsobRingClass::kLarge16) const {
+        const uint32_t w         = std::min<uint32_t>(world, kKsobWorldSize);
+        const uint32_t nbanks    = ring_bank_count(rc);
+        const uint32_t safe_bank = (bank < nbanks) ? bank : 0u;
+        const uint32_t prev_bank = (safe_bank + nbanks - 1u) & (nbanks - 1u);
         std::string msg = "Dsv41KsobAllReduce: timed out after " +
                           std::to_string(static_cast<uint64_t>(timeout_ms)) +
-                          "ms in cross-rank bank generation barrier (rank=" + std::to_string(rank) +
+                          "ms in cross-rank bank generation barrier (ring=" +
+                          std::string(rc == KsobRingClass::kSmall128 ? "small128" : "large16") +
+                          " rank=" + std::to_string(rank) +
                           " bank=" + std::to_string(bank) +
                           " expected_gen=" + std::to_string(expected_cycle) +
                           " observed_bank_gens=[";
         for (uint32_t r = 0u; r < w; ++r) {
             if (r > 0u) msg += ",";
-            msg += std::to_string(rank_sync[r].done_cycle[bank].load(std::memory_order_acquire));
+            msg += std::to_string(done_cycle_atom(rank_sync[r], safe_bank, rc).load(std::memory_order_acquire));
         }
         msg += "] prev_bank_gens=[";
         for (uint32_t r = 0u; r < w; ++r) {
             if (r > 0u) msg += ",";
-            msg += std::to_string(rank_sync[r].done_cycle[prev_bank].load(std::memory_order_acquire));
+            msg += std::to_string(done_cycle_atom(rank_sync[r], prev_bank, rc).load(std::memory_order_acquire));
         }
         msg += "] call_seqs=[";
         for (uint32_t r = 0u; r < w; ++r) {
@@ -1002,11 +1355,16 @@ struct KsobMesh {
                                       uint64_t bank_cycle,
                                       uint32_t world,
                                       double timeout_ms,
-                                      std::string* err = nullptr) {
-        if (bank >= kKsobNumBanks || world == 0u || world > kKsobWorldSize || rank >= world) {
+                                      std::string* err = nullptr,
+                                      KsobRingClass rc = KsobRingClass::kLarge16,
+                                      bool* out_waited = nullptr) {
+        if (out_waited != nullptr) *out_waited = false;
+        const uint32_t nbanks = ring_bank_count(rc);
+        if (bank >= nbanks || world == 0u || world > kKsobWorldSize || rank >= world) {
             const std::string msg =
                 "Dsv41KsobAllReduce: invalid rank/bank/world in bank barrier (rank=" +
                 std::to_string(rank) + " bank=" + std::to_string(bank) +
+                " nbanks=" + std::to_string(nbanks) +
                 " world=" + std::to_string(world) + ")";
             signal_abort(rank, msg);
             if (err != nullptr) *err = msg;
@@ -1018,14 +1376,14 @@ struct KsobMesh {
         }
         if (bank_cycle == 0ULL) return true;
 
-        mark_bank_done(rank, bank, bank_cycle);
+        mark_bank_done(rank, bank, bank_cycle, rc);
 
         auto all_peers_ready = [&]() noexcept -> bool {
             for (uint32_t r = 0u; r < world; ++r) {
-                if (rank_sync[r].done_cycle[bank].load(std::memory_order_acquire) >= bank_cycle) {
+                if (done_cycle_atom(rank_sync[r], bank, rc).load(std::memory_order_acquire) >= bank_cycle) {
                     continue;
                 }
-                if (try_observe_peer_hw_bank_done(r, bank, bank_cycle)) {
+                if (try_observe_peer_hw_bank_done(r, bank, bank_cycle, rc)) {
                     continue;
                 }
                 return false;
@@ -1034,6 +1392,7 @@ struct KsobMesh {
         };
 
         if (!all_peers_ready()) {
+            if (out_waited != nullptr) *out_waited = true;
             rank_sync[rank].in_barrier.store(1u, std::memory_order_relaxed);
             struct BarrierGuard {
                 std::atomic<uint32_t>& flag;
@@ -1062,7 +1421,7 @@ struct KsobMesh {
                 } else if ((++spins & 0x3Fu) == 0u &&
                            std::chrono::steady_clock::now() >= deadline) {
                     const std::string msg =
-                        format_barrier_diagnostics(rank, bank, bank_cycle, world, clamped_ms);
+                        format_barrier_diagnostics(rank, bank, bank_cycle, world, clamped_ms, rc);
                     std::fprintf(stderr, "[ERROR] %s\n", msg.c_str());
                     std::fflush(stderr);
                     signal_abort(rank, msg);
@@ -1135,6 +1494,7 @@ struct KsobCcbKey {
     uint8_t  bank         = 0u;
     uint8_t  active_links = 0u;
     uint8_t  flags        = 0u; // bit 0: tx_sync, bit 1: pre_sig_fence, bit 2: split, bit 3: rs_ag, bit 4: cold_icache, bit 5: tx_stage
+    uint8_t  ring_class   = 0u; // 0: Large-16 ring, 1: Small-128 ring
     uint64_t src_va       = 0ULL;
     uint64_t dst_va       = 0ULL;
     size_t   numel        = 0u;
@@ -1142,8 +1502,8 @@ struct KsobCcbKey {
 
     bool operator==(const KsobCcbKey& o) const noexcept {
         return is_fp32 == o.is_fp32 && bank == o.bank && active_links == o.active_links &&
-               flags == o.flags && src_va == o.src_va && dst_va == o.dst_va &&
-               numel == o.numel && kernel_epoch == o.kernel_epoch;
+               flags == o.flags && ring_class == o.ring_class && src_va == o.src_va &&
+               dst_va == o.dst_va && numel == o.numel && kernel_epoch == o.kernel_epoch;
     }
 };
 
@@ -1153,7 +1513,8 @@ struct KsobCcbKeyHash {
         const uint64_t tag = static_cast<uint64_t>(k.is_fp32) |
                              (static_cast<uint64_t>(k.bank) << 8u) |
                              (static_cast<uint64_t>(k.active_links) << 16u) |
-                             (static_cast<uint64_t>(k.flags) << 24u);
+                             (static_cast<uint64_t>(k.flags) << 24u) |
+                             (static_cast<uint64_t>(k.ring_class) << 32u);
         const uint64_t vs[5] = {tag, k.src_va, k.dst_va, static_cast<uint64_t>(k.numel), k.kernel_epoch};
         for (uint64_t v : vs) {
             h ^= v;
@@ -1181,43 +1542,61 @@ struct KsobEndpoint {
     uint64_t                    peer_rx_va[kKsobNumBanks]{};
     uint32_t                    peer_sob_lbw27[kKsobNumBanks]{};
     uint32_t                    peer_sob_ag_lbw27[kKsobNumBanks]{};
+    uint64_t                    small_peer_rx_va[kKsobSmallNumBanks]{};
+    uint32_t                    small_peer_sob_lbw27[kKsobSmallNumBanks]{};
 };
 
 struct KsobSyncHw {
-    bool                                  ready                 = false;
-    uint32_t                              sm_dcore              = 1u;
-    uint64_t                              sm_base_addr          = 0ULL;
+    bool                                  ready                       = false;
+    uint32_t                              sm_dcore                    = 1u;
+    uint64_t                              sm_base_addr                = 0ULL;
+    uint32_t                              sob_pool_size               = 0u;
     uint16_t                              sob_id[kKsobNumBanks]{};
     uint64_t                              sob_lbw64[kKsobNumBanks]{};
     uint32_t                              sob_lbw27[kKsobNumBanks]{};
     uint32_t                              sob_lbu32[kKsobNumBanks]{};
     // Dedicated AllGather-phase SOBs for 2-phase in-chain RS+AG.
-    bool                                  sob_ag_ready          = false;
+    bool                                  sob_ag_ready                = false;
     uint16_t                              sob_ag_id[kKsobNumBanks]{};
     uint64_t                              sob_ag_lbw64[kKsobNumBanks]{};
     uint32_t                              sob_ag_lbw27[kKsobNumBanks]{};
     uint32_t                              sob_ag_lbu32[kKsobNumBanks]{};
-    uint16_t                              mon_id                = 0u;
+    // Dedicated 128-bank small-message ring SOBs + independent pre_sig fence.
+    bool                                  small_ring_ready            = false;
+    uint16_t                              small_sob_id[kKsobSmallNumBanks]{};
+    uint64_t                              small_sob_lbw64[kKsobSmallNumBanks]{};
+    uint32_t                              small_sob_lbw27[kKsobSmallNumBanks]{};
+    uint32_t                              small_sob_lbu32[kKsobSmallNumBanks]{};
+    bool                                  small_pre_sig_ready         = false;
+    uint16_t                              small_pre_sob_id            = 0u;
+    uint64_t                              small_pre_sob_lbw64         = 0ULL;
+    uint32_t                              small_pre_sob_lbw27         = 0u;
+    uint32_t                              small_pre_sob_lbu32         = 0u;
+    void*                                 small_pre_sig_scal_buf      = nullptr;
+    uint64_t                              small_pre_sig_exec_dev_va   = 0ULL;
+    uint32_t                              small_pre_sig_dyn_core_addr = 0u;
+    const char*                           small_ring_reject_reason    = nullptr;
+    uint16_t                              mon_id                      = 0u;
     banz::inchain_roce::SmMonitorRegAddrs mon_addrs{};
-    uint32_t                              mon_arm_lbu32         = 0u;
-    uint64_t                              sched_dccm_mq         = 0ULL;
-    uint8_t                               fence_id              = kKsobFenceId;
+    uint32_t                              mon_arm_lbu32               = 0u;
+    uint64_t                              sched_dccm_mq               = 0ULL;
+    uint8_t                               fence_id                    = kKsobFenceId;
     // Hardware Engine-to-Scheduler pre_sig fence resources (zero-host-wait compute0 ordering).
-    bool                                  pre_sig_ready         = false;
-    uint16_t                              pre_sob_id            = 0u;
-    uint64_t                              pre_sob_lbw64         = 0ULL;
-    uint32_t                              pre_sob_lbw27         = 0u;
-    uint32_t                              pre_sob_lbu32         = 0u;
-    void*                                 pre_sig_scal_buf      = nullptr;
-    void*                                 pre_sig_owner_scal    = nullptr;
-    uint64_t                              pre_sig_owner_id      = 0ULL;
-    uint64_t                              pre_sig_exec_dev_va   = 0ULL;
-    uint32_t                              pre_sig_dyn_core_addr = 0u;
+    bool                                  pre_sig_ready               = false;
+    uint16_t                              pre_sob_id                  = 0u;
+    uint64_t                              pre_sob_lbw64               = 0ULL;
+    uint32_t                              pre_sob_lbw27               = 0u;
+    uint32_t                              pre_sob_lbu32               = 0u;
+    void*                                 pre_sig_scal_buf            = nullptr;
+    void*                                 pre_sig_owner_scal          = nullptr;
+    uint64_t                              pre_sig_owner_id            = 0ULL;
+    uint64_t                              pre_sig_exec_dev_va         = 0ULL;
+    uint32_t                              pre_sig_dyn_core_addr       = 0u;
     // Hardware compute-EDMA TX staging verified on silicon (copies src_va -> tx_bank[bank]
     // with wr_comp -> pre_sob before doorbells, enabling RX-only wait_target = n_active).
-    bool                                  tx_stage_ready        = false;
+    bool                                  tx_stage_ready              = false;
     // Direct ~5 ns host-mapped compute0 CG completion counter for non-blocking bank retirement.
-    const volatile uint64_t*              cg_host_fence_ctr     = nullptr;
+    const volatile uint64_t*              cg_host_fence_ctr           = nullptr;
 };
 
 struct KsobTxStageEcbSpec {
@@ -1894,20 +2273,29 @@ public:
     void     set_step_no_host_wait(bool allow) noexcept { step_no_host_wait_ = allow; }
     bool     pre_sig_fence_ready() const noexcept { return sync_hw_.pre_sig_ready; }
     bool     has_split_inflight() const noexcept { return split_inflight_active_; }
+    bool     small_ring128_requested() const noexcept { return small_ring128_requested_; }
+    bool     small_ring128_active() const noexcept { return ready() && small_ring128_active_; }
     bool     has_inflight() const noexcept {
         if (split_inflight_active_ || has_inflight_ || inflight_target_ != 0ULL) return true;
-        for (uint32_t b = 0u; b < kKsobNumBanks; ++b) {
-            if (bank_inflight_target_[b] != 0ULL) return true;
-        }
+        if (large_ring_.any_inflight()) return true;
+        if (small_ring128_active_ && small_ring_.any_inflight()) return true;
         return false;
     }
     uint64_t calls_completed() const noexcept { return call_seq_; }
-    KsobFusedReduceStats step_fused_stats() const noexcept { return step_fused_stats_; }
-    KsobFusedReduceStats total_fused_stats() const noexcept { return total_fused_stats_; }
-    void reset_step_fused_stats() noexcept { step_fused_stats_ = KsobFusedReduceStats{}; }
+    uint64_t large_calls_completed() const noexcept { return large_ring_.ring_call_seq; }
+    uint64_t small_calls_completed() const noexcept { return small_ring_.ring_call_seq; }
+    KsobFusedReduceStats   step_fused_stats() const noexcept { return step_fused_stats_; }
+    KsobFusedReduceStats   total_fused_stats() const noexcept { return total_fused_stats_; }
+    KsobRingTelemetryStats step_ring_telemetry() const noexcept { return step_ring_telemetry_; }
+    KsobRingTelemetryStats ring_telemetry() const noexcept { return ring_telemetry_; }
+    void reset_step_ring_telemetry() noexcept { step_ring_telemetry_ = KsobRingTelemetryStats{}; }
+    void reset_step_fused_stats() noexcept {
+        step_fused_stats_    = KsobFusedReduceStats{};
+        step_ring_telemetry_ = KsobRingTelemetryStats{};
+    }
 
-    // Logs a one-time-per-bucket Direct-RX Fused Reduce summary on rank 0 so silicon logs
-    // prove exact fusion counts (e.g. `rows=6 fused=80/80 (mixer=40 moe=40)`).
+    // Logs a one-time-per-bucket Direct-RX Fused Reduce + ring telemetry summary on rank 0 so
+    // silicon logs prove exact fusion counts and zero-wait ring wrap statistics.
     void log_step_fused_stats_once(uint32_t rows, uint32_t expected_total = 0u) {
         if (rank_ != 0u || rows == 0u) return;
         const uint32_t denom = (expected_total > 0u)
@@ -1921,18 +2309,32 @@ public:
         }
         logged_fused_rows_.push_back(rows);
         std::fprintf(stderr,
-                     "[INFO] dsv41 roce_ksob fused_reduce: rows=%u fused=%u/%u (mixer=%u moe=%u)\n",
+                     "[INFO] dsv41 roce_ksob fused_reduce: rows=%u fused=%u/%u (mixer=%u moe=%u) "
+                     "small_ring128=%d ring_wrap_waits=%llu small_calls=%llu large_calls=%llu "
+                     "alias_waits=%llu db_fifo_waits=%llu\n",
                      rows,
                      step_fused_stats_.fused_total,
                      denom,
                      step_fused_stats_.fused_mixer,
-                     step_fused_stats_.fused_moe);
+                     step_fused_stats_.fused_moe,
+                     small_ring128_active_ ? 1 : 0,
+                     static_cast<unsigned long long>(step_ring_telemetry_.ring_wrap_waits),
+                     static_cast<unsigned long long>(step_ring_telemetry_.small_ring_calls),
+                     static_cast<unsigned long long>(step_ring_telemetry_.large_ring_calls),
+                     static_cast<unsigned long long>(step_ring_telemetry_.alias_waits),
+                     static_cast<unsigned long long>(step_ring_telemetry_.db_fifo_waits));
     }
     uint64_t bank_inflight_target(uint32_t bank) const noexcept {
-        return bank < kKsobNumBanks ? bank_inflight_target_[bank] : 0ULL;
+        return bank < kKsobNumBanks ? large_ring_.inflight_target[bank] : 0ULL;
     }
     uint64_t bank_cycle(uint32_t bank) const noexcept {
-        return bank < kKsobNumBanks ? bank_cycle_[bank] : 0ULL;
+        return bank < kKsobNumBanks ? large_ring_.bank_cycle[bank] : 0ULL;
+    }
+    uint64_t small_bank_inflight_target(uint32_t bank) const noexcept {
+        return bank < kKsobSmallNumBanks ? small_ring_.inflight_target[bank] : 0ULL;
+    }
+    uint64_t small_bank_cycle(uint32_t bank) const noexcept {
+        return bank < kKsobSmallNumBanks ? small_ring_.bank_cycle[bank] : 0ULL;
     }
 
     bool supports_payload(size_t bytes) const noexcept {
@@ -2003,9 +2405,11 @@ public:
         tx_stage_max_bytes_     = roce_ksob_tx_stage_max_bytes();
         fused_reduce_enabled_   = roce_ksob_fused_reduce_on();
         fused_reduce_max_bytes_ = roce_ksob_fused_reduce_max_bytes();
-        bf16_wire_enabled_      = roce_ksob_ffn_ar_bf16_on();
-        warm_icache_            = roce_ksob_warm_icache_on();
-        step_no_host_wait_      = true;
+        bf16_wire_enabled_       = roce_ksob_ffn_ar_bf16_on();
+        warm_icache_             = roce_ksob_warm_icache_on();
+        small_ring128_requested_ = roce_ksob_small_ring128_on();
+        small_ring128_active_    = false;
+        step_no_host_wait_       = true;
         min_bytes_              = roce_ksob_min_bytes();
         single_link_bytes_      = roce_ksob_single_link_bytes();
 
@@ -2048,6 +2452,10 @@ public:
             phase1_ok && bf16_wire_enabled_ && sync_hw_.pre_sig_ready && card.compute_force_order() &&
             bf16_kernel_.valid() && bf16_tx_slot_bytes_ > 0u && local_bf16_tx_va_[0] != 0ULL &&
             (!local_rs_ag_ready || (bf16_rs_src_va_ != 0ULL && bf16_rs_ag_va_ != 0ULL));
+        const bool local_small_ring128_ready =
+            phase1_ok && small_ring128_requested_ && small_ring128_local_ready_ &&
+            sync_hw_.small_ring_ready && sync_hw_.small_pre_sig_ready &&
+            small_rx_arena_.valid() && small_tx_arena_.valid() && card.compute_force_order();
 
         // Phase 1 rendezvous: publish RX bank VAs & SOB LBW27s and wait for all 4 ranks.
         bool all_p1_ok = false;
@@ -2055,17 +2463,18 @@ public:
             std::unique_lock<std::mutex> lock(mesh->mu);
             if (phase1_ok) {
                 if (mesh->ref_links == 0u) {
-                    mesh->ref_links              = provisioned_links_;
-                    mesh->ref_slot_bytes         = rx_slot_bytes_;
-                    mesh->ref_min_bytes          = min_bytes_;
-                    mesh->ref_max_bytes          = max_bytes_;
-                    mesh->ref_single_link_bytes  = single_link_bytes_;
-                    mesh->ref_rs_ag_min_bytes    = rs_ag_min_bytes_;
-                    mesh->ref_rs_ag_ready        = local_rs_ag_ready;
-                    mesh->ref_tx_stage_max_bytes = tx_slot_bytes_;
-                    mesh->ref_tx_stage_ready     = local_tx_stage_ready;
-                    mesh->ref_bf16_tx_slot_bytes = bf16_tx_slot_bytes_;
-                    mesh->ref_bf16_wire_ready    = local_bf16_wire_ready;
+                    mesh->ref_links               = provisioned_links_;
+                    mesh->ref_slot_bytes          = rx_slot_bytes_;
+                    mesh->ref_min_bytes           = min_bytes_;
+                    mesh->ref_max_bytes           = max_bytes_;
+                    mesh->ref_single_link_bytes   = single_link_bytes_;
+                    mesh->ref_rs_ag_min_bytes     = rs_ag_min_bytes_;
+                    mesh->ref_rs_ag_ready         = local_rs_ag_ready;
+                    mesh->ref_tx_stage_max_bytes  = tx_slot_bytes_;
+                    mesh->ref_tx_stage_ready      = local_tx_stage_ready;
+                    mesh->ref_bf16_tx_slot_bytes  = bf16_tx_slot_bytes_;
+                    mesh->ref_bf16_wire_ready     = local_bf16_wire_ready;
+                    mesh->ref_small_ring128_ready = local_small_ring128_ready;
                 } else if (mesh->ref_links != provisioned_links_ ||
                            mesh->ref_slot_bytes != rx_slot_bytes_ ||
                            mesh->ref_min_bytes != min_bytes_ ||
@@ -2077,9 +2486,10 @@ public:
                     phase1_ok = false;
                     local_err = "Cross-rank mismatch in kSob links, rx_slot_bytes, min/max_bytes, single_link_bytes, rs_ag_min_bytes, tx_stage_max_bytes, or bf16_tx_slot_bytes";
                 } else {
-                    mesh->ref_rs_ag_ready     = mesh->ref_rs_ag_ready && local_rs_ag_ready;
-                    mesh->ref_tx_stage_ready  = mesh->ref_tx_stage_ready && local_tx_stage_ready;
-                    mesh->ref_bf16_wire_ready = mesh->ref_bf16_wire_ready && local_bf16_wire_ready;
+                    mesh->ref_rs_ag_ready         = mesh->ref_rs_ag_ready && local_rs_ag_ready;
+                    mesh->ref_tx_stage_ready      = mesh->ref_tx_stage_ready && local_tx_stage_ready;
+                    mesh->ref_bf16_wire_ready     = mesh->ref_bf16_wire_ready && local_bf16_wire_ready;
+                    mesh->ref_small_ring128_ready = mesh->ref_small_ring128_ready && local_small_ring128_ready;
                 }
             }
             if (phase1_ok) {
@@ -2089,6 +2499,14 @@ public:
                     mesh->sob_ag_lbw27[rank][b] = sync_hw_.sob_ag_ready ? sync_hw_.sob_ag_lbw27[b] : 0u;
                     for (uint32_t sr = 0u; sr < kKsobWorldSize; ++sr) {
                         mesh->rx_bank_va[rank][b][sr] = local_rx_va_[b][sr];
+                    }
+                }
+                if (local_small_ring128_ready) {
+                    for (uint32_t b = 0u; b < kKsobSmallNumBanks; ++b) {
+                        mesh->small_sob_lbw27[rank][b] = sync_hw_.small_sob_lbw27[b];
+                        for (uint32_t sr = 0u; sr < kKsobWorldSize; ++sr) {
+                            mesh->small_rx_bank_va[rank][b][sr] = local_small_rx_va_[b][sr];
+                        }
                     }
                 }
             } else {
@@ -2108,11 +2526,25 @@ public:
             }
             all_p1_ok = arrived && mesh->phase1_all_ok;
             if (all_p1_ok) {
-                rs_ag_ready_     = mesh->ref_rs_ag_ready;
-                tx_stage_ready_  = mesh->ref_tx_stage_ready;
-                bf16_wire_ready_ = mesh->ref_bf16_wire_ready;
+                rs_ag_ready_          = mesh->ref_rs_ag_ready;
+                tx_stage_ready_       = mesh->ref_tx_stage_ready;
+                bf16_wire_ready_      = mesh->ref_bf16_wire_ready;
+                small_ring128_active_ = mesh->ref_small_ring128_ready;
             }
             if (!all_p1_ok && local_err.empty()) local_err = mesh->first_err;
+        }
+        if (all_p1_ok && !small_ring128_active_) {
+            // Another rank fell back to 16-bank ring: release local small-ring HBM cleanly.
+            if (small_tx_arena_.valid()) {
+                card.free_hbm(small_tx_arena_);
+                small_tx_arena_ = ::ge::HbmAlloc{};
+            }
+            if (small_rx_arena_.valid()) {
+                card.free_hbm(small_rx_arena_);
+                small_rx_arena_ = ::ge::HbmAlloc{};
+            }
+            local_small_rx_va_ = {};
+            local_small_tx_va_.fill(0ULL);
         }
 
         // Phase 2: bind peer RX VAs & peer SOB LBW27s from shared mesh, validate strictly, then vote.
@@ -2161,23 +2593,40 @@ public:
         call_seq_              = 0ULL;
         icache_primed_[0]      = false;
         icache_primed_[1]      = false;
-        bank_inflight_target_.fill(0ULL);
-        bank_inflight_dst_lo_.fill(0ULL);
-        bank_inflight_dst_hi_.fill(0ULL);
-        bank_inflight_src_lo_.fill(0ULL);
-        bank_inflight_src_hi_.fill(0ULL);
-        bank_inflight_tx_unsynced_.fill(false);
-        bank_inflight_call_seq_.fill(0ULL);
-        bank_deferred_pending_.fill(false);
-        bank_cycle_.fill(0ULL);
+        large_ring_.reset_all();
+        small_ring_.reset_all();
         invalidate_hot_ccb_cache();
         clear_rs_ag_dst_cache();
-        fam_stats_         = ksob_detail::KsobFamStats{};
-        step_fused_stats_  = KsobFusedReduceStats{};
-        total_fused_stats_ = KsobFusedReduceStats{};
+        fam_stats_           = ksob_detail::KsobFamStats{};
+        step_fused_stats_    = KsobFusedReduceStats{};
+        total_fused_stats_   = KsobFusedReduceStats{};
+        step_ring_telemetry_ = KsobRingTelemetryStats{};
+        ring_telemetry_      = KsobRingTelemetryStats{};
         logged_fused_rows_.clear();
         if (sync_hw_.cg_host_fence_ctr != nullptr) {
             mesh->attach_hw_cg_ctr(rank_, sync_hw_.cg_host_fence_ctr);
+        }
+        if (rank_ == 0u && small_ring128_requested_) {
+            if (small_ring128_active_) {
+                std::fprintf(stderr,
+                             "[INFO] dsv41 roce_ksob small_ring128=ACTIVE "
+                             "(banks=%u slot=%zuB rx_tx_hbm=32MiB sobs=[%u..%u]+pre=%u pool=%u)\n",
+                             kKsobSmallNumBanks,
+                             kKsobSmallSlotBytes,
+                             static_cast<unsigned>(sync_hw_.small_sob_id[0]),
+                             static_cast<unsigned>(sync_hw_.small_sob_id[kKsobSmallNumBanks - 1u]),
+                             static_cast<unsigned>(sync_hw_.small_pre_sob_id),
+                             sync_hw_.sob_pool_size);
+            } else {
+                std::fprintf(stderr,
+                             "[WARN] dsv41 roce_ksob small_ring128=FALLBACK_16 "
+                             "(pool=%u min_req=%u reason=%s)\n",
+                             sync_hw_.sob_pool_size,
+                             kKsobSmallMinSobPoolSize,
+                             sync_hw_.small_ring_reject_reason != nullptr
+                                 ? sync_hw_.small_ring_reject_reason
+                                 : "cross-rank/wq/hbm guard");
+            }
         }
         return true;
     }
@@ -2355,14 +2804,8 @@ public:
         if (card_ == nullptr || !card_->is_open() || card_->poisoned()) {
             has_inflight_    = false;
             inflight_target_ = 0ULL;
-            bank_inflight_target_.fill(0ULL);
-            bank_inflight_dst_lo_.fill(0ULL);
-            bank_inflight_dst_hi_.fill(0ULL);
-            bank_inflight_src_lo_.fill(0ULL);
-            bank_inflight_src_hi_.fill(0ULL);
-            bank_inflight_tx_unsynced_.fill(false);
-            bank_inflight_call_seq_.fill(0ULL);
-            bank_deferred_pending_.fill(false);
+            large_ring_.reset_inflight();
+            small_ring_.reset_inflight();
             const std::string msg = "wait_inflight: card is closed or poisoned";
             if (mesh_ != nullptr) mesh_->signal_abort(rank_, msg);
             poisoned_        = true;
@@ -2377,27 +2820,37 @@ public:
         if (!card_->wait_compute_cg(tgt, timeout_ms, &werr)) {
             has_inflight_    = false;
             inflight_target_ = 0ULL;
-            bank_inflight_target_.fill(0ULL);
-            bank_inflight_dst_lo_.fill(0ULL);
-            bank_inflight_dst_hi_.fill(0ULL);
-            bank_inflight_src_lo_.fill(0ULL);
-            bank_inflight_src_hi_.fill(0ULL);
-            bank_inflight_tx_unsynced_.fill(false);
-            bank_inflight_call_seq_.fill(0ULL);
-            bank_deferred_pending_.fill(false);
+            large_ring_.reset_inflight();
+            small_ring_.reset_inflight();
             const std::string msg = "wait_inflight: " + werr;
             if (mesh_ != nullptr) mesh_->signal_abort(rank_, msg);
             poisoned_ = true;
             if (err != nullptr) *err = werr;
             return false;
         }
-        bank_deferred_pending_.fill(false);
+        large_ring_.deferred_pending.fill(false);
+        small_ring_.deferred_pending.fill(false);
         retire_inflight_up_to(tgt);
         return true;
     }
 
     // Releases all cached PreparedLaunches, multi-bank RX HBM buffers, and loaded reduce kernels.
     void clear() noexcept {
+        if (rank_ == 0u && ready_ &&
+            (ring_telemetry_.small_ring_calls > 0ULL || ring_telemetry_.large_ring_calls > 0ULL)) {
+            std::fprintf(stderr,
+                         "[INFO] dsv41 roce_ksob ring_summary: small_ring128=%d "
+                         "small_calls=%llu large_calls=%llu ring_wrap_waits=%llu "
+                         "alias_waits=%llu db_fifo_waits=%llu reuse_checks=%llu cache_misses=%llu\n",
+                         small_ring128_active_ ? 1 : 0,
+                         static_cast<unsigned long long>(ring_telemetry_.small_ring_calls),
+                         static_cast<unsigned long long>(ring_telemetry_.large_ring_calls),
+                         static_cast<unsigned long long>(ring_telemetry_.ring_wrap_waits),
+                         static_cast<unsigned long long>(ring_telemetry_.alias_waits),
+                         static_cast<unsigned long long>(ring_telemetry_.db_fifo_waits),
+                         static_cast<unsigned long long>(ring_telemetry_.bank_reuse_checks),
+                         static_cast<unsigned long long>(ring_telemetry_.ccb_cache_misses));
+        }
         if (split_inflight_active_ && mesh_ != nullptr) {
             mesh_->signal_abort(rank_, "clear: split kSob allreduce was never finished");
         }
@@ -2411,7 +2864,8 @@ public:
             }
             std::string werr;
             if (card_->wait_compute_cg(tgt, 2000.0, &werr)) {
-                bank_deferred_pending_.fill(false);
+                large_ring_.deferred_pending.fill(false);
+                small_ring_.deferred_pending.fill(false);
                 retire_inflight_up_to(tgt);
             } else if (mesh_ != nullptr) {
                 mesh_->signal_abort(rank_, "clear: wait_compute_cg failed: " + werr);
@@ -2426,25 +2880,22 @@ public:
         split_inflight_tok_.reset();
         has_inflight_    = false;
         inflight_target_ = 0ULL;
-        bank_inflight_target_.fill(0ULL);
-        bank_inflight_dst_lo_.fill(0ULL);
-        bank_inflight_dst_hi_.fill(0ULL);
-        bank_inflight_src_lo_.fill(0ULL);
-        bank_inflight_src_hi_.fill(0ULL);
-        bank_inflight_tx_unsynced_.fill(false);
-        bank_inflight_call_seq_.fill(0ULL);
-        bank_deferred_pending_.fill(false);
-        bank_cycle_.fill(0ULL);
+        large_ring_.reset_all();
+        small_ring_.reset_all();
         invalidate_hot_ccb_cache();
         clear_rs_ag_dst_cache();
-        fam_stats_         = ksob_detail::KsobFamStats{};
-        step_fused_stats_  = KsobFusedReduceStats{};
-        total_fused_stats_ = KsobFusedReduceStats{};
+        fam_stats_           = ksob_detail::KsobFamStats{};
+        step_fused_stats_    = KsobFusedReduceStats{};
+        total_fused_stats_   = KsobFusedReduceStats{};
+        step_ring_telemetry_ = KsobRingTelemetryStats{};
+        ring_telemetry_      = KsobRingTelemetryStats{};
         logged_fused_rows_.clear();
 
         free_all_cached_entries_locked();
         free_pre_sig_scal_buf_locked();
         if (card_ != nullptr && card_->is_open()) {
+            if (small_tx_arena_.valid()) card_->free_hbm(small_tx_arena_);
+            if (small_rx_arena_.valid()) card_->free_hbm(small_rx_arena_);
             if (bf16_rs_arena_.valid()) card_->free_hbm(bf16_rs_arena_);
             if (bf16_tx_arena_.valid()) card_->free_hbm(bf16_tx_arena_);
             if (tx_arena_.valid()) card_->free_hbm(tx_arena_);
@@ -2453,7 +2904,10 @@ public:
             if (bf16_kernel_.text_alloc.valid()) card_->free_hbm(bf16_kernel_.text_alloc);
         }
         ccb_cache_.clear();
+        small_ccb_cache_.clear();
         endpoints_.clear();
+        small_tx_arena_    = ::ge::HbmAlloc{};
+        small_rx_arena_    = ::ge::HbmAlloc{};
         bf16_rs_arena_     = ::ge::HbmAlloc{};
         bf16_tx_arena_     = ::ge::HbmAlloc{};
         tx_arena_          = ::ge::HbmAlloc{};
@@ -2463,6 +2917,8 @@ public:
         sync_hw_           = ksob_detail::KsobSyncHw{};
         local_rx_va_       = {};
         local_tx_va_       = {};
+        local_small_rx_va_ = {};
+        local_small_tx_va_ = {};
         local_bf16_tx_va_  = {};
         peer_bf16_ag_va_   = {};
         bf16_rs_src_va_    = 0ULL;
@@ -2481,25 +2937,28 @@ public:
         min_bytes_         = 0u;
         max_bytes_         = 0u;
         single_link_bytes_ = kKsobDefaultSingleLinkBytes;
-        has_rwq_                = false;
-        no_host_wait_           = true;
-        no_host_wait_max_bytes_ = kKsobDefaultNoHostWaitMaxBytes;
-        rs_ag_enabled_          = true;
-        rs_ag_ready_            = false;
-        rs_ag_min_bytes_        = kKsobDefaultRsAgMinBytes;
+        has_rwq_                 = false;
+        no_host_wait_            = true;
+        no_host_wait_max_bytes_  = kKsobDefaultNoHostWaitMaxBytes;
+        rs_ag_enabled_           = true;
+        rs_ag_ready_             = false;
+        rs_ag_min_bytes_         = kKsobDefaultRsAgMinBytes;
         rs_ag_dst_cache_enabled_ = true;
-        tx_stage_enabled_       = true;
-        tx_stage_ready_         = false;
-        tx_stage_max_bytes_     = kKsobDefaultTxStageMaxBytes;
-        fused_reduce_enabled_   = true;
-        fused_reduce_max_bytes_ = kKsobDefaultFusedReduceMaxBytes;
-        bf16_wire_enabled_      = true;
-        bf16_wire_ready_        = false;
-        warm_icache_            = true;
-        icache_primed_[0]       = false;
-        icache_primed_[1]       = false;
-        step_no_host_wait_      = true;
-        last_observed_cg_       = 0ULL;
+        tx_stage_enabled_        = true;
+        tx_stage_ready_          = false;
+        tx_stage_max_bytes_      = kKsobDefaultTxStageMaxBytes;
+        fused_reduce_enabled_    = true;
+        fused_reduce_max_bytes_  = kKsobDefaultFusedReduceMaxBytes;
+        bf16_wire_enabled_       = true;
+        bf16_wire_ready_         = false;
+        warm_icache_             = true;
+        small_ring128_requested_   = false;
+        small_ring128_local_ready_ = false;
+        small_ring128_active_      = false;
+        icache_primed_[0]        = false;
+        icache_primed_[1]        = false;
+        step_no_host_wait_       = true;
+        last_observed_cg_        = 0ULL;
         cached_epoch_      = 0ULL;
         cache_tick_        = 0ULL;
         call_seq_          = 0ULL;
@@ -2540,6 +2999,7 @@ private:
         endpoints_.reserve((kKsobWorldSize - 1u) * links);
         uint32_t seen_nic_mask   = 0u;
         bool     all_rwq_present = true;
+        uint32_t min_ep_wq_depth = std::numeric_limits<uint32_t>::max();
 
         // Link-major, cyclic ring-rotated peer order: every time slot sends a 1-to-1 permutation
         // across all 4 cards (zero 3-to-1 receiver incast) while keeping link 0 contiguous for
@@ -2614,12 +3074,13 @@ private:
                 ep.fifo_ci_ptr      = ps->fifo_ci_cpu
                                           ? reinterpret_cast<const volatile uint32_t*>(ps->fifo_ci_cpu)
                                           : nullptr;
+                if (ep.wq_depth < min_ep_wq_depth) min_ep_wq_depth = ep.wq_depth;
                 endpoints_.push_back(ep);
             }
         }
 
-        // 2. Initialize compute0 SM1 SOB[0..kKsobNumBanks-1] + monitor + two-pass hardware hygiene.
-        if (!init_hardware_sync(card, sync_hw_, err)) {
+        // 2. Initialize compute0 SM1 SOB[0..kKsobNumBanks-1] + monitor + optional small-128 SOB slice.
+        if (!init_hardware_sync(card, sync_hw_, small_ring128_requested_, err)) {
             return false;
         }
 
@@ -2714,6 +3175,56 @@ private:
                 if (bf16_rs_arena_.valid()) {
                     bf16_rs_src_va_ = bf16_rs_arena_.dev_va;
                     bf16_rs_ag_va_  = bf16_rs_arena_.dev_va + rs_chunk_b;
+                }
+            }
+        }
+
+        // 4c. Optional dedicated 128-bank small-message (<= 64 KiB) ring HBM arenas:
+        //     RX (`128 * 3 * 64 KiB = 24 MiB`) + TX (`128 * 64 KiB = 8 MiB`) = `32 MiB` global HBM.
+        //     Fail-closed: any SOB pool/WQ depth/allocation guard failure keeps `small_ring128_local_ready_ = false`
+        //     so callers transparently fall back to the 16-bank large ring with zero crash.
+        small_ring128_local_ready_ = false;
+        local_small_rx_va_         = {};
+        local_small_tx_va_.fill(0ULL);
+        if (small_ring128_requested_) {
+            if (!sync_hw_.small_ring_ready || !sync_hw_.small_pre_sig_ready) {
+                if (sync_hw_.small_ring_reject_reason == nullptr) {
+                    sync_hw_.small_ring_reject_reason = "small-ring SOBs or pre_sig fence unavailable";
+                }
+            } else if (min_ep_wq_depth < kKsobSmallMinWqDepth) {
+                sync_hw_.small_ring_reject_reason = "QP wq_depth < 256 insufficient for 128-bank small ring";
+            } else if (!card.compute_force_order()) {
+                sync_hw_.small_ring_reject_reason = "compute0 force_order required for 128-bank small ring";
+            } else {
+                const auto budget = ksob_detail::compute_small_ring128_hbm_budget();
+                std::string s_rx_err;
+                std::string s_tx_err;
+                ::ge::HbmAlloc s_rx = card.alloc_hbm(budget.rx_bytes, &s_rx_err);
+                ::ge::HbmAlloc s_tx = s_rx.valid() ? card.alloc_hbm(budget.tx_bytes, &s_tx_err) : ::ge::HbmAlloc{};
+                if (s_rx.valid() && s_tx.valid()) {
+                    small_rx_arena_ = s_rx;
+                    small_tx_arena_ = s_tx;
+                    for (uint32_t b = 0u; b < kKsobSmallNumBanks; ++b) {
+                        uint32_t peer_slot = 0u;
+                        for (uint32_t sr = 0u; sr < kKsobWorldSize; ++sr) {
+                            if (sr == rank) {
+                                local_small_rx_va_[b][sr] = 0ULL;
+                            } else {
+                                const uint64_t idx = static_cast<uint64_t>(b) * kNumPeerSlots + peer_slot;
+                                local_small_rx_va_[b][sr] =
+                                    small_rx_arena_.dev_va + idx * static_cast<uint64_t>(kKsobSmallSlotBytes);
+                                ++peer_slot;
+                            }
+                        }
+                        local_small_tx_va_[b] =
+                            small_tx_arena_.dev_va +
+                            static_cast<uint64_t>(b) * static_cast<uint64_t>(kKsobSmallSlotBytes);
+                    }
+                    small_ring128_local_ready_ = true;
+                } else {
+                    if (s_tx.valid()) card.free_hbm(s_tx);
+                    if (s_rx.valid()) card.free_hbm(s_rx);
+                    sync_hw_.small_ring_reject_reason = "alloc_hbm failed for 32 MiB small-ring RX/TX arenas";
                 }
             }
         }
@@ -2979,39 +3490,48 @@ private:
         ::ge::ScalApiTable api{};
         bool api_loaded = false;
         bool can_free_scal_buf = false;
-        if (card_->scal_handle() == sync_hw_.pre_sig_owner_scal &&
-            card_->scal_instance_id() == sync_hw_.pre_sig_owner_id) {
-            for (const auto& kv : ccb_cache_) {
+        auto probe_scal_free = [&](const auto& cache) {
+            if (api_loaded) return;
+            for (const auto& kv : cache) {
                 if (kv.second.tx_stage_scal_buf != nullptr) {
                     api_loaded = ::ge::load_scal_api(api, nullptr);
                     can_free_scal_buf = (api_loaded && api.scal_free_buffer != nullptr);
                     break;
                 }
             }
+        };
+        if (card_->scal_handle() == sync_hw_.pre_sig_owner_scal &&
+            card_->scal_instance_id() == sync_hw_.pre_sig_owner_id) {
+            probe_scal_free(ccb_cache_);
+            probe_scal_free(small_ccb_cache_);
         }
 #endif
-        for (auto& kv : ccb_cache_) {
-            if (kv.second.pl_reduce.valid()) {
-                card_->free_prepared_launch(kv.second.pl_reduce);
-            }
-            if (kv.second.pl_cast_in.valid()) {
-                card_->free_prepared_launch(kv.second.pl_cast_in);
-            }
-            if (kv.second.pl_cast_out.valid()) {
-                card_->free_prepared_launch(kv.second.pl_cast_out);
-            }
-#if defined(__unix__)
-            if (kv.second.tx_stage_scal_buf != nullptr) {
-                if (can_free_scal_buf) {
-                    using FnFreeBufInt = int (*)(void*);
-                    (void)reinterpret_cast<FnFreeBufInt>(api.scal_free_buffer)(kv.second.tx_stage_scal_buf);
+        auto free_cache = [&](auto& cache) {
+            for (auto& kv : cache) {
+                if (kv.second.pl_reduce.valid()) {
+                    card_->free_prepared_launch(kv.second.pl_reduce);
                 }
-                kv.second.tx_stage_scal_buf = nullptr;
-            }
+                if (kv.second.pl_cast_in.valid()) {
+                    card_->free_prepared_launch(kv.second.pl_cast_in);
+                }
+                if (kv.second.pl_cast_out.valid()) {
+                    card_->free_prepared_launch(kv.second.pl_cast_out);
+                }
+#if defined(__unix__)
+                if (kv.second.tx_stage_scal_buf != nullptr) {
+                    if (can_free_scal_buf) {
+                        using FnFreeBufInt = int (*)(void*);
+                        (void)reinterpret_cast<FnFreeBufInt>(api.scal_free_buffer)(kv.second.tx_stage_scal_buf);
+                    }
+                    kv.second.tx_stage_scal_buf = nullptr;
+                }
 #else
-            kv.second.tx_stage_scal_buf = nullptr;
+                kv.second.tx_stage_scal_buf = nullptr;
 #endif
-        }
+            }
+        };
+        free_cache(ccb_cache_);
+        free_cache(small_ccb_cache_);
 #if defined(__unix__)
         if (api_loaded) {
             ::ge::unload_scal_api(api);
@@ -3029,16 +3549,22 @@ private:
 
     void free_pre_sig_scal_buf_locked() noexcept {
         free_scal_buf_locked(sync_hw_.pre_sig_scal_buf);
-        sync_hw_.pre_sig_owner_scal    = nullptr;
-        sync_hw_.pre_sig_owner_id      = 0ULL;
-        sync_hw_.pre_sig_exec_dev_va   = 0ULL;
-        sync_hw_.pre_sig_dyn_core_addr = 0u;
-        sync_hw_.pre_sig_ready         = false;
-        sync_hw_.tx_stage_ready        = false;
+        free_scal_buf_locked(sync_hw_.small_pre_sig_scal_buf);
+        sync_hw_.pre_sig_owner_scal          = nullptr;
+        sync_hw_.pre_sig_owner_id            = 0ULL;
+        sync_hw_.pre_sig_exec_dev_va         = 0ULL;
+        sync_hw_.pre_sig_dyn_core_addr       = 0u;
+        sync_hw_.pre_sig_ready               = false;
+        sync_hw_.small_pre_sig_exec_dev_va   = 0ULL;
+        sync_hw_.small_pre_sig_dyn_core_addr = 0u;
+        sync_hw_.small_pre_sig_ready         = false;
+        sync_hw_.small_ring_ready            = false;
+        sync_hw_.tx_stage_ready              = false;
     }
 
     static bool init_hardware_sync(::ge::DirectScalCard& card,
                                    ksob_detail::KsobSyncHw& out,
+                                   bool want_small_ring128,
                                    std::string& err) {
         out = ksob_detail::KsobSyncHw{};
         if (!card.is_open() || card.scal_handle() == nullptr) {
@@ -3046,6 +3572,7 @@ private:
             return false;
         }
 #if !defined(__unix__)
+        (void)want_small_ring128;
         err = "init_hardware_sync: requires Linux Gaudi libscal.so";
         return false;
 #else
@@ -3134,9 +3661,12 @@ private:
         }
         out.sm_dcore      = spi.smIndex;
         out.sm_base_addr  = expected_sm_base;
+        out.sob_pool_size = spi.size;
         out.mon_id        = static_cast<uint16_t>(mon);
         out.sched_dccm_mq = cinfo.dccm_message_queue_address;
         out.fence_id      = kKsobFenceId;
+        out.pre_sig_owner_scal = scal;
+        out.pre_sig_owner_id   = card.scal_instance_id();
 
         for (uint32_t b = 0u; b < kKsobNumBanks; ++b) {
             out.sob_id[b] = static_cast<uint16_t>(sob_first + b);
@@ -3404,6 +3934,93 @@ private:
             }
         }
 
+        // Pass 2b & 3b (optional dedicated 128-bank small-message ring SOBs + independent pre_sig):
+        // Validates `spi.size >= 202`, same 2048-SOB monitor group, `<= 8191`, and every LBW27/LBU32;
+        // zeroes all 128 small RX SOBs + independent `small_pre_sob`, then runs a live silicon
+        // round-trip on `small_pre_sig`. Any failure falls back cleanly (`small_ring_ready = false`).
+        if (want_small_ring128) {
+            ksob_detail::KsobSmallRingSobLayout small_layout{};
+            if (!ksob_detail::validate_and_plan_small_ring128_sobs(
+                    spi.smIndex, spi.baseIdx, spi.size, small_layout)) {
+                out.small_ring_reject_reason = small_layout.reject_reason;
+            } else {
+                // Pass 2b: Zero all 128 small RX SOBs + independent small pre_sob.
+                ::ge::CommandStreamBuilder ccb_s;
+                ccb_s.set_command_alignment(card.compute_cmd_align());
+                ccb_s.emit_alloc_barrier_v2(static_cast<uint8_t>(card.compute_cg_index()),
+                                            card.compute_barrier_target_all(), all_grps, 4u, true, true, 1u);
+                for (uint32_t b = 0u; b < kKsobSmallNumBanks; ++b) {
+                    ccb_s.emit_lbw_write(small_layout.sob_lbu32[b], 0u);
+                }
+                ccb_s.emit_lbw_write(small_layout.pre_sob_lbu32, 0u);
+                ccb_s.emit_dispatch_barrier(all_grps, 4u);
+                ccb_s.pad_to_256();
+                uint64_t stgt = 0ULL;
+                std::string serr;
+                if (ccb_s.has_error() ||
+                    !card.submit_compute_ccb(ccb_s.bytes(), &stgt, nullptr, &serr) ||
+                    !card.wait_compute_cg(stgt, 2000.0, &serr)) {
+                    out.small_ring_reject_reason = "small-ring Pass 2b SOB zeroing failed";
+                } else {
+                    for (uint32_t b = 0u; b < kKsobSmallNumBanks; ++b) {
+                        out.small_sob_id[b]    = small_layout.sob_id[b];
+                        out.small_sob_lbw64[b] = small_layout.sob_lbw64[b];
+                        out.small_sob_lbw27[b] = small_layout.sob_lbw27[b];
+                        out.small_sob_lbu32[b] = small_layout.sob_lbu32[b];
+                    }
+                    out.small_pre_sob_id    = small_layout.pre_sob_id;
+                    out.small_pre_sob_lbw64 = small_layout.pre_sob_lbw64;
+                    out.small_pre_sob_lbw27 = small_layout.pre_sob_lbw27;
+                    out.small_pre_sob_lbu32 = small_layout.pre_sob_lbu32;
+
+                    // Pass 3b: Stage & silicon round-trip independent small_pre_sig TPC ECB.
+                    const uint32_t n_tpcs = std::max<uint32_t>(1u, std::min<uint32_t>(card.tpc_completions(), 24u));
+                    std::vector<uint8_t> secb_img;
+                    void*    s_exec_buf  = nullptr;
+                    uint64_t s_exec_va   = 0ULL;
+                    uint32_t s_dyn_core  = 0u;
+                    if (banz::inchain_roce::build_ksob_pre_signal_tpc_ecb(
+                            n_tpcs, out.small_pre_sob_lbw64, secb_img, nullptr) &&
+                        stage_ecb_image_to_scal_buf(card, secb_img, s_exec_buf, s_exec_va, s_dyn_core)) {
+                        const uint8_t tpc_only[1] = {::ge::kScalGroupTpc};
+                        ::ge::CommandStreamBuilder ccb_p;
+                        ccb_p.set_command_alignment(card.compute_cmd_align());
+                        ccb_p.emit_alloc_barrier_v2(static_cast<uint8_t>(card.compute_cg_index()),
+                                                    card.compute_barrier_target_all(), all_grps, 4u, true, true, 1u);
+                        ccb_p.emit_update_recipe_base0(s_exec_va, tpc_only, 1u);
+                        ccb_p.emit_dispatch_ecb_v3(::ge::kScalGroupTpc, s_dyn_core,
+                                                   /*static_chunks=*/1u, /*single_static=*/true,
+                                                   /*single_dynamic=*/true, /*eng_off_chunks=*/0u);
+                        const uint32_t sp_arm = ::ge::make_g2_mon_arm(out.small_pre_sob_id, 1u, false);
+                        ccb_p.emit_lbw_write(out.mon_arm_lbu32, sp_arm, false, 0u, 0u);
+                        ccb_p.emit_fence_wait(out.fence_id, 1u);
+                        ccb_p.emit_lbw_write(out.small_pre_sob_lbu32, 0u, false, 0u, 0u);
+                        ccb_p.emit_dispatch_barrier(all_grps, 4u);
+                        ccb_p.pad_to_256();
+                        uint64_t ptgt = 0ULL;
+                        std::string perr;
+                        if (!ccb_p.has_error() &&
+                            card.submit_compute_ccb(ccb_p.bytes(), &ptgt, nullptr, &perr) &&
+                            card.wait_compute_cg(ptgt, 2000.0, &perr)) {
+                            out.small_pre_sig_scal_buf      = s_exec_buf;
+                            out.small_pre_sig_exec_dev_va   = s_exec_va;
+                            out.small_pre_sig_dyn_core_addr = s_dyn_core;
+                            out.small_pre_sig_ready         = true;
+                            out.small_ring_ready            = true;
+                        } else {
+                            if (api.scal_free_buffer != nullptr && s_exec_buf != nullptr) {
+                                using FnFreeBuf = int (*)(void*);
+                                (void)reinterpret_cast<FnFreeBuf>(api.scal_free_buffer)(s_exec_buf);
+                            }
+                            out.small_ring_reject_reason = "small-ring Pass 3b pre_sig self-test failed";
+                        }
+                    } else {
+                        out.small_ring_reject_reason = "small-ring Pass 3b pre_sig ECB staging failed";
+                    }
+                }
+            }
+        }
+
         // Direct ~5 ns compute0 CG host fence counter for non-blocking bank retirement &
         // cross-rank hardware GPU completion observation (eliminating CPU-skew barrier stalls).
         {
@@ -3492,6 +4109,35 @@ private:
                     }
                 }
             }
+            if (small_ring128_active_) {
+                for (uint32_t b = 0u; b < kKsobSmallNumBanks; ++b) {
+                    ep.small_peer_rx_va[b]     = mesh.small_rx_bank_va[p][b][self_rank];
+                    ep.small_peer_sob_lbw27[b] = mesh.small_sob_lbw27[p][b];
+                    if (ep.small_peer_rx_va[b] == 0ULL ||
+                        !banz::inchain_roce::validate_remote_sob_lbw27(ep.small_peer_sob_lbw27[b])) {
+                        err = "bind_peer_targets_from_mesh: invalid peer small-ring RX VA or SOB LBW27";
+                        return false;
+                    }
+                    // Verify strict disjointness from all Large-16 RX and AG SOBs.
+                    for (uint32_t lb = 0u; lb < kKsobNumBanks; ++lb) {
+                        if (ep.small_peer_sob_lbw27[b] == ep.peer_sob_lbw27[lb] ||
+                            (rs_ag_ready_ && ep.small_peer_sob_lbw27[b] == ep.peer_sob_ag_lbw27[lb])) {
+                            err = "bind_peer_targets_from_mesh: small-ring SOB collides with large-ring SOB";
+                            return false;
+                        }
+                    }
+                }
+                for (uint32_t a = 0u; a < kKsobSmallNumBanks; ++a) {
+                    for (uint32_t b = a + 1u; b < kKsobSmallNumBanks; ++b) {
+                        if (ep.small_peer_rx_va[a] == ep.small_peer_rx_va[b] ||
+                            ep.small_peer_sob_lbw27[a] == ep.small_peer_sob_lbw27[b]) {
+                            err = "bind_peer_targets_from_mesh: aliased small-ring banks on peer " +
+                                  std::to_string(p);
+                            return false;
+                        }
+                    }
+                }
+            }
         }
         if (bf16_wire_ready_ && rs_ag_ready_) {
             for (uint32_t r = 0u; r < kKsobWorldSize; ++r) {
@@ -3515,12 +4161,19 @@ private:
                 }
             }
         }
+        for (auto& dtype_row : small_hot_ccb_) {
+            for (auto& mode_row : dtype_row) {
+                for (auto& slot : mode_row) {
+                    slot = ksob_detail::KsobHotCacheSlot{};
+                }
+            }
+        }
     }
 
     uint64_t max_inflight_target() const noexcept {
-        uint64_t tgt = inflight_target_;
-        for (uint32_t b = 0u; b < kKsobNumBanks; ++b) {
-            if (bank_inflight_target_[b] > tgt) tgt = bank_inflight_target_[b];
+        uint64_t tgt = std::max(inflight_target_, large_ring_.max_target());
+        if (small_ring128_active_) {
+            tgt = std::max(tgt, small_ring_.max_target());
         }
         return tgt;
     }
@@ -3540,10 +4193,8 @@ private:
     }
 
     bool has_pending_deferred_banks() const noexcept {
-        for (uint32_t b = 0u; b < kKsobNumBanks; ++b) {
-            if (bank_deferred_pending_[b]) return true;
-        }
-        return false;
+        return large_ring_.any_deferred_pending() ||
+               (small_ring128_active_ && small_ring_.any_deferred_pending());
     }
 
     // Populates canonical rank-order (`rank_va[0..world-1]`, where `rank_va[rank_] == src_va`)
@@ -3551,21 +4202,23 @@ private:
     void fill_deferred_reduce_info(uint32_t bank,
                                    uint64_t src_va,
                                    bool is_bf16,
+                                   bool is_small_ring,
                                    DeferredReduceInfo& out) const noexcept {
         out.reset();
-        out.active     = true;
-        out.is_bf16    = is_bf16;
-        out.world      = world_size_;
-        out.local_rank = rank_;
-        out.n_peers    = (world_size_ > 0u) ? (world_size_ - 1u) : 0u;
-        out.bank       = bank;
-        out.src_va     = src_va;
-        uint32_t pi    = 0u;
+        out.active        = true;
+        out.is_bf16       = is_bf16;
+        out.world         = world_size_;
+        out.local_rank    = rank_;
+        out.n_peers       = (world_size_ > 0u) ? (world_size_ - 1u) : 0u;
+        out.bank          = bank;
+        out.src_va        = src_va;
+        out.is_small_ring = is_small_ring;
+        uint32_t pi       = 0u;
         for (uint32_t r = 0u; r < world_size_ && r < kKsobWorldSize; ++r) {
             if (r == rank_) {
                 out.rank_va[r] = src_va;
             } else {
-                const uint64_t rva = local_rx_va_[bank][r];
+                const uint64_t rva = is_small_ring ? local_small_rx_va_[bank][r] : local_rx_va_[bank][r];
                 out.rank_va[r] = rva;
                 if (pi < 7u) out.peer_va[pi++] = rva;
             }
@@ -3577,43 +4230,57 @@ private:
     // `ordering_target`, guaranteeing peers never reuse that bank before the consumer finishes.
     void promote_pending_deferred_banks(uint64_t ordering_target) noexcept {
         if (ordering_target == 0ULL) return;
-        for (uint32_t b = 0u; b < kKsobNumBanks; ++b) {
-            if (!bank_deferred_pending_[b]) continue;
-            bank_deferred_pending_[b] = false;
-            if (bank_inflight_target_[b] < ordering_target) {
-                bank_inflight_target_[b] = ordering_target;
+        auto promote_ring = [&](auto& ring, KsobRingClass rc) noexcept {
+            for (uint32_t b = 0u; b < ring.kNumBanks; ++b) {
+                if (!ring.deferred_pending[b]) continue;
+                ring.deferred_pending[b] = false;
+                if (ring.inflight_target[b] < ordering_target) {
+                    ring.inflight_target[b] = ordering_target;
+                }
+                if (mesh_ != nullptr) {
+                    mesh_->publish_bank_inflight(rank_, b, ring.bank_cycle[b], ring.inflight_target[b], rc);
+                }
             }
-            if (mesh_ != nullptr) {
-                mesh_->publish_bank_inflight(rank_, b, bank_cycle_[b], bank_inflight_target_[b]);
-            }
+        };
+        promote_ring(large_ring_, KsobRingClass::kLarge16);
+        if (small_ring128_active_) {
+            promote_ring(small_ring_, KsobRingClass::kSmall128);
         }
     }
 
     void retire_inflight_up_to(uint64_t completed_target) noexcept {
         bool any_left = false;
-        for (uint32_t b = 0u; b < kKsobNumBanks; ++b) {
-            // Never retire an active split-kicked bank until `finish_allreduce_async` submits
-            // its Wait+Reduce (and AG) CCB and that finish target completes, and never retire a
-            // deferred-reduce bank until its consumer TPC is ordered behind a subsequent target!
-            if ((split_inflight_active_ && b == split_inflight_tok_.bank) ||
-                bank_deferred_pending_[b]) {
-                any_left = true;
-                continue;
-            }
-            if (bank_inflight_target_[b] != 0ULL && bank_inflight_target_[b] <= completed_target) {
-                bank_inflight_target_[b]      = 0ULL;
-                bank_inflight_dst_lo_[b]      = 0ULL;
-                bank_inflight_dst_hi_[b]      = 0ULL;
-                bank_inflight_src_lo_[b]      = 0ULL;
-                bank_inflight_src_hi_[b]      = 0ULL;
-                bank_inflight_tx_unsynced_[b] = false;
-                bank_inflight_call_seq_[b]    = 0ULL;
-                if (mesh_ != nullptr) {
-                    mesh_->mark_bank_done(rank_, b, bank_cycle_[b]);
-                    mesh_->clear_bank_inflight(rank_, b);
+        const KsobRingClass split_rc =
+            split_inflight_tok_.is_small_ring ? KsobRingClass::kSmall128 : KsobRingClass::kLarge16;
+        auto retire_ring = [&](auto& ring, KsobRingClass rc) noexcept {
+            for (uint32_t b = 0u; b < ring.kNumBanks; ++b) {
+                // Never retire an active split-kicked bank until `finish_allreduce_async` submits
+                // its Wait+Reduce (and AG) CCB and that finish target completes, and never retire a
+                // deferred-reduce bank until its consumer TPC is ordered behind a subsequent target!
+                if ((split_inflight_active_ && split_rc == rc && b == split_inflight_tok_.bank) ||
+                    ring.deferred_pending[b]) {
+                    any_left = true;
+                    continue;
                 }
+                if (ring.inflight_target[b] != 0ULL && ring.inflight_target[b] <= completed_target) {
+                    ring.inflight_target[b]      = 0ULL;
+                    ring.inflight_dst_lo[b]      = 0ULL;
+                    ring.inflight_dst_hi[b]      = 0ULL;
+                    ring.inflight_src_lo[b]      = 0ULL;
+                    ring.inflight_src_hi[b]      = 0ULL;
+                    ring.inflight_tx_unsynced[b] = false;
+                    ring.inflight_call_seq[b]    = 0ULL;
+                    if (mesh_ != nullptr) {
+                        mesh_->mark_bank_done(rank_, b, ring.bank_cycle[b], rc);
+                        mesh_->clear_bank_inflight(rank_, b, rc);
+                    }
+                }
+                if (ring.inflight_target[b] != 0ULL) any_left = true;
             }
-            if (bank_inflight_target_[b] != 0ULL) any_left = true;
+        };
+        retire_ring(large_ring_, KsobRingClass::kLarge16);
+        if (small_ring128_active_) {
+            retire_ring(small_ring_, KsobRingClass::kSmall128);
         }
         if (!split_inflight_active_ && inflight_target_ != 0ULL && inflight_target_ <= completed_target) {
             inflight_target_ = 0ULL;
@@ -3632,7 +4299,8 @@ private:
             }
             std::string werr;
             if (card_->wait_compute_cg(tgt, 2000.0, &werr)) {
-                bank_deferred_pending_.fill(false);
+                large_ring_.deferred_pending.fill(false);
+                small_ring_.deferred_pending.fill(false);
                 retire_inflight_up_to(tgt);
             } else {
                 if (mesh_ != nullptr) {
@@ -3643,20 +4311,15 @@ private:
         }
         has_inflight_    = split_inflight_active_;
         inflight_target_ = 0ULL;
-        bank_inflight_target_.fill(0ULL);
-        bank_inflight_dst_lo_.fill(0ULL);
-        bank_inflight_dst_hi_.fill(0ULL);
-        bank_inflight_src_lo_.fill(0ULL);
-        bank_inflight_src_hi_.fill(0ULL);
-        bank_inflight_tx_unsynced_.fill(false);
-        bank_inflight_call_seq_.fill(0ULL);
-        bank_deferred_pending_.fill(false);
+        large_ring_.reset_inflight();
+        small_ring_.reset_inflight();
         icache_primed_[0] = false;
         icache_primed_[1] = false;
         invalidate_hot_ccb_cache();
         clear_rs_ag_dst_cache();
         free_all_cached_entries_locked();
         ccb_cache_.clear();
+        small_ccb_cache_.clear();
     }
 
     // Returns true when an FP32 collective should run over in-chain BF16 wire transport.
@@ -3799,14 +4462,18 @@ private:
                 active_links = banz::inchain_roce::select_adaptive_links_per_peer(
                     static_cast<uint32_t>(c_wire_bytes), provisioned_links_, single_link_bytes_);
             }
+            const bool chunk_small_ring =
+                ksob_detail::select_ksob_small_ring128(wire_bytes64, chunk_rs_ag, small_ring128_active_);
+            const size_t eff_tx_slot = chunk_small_ring ? kKsobSmallSlotBytes : tx_slot_bytes_;
             const bool chunk_tx_stage =
                 !use_bf16_wire && !eff_defer && !chunk_rs_ag && effective_tx_sync &&
                 tx_stage_enabled_ && tx_stage_ready_ &&
-                tx_slot_bytes_ > 0u && c_wire_bytes <= tx_slot_bytes_;
-            for (uint32_t bank = 0u; bank < kKsobNumBanks; ++bank) {
-                if (get_or_compile_ccb(is_fp32, use_bf16_wire, bank, active_links, effective_tx_sync,
-                                       c_pre_sig, c_split, chunk_rs_ag, chunk_tx_stage, need_cold,
-                                       eff_defer, c_src, c_dst, chunk_elems, err) == nullptr) {
+                eff_tx_slot > 0u && c_wire_bytes <= eff_tx_slot;
+            const uint32_t nbanks = chunk_small_ring ? kKsobSmallNumBanks : kKsobNumBanks;
+            for (uint32_t bank = 0u; bank < nbanks; ++bank) {
+                if (get_or_compile_ccb(is_fp32, use_bf16_wire, chunk_small_ring, bank, active_links,
+                                       effective_tx_sync, c_pre_sig, c_split, chunk_rs_ag, chunk_tx_stage,
+                                       need_cold, eff_defer, c_src, c_dst, chunk_elems, err) == nullptr) {
                     return false;
                 }
             }
@@ -3834,6 +4501,7 @@ private:
 
     ksob_detail::KsobCachedCcb* get_or_compile_ccb(bool is_fp32,
                                                    bool is_bf16_wire,
+                                                   bool is_small_ring,
                                                    uint32_t bank,
                                                    uint32_t active_links,
                                                    bool effective_tx_sync,
@@ -3848,6 +4516,15 @@ private:
                                                    size_t numel,
                                                    std::string* err,
                                                    double timeout_ms = 2000.0) {
+        if (is_small_ring) {
+            if (!small_ring128_active_ || bank >= kKsobSmallNumBanks || is_rs_ag) {
+                if (err != nullptr) *err = "get_or_compile_ccb: invalid small-ring bank or RS+AG combination";
+                return nullptr;
+            }
+        } else if (bank >= kKsobNumBanks) {
+            if (err != nullptr) *err = "get_or_compile_ccb: large-ring bank index out of range";
+            return nullptr;
+        }
         const uint64_t epoch = card_->kernel_epoch();
         if (epoch != cached_epoch_) {
             if (split_inflight_active_) {
@@ -3866,32 +4543,37 @@ private:
             static_cast<uint8_t>(bank),
             static_cast<uint8_t>(active_links),
             flags,
+            static_cast<uint8_t>(is_small_ring ? 1u : 0u),
             src_va,
             dst_va,
             numel,
             epoch
         };
-        auto& hot = hot_ccb_[is_fp32 ? 1u : 0u][is_split ? 1u : 0u][bank];
+        auto& active_cache    = is_small_ring ? small_ccb_cache_ : ccb_cache_;
+        const size_t max_cap  = is_small_ring ? kKsobSmallMaxCachedCcbs : kKsobMaxCachedCcbs;
+        auto& hot = is_small_ring
+                        ? small_hot_ccb_[is_fp32 ? 1u : 0u][is_split ? 1u : 0u][bank]
+                        : hot_ccb_[is_fp32 ? 1u : 0u][is_split ? 1u : 0u][bank];
         if (hot.entry != nullptr && hot.key == key) {
             hot.entry->last_use = ++cache_tick_;
             return hot.entry;
         }
-        if (auto it = ccb_cache_.find(key); it != ccb_cache_.end()) {
+        if (auto it = active_cache.find(key); it != active_cache.end()) {
             it->second.last_use = ++cache_tick_;
             hot.key             = key;
             hot.entry           = &it->second;
             return &it->second;
         }
 
-        if (ccb_cache_.size() >= kKsobMaxCachedCcbs) {
+        if (active_cache.size() >= max_cap) {
             if (split_inflight_active_) {
                 if (err != nullptr) *err = "get_or_compile_ccb: cannot evict CCB cache during active split kick";
                 return nullptr;
             }
             // Drain any in-flight CCB before evicting LRU entry so no active CCB loses its ECB.
             if (has_inflight() && !wait_inflight(timeout_ms, err)) return nullptr;
-            auto victim = ccb_cache_.begin();
-            for (auto vit = ccb_cache_.begin(); vit != ccb_cache_.end(); ++vit) {
+            auto victim = active_cache.begin();
+            for (auto vit = active_cache.begin(); vit != active_cache.end(); ++vit) {
                 if (vit->second.last_use < victim->second.last_use) victim = vit;
             }
             if (victim->second.pl_reduce.valid()) {
@@ -3906,11 +4588,28 @@ private:
             if (victim->second.tx_stage_scal_buf != nullptr) {
                 free_scal_buf_locked(victim->second.tx_stage_scal_buf);
             }
-            ccb_cache_.erase(victim);
+            active_cache.erase(victim);
             invalidate_hot_ccb_cache();
         }
 
-        if (is_bf16_wire && (!is_fp32 || !bf16_wire_ready_ || is_tx_staged || !sync_hw_.pre_sig_ready)) {
+        const bool     class_pre_sig_ready   = is_small_ring ? sync_hw_.small_pre_sig_ready : sync_hw_.pre_sig_ready;
+        const uint16_t class_pre_sob_id      = is_small_ring ? sync_hw_.small_pre_sob_id : sync_hw_.pre_sob_id;
+        const uint64_t class_pre_sob_lbw64   = is_small_ring ? sync_hw_.small_pre_sob_lbw64 : sync_hw_.pre_sob_lbw64;
+        const uint32_t class_pre_sob_lbu32   = is_small_ring ? sync_hw_.small_pre_sob_lbu32 : sync_hw_.pre_sob_lbu32;
+        const uint64_t class_pre_exec_va     = is_small_ring ? sync_hw_.small_pre_sig_exec_dev_va : sync_hw_.pre_sig_exec_dev_va;
+        const uint32_t class_pre_dyn_core    = is_small_ring ? sync_hw_.small_pre_sig_dyn_core_addr : sync_hw_.pre_sig_dyn_core_addr;
+        const uint16_t class_bank_sob_id     = is_small_ring ? sync_hw_.small_sob_id[bank] : sync_hw_.sob_id[bank];
+        const uint32_t class_bank_sob_lbu32  = is_small_ring ? sync_hw_.small_sob_lbu32[bank] : sync_hw_.sob_lbu32[bank];
+        const size_t   class_rx_slot_bytes   = is_small_ring ? kKsobSmallSlotBytes : rx_slot_bytes_;
+        const size_t   class_tx_slot_bytes   = is_small_ring ? kKsobSmallSlotBytes : tx_slot_bytes_;
+        const size_t   class_bf16_tx_bytes   = is_small_ring ? kKsobSmallSlotBytes : bf16_tx_slot_bytes_;
+        const uint64_t class_tx_va           = is_small_ring ? local_small_tx_va_[bank] : local_tx_va_[bank];
+        const uint64_t class_bf16_tx_va      = is_small_ring ? local_small_tx_va_[bank] : local_bf16_tx_va_[bank];
+        const auto     class_rx_va_for_rank  = [&](uint32_t r) noexcept -> uint64_t {
+            return is_small_ring ? local_small_rx_va_[bank][r] : local_rx_va_[bank][r];
+        };
+
+        if (is_bf16_wire && (!is_fp32 || !bf16_wire_ready_ || is_tx_staged || !class_pre_sig_ready)) {
             if (err != nullptr) *err = "get_or_compile_ccb: invalid BF16-wire configuration";
             return nullptr;
         }
@@ -3924,8 +4623,8 @@ private:
             if (err != nullptr) *err = "get_or_compile_ccb: defer_reduce cannot combine with RS+AG or EDMA tx_stage";
             return nullptr;
         }
-        if (is_tx_staged && (is_rs_ag || !tx_stage_ready_ || local_tx_va_[bank] == 0ULL ||
-                             wire_bytes64 > tx_slot_bytes_ || !sync_hw_.pre_sig_ready)) {
+        if (is_tx_staged && (is_rs_ag || !tx_stage_ready_ || class_tx_va == 0ULL ||
+                             wire_bytes64 > class_tx_slot_bytes || !class_pre_sig_ready)) {
             if (err != nullptr) *err = "get_or_compile_ccb: EDMA tx_stage requested but hardware not ready or payload exceeds tx_slot_bytes";
             return nullptr;
         }
@@ -3934,7 +4633,7 @@ private:
                 if (err != nullptr) *err = "get_or_compile_ccb: RS+AG BF16-wire staging buffers unavailable";
                 return nullptr;
             }
-            if (!is_rs_ag && (local_bf16_tx_va_[bank] == 0ULL || wire_bytes64 > bf16_tx_slot_bytes_)) {
+            if (!is_rs_ag && (class_bf16_tx_va == 0ULL || wire_bytes64 > class_bf16_tx_bytes)) {
                 if (err != nullptr) *err = "get_or_compile_ccb: DirectFullMesh BF16-wire payload exceeds tx_slot_bytes";
                 return nullptr;
             }
@@ -3966,7 +4665,7 @@ private:
                 }
             }
         } else {
-            if (wire_bytes64 > rx_slot_bytes_) {
+            if (wire_bytes64 > class_rx_slot_bytes) {
                 if (err != nullptr) *err = "get_or_compile_ccb: DirectFullMesh payload exceeds rx_slot_bytes";
                 return nullptr;
             }
@@ -3978,7 +4677,7 @@ private:
         }
 
         // 0. If EDMA tx_stage is enabled for this shape, compile & stage the static 5-EDMA copy ECB
-        //    (`src_va -> local_tx_va_[bank]`, hardware `wr_comp` -> `pre_sob`).
+        //    (`src_va -> class_tx_va`, hardware `wr_comp` -> `class_pre_sob`).
         void*    tx_stage_buf      = nullptr;
         uint64_t tx_stage_exec_va  = 0ULL;
         uint32_t tx_stage_dyn_core = 0u;
@@ -3996,11 +4695,11 @@ private:
             }
             banz::sram_prefetch::PrefetchPayloadItem item{};
             item.hbm_src_va = src_va;
-            item.sram_va    = local_tx_va_[bank];
+            item.sram_va    = class_tx_va;
             item.bytes      = wire_bytes64;
             banz::sram_prefetch::EdmaStaticEcbResult edma_res{};
             if (!banz::sram_prefetch::build_static_qman_5edma_ecb_image(
-                    {item}, active_edmas, total_edmas, sync_hw_.pre_sob_lbw64,
+                    {item}, active_edmas, total_edmas, class_pre_sob_lbw64,
                     banz::sram_prefetch::EdmaQmanSyncMode::MonotonicSobMon, nullptr, edma_res, err) ||
                 edma_res.total_slices == 0u ||
                 edma_res.total_slices > banz::inchain_roce::kG2SafeMaxSobValue) {
@@ -4021,8 +4720,8 @@ private:
         // 0b. If BF16-wire is active, prepare in-chain pre-RDMA FP32->BF16 cast (`pl_cast_in`) and,
         //     for RS+AG, post-AG BF16->FP32 cast (`pl_cast_out`) using resident `bf16_kernel_`.
         const uint64_t wire_src_va =
-            is_bf16_wire ? (is_rs_ag ? bf16_rs_src_va_ : local_bf16_tx_va_[bank])
-                         : (is_tx_staged ? local_tx_va_[bank] : src_va);
+            is_bf16_wire ? (is_rs_ag ? bf16_rs_src_va_ : class_bf16_tx_va)
+                         : (is_tx_staged ? class_tx_va : src_va);
         const uint64_t wire_ag_dst_va = (is_bf16_wire && is_rs_ag) ? bf16_rs_ag_va_ : dst_va;
 
         ::ge::PreparedLaunch pl_cast_in{};
@@ -4077,7 +4776,7 @@ private:
                 desc.dst_hbm_va       = dst_va;
                 desc.algorithm        = banz::DeterministicArAlgorithm::DirectFullMesh;
                 for (uint32_t r = 0u; r < kKsobWorldSize; ++r) {
-                    desc.slot_hbm_vas[r] = (r == rank_) ? wire_src_va : local_rx_va_[bank][r];
+                    desc.slot_hbm_vas[r] = (r == rank_) ? wire_src_va : class_rx_va_for_rank(r);
                 }
             }
 
@@ -4201,9 +4900,11 @@ private:
             } else {
                 const uint32_t off = stripe_off[ep.link_idx];
                 const uint32_t len = stripe_len[ep.link_idx];
+                const uint64_t peer_rx = is_small_ring ? ep.small_peer_rx_va[bank] : ep.peer_rx_va[bank];
+                const uint32_t peer_sob = is_small_ring ? ep.small_peer_sob_lbw27[bank] : ep.peer_sob_lbw27[bank];
                 entry.ep_src_va[n_active]         = wire_src_va + static_cast<uint64_t>(off);
-                entry.ep_peer_rx_va[n_active]     = ep.peer_rx_va[bank] + static_cast<uint64_t>(off);
-                entry.ep_peer_sob_lbw27[n_active] = ep.peer_sob_lbw27[bank];
+                entry.ep_peer_rx_va[n_active]     = peer_rx + static_cast<uint64_t>(off);
+                entry.ep_peer_sob_lbw27[n_active] = peer_sob;
                 entry.ep_stripe_len[n_active]     = len;
             }
             ++n_active;
@@ -4238,8 +4939,8 @@ private:
         spec.bar_ngrps      = use_mt ? 2u : 4u;
         spec.mon_arm_lbu32  = sync_hw_.mon_arm_lbu32;
         spec.fence_id       = sync_hw_.fence_id;
-        spec.bank_sob_id    = sync_hw_.sob_id[bank];
-        spec.bank_sob_lbu32 = sync_hw_.sob_lbu32[bank];
+        spec.bank_sob_id    = class_bank_sob_id;
+        spec.bank_sob_lbu32 = class_bank_sob_lbu32;
         // Under RS+AG, EDMA tx_stage, BF16-wire (disjoint TX staging), or Direct-RX defer_reduce,
         // Phase 1 / DirectFullMesh is strictly RX-only (`wait_target = n_active`): no local
         // reduction overwrites the RDMA source buffer.
@@ -4250,16 +4951,16 @@ private:
         spec.doorbells      = db_targets.data();
         spec.num_doorbells  = n_active;
         if (pre_sig_fence) {
-            if (!sync_hw_.pre_sig_ready) {
+            if (!class_pre_sig_ready) {
                 cleanup_entry();
                 if (err != nullptr) *err = "kSob pre_sig_fence requested but hardware pre_sig ECB not ready";
                 return nullptr;
             }
             spec.pre_sig.enabled       = true;
-            spec.pre_sig.exec_dev_va   = sync_hw_.pre_sig_exec_dev_va;
-            spec.pre_sig.dyn_core_addr = sync_hw_.pre_sig_dyn_core_addr;
-            spec.pre_sig.pre_sob_id    = sync_hw_.pre_sob_id;
-            spec.pre_sig.pre_sob_lbu32 = sync_hw_.pre_sob_lbu32;
+            spec.pre_sig.exec_dev_va   = class_pre_exec_va;
+            spec.pre_sig.dyn_core_addr = class_pre_dyn_core;
+            spec.pre_sig.pre_sob_id    = class_pre_sob_id;
+            spec.pre_sig.pre_sob_lbu32 = class_pre_sob_lbu32;
         }
         if (!is_deferred_reduce) {
             spec.reduce.exec_dev_va       = entry.pl_reduce.exec_dev_va;
@@ -4309,8 +5010,8 @@ private:
             tx_spec.single_static     = tx_stage_s_stat;
             tx_spec.single_dynamic    = true;
             tx_spec.eng_offset_chunks = tx_stage_eng_off;
-            tx_spec.pre_sob_id        = sync_hw_.pre_sob_id;
-            tx_spec.pre_sob_lbu32     = sync_hw_.pre_sob_lbu32;
+            tx_spec.pre_sob_id        = class_pre_sob_id;
+            tx_spec.pre_sob_lbu32     = class_pre_sob_lbu32;
             tx_spec.edma_wait_target  = static_cast<uint16_t>(entry.tx_stage_edma_sigs);
             primary_ok = ksob_detail::build_ksob_tx_stage_ccb(
                 tx_ccb_spec, tx_spec, is_split, primary_res, err);
@@ -4364,7 +5065,9 @@ private:
             }
         }
 
-        auto inserted = ccb_cache_.emplace(key, std::move(entry));
+        auto inserted = active_cache.emplace(key, std::move(entry));
+        ++ring_telemetry_.ccb_cache_misses;
+        ++step_ring_telemetry_.ccb_cache_misses;
         hot.key       = key;
         hot.entry     = &inserted.first->second;
         return &inserted.first->second;
@@ -4374,7 +5077,9 @@ private:
                               double timeout_ms,
                               std::array<uint32_t, kKsobMaxActiveEndpoints>& out_live_pi,
                               std::string* err,
-                              uint32_t needed_entries = 1u) const {
+                              uint32_t needed_entries = 1u,
+                              bool* out_waited = nullptr) const {
+        if (out_waited != nullptr) *out_waited = false;
         const double clamped_ms = (std::isfinite(timeout_ms) && timeout_ms > 0.0)
                                       ? std::min(timeout_ms, 1.0e9)
                                       : 2000.0;
@@ -4397,6 +5102,7 @@ private:
                     ep.fifo_max_entries, live_pi, *ci_ptr, needed_entries)) {
                 continue;
             }
+            if (out_waited != nullptr) *out_waited = true;
             uint32_t spins = 0u;
             for (;;) {
                 const uint32_t live_ci = *ci_ptr;
@@ -4440,6 +5146,7 @@ private:
         bool                                is_tx_staged       = false;
         bool                                is_deferred_reduce = false;
         bool                                is_bf16_wire       = false;
+        bool                                is_small_ring      = false;
         bool                                cold_icache        = false;
         bool                                fam_timing        = false;
         std::chrono::steady_clock::time_point t_wc0{};
@@ -4514,7 +5221,8 @@ private:
     }
 
     // Pre-doorbell compute ordering, bank retirement, and cross-rank bank generation barrier.
-    bool prepare_bank_for_submit(uint32_t bank,
+    bool prepare_bank_for_submit(KsobRingClass ring_class,
+                                 uint32_t bank,
                                  uint64_t bank_cycle,
                                  uint64_t src_va,
                                  uint64_t dst_va,
@@ -4552,78 +5260,110 @@ private:
         }
         out_meta.t_bw0 = fam_now();
 
+        bool self_local_waited  = false;
+        bool self_peer_waited   = false;
+        bool alias_local_waited = false;
+        bool alias_peer_waited  = false;
+        if (bank_cycle >= 1ULL) {
+            ++ring_telemetry_.bank_reuse_checks;
+            ++step_ring_telemetry_.bank_reuse_checks;
+        }
+
         {
-            uint64_t       need_tgt = bank_inflight_target_[bank];
+            const bool is_small = (ring_class == KsobRingClass::kSmall128);
+            uint64_t self_need_tgt = is_small ? small_ring_.inflight_target[bank]
+                                              : large_ring_.inflight_target[bank];
+            uint64_t alias_need_tgt = 0ULL;
             const uint64_t src_hi   = src_va + bytes64;
             const uint64_t dst_hi   = dst_va + bytes64;
-            uint32_t       unsynced_src_barrier_mask = 0u;
+            std::bitset<kKsobMaxBanks> large_unsynced_mask{};
+            std::bitset<kKsobMaxBanks> small_unsynced_mask{};
             if (has_inflight_) {
-                for (uint32_t ob = 0u; ob < kKsobNumBanks; ++ob) {
-                    const uint64_t otgt = bank_inflight_target_[ob];
-                    if (otgt == 0ULL) continue;
-                    if (!no_host_wait_active && otgt > need_tgt) {
-                        const uint64_t o_lo = bank_inflight_dst_lo_[ob];
-                        const uint64_t o_hi = bank_inflight_dst_hi_[ob];
-                        if (ksob_detail::va_ranges_overlap(o_lo, o_hi, src_va, src_hi) ||
-                            ksob_detail::va_ranges_overlap(o_lo, o_hi, dst_va, dst_hi)) {
-                            need_tgt = otgt;
-                        }
-                    }
-                    if (bank_inflight_tx_unsynced_[ob] &&
-                        ksob_detail::va_ranges_overlap(bank_inflight_src_lo_[ob],
-                                                       bank_inflight_src_hi_[ob],
-                                                       dst_va, dst_hi)) {
-                        // On force-ordered compute0, if at least one full-mesh kSob AllReduce
-                        // (with hardware FENCE_WAIT across all ranks) has executed strictly
-                        // between `ob` and `call_seq_`, every peer causally completed `ob`'s
-                        // FENCE_WAIT (proving our requester NIC finished DMA-reading `ob`'s
-                        // source VA) strictly before our intervening FENCE_WAIT unblocked.
-                        const bool causally_retired =
-                            (ob != bank) && card_->compute_force_order() &&
-                            !split_inflight_active_ &&
-                            (call_seq_ >= bank_inflight_call_seq_[ob] + 2ULL);
-                        if (causally_retired) {
-                            bank_inflight_tx_unsynced_[ob] = false;
-                        } else {
-                            if (otgt > need_tgt) need_tgt = otgt;
-                            unsynced_src_barrier_mask |= (1u << ob);
-                        }
-                    }
+                const bool fo = card_->compute_force_order();
+                ksob_detail::scan_ring_hazards(
+                    large_ring_, KsobRingClass::kLarge16, ring_class, bank,
+                    src_va, src_hi, dst_va, dst_hi, no_host_wait_active, fo,
+                    split_inflight_active_, call_seq_, self_need_tgt, alias_need_tgt,
+                    large_unsynced_mask);
+                if (small_ring128_active_) {
+                    ksob_detail::scan_ring_hazards(
+                        small_ring_, KsobRingClass::kSmall128, ring_class, bank,
+                        src_va, src_hi, dst_va, dst_hi, no_host_wait_active, fo,
+                        split_inflight_active_, call_seq_, self_need_tgt, alias_need_tgt,
+                        small_unsynced_mask);
                 }
             }
-            if (bank_deferred_pending_[bank]) {
+            const bool self_deferred = is_small ? small_ring_.deferred_pending[bank]
+                                                : large_ring_.deferred_pending[bank];
+            if (self_deferred) {
                 const uint64_t chain_tgt = card_->last_async_chain_target();
-                if (chain_tgt > need_tgt) need_tgt = chain_tgt;
+                if (chain_tgt > self_need_tgt) self_need_tgt = chain_tgt;
             }
+            const uint64_t need_tgt = std::max(self_need_tgt, alias_need_tgt);
             if (need_tgt != 0ULL) {
+                if (self_need_tgt != 0ULL) self_local_waited = true;
+                if (alias_need_tgt != 0ULL) alias_local_waited = true;
                 std::string werr;
                 if (!card_->wait_compute_cg(need_tgt, timeout_ms, &werr)) {
                     return fail_collective("Dsv41KsobAllReduce: pre-doorbell wait_compute_cg failed: " + werr);
                 }
-                if (bank_deferred_pending_[bank]) bank_deferred_pending_[bank] = false;
+                if (is_small) {
+                    if (small_ring_.deferred_pending[bank]) small_ring_.deferred_pending[bank] = false;
+                } else {
+                    if (large_ring_.deferred_pending[bank]) large_ring_.deferred_pending[bank] = false;
+                }
                 retire_inflight_up_to(need_tgt);
                 poll_local_cg_and_retire();
             }
-            for (uint32_t ob = 0u; ob < kKsobNumBanks; ++ob) {
-                if ((unsynced_src_barrier_mask & (1u << ob)) != 0u && bank_cycle_[ob] >= 1ULL) {
-                    std::string berr;
-                    if (!mesh_->wait_bank_generation_barrier(
-                            rank_, ob, bank_cycle_[ob], world_size_, timeout_ms, &berr)) {
-                        poisoned_ = true;
-                        if (err != nullptr) *err = berr;
-                        return false;
+            auto drain_unsynced_mask = [&](auto& ring,
+                                           KsobRingClass oc,
+                                           std::bitset<kKsobMaxBanks>& mask) -> bool {
+                if (!mask.any()) return true;
+                for (uint32_t ob = 0u; ob < ring.kNumBanks; ++ob) {
+                    if (!mask.test(ob)) continue;
+                    mask.reset(ob);
+                    // Self-bank generation barrier is executed immediately below; skip duplicate here.
+                    if (oc == ring_class && ob == bank) continue;
+                    if (ring.bank_cycle[ob] >= 1ULL) {
+                        bool waited = false;
+                        std::string berr;
+                        if (!mesh_->wait_bank_generation_barrier(
+                                rank_, ob, ring.bank_cycle[ob], world_size_, timeout_ms, &berr, oc, &waited)) {
+                            poisoned_ = true;
+                            if (err != nullptr) *err = berr;
+                            return false;
+                        }
+                        if (waited) alias_peer_waited = true;
                     }
                 }
+                return true;
+            };
+            if (!drain_unsynced_mask(large_ring_, KsobRingClass::kLarge16, large_unsynced_mask)) {
+                return false;
+            }
+            if (small_ring128_active_ &&
+                !drain_unsynced_mask(small_ring_, KsobRingClass::kSmall128, small_unsynced_mask)) {
+                return false;
             }
         }
         if (bank_cycle >= 1ULL) {
+            bool waited = false;
             std::string berr;
             if (!mesh_->wait_bank_generation_barrier(
-                    rank_, bank, bank_cycle, world_size_, timeout_ms, &berr)) {
+                    rank_, bank, bank_cycle, world_size_, timeout_ms, &berr, ring_class, &waited)) {
                 poisoned_ = true;
                 if (err != nullptr) *err = berr;
                 return false;
             }
+            if (waited) self_peer_waited = true;
+        }
+        if (self_local_waited || self_peer_waited) {
+            ++ring_telemetry_.ring_wrap_waits;
+            ++step_ring_telemetry_.ring_wrap_waits;
+        }
+        if (alias_local_waited || alias_peer_waited) {
+            ++ring_telemetry_.alias_waits;
+            ++step_ring_telemetry_.alias_waits;
         }
         out_meta.t_prep0 = fam_now();
         return true;
@@ -4724,20 +5464,30 @@ private:
                 wire_bytes, provisioned_links_, single_link_bytes_);
         }
 
-        const uint64_t my_call_seq  = call_seq_;
-        const uint32_t bank         = static_cast<uint32_t>(my_call_seq & kKsobBankMask);
-        const uint64_t bank_cycle   = bank_cycle_[bank];
-        mesh_->record_call_telemetry(rank_, my_call_seq, bank, wire_bytes64, active_links);
+        const uint64_t total_wire_bytes =
+            (is_fp32 && is_bf16_wire) ? (total_payload_bytes / 2ULL) : total_payload_bytes;
+        const bool is_small_ring =
+            ksob_detail::select_ksob_small_ring128(total_wire_bytes, is_rs_ag, small_ring128_active_);
+        const KsobRingClass ring_class =
+            is_small_ring ? KsobRingClass::kSmall128 : KsobRingClass::kLarge16;
+
+        const uint64_t my_global_seq = call_seq_;
+        const uint32_t bank          = is_small_ring ? small_ring_.next_bank() : large_ring_.next_bank();
+        const uint64_t bank_cycle    = is_small_ring ? small_ring_.bank_cycle[bank] : large_ring_.bank_cycle[bank];
+        mesh_->record_call_telemetry(rank_, my_global_seq, bank, wire_bytes64, active_links);
 
         const bool fam_timing = ksob_detail::step_family_timing_on();
+        const bool class_pre_sig_ready =
+            is_small_ring ? sync_hw_.small_pre_sig_ready : sync_hw_.pre_sig_ready;
         const bool no_host_wait_active =
             async_submit_ && no_host_wait_ && step_no_host_wait_ &&
-            total_payload_bytes <= no_host_wait_max_bytes_ && sync_hw_.pre_sig_ready &&
+            total_payload_bytes <= no_host_wait_max_bytes_ && class_pre_sig_ready &&
             card_->compute_force_order() && !fam_timing;
+        const size_t class_tx_slot_bytes = is_small_ring ? kKsobSmallSlotBytes : tx_slot_bytes_;
         const bool use_tx_stage =
             !is_bf16_wire && !defer_reduce && !is_rs_ag && effective_tx_sync &&
             tx_stage_enabled_ && tx_stage_ready_ &&
-            tx_slot_bytes_ > 0u && wire_bytes64 <= tx_slot_bytes_;
+            class_tx_slot_bytes > 0u && wire_bytes64 <= class_tx_slot_bytes;
         // Under BF16-wire, CCB 0 (`pl_cast_in`) precedes CCB 1 on every chunk so `pre_sig` is
         // always required to stall NIC doorbells behind the 24-TPC cast completion.
         const bool ccb1_pre_sig = is_bf16_wire || (no_host_wait_active && is_first_chunk);
@@ -4756,14 +5506,15 @@ private:
         out_meta.is_tx_staged       = use_tx_stage;
         out_meta.is_deferred_reduce = defer_reduce;
         out_meta.is_bf16_wire       = is_bf16_wire;
+        out_meta.is_small_ring      = is_small_ring;
         out_meta.cold_icache        = cold_icache;
         out_meta.bank               = bank;
         out_meta.active_links       = active_links;
         out_meta.bytes              = wire_bytes;
-        out_meta.call_seq           = my_call_seq;
+        out_meta.call_seq           = my_global_seq;
 
         if (!bank_already_prepared) {
-            if (!prepare_bank_for_submit(bank, bank_cycle, src_va, dst_va, caller_bytes64,
+            if (!prepare_bank_for_submit(ring_class, bank, bank_cycle, src_va, dst_va, caller_bytes64,
                                          no_host_wait_active, !is_first_chunk,
                                          timeout_ms, fam_timing, out_meta, err)) {
                 return false;
@@ -4772,7 +5523,7 @@ private:
 
         std::string cerr;
         ksob_detail::KsobCachedCcb* entry = get_or_compile_ccb(
-            is_fp32, is_bf16_wire, bank, active_links, effective_tx_sync,
+            is_fp32, is_bf16_wire, is_small_ring, bank, active_links, effective_tx_sync,
             ccb1_pre_sig, is_split, is_rs_ag, use_tx_stage, cold_icache, defer_reduce,
             src_va, dst_va, numel, &cerr, timeout_ms);
         if (entry == nullptr) {
@@ -4782,12 +5533,19 @@ private:
         const bool fused_rs_ag = is_rs_ag && !is_split;
         const uint32_t db_entries_needed = fused_rs_ag ? 2u : 1u;
         std::array<uint32_t, kKsobMaxActiveEndpoints> live_fifo_pi{};
-        if (!wait_db_fifo_credits(*entry, timeout_ms, live_fifo_pi, &cerr, db_entries_needed)) {
+        bool fifo_waited = false;
+        if (!wait_db_fifo_credits(*entry, timeout_ms, live_fifo_pi, &cerr, db_entries_needed, &fifo_waited)) {
             return fail_collective(cerr.empty() ? "Dsv41KsobAllReduce: wait_db_fifo_credits failed" : cerr);
         }
+        if (fifo_waited) {
+            ++ring_telemetry_.db_fifo_waits;
+            ++step_ring_telemetry_.db_fifo_waits;
+        }
 
-        const uint32_t local_sob_lbw27    = sync_hw_.sob_lbw27[bank];
-        const uint32_t local_sob_ag_lbw27 = sync_hw_.sob_ag_lbw27[bank];
+        const uint32_t local_sob_lbw27 =
+            is_small_ring ? sync_hw_.small_sob_lbw27[bank] : sync_hw_.sob_lbw27[bank];
+        const uint32_t local_sob_ag_lbw27 =
+            is_small_ring ? 0u : sync_hw_.sob_ag_lbw27[bank];
         const uint32_t n_eps              = entry->num_active_eps;
         std::array<uint32_t, kKsobMaxActiveEndpoints> next_pis{};
 
@@ -4908,30 +5666,46 @@ private:
                 ep.port_state->fifo_pi = (live_fifo_pi[i] + db_entries_needed) & (ep.fifo_max_entries - 1u);
             }
         }
-        ++bank_cycle_[bank];
-        ++call_seq_;
-
-        bank_inflight_target_[bank]      = tgt;
-        bank_inflight_dst_lo_[bank]      = defer_reduce ? 0ULL : dst_va;
-        bank_inflight_dst_hi_[bank]      = defer_reduce ? 0ULL : (dst_va + caller_bytes64);
-        bank_inflight_src_lo_[bank]      = is_bf16_wire
-                                               ? (is_rs_ag ? bf16_rs_ag_va_ : local_bf16_tx_va_[bank])
-                                               : (entry->is_tx_staged ? local_tx_va_[bank]
-                                                                      : (is_rs_ag ? dst_va : src_va));
-        bank_inflight_src_hi_[bank]      = bank_inflight_src_lo_[bank] + wire_bytes64;
-        bank_inflight_tx_unsynced_[bank] =
+        const uint64_t tracked_src_lo =
+            is_bf16_wire
+                ? (is_rs_ag ? bf16_rs_ag_va_ : (is_small_ring ? local_small_tx_va_[bank] : local_bf16_tx_va_[bank]))
+                : (entry->is_tx_staged ? (is_small_ring ? local_small_tx_va_[bank] : local_tx_va_[bank])
+                                       : (is_rs_ag ? dst_va : src_va));
+        const bool tx_unsynced =
             (!effective_tx_sync) || entry->is_tx_staged || is_bf16_wire || defer_reduce;
-        bank_inflight_call_seq_[bank]    = my_call_seq;
-        bank_deferred_pending_[bank]     = (!is_split && defer_reduce);
-        inflight_target_                 = tgt;
-        has_inflight_                    = true;
+        uint64_t post_cycle = 0ULL;
+        auto commit_ring_slot = [&](auto& ring) noexcept {
+            ++ring.bank_cycle[bank];
+            ++ring.ring_call_seq;
+            post_cycle                     = ring.bank_cycle[bank];
+            ring.inflight_target[bank]     = tgt;
+            ring.inflight_dst_lo[bank]     = defer_reduce ? 0ULL : dst_va;
+            ring.inflight_dst_hi[bank]     = defer_reduce ? 0ULL : (dst_va + caller_bytes64);
+            ring.inflight_src_lo[bank]     = tracked_src_lo;
+            ring.inflight_src_hi[bank]     = tracked_src_lo + wire_bytes64;
+            ring.inflight_tx_unsynced[bank] = tx_unsynced;
+            ring.inflight_call_seq[bank]   = my_global_seq;
+            ring.deferred_pending[bank]    = (!is_split && defer_reduce);
+        };
+        if (is_small_ring) {
+            commit_ring_slot(small_ring_);
+            ++ring_telemetry_.small_ring_calls;
+            ++step_ring_telemetry_.small_ring_calls;
+        } else {
+            commit_ring_slot(large_ring_);
+            ++ring_telemetry_.large_ring_calls;
+            ++step_ring_telemetry_.large_ring_calls;
+        }
+        ++call_seq_;
+        inflight_target_ = tgt;
+        has_inflight_    = true;
 
         if (!is_split && !defer_reduce && mesh_ != nullptr) {
-            mesh_->publish_bank_inflight(rank_, bank, bank_cycle_[bank], tgt);
+            mesh_->publish_bank_inflight(rank_, bank, post_cycle, tgt, ring_class);
         }
 
         out_meta.submitted_target = tgt;
-        out_meta.post_bank_cycle  = bank_cycle_[bank];
+        out_meta.post_bank_cycle  = post_cycle;
         out_meta.t_wait0          = fam_now();
         return true;
     }
@@ -4995,10 +5769,10 @@ private:
                 base_peer_dst_vas = peer_bf16_ag_va_;
                 rs_ag_cache_hit   = true;
             } else {
-                const uint32_t bank0      = static_cast<uint32_t>(call_seq_ & kKsobBankMask);
-                const uint64_t bank0_cyc  = bank_cycle_[bank0];
-                if (!prepare_bank_for_submit(bank0, bank0_cyc, src_va, dst_va, caller_bytes64,
-                                             no_host_wait_active, /*skip_wait_chain=*/false,
+                const uint32_t bank0     = large_ring_.next_bank();
+                const uint64_t bank0_cyc = large_ring_.bank_cycle[bank0];
+                if (!prepare_bank_for_submit(KsobRingClass::kLarge16, bank0, bank0_cyc, src_va, dst_va,
+                                             caller_bytes64, no_host_wait_active, /*skip_wait_chain=*/false,
                                              timeout_ms, fam_timing, first_meta, err)) {
                     return false;
                 }
@@ -5018,12 +5792,13 @@ private:
             return std::chrono::duration<double, std::micro>(b - a).count();
         };
         double acc_wc_u = 0.0, acc_bw_u = 0.0, acc_prep_u = 0.0, acc_sub_u = 0.0;
-        uint64_t last_target = 0ULL;
-        uint32_t last_bank   = 0u;
-        uint32_t last_links  = 0u;
-        uint64_t num_chunks  = 0ULL;
-        bool     used_rs_ag  = false;
-        bool     used_tx_stg = false;
+        uint64_t last_target     = 0ULL;
+        uint32_t last_bank       = 0u;
+        uint32_t last_links      = 0u;
+        uint64_t num_chunks      = 0ULL;
+        bool     used_rs_ag      = false;
+        bool     used_tx_stg     = false;
+        bool     used_small_ring = false;
         std::chrono::steady_clock::time_point last_t_wait0{};
 
         for (size_t off = 0u, cidx = 0u; off < numel; off += max_chunk_elems, ++cidx) {
@@ -5050,12 +5825,13 @@ private:
                                               timeout_ms, meta, err)) {
                 return false;
             }
-            last_target  = meta.submitted_target;
-            last_bank    = meta.bank;
-            last_links   = meta.active_links;
-            last_t_wait0 = meta.t_wait0;
-            used_rs_ag   = used_rs_ag || chunk_rs_ag;
-            used_tx_stg  = used_tx_stg || meta.is_tx_staged;
+            last_target     = meta.submitted_target;
+            last_bank       = meta.bank;
+            last_links      = meta.active_links;
+            last_t_wait0    = meta.t_wait0;
+            used_rs_ag      = used_rs_ag || chunk_rs_ag;
+            used_tx_stg     = used_tx_stg || meta.is_tx_staged;
+            used_small_ring = meta.is_small_ring;
             ++num_chunks;
             if (fam_timing) {
                 acc_wc_u   += fam_us(meta.t_wc0, meta.t_bw0);
@@ -5066,8 +5842,11 @@ private:
         }
 
         if (defer_reduce) {
-            const uint64_t defer_src = use_bf16_wire ? local_bf16_tx_va_[last_bank] : src_va;
-            fill_deferred_reduce_info(last_bank, defer_src, use_bf16_wire, *out_defer);
+            const uint64_t defer_src =
+                use_bf16_wire
+                    ? (used_small_ring ? local_small_tx_va_[last_bank] : local_bf16_tx_va_[last_bank])
+                    : src_va;
+            fill_deferred_reduce_info(last_bank, defer_src, use_bf16_wire, used_small_ring, *out_defer);
         }
         ++step_fused_stats_.total_calls;
         ++total_fused_stats_.total_calls;
@@ -5119,7 +5898,8 @@ private:
             if (rank_ == 0u && (fam_stats_.calls % 88ULL) == 0ULL) {
                 std::fprintf(stderr,
                              "[KSOB_FAM calls=%llu rs_ag=%llu rs_ag_hit=%llu tx_stage=%llu defer=%llu bf16_wire=%llu chunks=%llu "
-                             "banks=%u links=%u bytes=%llu] "
+                             "banks=%u small128=%d small_calls=%llu large_calls=%llu wrap_waits=%llu alias_waits=%llu fifo_waits=%llu "
+                             "links=%u bytes=%llu] "
                              "wait_chain_us=%.1f bank_wait_us=%.1f wqe_prep_us=%.1f "
                              "submit_us=%.1f gpu_wait_us=%.1f\n",
                              static_cast<unsigned long long>(fam_stats_.calls),
@@ -5129,7 +5909,14 @@ private:
                              static_cast<unsigned long long>(fam_stats_.deferred_calls),
                              static_cast<unsigned long long>(fam_stats_.bf16_wire_calls),
                              static_cast<unsigned long long>(fam_stats_.chunks),
-                             kKsobNumBanks, last_links,
+                             used_small_ring ? kKsobSmallNumBanks : kKsobNumBanks,
+                             small_ring128_active_ ? 1 : 0,
+                             static_cast<unsigned long long>(ring_telemetry_.small_ring_calls),
+                             static_cast<unsigned long long>(ring_telemetry_.large_ring_calls),
+                             static_cast<unsigned long long>(ring_telemetry_.ring_wrap_waits),
+                             static_cast<unsigned long long>(ring_telemetry_.alias_waits),
+                             static_cast<unsigned long long>(ring_telemetry_.db_fifo_waits),
+                             last_links,
                              static_cast<unsigned long long>(wire_bytes64),
                              fam_stats_.wait_chain_u, fam_stats_.bank_wait_u,
                              fam_stats_.wqe_prep_u, fam_stats_.submit_u, fam_stats_.gpu_wait_u);
@@ -5195,11 +5982,11 @@ private:
             if (use_bf16_wire) {
                 peer_dst_vas = peer_bf16_ag_va_;
             } else {
-                const uint32_t bank0     = static_cast<uint32_t>(call_seq_ & kKsobBankMask);
-                const uint64_t bank0_cyc = bank_cycle_[bank0];
-                if (!prepare_bank_for_submit(bank0, bank0_cyc, src_va, dst_va, static_cast<uint64_t>(bytes),
-                                             no_host_wait_active, /*skip_wait_chain=*/false,
-                                             timeout_ms, fam_timing, meta, err)) {
+                const uint32_t bank0     = large_ring_.next_bank();
+                const uint64_t bank0_cyc = large_ring_.bank_cycle[bank0];
+                if (!prepare_bank_for_submit(KsobRingClass::kLarge16, bank0, bank0_cyc, src_va, dst_va,
+                                             static_cast<uint64_t>(bytes), no_host_wait_active,
+                                             /*skip_wait_chain=*/false, timeout_ms, fam_timing, meta, err)) {
                     return false;
                 }
                 bank0_prepared = true;
@@ -5225,6 +6012,7 @@ private:
         tok.is_rs_ag           = chunk0_rs_ag;
         tok.is_tx_staged       = meta.is_tx_staged;
         tok.is_deferred_reduce = defer_reduce;
+        tok.is_small_ring      = meta.is_small_ring;
         tok.effective_tx_sync  = meta.effective_tx_sync;
         tok.bank               = meta.bank;
         tok.active_links       = meta.active_links;
@@ -5289,6 +6077,7 @@ private:
             tok.is_rs_ag != split_inflight_tok_.is_rs_ag ||
             tok.is_tx_staged != split_inflight_tok_.is_tx_staged ||
             tok.is_deferred_reduce != split_inflight_tok_.is_deferred_reduce ||
+            tok.is_small_ring != split_inflight_tok_.is_small_ring ||
             tok.active_links != split_inflight_tok_.active_links ||
             tok.kick_target != split_inflight_tok_.kick_target) {
             return fail_collective("finish_allreduce_async: token mismatch or no active split kick");
@@ -5304,9 +6093,9 @@ private:
 
         std::string cerr;
         ksob_detail::KsobCachedCcb* entry = get_or_compile_ccb(
-            tok.is_fp32, tok.is_bf16_wire, tok.bank, tok.active_links, tok.effective_tx_sync,
-            split_inflight_pre_sig_, /*is_split=*/true, tok.is_rs_ag, tok.is_tx_staged,
-            split_inflight_cold_ic_, tok.is_deferred_reduce,
+            tok.is_fp32, tok.is_bf16_wire, tok.is_small_ring, tok.bank, tok.active_links,
+            tok.effective_tx_sync, split_inflight_pre_sig_, /*is_split=*/true, tok.is_rs_ag,
+            tok.is_tx_staged, split_inflight_cold_ic_, tok.is_deferred_reduce,
             tok.src_va, tok.dst_va, tok.numel, &cerr, timeout_ms);
         if (entry == nullptr || entry->finish_ccb_bytes.empty()) {
             return fail_collective(cerr.empty()
@@ -5330,8 +6119,14 @@ private:
                 return fail_collective("finish_allreduce_async: missing cached RS+AG CCB 2");
             }
             std::array<uint32_t, kKsobMaxActiveEndpoints> live_fifo_pi{};
-            if (!wait_db_fifo_credits(*entry, timeout_ms, live_fifo_pi, &cerr, /*needed_entries=*/1u)) {
+            bool ag_fifo_waited = false;
+            if (!wait_db_fifo_credits(*entry, timeout_ms, live_fifo_pi, &cerr,
+                                      /*needed_entries=*/1u, &ag_fifo_waited)) {
                 return fail_collective(cerr.empty() ? "finish_allreduce_async: wait_db_fifo_credits(AG) failed" : cerr);
+            }
+            if (ag_fifo_waited) {
+                ++ring_telemetry_.db_fifo_waits;
+                ++step_ring_telemetry_.db_fifo_waits;
             }
             const uint32_t local_sob_ag_lbw27 = sync_hw_.sob_ag_lbw27[tok.bank];
             const uint32_t n_eps              = entry->num_active_eps;
@@ -5380,18 +6175,28 @@ private:
             }
         }
 
-        split_inflight_active_            = false;
+        split_inflight_active_ = false;
         split_inflight_tok_.reset();
-        bank_inflight_target_[tok.bank]   = finish_tgt;
-        bank_deferred_pending_[tok.bank]  = tok.is_deferred_reduce;
-        inflight_target_                  = finish_tgt;
-        has_inflight_                     = true;
+        const KsobRingClass finish_rc =
+            tok.is_small_ring ? KsobRingClass::kSmall128 : KsobRingClass::kLarge16;
+        if (tok.is_small_ring) {
+            small_ring_.inflight_target[tok.bank]  = finish_tgt;
+            small_ring_.deferred_pending[tok.bank] = tok.is_deferred_reduce;
+        } else {
+            large_ring_.inflight_target[tok.bank]  = finish_tgt;
+            large_ring_.deferred_pending[tok.bank] = tok.is_deferred_reduce;
+        }
+        inflight_target_ = finish_tgt;
+        has_inflight_    = true;
         if (!tok.is_deferred_reduce && mesh_ != nullptr) {
-            mesh_->publish_bank_inflight(rank_, tok.bank, tok.bank_cycle, finish_tgt);
+            mesh_->publish_bank_inflight(rank_, tok.bank, tok.bank_cycle, finish_tgt, finish_rc);
         }
         if (tok.is_deferred_reduce) {
-            const uint64_t defer_src = tok.is_bf16_wire ? local_bf16_tx_va_[tok.bank] : tok.src_va;
-            fill_deferred_reduce_info(tok.bank, defer_src, tok.is_bf16_wire, *out_defer);
+            const uint64_t defer_src =
+                tok.is_bf16_wire
+                    ? (tok.is_small_ring ? local_small_tx_va_[tok.bank] : local_bf16_tx_va_[tok.bank])
+                    : tok.src_va;
+            fill_deferred_reduce_info(tok.bank, defer_src, tok.is_bf16_wire, tok.is_small_ring, *out_defer);
         }
         ++step_fused_stats_.total_calls;
         ++total_fused_stats_.total_calls;
@@ -5481,12 +6286,15 @@ private:
     size_t                                  tx_stage_max_bytes_     = kKsobDefaultTxStageMaxBytes;
     bool                                    fused_reduce_enabled_   = true;
     size_t                                  fused_reduce_max_bytes_ = kKsobDefaultFusedReduceMaxBytes;
-    bool                                    bf16_wire_enabled_      = true;
-    bool                                    bf16_wire_ready_        = false;
-    bool                                    warm_icache_            = true;
+    bool                                    bf16_wire_enabled_         = true;
+    bool                                    bf16_wire_ready_           = false;
+    bool                                    warm_icache_               = true;
+    bool                                    small_ring128_requested_   = false;
+    bool                                    small_ring128_local_ready_ = false;
+    bool                                    small_ring128_active_      = false;
     std::array<bool, 2u>                    icache_primed_{false, false};
-    bool                                    step_no_host_wait_      = true;
-    bool                                    ready_                  = false;
+    bool                                    step_no_host_wait_         = true;
+    bool                                    ready_                     = false;
     bool                                    poisoned_          = false;
     bool                                    has_inflight_      = false;
     bool                                    split_inflight_active_  = false;
@@ -5495,46 +6303,49 @@ private:
     KsobInflightToken                       split_inflight_tok_{};
     uint64_t                                inflight_target_   = 0ULL;
     uint64_t                                last_observed_cg_  = 0ULL;
-    std::array<uint64_t, kKsobNumBanks>     bank_inflight_target_{};
-    std::array<uint64_t, kKsobNumBanks>     bank_inflight_dst_lo_{};
-    std::array<uint64_t, kKsobNumBanks>     bank_inflight_dst_hi_{};
-    std::array<uint64_t, kKsobNumBanks>     bank_inflight_src_lo_{};
-    std::array<uint64_t, kKsobNumBanks>     bank_inflight_src_hi_{};
-    std::array<bool, kKsobNumBanks>         bank_inflight_tx_unsynced_{};
-    std::array<uint64_t, kKsobNumBanks>     bank_inflight_call_seq_{};
-    std::array<bool, kKsobNumBanks>         bank_deferred_pending_{};
-    std::array<uint64_t, kKsobNumBanks>     bank_cycle_{};
+    ksob_detail::KsobRingTracking<kKsobNumBanks>      large_ring_{};
+    ksob_detail::KsobRingTracking<kKsobSmallNumBanks> small_ring_{};
     uint64_t                                cached_epoch_      = 0ULL;
     uint64_t                                cache_tick_        = 0ULL;
     uint64_t                                call_seq_          = 0ULL;
 
     ::ge::HbmAlloc                          rx_arena_{};
     ::ge::HbmAlloc                          tx_arena_{};
+    ::ge::HbmAlloc                          small_rx_arena_{};
+    ::ge::HbmAlloc                          small_tx_arena_{};
     ::ge::HbmAlloc                          bf16_tx_arena_{};
     ::ge::HbmAlloc                          bf16_rs_arena_{};
-    std::array<std::array<uint64_t, kKsobWorldSize>, kKsobNumBanks> local_rx_va_{};
-    std::array<uint64_t, kKsobNumBanks>                             local_tx_va_{};
-    std::array<uint64_t, kKsobNumBanks>                             local_bf16_tx_va_{};
-    std::array<uint64_t, kKsobWorldSize>                            peer_bf16_ag_va_{};
-    uint64_t                                                        bf16_rs_src_va_ = 0ULL;
-    uint64_t                                                        bf16_rs_ag_va_  = 0ULL;
+    std::array<std::array<uint64_t, kKsobWorldSize>, kKsobNumBanks>      local_rx_va_{};
+    std::array<uint64_t, kKsobNumBanks>                                  local_tx_va_{};
+    std::array<std::array<uint64_t, kKsobWorldSize>, kKsobSmallNumBanks> local_small_rx_va_{};
+    std::array<uint64_t, kKsobSmallNumBanks>                             local_small_tx_va_{};
+    std::array<uint64_t, kKsobNumBanks>                                  local_bf16_tx_va_{};
+    std::array<uint64_t, kKsobWorldSize>                                 peer_bf16_ag_va_{};
+    uint64_t                                                             bf16_rs_src_va_ = 0ULL;
+    uint64_t                                                             bf16_rs_ag_va_  = 0ULL;
     RoceFp32Kernel                          fp32_kernel_{};
     RoceFp32Kernel                          bf16_kernel_{};
     ksob_detail::KsobSyncHw                 sync_hw_{};
     std::vector<ksob_detail::KsobEndpoint>  endpoints_;
-    std::array<std::array<std::array<ksob_detail::KsobHotCacheSlot, kKsobNumBanks>, 2u>, 2u> hot_ccb_{};
-    std::array<ksob_detail::RsAgDstHotSlot, 4u>                     hot_rs_ag_dst_{};
-    uint32_t                                                        hot_rs_ag_dst_next_ = 0u;
+    std::array<std::array<std::array<ksob_detail::KsobHotCacheSlot, kKsobNumBanks>, 2u>, 2u>      hot_ccb_{};
+    std::array<std::array<std::array<ksob_detail::KsobHotCacheSlot, kKsobSmallNumBanks>, 2u>, 2u> small_hot_ccb_{};
+    std::array<ksob_detail::RsAgDstHotSlot, 4u>                          hot_rs_ag_dst_{};
+    uint32_t                                                             hot_rs_ag_dst_next_ = 0u;
     std::unordered_map<ksob_detail::RsAgDstKey,
                        std::array<uint64_t, kKsobWorldSize>,
-                       ksob_detail::RsAgDstKeyHash>                 rs_ag_dst_cache_;
+                       ksob_detail::RsAgDstKeyHash>                      rs_ag_dst_cache_;
     ksob_detail::KsobFamStats               fam_stats_{};
     KsobFusedReduceStats                    step_fused_stats_{};
     KsobFusedReduceStats                    total_fused_stats_{};
+    KsobRingTelemetryStats                  step_ring_telemetry_{};
+    KsobRingTelemetryStats                  ring_telemetry_{};
     std::vector<uint32_t>                   logged_fused_rows_;
     std::unordered_map<ksob_detail::KsobCcbKey,
                        ksob_detail::KsobCachedCcb,
                        ksob_detail::KsobCcbKeyHash> ccb_cache_;
+    std::unordered_map<ksob_detail::KsobCcbKey,
+                       ksob_detail::KsobCachedCcb,
+                       ksob_detail::KsobCcbKeyHash> small_ccb_cache_;
 };
 
 } // namespace banz::dsv41
@@ -5544,6 +6355,8 @@ using ::banz::dsv41::DeferredReduceInfo;
 using ::banz::dsv41::Dsv41KsobAllReduce;
 using ::banz::dsv41::KsobFusedReduceStats;
 using ::banz::dsv41::KsobInflightToken;
+using ::banz::dsv41::KsobRingClass;
+using ::banz::dsv41::KsobRingTelemetryStats;
 using ::banz::dsv41::kKsobDefaultFusedReduceMaxBytes;
 using ::banz::dsv41::kKsobDefaultMaxPayloadBytes;
 using ::banz::dsv41::kKsobDefaultMinBytes;
@@ -5552,6 +6365,14 @@ using ::banz::dsv41::kKsobDefaultRsAgMinBytes;
 using ::banz::dsv41::kKsobDefaultSingleLinkBytes;
 using ::banz::dsv41::kKsobDefaultSplitFfnMinRows;
 using ::banz::dsv41::kKsobDefaultTxStageMaxBytes;
+using ::banz::dsv41::kKsobMaxBanks;
+using ::banz::dsv41::kKsobSmallBankMask;
+using ::banz::dsv41::kKsobSmallMaxBytes;
+using ::banz::dsv41::kKsobSmallMaxCachedCcbs;
+using ::banz::dsv41::kKsobSmallMinSobPoolSize;
+using ::banz::dsv41::kKsobSmallMinWqDepth;
+using ::banz::dsv41::kKsobSmallNumBanks;
+using ::banz::dsv41::kKsobSmallSlotBytes;
 using ::banz::dsv41::roce_ksob_async_on;
 using ::banz::dsv41::roce_ksob_ffn_ar_bf16_on;
 using ::banz::dsv41::roce_ksob_fused_reduce_max_bytes;
@@ -5566,6 +6387,7 @@ using ::banz::dsv41::roce_ksob_rs_ag_min_bytes;
 using ::banz::dsv41::roce_ksob_rs_ag_on;
 using ::banz::dsv41::roce_ksob_single_link_bytes;
 using ::banz::dsv41::roce_ksob_slot_bytes;
+using ::banz::dsv41::roce_ksob_small_ring128_on;
 using ::banz::dsv41::roce_ksob_split_ffn_active;
 using ::banz::dsv41::roce_ksob_split_ffn_min_rows;
 using ::banz::dsv41::roce_ksob_split_ffn_mode;

@@ -434,6 +434,17 @@ inline bool mme_attn_fp8_pv_on() noexcept {
     return on;
 }
 
+// Per-64-column group scaled V_f8 path for high-accuracy FP8_PV (`cos >= 0.9994`, default 1 when FP8_PV=1;
+// set "0" to A/B legacy per-token k_scale absorption in softmax).
+inline bool mme_attn_fp8_pv_colscale_on() noexcept {
+    static const bool on = []() noexcept {
+        if (!mme_attn_fp8_pv_on()) return false;
+        const char* v = std::getenv("BANZ_DSV41_MME_ATTN_FP8_PV_COLSCALE");
+        return v == nullptr || v[0] != '0';
+    }();
+    return on;
+}
+
 inline uint32_t mme_attn_max_fused_tiles(bool fp8, bool fp8_pv) noexcept {
     static const uint32_t override_cap = []() noexcept -> uint32_t {
         if (const char* v = std::getenv("BANZ_DSV41_MME_ATTN_MAX_FUSED_TILES"); v != nullptr && v[0] != '\0') {
@@ -447,11 +458,170 @@ inline uint32_t mme_attn_max_fused_tiles(bool fp8, bool fp8_pv) noexcept {
     return fp8_pv ? kMmeAttnMaxFusedTilesFp8Pv : kMmeAttnMaxFusedTilesFp8Qk;
 }
 
-inline constexpr uint32_t kPfFlagResetAcc  = (1u << 10);
-inline constexpr uint32_t kPfFlagFinalize  = (1u << 11);
-inline constexpr uint32_t kPfFlagSink      = (1u << 16);
-inline constexpr uint32_t kDsaSmFlagFp8Qk  = (1u << 1);
-inline constexpr uint32_t kDsaSmFlagFp8Pv  = (1u << 2);
+inline constexpr uint32_t kPfFlagResetAcc      = (1u << 10);
+inline constexpr uint32_t kPfFlagFinalize      = (1u << 11);
+inline constexpr uint32_t kPfFlagSink          = (1u << 16);
+inline constexpr uint32_t kPfFlagColScale      = (1u << 17);
+inline constexpr uint32_t kDsaSmFlagFp8Qk      = (1u << 1);
+inline constexpr uint32_t kDsaSmFlagFp8Pv      = (1u << 2);
+inline constexpr uint32_t kDsaSmFlagFp8PvCols  = (1u << 3);
+inline constexpr uint64_t kMmeAttnFp8MaxSramBytes = 46ULL << 20u; // Strictly within 46 MiB tile span (< 47 MiB cap)
+
+struct MmeAttnFp8SramRegion {
+    const char* name  = "";
+    uint64_t    addr  = 0ULL;
+    uint64_t    bytes = 0ULL;
+};
+
+// Pure-CPU 256B-aligned SRAM layout planner for FP8 MME FlashAttention (`bq <= 64` and `bq == 128`).
+// Always preserves dual-bank `O[0..1]` to eliminate the single-O serialization stall:
+//   - bq=128 Stage 1 (FP8_QK + BF16_PV):             2-KS + 2-Q + 2-O = 41.10 MiB (<= 46 MiB)
+//   - bq=128 Stage 2 (FP8_QK + col-scaled FP8_PV):   3-KS + 2-Q + 2-O = 45.11 MiB (<= 46 MiB; 2-KS fallback 36.10 MiB)
+//   - bq=128 Stage 2 legacy (k_scale-absorbed PV):   3-KS + 2-Q + 2-O = 43.61 MiB (<= 46 MiB)
+//   - bq<=64 Stage 1 / Stage 2:                      3-KS + 3-Q + 2-O = 24.56 - 28.06 MiB (<= 46 MiB)
+struct MmeAttnFp8SramPlan {
+    bool     ready       = false;
+    bool     fp8_pv      = false;
+    bool     col_scaled  = false;
+    uint32_t bq          = 0u;
+    uint32_t m_tile      = 0u;
+    uint32_t ks_banks    = 0u;
+    uint32_t q_banks     = 0u;
+    uint32_t o_banks     = 0u;
+    uint64_t base        = 0ULL;
+    uint64_t total_bytes = 0ULL;
+    uint64_t k_va[3]     = {0ULL, 0ULL, 0ULL};
+    uint64_t s_va[3]     = {0ULL, 0ULL, 0ULL};
+    uint64_t p_va[2]     = {0ULL, 0ULL};
+    uint64_t o_va[2]     = {0ULL, 0ULL};
+    uint64_t ml_va[2]    = {0ULL, 0ULL};
+    uint64_t oacc_va     = 0ULL;
+    uint64_t mlacc_va    = 0ULL;
+    uint64_t qf8_va[3]   = {0ULL, 0ULL, 0ULL};
+    uint64_t qsc_va[3]   = {0ULL, 0ULL, 0ULL};
+    uint64_t kf8_va[3]   = {0ULL, 0ULL, 0ULL};
+    uint64_t ksc_va[3]   = {0ULL, 0ULL, 0ULL};
+    uint64_t vf8_va[3]   = {0ULL, 0ULL, 0ULL};
+    uint64_t vgsc_va[3]  = {0ULL, 0ULL, 0ULL};
+
+    static MmeAttnFp8SramPlan build(uint64_t sram_base,
+                                    uint64_t sram_bytes,
+                                    uint32_t bq_in,
+                                    bool want_fp8_pv,
+                                    bool want_col_scale,
+                                    bool want_ks3,
+                                    uint64_t sram_cap = kMmeAttnFp8MaxSramBytes) noexcept {
+        MmeAttnFp8SramPlan out{};
+        if (sram_base == 0ULL || sram_bytes == 0ULL || bq_in == 0u || bq_in > 128u) return out;
+        const uint64_t base_a = detail::align_up_256(sram_base);
+        const uint64_t win_end = sram_base + sram_bytes;
+        if (base_a >= win_end) return out;
+        const uint64_t cap_end = (sram_cap > 0ULL && base_a + sram_cap < win_end) ? (base_a + sram_cap) : win_end;
+
+        const uint32_t m_t        = bq_in * kMmeAttnHq;
+        const bool     use_col_sc = want_fp8_pv && want_col_scale;
+        const uint64_t k_bf16_b   = want_fp8_pv ? 0ULL : detail::align_up_256(uint64_t(kMmeAttnDim) * kMmeAttnBk * 2ULL);
+        const uint64_t s_b        = detail::align_up_256(uint64_t(kMmeAttnBk) * m_t * 4ULL);
+        const uint64_t p_b        = detail::align_up_256(uint64_t(kMmeAttnBk) * m_t * (want_fp8_pv ? 1ULL : 2ULL));
+        const uint64_t o_b        = detail::align_up_256(uint64_t(kMmeAttnDim) * m_t * 4ULL);
+        const uint64_t ml_b       = detail::align_up_256(4ULL * m_t * 4ULL);
+        const uint64_t oacc_b     = detail::align_up_256(uint64_t(kMmeAttnDim) * m_t * 4ULL);
+        const uint64_t mlacc_b    = detail::align_up_256(2ULL * m_t * 4ULL);
+        const uint64_t qf8_b      = detail::align_up_256(uint64_t(kMmeAttnDim) * m_t);
+        const uint64_t qsc_b      = detail::align_up_256(uint64_t(m_t) * sizeof(float));
+        const uint64_t kf8_b      = detail::align_up_256(uint64_t(kMmeAttnDim) * kMmeAttnBk);
+        const uint64_t ksc_b      = detail::align_up_256(uint64_t(kMmeAttnBk) * sizeof(float));
+        const uint64_t vf8_b      = use_col_sc ? detail::align_up_256(uint64_t(kMmeAttnDim) * kMmeAttnBk) : 0ULL;
+        const uint64_t vgsc_b     = use_col_sc ? detail::align_up_256(64ULL * 2ULL * sizeof(float)) : 0ULL;
+
+        const uint32_t try_ks[2] = {want_ks3 ? 3u : 2u, 2u};
+        const uint32_t n_tries   = want_ks3 ? 2u : 1u;
+        for (uint32_t ti = 0u; ti < n_tries; ++ti) {
+            const uint32_t ks = try_ks[ti];
+            const uint32_t qb = (ks == 3u && bq_in <= 64u) ? 3u : 2u;
+            uint64_t cur = base_a;
+            MmeAttnFp8SramPlan cand{};
+            cand.fp8_pv     = want_fp8_pv;
+            cand.col_scaled = use_col_sc;
+            cand.bq         = bq_in;
+            cand.m_tile     = m_t;
+            cand.ks_banks   = ks;
+            cand.q_banks    = qb;
+            cand.o_banks    = 2u;
+            cand.base       = base_a;
+
+            for (uint32_t b = 0u; b < ks; ++b) {
+                if (k_bf16_b > 0ULL) { cand.k_va[b] = cur; cur += k_bf16_b; }
+                cand.s_va[b]   = cur; cur += s_b;
+                cand.kf8_va[b] = cur; cur += kf8_b;
+                cand.ksc_va[b] = cur; cur += ksc_b;
+                if (use_col_sc) {
+                    cand.vf8_va[b]  = cur; cur += vf8_b;
+                    cand.vgsc_va[b] = cur; cur += vgsc_b;
+                }
+            }
+            for (uint32_t b = 0u; b < qb; ++b) {
+                cand.qf8_va[b] = cur; cur += qf8_b;
+                cand.qsc_va[b] = cur; cur += qsc_b;
+            }
+            for (uint32_t b = 0u; b < 2u; ++b) {
+                cand.p_va[b]  = cur; cur += p_b;
+                cand.o_va[b]  = cur; cur += o_b;
+                cand.ml_va[b] = cur; cur += ml_b;
+            }
+            cand.oacc_va  = cur; cur += oacc_b;
+            cand.mlacc_va = cur; cur += mlacc_b;
+
+            if (cur <= cap_end) {
+                cand.total_bytes = cur - base_a;
+                cand.ready       = true;
+                return cand;
+            }
+        }
+        return out;
+    }
+
+    std::vector<MmeAttnFp8SramRegion> regions() const {
+        std::vector<MmeAttnFp8SramRegion> regs;
+        if (!ready) return regs;
+        const uint64_t k_bf16_b = fp8_pv ? 0ULL : detail::align_up_256(uint64_t(kMmeAttnDim) * kMmeAttnBk * 2ULL);
+        const uint64_t s_b      = detail::align_up_256(uint64_t(kMmeAttnBk) * m_tile * 4ULL);
+        const uint64_t p_b      = detail::align_up_256(uint64_t(kMmeAttnBk) * m_tile * (fp8_pv ? 1ULL : 2ULL));
+        const uint64_t o_b      = detail::align_up_256(uint64_t(kMmeAttnDim) * m_tile * 4ULL);
+        const uint64_t ml_b     = detail::align_up_256(4ULL * m_tile * 4ULL);
+        const uint64_t oacc_b   = detail::align_up_256(uint64_t(kMmeAttnDim) * m_tile * 4ULL);
+        const uint64_t mlacc_b  = detail::align_up_256(2ULL * m_tile * 4ULL);
+        const uint64_t qf8_b    = detail::align_up_256(uint64_t(kMmeAttnDim) * m_tile);
+        const uint64_t qsc_b    = detail::align_up_256(uint64_t(m_tile) * sizeof(float));
+        const uint64_t kf8_b    = detail::align_up_256(uint64_t(kMmeAttnDim) * kMmeAttnBk);
+        const uint64_t ksc_b    = detail::align_up_256(uint64_t(kMmeAttnBk) * sizeof(float));
+        const uint64_t vf8_b    = col_scaled ? detail::align_up_256(uint64_t(kMmeAttnDim) * kMmeAttnBk) : 0ULL;
+        const uint64_t vgsc_b   = col_scaled ? detail::align_up_256(64ULL * 2ULL * sizeof(float)) : 0ULL;
+
+        for (uint32_t b = 0u; b < ks_banks; ++b) {
+            if (k_bf16_b > 0ULL) regs.push_back({"K_bf16", k_va[b], k_bf16_b});
+            regs.push_back({"S_f32", s_va[b], s_b});
+            regs.push_back({"K_f8", kf8_va[b], kf8_b});
+            regs.push_back({"k_scale", ksc_va[b], ksc_b});
+            if (col_scaled) {
+                regs.push_back({"V_f8", vf8_va[b], vf8_b});
+                regs.push_back({"v_gscale", vgsc_va[b], vgsc_b});
+            }
+        }
+        for (uint32_t b = 0u; b < q_banks; ++b) {
+            regs.push_back({"Q_f8", qf8_va[b], qf8_b});
+            regs.push_back({"q_scale", qsc_va[b], qsc_b});
+        }
+        for (uint32_t b = 0u; b < o_banks; ++b) {
+            regs.push_back({fp8_pv ? "P_f8" : "P_bf16", p_va[b], p_b});
+            regs.push_back({"O_f32", o_va[b], o_b});
+            regs.push_back({"ml_f32", ml_va[b], ml_b});
+        }
+        regs.push_back({"O_acc", oacc_va, oacc_b});
+        regs.push_back({"ml_acc", mlacc_va, mlacc_b});
+        return regs;
+    }
+};
 
 inline bool mme_attn_on() noexcept {
     static const bool on = []() noexcept {
@@ -1002,14 +1172,20 @@ struct MmeAttnCache {
     uint64_t sram_qsc_va[3]   = {0ULL, 0ULL, 0ULL};
     uint64_t sram_kf8_va[3]   = {0ULL, 0ULL, 0ULL};
     uint64_t sram_ksc_va[3]   = {0ULL, 0ULL, 0ULL};
-    bool     sram_dual_bank     = false;
-    bool     sram128_dual_bank  = false;
-    bool     sram128_ks3_ready  = false;
-    bool     sram_ks3_ready     = false;
-    bool     sram_ks4_ready     = false;
-    bool     sram_fp8_ready     = false;
-    bool     sram_fp8_ks3_ready = false;
-    bool     fp8_pv_sram_ready  = false;
+    MmeAttnFp8SramPlan sram64_fp8_qk{};
+    MmeAttnFp8SramPlan sram64_fp8_pv{};
+    MmeAttnFp8SramPlan sram128_fp8_qk{};
+    MmeAttnFp8SramPlan sram128_fp8_pv{};
+    bool     sram_dual_bank       = false;
+    bool     sram128_dual_bank    = false;
+    bool     sram128_ks3_ready    = false;
+    bool     sram_ks3_ready       = false;
+    bool     sram_ks4_ready       = false;
+    bool     sram_fp8_ready       = false;
+    bool     sram_fp8_ks3_ready   = false;
+    bool     fp8_pv_sram_ready    = false;
+    bool     sram128_fp8_ready    = false;
+    bool     sram128_fp8_pv_ready = false;
 
     std::unordered_map<uint64_t, MmeAttnPlanIndex> plans;
 
@@ -1530,14 +1706,20 @@ struct MmeAttnCache {
             if (err != nullptr) *err = "mme_attn: SRAM tile layout exceeded SRAM window";
             return false;
         }
-        sram_dual_bank     = want_dual;
-        sram128_dual_bank  = false;
-        sram128_ks3_ready  = false;
-        sram_ks3_ready     = false;
-        sram_ks4_ready     = false;
-        sram_fp8_ready     = false;
-        sram_fp8_ks3_ready = false;
-        fp8_pv_sram_ready  = false;
+        sram_dual_bank       = want_dual;
+        sram128_dual_bank    = false;
+        sram128_ks3_ready    = false;
+        sram_ks3_ready       = false;
+        sram_ks4_ready       = false;
+        sram_fp8_ready       = false;
+        sram_fp8_ks3_ready   = false;
+        fp8_pv_sram_ready    = false;
+        sram128_fp8_ready    = false;
+        sram128_fp8_pv_ready = false;
+        sram64_fp8_qk        = {};
+        sram64_fp8_pv        = {};
+        sram128_fp8_qk       = {};
+        sram128_fp8_pv       = {};
         sram_k_va[2]       = 0ULL;
         sram_s_va[2]       = 0ULL;
         sram_k_va[3]       = 0ULL;
@@ -1628,35 +1810,47 @@ struct MmeAttnCache {
             sram_ks3_ready = true;
         }
 
-        // Opt-in fused FP8 E4M3 attention resources (BANZ_DSV41_MME_ATTN_FP8=1); direct FP32 MME outputs
-        // and fused kv_gather/dsa_softmax eliminate all intermediate BF16/cast SRAM buffers (only +3.02 MiB
-        // for full 3-bank KS QK-ahead FP8, or +2.02 MiB for 2-bank fallback).
+        // Opt-in fused FP8 E4M3 attention resources (BANZ_DSV41_MME_ATTN_FP8=1); dedicated aliasing layouts
+        // starting at d.slots()[0] keep BF16 KS4 completely intact while unlocking BOTH bq<=64 and bq=128
+        // with dual-bank O[0..1] (bq=128 Stage 1: 41.10 MiB 2-KS; Stage 2 col-scaled: 45.11 MiB 3-KS <= 46 MiB).
         if (mme_attn_fp8_on() && want_dual) {
-            const uint64_t qf8_bytes = detail::align_up_256(uint64_t(kMmeAttnDim) * kMmeAttnMTile);
-            const uint64_t qsc_bytes = detail::align_up_256(uint64_t(kMmeAttnMTile) * sizeof(float));
-            const uint64_t kf8_bytes = detail::align_up_256(uint64_t(kMmeAttnDim) * kMmeAttnBk);
-            const uint64_t ksc_bytes = detail::align_up_256(uint64_t(kMmeAttnBk) * sizeof(float));
-            const uint64_t bank_need = qf8_bytes + qsc_bytes + kf8_bytes + ksc_bytes;
-            const uint32_t want_fp8_banks = (sram_ks3_ready && cur + 3ULL * bank_need <= sram_end)
-                                                ? 3u
-                                                : ((cur + 2ULL * bank_need <= sram_end) ? 2u : 0u);
-            if (want_fp8_banks >= 2u) {
-                std::string fp8_err;
-                const bool k_ok =
-                    load_one(dev, d, elfs_dir, kDsv41Bf16ToF8KernelName, kDsv41Bf16ToF8KernelFile, k_bf16_to_f8,
-                             bf16_to_f8_borrowed, bf16_to_f8_va, bf16_to_f8_hash, bf16_to_f8_sv, &fp8_err);
-                if (k_ok) {
-                    for (uint32_t b = 0u; b < want_fp8_banks; ++b) {
-                        sram_qf8_va[b] = cur; cur += qf8_bytes;
-                        sram_qsc_va[b] = cur; cur += qsc_bytes;
-                        sram_kf8_va[b] = cur; cur += kf8_bytes;
-                        sram_ksc_va[b] = cur; cur += ksc_bytes;
+            std::string fp8_err;
+            const bool k_ok =
+                load_one(dev, d, elfs_dir, kDsv41Bf16ToF8KernelName, kDsv41Bf16ToF8KernelFile, k_bf16_to_f8,
+                         bf16_to_f8_borrowed, bf16_to_f8_va, bf16_to_f8_hash, bf16_to_f8_sv, &fp8_err);
+            if (k_ok) {
+                const bool want_ks3_f8   = mme_attn_ks3_on();
+                const bool want_pv_f8    = mme_attn_fp8_pv_on();
+                const bool want_col_sc   = mme_attn_fp8_pv_colscale_on();
+                sram64_fp8_qk = MmeAttnFp8SramPlan::build(
+                    sram_base, sram_avail, kMmeAttnBq, /*want_fp8_pv=*/false, /*want_col_scale=*/false, want_ks3_f8);
+                if (want_pv_f8) {
+                    sram64_fp8_pv = MmeAttnFp8SramPlan::build(
+                        sram_base, sram_avail, kMmeAttnBq, /*want_fp8_pv=*/true, want_col_sc, want_ks3_f8);
+                }
+                if (sram64_fp8_qk.ready) {
+                    for (uint32_t b = 0u; b < sram64_fp8_qk.q_banks; ++b) {
+                        sram_qf8_va[b] = sram64_fp8_qk.qf8_va[b];
+                        sram_qsc_va[b] = sram64_fp8_qk.qsc_va[b];
+                    }
+                    for (uint32_t b = 0u; b < sram64_fp8_qk.ks_banks; ++b) {
+                        sram_kf8_va[b] = sram64_fp8_qk.kf8_va[b];
+                        sram_ksc_va[b] = sram64_fp8_qk.ksc_va[b];
                     }
                     sram_fp8_ready     = true;
-                    sram_fp8_ks3_ready = (want_fp8_banks == 3u);
-                    // FP8_PV writes P_f8 (1.0 MiB) directly into sram_p_va[0..1] (2.0 MiB each) and
-                    // p_scale into ml_tile[2, r] (sram_ml_va[0..1]), needing 0 B additional SRAM.
-                    fp8_pv_sram_ready  = mme_attn_fp8_pv_on();
+                    sram_fp8_ks3_ready = (sram64_fp8_qk.ks_banks == 3u);
+                    fp8_pv_sram_ready  = want_pv_f8 && sram64_fp8_pv.ready;
+                }
+                if (sram128_dual_bank) {
+                    sram128_fp8_qk = MmeAttnFp8SramPlan::build(
+                        sram_base, sram_avail, 128u, /*want_fp8_pv=*/false, /*want_col_scale=*/false, want_ks3_f8);
+                    if (want_pv_f8) {
+                        sram128_fp8_pv = MmeAttnFp8SramPlan::build(
+                            sram_base, sram_avail, 128u, /*want_fp8_pv=*/true, want_col_sc,
+                            want_ks3_f8 && mme_attn_deep_ks_on());
+                    }
+                    sram128_fp8_ready    = sram128_fp8_qk.ready;
+                    sram128_fp8_pv_ready = want_pv_f8 && sram128_fp8_pv.ready;
                 }
             }
         }
@@ -1764,6 +1958,12 @@ struct MmeAttnCache {
         sram_fp8_ready = false;
         sram_fp8_ks3_ready = false;
         fp8_pv_sram_ready = false;
+        sram128_fp8_ready = false;
+        sram128_fp8_pv_ready = false;
+        sram64_fp8_qk = {};
+        sram64_fp8_pv = {};
+        sram128_fp8_qk = {};
+        sram128_fp8_pv = {};
         kernels_tried = false;
         logged_active = false;
         logged_cascade_active = false;
@@ -1881,7 +2081,7 @@ struct MmeAttnCache {
             }
         }
 
-        if (mme_attn_fp8_on() && sram_fp8_ready && rows >= 256u) {
+        if (mme_attn_fp8_on() && (sram_fp8_ready || sram128_fp8_ready) && rows >= 256u) {
             auto compile_f8_sram = [](const ::ge::MmeShapeKey& key, ::ge::MmeDescriptorTemplate& dst) -> bool {
                 ::ge::NativeMmeOptions opts{};
                 opts.mem_a        = ::ge::MmeMemorySpace::SRAM;
@@ -1897,7 +2097,9 @@ struct MmeAttnCache {
                 dst = std::move(res.tmpl);
                 return true;
             };
-            if (bq <= 64u) {
+            const bool bq_fp8_sram    = (bq > 64u) ? sram128_fp8_ready : sram_fp8_ready;
+            const bool bq_fp8_pv_sram = (bq > 64u) ? sram128_fp8_pv_ready : fp8_pv_sram_ready;
+            if (bq <= 128u && bq_fp8_sram) {
                 bool qk_f8_ok = true;
                 for (uint32_t ti = 0u; ti < kMmeAttnNumBkTiers; ++ti) {
                     const uint32_t bk = kMmeAttnBkTiers[ti];
@@ -1911,7 +2113,7 @@ struct MmeAttnCache {
                 }
                 if (qk_f8_ok) {
                     pi.fp8_usable = true;
-                    if (mme_attn_fp8_pv_on() && fp8_pv_sram_ready) {
+                    if (mme_attn_fp8_pv_on() && bq_fp8_pv_sram) {
                         bool pv_f8_ok = true;
                         for (uint32_t ti = 0u; ti < kMmeAttnNumBkTiers; ++ti) {
                             const uint32_t bk = kMmeAttnBkTiers[ti];
@@ -1933,7 +2135,9 @@ struct MmeAttnCache {
                     std::fprintf(stderr, "[WARN] mme_attn: FP8 QK template compile failed (falling back to BF16 MME)\n");
                 }
             }
-            if (pi.deep_usable && pi.deep_bq <= 64u) {
+            const bool dbq_fp8_sram    = (pi.deep_bq > 64u) ? sram128_fp8_ready : sram_fp8_ready;
+            const bool dbq_fp8_pv_sram = (pi.deep_bq > 64u) ? sram128_fp8_pv_ready : fp8_pv_sram_ready;
+            if (pi.deep_usable && pi.deep_bq <= 128u && dbq_fp8_sram) {
                 bool d_qk_f8_ok = true;
                 for (uint32_t ti = 0u; ti < kMmeAttnNumBkTiers; ++ti) {
                     const uint32_t bk = kMmeAttnBkTiers[ti];
@@ -1947,7 +2151,7 @@ struct MmeAttnCache {
                 }
                 if (d_qk_f8_ok) {
                     pi.deep_fp8_usable = true;
-                    if (mme_attn_fp8_pv_on() && fp8_pv_sram_ready) {
+                    if (mme_attn_fp8_pv_on() && dbq_fp8_pv_sram) {
                         bool d_pv_f8_ok = true;
                         for (uint32_t ti = 0u; ti < kMmeAttnNumBkTiers; ++ti) {
                             const uint32_t bk = kMmeAttnBkTiers[ti];
@@ -2182,24 +2386,31 @@ struct MmeAttnCache {
             const bool deep_ks4_active = pi.deep_usable && (pi.deep_bq <= 64u) && mme_attn_pingpong_on() &&
                                          sram_dual_bank && sram_ks3_ready && mme_attn_ks3_on() &&
                                          sram_ks4_ready && mme_attn_ks4_on();
-            const bool fp8_active = !is_bq128 && pp_on && mme_attn_fp8_on() && sram_fp8_ready && pi.fp8_usable && rows >= 256u;
-            const bool fp8_pv_active = fp8_active && mme_attn_fp8_pv_on() && fp8_pv_sram_ready && pi.fp8_pv_usable;
-            const double sram_mib = is_bq128
-                                        ? (ks3_active ? 43.1 : 38.1)
-                                        : ((sram_dual_bank ? 20.0 : 11.0) +
-                                           (ks3_active ? 5.0 : 0.0) +
-                                           (ks4_active ? 5.0 : 0.0) +
-                                           (fp8_active ? (sram_fp8_ks3_ready ? 3.0 : 2.0) : 0.0));
+            const bool bq_fp8_sram    = is_bq128 ? sram128_fp8_ready : sram_fp8_ready;
+            const bool bq_fp8_pv_sram = is_bq128 ? sram128_fp8_pv_ready : fp8_pv_sram_ready;
+            const bool fp8_active     = pp_on && mme_attn_fp8_on() && bq_fp8_sram && pi.fp8_usable && rows >= 256u;
+            const bool fp8_pv_active  = fp8_active && mme_attn_fp8_pv_on() && bq_fp8_pv_sram && pi.fp8_pv_usable;
+            const MmeAttnFp8SramPlan& log_fp8_sp = is_bq128
+                                                       ? (fp8_pv_active ? sram128_fp8_pv : sram128_fp8_qk)
+                                                       : (fp8_pv_active ? sram64_fp8_pv : sram64_fp8_qk);
+            const bool eff_ks3 = fp8_active ? (log_fp8_sp.ks_banks == 3u) : ks3_active;
+            const double sram_mib = fp8_active
+                                        ? (static_cast<double>(log_fp8_sp.total_bytes) / (1024.0 * 1024.0))
+                                        : (is_bq128
+                                               ? (ks3_active ? 43.1 : 38.1)
+                                               : ((sram_dual_bank ? 20.0 : 11.0) +
+                                                  (ks3_active ? 5.0 : 0.0) +
+                                                  (ks4_active ? 5.0 : 0.0)));
             std::fprintf(stderr,
                          "[INFO] dsv41 mme_attn: enabled (rows=%u, bq=%u, M=%u, deep_bq=%u, deep_kv=%u, deep_ks4=%d, deep_ks=%d, bk=%u, layers=%zu, sram=%.1f MiB, "
                          "pingpong=%d, ks3=%d, ks4=%d, b2b=%d, tmp1=%d, tmp_fast=%d, pwave=%d, prom=%u, pipe_d2h=%d, shard=%d, icpref=%d, dcomp=%d, dcand=%d, cbk=%d, fuse_chunks=%d, "
-                         "fp8=%d, fp8_pv=%d, cascade=%d, donor_ecb=%d, donor_bin=%d, async_launch=%d, deep_bq128=%d, min_rows=%u, max_ch=%u)\n",
+                         "fp8=%d, fp8_pv=%d, fp8_colsc=%d, cascade=%d, donor_ecb=%d, donor_bin=%d, async_launch=%d, deep_bq128=%d, min_rows=%u, max_ch=%u)\n",
                          rows, bq, m_tile, pi.deep_usable ? pi.deep_bq : 0u, mme_attn_deep_kv_min(),
                          deep_ks4_active ? 1 : 0,
                          (sram128_ks3_ready && mme_attn_deep_ks_on()) ? 1 : 0,
                          kMmeAttnBk, pi.layers.size(), sram_mib,
                          pp_on ? 1 : 0,
-                         ks3_active ? 1 : 0,
+                         eff_ks3 ? 1 : 0,
                          ks4_active ? 1 : 0,
                          mme_attn_b2b_on() ? 1 : 0,
                          mme_attn_temp_first_on() ? 1 : 0,
@@ -2215,6 +2426,7 @@ struct MmeAttnCache {
                          (pp_on && mme_attn_fuse_chunks_on()) ? 1 : 0,
                          fp8_active ? 1 : 0,
                          fp8_pv_active ? 1 : 0,
+                         (fp8_pv_active && log_fp8_sp.col_scaled) ? 1 : 0,
                          cascade_prefix_attn_on() ? 1 : 0,
                          mme_attn_reuse_donor_ecb_on() ? 1 : 0,
                          (mme_attn_reuse_donor_ecb_on() && mme_attn_donor_ecb_patch_on()) ? 1 : 0,
@@ -2983,8 +3195,9 @@ struct MmeAttnCache {
         }
     }
 
-    // Single-tile fused FP8 E4M3 MME attention chain (6 ops total: quant_q + fused gather_f8 +
-    // FP8 QK^T->FP32 + fused softmax_f8 + PV->FP32 + flash_sink_merge).
+    // Single-tile fused FP8 E4M3 MME attention chain (6 ops for Stage 1 / legacy FP8_PV,
+    // 7 ops for Stage 2 col-scaled FP8_PV: quant_q + gather_f8 + [quant_v_colscale] +
+    // FP8 QK^T->FP32 + softmax_f8 + PV->FP32 + flash_sink_merge).
     void build_tile_ops_fp8(const MmeAttnPlanIndex& pi, const MmeAttnLayerPlan& lp, uint32_t q_chunk,
                             uint32_t tile_kind, uint32_t bk, bool fp8_pv,
                             std::vector<::ge::ChainOpSpec>& ops, uint32_t eff_bq = 0u) const {
@@ -2994,121 +3207,175 @@ struct MmeAttnCache {
         const uint64_t q_chunk_va = lp.q_va + uint64_t(q_start) * kMmeAttnHq * kMmeAttnDim * 2ULL;
         const bool     rst        = (tile_kind == 0u || tile_kind == 1u);
         const bool     fin        = (tile_kind == 0u || tile_kind == 3u);
-        const uint32_t mf         = (rst ? kPfFlagResetAcc : 0u) | (fin ? (kPfFlagFinalize | kPfFlagSink) : 0u);
-        const uint32_t sm_flags   = fp8_pv ? (kDsaSmFlagFp8Qk | kDsaSmFlagFp8Pv) : kDsaSmFlagFp8Qk;
+        const MmeAttnFp8SramPlan& sp = (bq > 64u) ? (fp8_pv ? sram128_fp8_pv : sram128_fp8_qk)
+                                                  : (fp8_pv ? sram64_fp8_pv : sram64_fp8_qk);
+        const bool     col_scaled = fp8_pv && sp.col_scaled;
+        const uint32_t mf         = (rst ? kPfFlagResetAcc : 0u) |
+                                    (fin ? (kPfFlagFinalize | kPfFlagSink) : 0u) |
+                                    (col_scaled ? kPfFlagColScale : 0u);
+        const uint32_t sm_flags   = fp8_pv
+                                        ? (kDsaSmFlagFp8Qk | kDsaSmFlagFp8Pv | (col_scaled ? kDsaSmFlagFp8PvCols : 0u))
+                                        : kDsaSmFlagFp8Qk;
         const uint32_t tpcs       = banz::kG2DefaultTpcCores;
         const uint32_t row_box    = (m_tile + tpcs - 1u) / tpcs;
+        const uint32_t ti         = mme_attn_bk_tier_idx(bk);
         const auto     dum        = ::ge::make_tpc_tensor_2d(dummy_va, ::ge::kTpcDtFp32, 1u, 1u);
-        const auto     oacc_t     = ::ge::make_tpc_tensor_2d(sram_oacc_va, ::ge::kTpcDtFp32, kMmeAttnDim, m_tile);
-        const auto     mla_t      = ::ge::make_tpc_tensor_2d(sram_mlacc_va, ::ge::kTpcDtFp32, 2u, m_tile);
+        const auto     oacc_t     = ::ge::make_tpc_tensor_2d(sp.oacc_va, ::ge::kTpcDtFp32, kMmeAttnDim, m_tile);
+        const auto     mla_t      = ::ge::make_tpc_tensor_2d(sp.mlacc_va, ::ge::kTpcDtFp32, 2u, m_tile);
         const uint32_t scr_bank   = (lp.layer_idx >= 0 && lp.layer_idx < 128)
                                         ? (uint32_t(pi.owner_rank[size_t(lp.layer_idx)]) & 1u)
                                         : 0u;
         const uint32_t slot_idx   = scr_slot(q_chunk, tile_kind, lp.rows, bq);
-        const uint64_t sbase      = hbm_scr[scr_bank].dev_va + uint64_t(slot_idx) * kSlotBytes;
+        const uint64_t slot_bytes = slot_bytes_for_bq(bq);
+        const uint64_t sbase      = hbm_scr[scr_bank].dev_va + uint64_t(slot_idx) * slot_bytes;
+        const size_t   n_ops      = col_scaled ? 7u : 6u;
 
-        resize_ops_pooled(ops, 6u);
-        for (size_t k = 0u; k < 6u; ++k) reset_chain_op_inplace(ops[k]);
+        resize_ops_pooled(ops, n_ops);
+        for (size_t k = 0u; k < n_ops; ++k) reset_chain_op_inplace(ops[k]);
+        size_t oi = 0u;
 
         // 0. Quantize Q_chunk [512, m_tile] BF16 -> FP8_143 + q_scale[m_tile].
-        ops[0].engine_group = ::ge::kScalGroupTpc;
-        ops[0].wait_before  = ::ge::ChainBarrierMode::kNone;
-        ops[0].tpc = make_bf16_to_f8_quant_params(bf16_to_f8_va, bf16_to_f8_hash, bf16_to_f8_sv,
-                                                  q_chunk_va, sram_qf8_va[0], sram_qsc_va[0], dummy_va,
+        {
+            auto& op = ops[oi++];
+            op.engine_group = ::ge::kScalGroupTpc;
+            op.wait_before  = ::ge::ChainBarrierMode::kNone;
+            op.tpc = make_bf16_to_f8_quant_params(bf16_to_f8_va, bf16_to_f8_hash, bf16_to_f8_sv,
+                                                  q_chunk_va, sp.qf8_va[0], sp.qsc_va[0], dummy_va,
                                                   kMmeAttnDim, m_tile);
+        }
 
-        // 1. Fused gather K_tile -> FP8_143 K_f8 + k_scale (+ BF16 K_tile if !fp8_pv).
-        ops[1].engine_group           = ::ge::kScalGroupTpc;
-        ops[1].wait_before            = ::ge::ChainBarrierMode::kNone;
-        ops[1].tpc.kernel_text_hbm_va = gather_va;
-        ops[1].tpc.code_hash          = gather_hash;
-        ops[1].tpc.small_vlm          = gather_sv;
-        ops[1].tpc.grid_size[0]       = bk;
-        ops[1].tpc.grid_size[1]       = 1u;
-        ops[1].tpc.box_size[0]        = (bk + tpcs - 1u) / tpcs;
-        ops[1].tpc.box_size[1]        = 1u;
-        ops[1].tpc.tensors.assign({
-            lp.k_cache_t,
-            lp.win_cache_t,
-            ::ge::make_tpc_tensor_2d(sbase, ::ge::kTpcDtInt32, bk, 1u),
-            ::ge::make_tpc_tensor_2d(sbase + 4096ULL, ::ge::kTpcDtInt32, bk, 1u),
-            fp8_pv ? dum : ::ge::make_tpc_tensor_2d(sram_k_va[0], ::ge::kTpcDtBf16, kMmeAttnDim, bk),
-            ::ge::make_tpc_tensor_2d(sram_kf8_va[0], ::ge::kTpcDtFp8_143, kMmeAttnDim, bk),
-            ::ge::make_tpc_tensor_2d(sram_ksc_va[0], ::ge::kTpcDtFp32, bk, 1u),
-        });
-        ops[1].tpc.srfs.assign({bk, fp8_pv ? 2u : 1u});
+        // 1. Fused gather K_tile -> FP8_143 K_f8 + k_scale (+ BF16 K_tile in k_va[0] if !fp8_pv,
+        //    or in dead s_va[0] if col_scaled so Mode-4 quantizes V_f8 with 0 extra SRAM).
+        {
+            auto& op = ops[oi++];
+            const uint64_t k_bf_va = col_scaled ? sp.s_va[0] : sp.k_va[0];
+            const bool     wr_bf   = !fp8_pv || col_scaled;
+            op.engine_group           = ::ge::kScalGroupTpc;
+            op.wait_before            = ::ge::ChainBarrierMode::kNone;
+            op.tpc.kernel_text_hbm_va = gather_va;
+            op.tpc.code_hash          = gather_hash;
+            op.tpc.small_vlm          = gather_sv;
+            op.tpc.grid_size[0]       = bk;
+            op.tpc.grid_size[1]       = 1u;
+            op.tpc.box_size[0]        = (bk + tpcs - 1u) / tpcs;
+            op.tpc.box_size[1]        = 1u;
+            op.tpc.tensors.assign({
+                lp.k_cache_t,
+                lp.win_cache_t,
+                ::ge::make_tpc_tensor_2d(sbase, ::ge::kTpcDtInt32, bk, 1u),
+                ::ge::make_tpc_tensor_2d(sbase + 4096ULL, ::ge::kTpcDtInt32, bk, 1u),
+                wr_bf ? ::ge::make_tpc_tensor_2d(k_bf_va, ::ge::kTpcDtBf16, kMmeAttnDim, bk) : dum,
+                ::ge::make_tpc_tensor_2d(sp.kf8_va[0], ::ge::kTpcDtFp8_143, kMmeAttnDim, bk),
+                ::ge::make_tpc_tensor_2d(sp.ksc_va[0], ::ge::kTpcDtFp32, bk, 1u),
+            });
+            op.tpc.srfs.assign({bk, wr_bf ? 1u : 2u});
+        }
+
+        // 1b. Col-scaled FP8_PV: quantize SRAM K_bf16 (at dead s_va[0]) -> V_f8 + v_gscale[64, 2].
+        if (col_scaled) {
+            auto& op = ops[oi++];
+            op.engine_group           = ::ge::kScalGroupTpc;
+            op.wait_before            = ::ge::ChainBarrierMode::kWaitTpc;
+            op.tpc.kernel_text_hbm_va = merge_va;
+            op.tpc.code_hash          = merge_hash;
+            op.tpc.small_vlm          = merge_sv;
+            op.tpc.grid_size[0]       = 2u;
+            op.tpc.grid_size[1]       = 1u;
+            op.tpc.box_size[0]        = 1u;
+            op.tpc.box_size[1]        = 1u;
+            op.tpc.tensors.assign({
+                ::ge::make_tpc_tensor_2d(sp.s_va[0], ::ge::kTpcDtBf16, kMmeAttnDim, bk),
+                ::ge::make_tpc_tensor_2d(sp.vf8_va[0], ::ge::kTpcDtFp8_143, kMmeAttnDim, bk),
+                ::ge::make_tpc_tensor_2d(sp.vgsc_va[0], ::ge::kTpcDtFp32, 64u, 2u),
+                dum, dum, dum, dum, dum,
+            });
+            op.tpc.srfs.assign({4u, 0u, 0u, bk, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u});
+        }
 
         // 2. FP8 E4M3 MME QK^T -> FP32 S_tile [bk, m_tile].
-        ops[2].engine_group = ::ge::kScalGroupMme;
-        ops[2].wait_before  = ::ge::ChainBarrierMode::kWaitTpc;
-        ops[2].mme_tmpl     = &pi.qk_f8_tmpl_for(bq, bk);
-        ops[2].mme_addr_a   = sram_qf8_va[0];
-        ops[2].mme_addr_b   = sram_kf8_va[0];
-        ops[2].mme_addr_c   = sram_s_va[0];
-        CompactMoeCache::stamp_compact_mme_footprint(ops[2]);
+        {
+            auto& op = ops[oi++];
+            op.engine_group = ::ge::kScalGroupMme;
+            op.wait_before  = ::ge::ChainBarrierMode::kWaitTpc;
+            op.mme_tmpl     = &pi.qk_f8_tmpl_for(bq, bk);
+            op.mme_addr_a   = sp.qf8_va[0];
+            op.mme_addr_b   = sp.kf8_va[0];
+            op.mme_addr_c   = sp.s_va[0];
+            CompactMoeCache::stamp_compact_mme_footprint_fast(op, pi.qk_f8_fp_for(bq, ti));
+        }
 
         // 3. Fused bitmask sparse softmax: rescales S_tile by q_scale*k_scale in FP32, outputs
         //    P_f8 (FP8_143) + ml_tile (with p_scale in slot 2) if fp8_pv, or BF16 P_tile otherwise.
-        ops[3].engine_group           = ::ge::kScalGroupTpc;
-        ops[3].wait_before            = ::ge::ChainBarrierMode::kWaitMme;
-        ops[3].tpc.kernel_text_hbm_va = softmax_va;
-        ops[3].tpc.code_hash          = softmax_hash;
-        ops[3].tpc.small_vlm          = softmax_sv;
-        ops[3].tpc.grid_size[0]       = m_tile;
-        ops[3].tpc.grid_size[1]       = 1u;
-        ops[3].tpc.box_size[0]        = row_box;
-        ops[3].tpc.box_size[1]        = 1u;
-        ops[3].tpc.tensors.assign({
-            ::ge::make_tpc_tensor_2d(sram_s_va[0], ::ge::kTpcDtFp32, bk, m_tile),
-            ::ge::make_tpc_tensor_2d(sbase + 8192ULL, ::ge::kTpcDtUint32, kMmeAttnMaskW, bq),
-            ::ge::make_tpc_tensor_2d(sram_p_va[0], fp8_pv ? ::ge::kTpcDtFp8_143 : ::ge::kTpcDtBf16, bk, m_tile),
-            ::ge::make_tpc_tensor_2d(sram_ml_va[0], ::ge::kTpcDtFp32, 4u, m_tile),
-            ::ge::make_tpc_tensor_2d(sram_qsc_va[0], ::ge::kTpcDtFp32, m_tile, 1u),
-            ::ge::make_tpc_tensor_2d(sram_ksc_va[0], ::ge::kTpcDtFp32, bk, 1u),
-        });
-        ops[3].tpc.srfs.assign({bk, 0u, 0u, bq, bk, 0u, kMmeAttnHq, sm_flags, lp.scale_log2e_bits});
+        {
+            auto& op = ops[oi++];
+            op.engine_group           = ::ge::kScalGroupTpc;
+            op.wait_before            = ::ge::ChainBarrierMode::kWaitMme;
+            op.tpc.kernel_text_hbm_va = softmax_va;
+            op.tpc.code_hash          = softmax_hash;
+            op.tpc.small_vlm          = softmax_sv;
+            op.tpc.grid_size[0]       = m_tile;
+            op.tpc.grid_size[1]       = 1u;
+            op.tpc.box_size[0]        = row_box;
+            op.tpc.box_size[1]        = 1u;
+            op.tpc.tensors.assign({
+                ::ge::make_tpc_tensor_2d(sp.s_va[0], ::ge::kTpcDtFp32, bk, m_tile),
+                ::ge::make_tpc_tensor_2d(sbase + 8192ULL, ::ge::kTpcDtUint32, kMmeAttnMaskW, bq),
+                ::ge::make_tpc_tensor_2d(sp.p_va[0], fp8_pv ? ::ge::kTpcDtFp8_143 : ::ge::kTpcDtBf16, bk, m_tile),
+                ::ge::make_tpc_tensor_2d(sp.ml_va[0], ::ge::kTpcDtFp32, 4u, m_tile),
+                ::ge::make_tpc_tensor_2d(sp.qsc_va[0], ::ge::kTpcDtFp32, m_tile, 1u),
+                ::ge::make_tpc_tensor_2d(sp.ksc_va[0], ::ge::kTpcDtFp32, bk, 1u),
+            });
+            op.tpc.srfs.assign({bk, 0u, 0u, bq, bk, 0u, kMmeAttnHq, sm_flags, lp.scale_log2e_bits});
+        }
 
         // 4. MME PV -> FP32 O_tile [512, m_tile] (FP8_143 if fp8_pv, else BF16).
-        ops[4].engine_group = ::ge::kScalGroupMme;
-        ops[4].wait_before  = ::ge::ChainBarrierMode::kWaitTpc;
-        if (fp8_pv) {
-            ops[4].mme_tmpl   = &pi.pv_f8_tmpl_for(bq, bk);
-            ops[4].mme_addr_a = sram_p_va[0];
-            ops[4].mme_addr_b = sram_kf8_va[0];
-            ops[4].mme_addr_c = sram_o_va[0];
-        } else {
-            ops[4].mme_tmpl   = &pi.pv_tmpl_for(bq, bk);
-            ops[4].mme_addr_a = sram_p_va[0];
-            ops[4].mme_addr_b = sram_k_va[0];
-            ops[4].mme_addr_c = sram_o_va[0];
+        {
+            auto& op = ops[oi++];
+            op.engine_group = ::ge::kScalGroupMme;
+            op.wait_before  = ::ge::ChainBarrierMode::kWaitTpc;
+            if (fp8_pv) {
+                op.mme_tmpl   = &pi.pv_f8_tmpl_for(bq, bk);
+                op.mme_addr_a = sp.p_va[0];
+                op.mme_addr_b = col_scaled ? sp.vf8_va[0] : sp.kf8_va[0];
+                op.mme_addr_c = sp.o_va[0];
+                CompactMoeCache::stamp_compact_mme_footprint_fast(op, pi.pv_f8_fp_for(bq, ti));
+            } else {
+                op.mme_tmpl   = &pi.pv_tmpl_for(bq, bk);
+                op.mme_addr_a = sp.p_va[0];
+                op.mme_addr_b = sp.k_va[0];
+                op.mme_addr_c = sp.o_va[0];
+                CompactMoeCache::stamp_compact_mme_footprint_fast(op, pi.pv_fp_for(bq, ti));
+            }
         }
-        CompactMoeCache::stamp_compact_mme_footprint(ops[4]);
 
-        // 5. Mode 3 online merge / finalize with PF_FLAG_SINK (multiplies O_tile by ps = ml_tile[2, r]).
-        ops[5].engine_group           = ::ge::kScalGroupTpc;
-        ops[5].wait_before            = ::ge::ChainBarrierMode::kWaitMme;
-        ops[5].tpc.kernel_text_hbm_va = merge_va;
-        ops[5].tpc.code_hash          = merge_hash;
-        ops[5].tpc.small_vlm          = merge_sv;
-        ops[5].tpc.grid_size[0]       = m_tile;
-        ops[5].tpc.grid_size[1]       = 1u;
-        ops[5].tpc.box_size[0]        = row_box;
-        ops[5].tpc.box_size[1]        = 1u;
-        ops[5].tpc.tensors.assign({
-            ::ge::make_tpc_tensor_2d(sram_o_va[0], ::ge::kTpcDtFp32, kMmeAttnDim, m_tile),
-            ::ge::make_tpc_tensor_2d(sram_ml_va[0], ::ge::kTpcDtFp32, 4u, m_tile),
-            oacc_t,
-            mla_t,
-            fin ? lp.out_t : dum,
-            dum,
-            fin ? lp.attn_sink_t : dum,
-            dum,
-        });
-        ops[5].tpc.srfs.assign({3u, mf, 0u, 0u, kMmeAttnHq, q_start, 0u, lp.rows, 0u, 0u, 0u, 0u, 0u});
+        // 5. Mode 3 online merge / finalize with PF_FLAG_SINK (+ PF_FLAG_COL_SCALE when col_scaled).
+        {
+            auto& op = ops[oi++];
+            op.engine_group           = ::ge::kScalGroupTpc;
+            op.wait_before            = ::ge::ChainBarrierMode::kWaitMme;
+            op.tpc.kernel_text_hbm_va = merge_va;
+            op.tpc.code_hash          = merge_hash;
+            op.tpc.small_vlm          = merge_sv;
+            op.tpc.grid_size[0]       = m_tile;
+            op.tpc.grid_size[1]       = 1u;
+            op.tpc.box_size[0]        = row_box;
+            op.tpc.box_size[1]        = 1u;
+            op.tpc.tensors.assign({
+                ::ge::make_tpc_tensor_2d(sp.o_va[0], ::ge::kTpcDtFp32, kMmeAttnDim, m_tile),
+                ::ge::make_tpc_tensor_2d(sp.ml_va[0], ::ge::kTpcDtFp32, 4u, m_tile),
+                oacc_t,
+                mla_t,
+                fin ? lp.out_t : dum,
+                dum,
+                fin ? lp.attn_sink_t : dum,
+                col_scaled ? ::ge::make_tpc_tensor_2d(sp.vgsc_va[0], ::ge::kTpcDtFp32, 64u, 2u) : dum,
+            });
+            op.tpc.srfs.assign({3u, mf, 0u, 0u, kMmeAttnHq, q_start, 0u, lp.rows, 0u, 0u, 0u, 0u, 0u});
+        }
     }
 
     // Build a multi-tile (single or multi-q_chunk) fused FP8 E4M3 chain with 3-bank KS QK-ahead
-    // explicit-SOB pipeline (or 2-bank explicit-SOB fallback): 5 ops/tile + 1 Q-quant per q_chunk.
+    // explicit-SOB pipeline (or 2-bank explicit-SOB fallback) and dual-bank O[0..1] for BOTH bq<=64 and bq=128.
     void build_pingpong_ops_fp8(const MmeAttnPlanIndex& pi, const MmeAttnLayerPlan& lp,
                                 const TileMeta* tiles, uint32_t n_tiles, bool fp8_pv,
                                 std::vector<::ge::ChainOpSpec>& ops, uint32_t eff_bq = 0u) const {
@@ -3121,36 +3388,49 @@ struct MmeAttnCache {
             build_tile_ops_fp8(pi, lp, tiles[0].qc, tiles[0].kind, tiles[0].bk, fp8_pv, ops, bq);
             return;
         }
-        const uint32_t m_tile   = bq * kMmeAttnHq;
-        const uint32_t tpcs     = banz::kG2DefaultTpcCores;
-        const uint32_t row_box  = (m_tile + tpcs - 1u) / tpcs;
-        const uint32_t sm_flags = fp8_pv ? (kDsaSmFlagFp8Qk | kDsaSmFlagFp8Pv) : kDsaSmFlagFp8Qk;
-        const auto     dum      = ::ge::make_tpc_tensor_2d(dummy_va, ::ge::kTpcDtFp32, 1u, 1u);
-        const auto     oacc_t   = ::ge::make_tpc_tensor_2d(sram_oacc_va, ::ge::kTpcDtFp32, kMmeAttnDim, m_tile);
-        const auto     mla_t    = ::ge::make_tpc_tensor_2d(sram_mlacc_va, ::ge::kTpcDtFp32, 2u, m_tile);
-        const uint32_t scr_bank = (lp.layer_idx >= 0 && lp.layer_idx < 128)
-                                      ? (uint32_t(pi.owner_rank[size_t(lp.layer_idx)]) & 1u)
-                                      : 0u;
-        const bool use_ks3 = sram_fp8_ks3_ready && sram_ks3_ready && mme_attn_ks3_on();
-        const uint32_t q_mod = use_ks3 ? 3u : 2u;
+        const MmeAttnFp8SramPlan& sp = (bq > 64u) ? (fp8_pv ? sram128_fp8_pv : sram128_fp8_qk)
+                                                  : (fp8_pv ? sram64_fp8_pv : sram64_fp8_qk);
+        const bool     col_scaled = fp8_pv && sp.col_scaled;
+        const uint32_t m_tile     = bq * kMmeAttnHq;
+        const uint32_t tpcs       = banz::kG2DefaultTpcCores;
+        const uint32_t row_box    = (m_tile + tpcs - 1u) / tpcs;
+        const uint32_t sm_flags   = fp8_pv
+                                        ? (kDsaSmFlagFp8Qk | kDsaSmFlagFp8Pv | (col_scaled ? kDsaSmFlagFp8PvCols : 0u))
+                                        : kDsaSmFlagFp8Qk;
+        const uint64_t slot_bytes = slot_bytes_for_bq(bq);
+        const auto     dum        = ::ge::make_tpc_tensor_2d(dummy_va, ::ge::kTpcDtFp32, 1u, 1u);
+        const auto     oacc_t     = ::ge::make_tpc_tensor_2d(sp.oacc_va, ::ge::kTpcDtFp32, kMmeAttnDim, m_tile);
+        const auto     mla_t      = ::ge::make_tpc_tensor_2d(sp.mlacc_va, ::ge::kTpcDtFp32, 2u, m_tile);
+        const uint32_t scr_bank   = (lp.layer_idx >= 0 && lp.layer_idx < 128)
+                                        ? (uint32_t(pi.owner_rank[size_t(lp.layer_idx)]) & 1u)
+                                        : 0u;
+        const bool     use_ks3    = (sp.ks_banks == 3u) && mme_attn_ks3_on() &&
+                                    ((bq <= 64u) || mme_attn_deep_ks_on());
+        const uint32_t q_mod      = use_ks3 ? sp.q_banks : 2u;
 
         std::vector<uint8_t> q_bank(n_tiles, 0u);
         std::vector<uint8_t> need_q_quant(n_tiles, 0u);
+        std::vector<int32_t> q_wait_prev_t(n_tiles, -1);
+        int32_t              cur_last_t_qb[3] = {-1, -1, -1};
         q_bank[0]       = 0u;
         need_q_quant[0] = 1u;
+        cur_last_t_qb[0] = 0;
         uint32_t n_q_quants = 1u;
         for (uint32_t t = 1u; t < n_tiles; ++t) {
             if (tiles[t].qc == tiles[t - 1u].qc) {
                 q_bank[t]       = q_bank[t - 1u];
                 need_q_quant[t] = 0u;
             } else {
-                q_bank[t]       = static_cast<uint8_t>((uint32_t(q_bank[t - 1u]) + 1u) % q_mod);
-                need_q_quant[t] = 1u;
+                q_bank[t]        = static_cast<uint8_t>((uint32_t(q_bank[t - 1u]) + 1u) % q_mod);
+                need_q_quant[t]  = 1u;
+                q_wait_prev_t[t] = cur_last_t_qb[q_bank[t]];
                 ++n_q_quants;
             }
+            cur_last_t_qb[q_bank[t]] = static_cast<int32_t>(t);
         }
 
-        const size_t total_ops = size_t(n_tiles) * 5u + size_t(n_q_quants);
+        const size_t ops_per_tile = col_scaled ? 6u : 5u;
+        const size_t total_ops    = size_t(n_tiles) * ops_per_tile + size_t(n_q_quants);
         resize_ops_pooled(ops, total_ops);
         size_t op_cur = 0u;
 
@@ -3161,7 +3441,7 @@ struct MmeAttnCache {
         };
         auto tile_sbase = [&](uint32_t t) noexcept -> uint64_t {
             const uint32_t slot_idx = scr_slot(tiles[t].qc, tiles[t].kind, lp.rows, bq);
-            return hbm_scr[scr_bank].dev_va + uint64_t(slot_idx) * kSlotBytes;
+            return hbm_scr[scr_bank].dev_va + uint64_t(slot_idx) * slot_bytes;
         };
 
         if (use_ks3) {
@@ -3169,34 +3449,38 @@ struct MmeAttnCache {
             static constexpr uint8_t kSobTpcSM[2] = {3u, 4u};
             static constexpr uint8_t kSobTpcM[2]  = {5u, 6u};
             static constexpr uint8_t kSobTpcQ[3]  = {7u, 8u, 9u};
+            static constexpr uint8_t kSobTpcV[3]  = {10u, 11u, 12u};
             static constexpr uint8_t kSobMmeQK[3] = {0u, 1u, 2u};
             static constexpr uint8_t kSobMmePV[2] = {3u, 4u};
 
             auto emit_quant_q3 = [&](uint32_t t) {
                 const uint32_t qb         = q_bank[t];
+                const int32_t  prev_t     = q_wait_prev_t[t];
                 const uint32_t q_start    = tiles[t].qc * bq;
                 const uint64_t q_chunk_va = lp.q_va + uint64_t(q_start) * kMmeAttnHq * kMmeAttnDim * 2ULL;
                 ::ge::ChainOpSpec& op = next_op();
                 op.engine_group    = ::ge::kScalGroupTpc;
-                op.wait_before     = ::ge::ChainBarrierMode::kNone;
+                op.wait_before     = (prev_t >= 0) ? ::ge::ChainBarrierMode::kWaitTpc : ::ge::ChainBarrierMode::kNone;
                 op.flags           = ::ge::kChainOpExplicitSobSlots;
                 op.signal_sob_slot = kSobTpcQ[qb];
-                op.wait_sob_mask   = 0u;
+                op.wait_sob_mask   = (prev_t >= 0) ? (1u << kSobTpcSM[static_cast<uint32_t>(prev_t) & 1u]) : 0u;
                 op.tpc = make_bf16_to_f8_quant_params(bf16_to_f8_va, bf16_to_f8_hash, bf16_to_f8_sv,
-                                                      q_chunk_va, sram_qf8_va[qb], sram_qsc_va[qb], dummy_va,
+                                                      q_chunk_va, sp.qf8_va[qb], sp.qsc_va[qb], dummy_va,
                                                       kMmeAttnDim, m_tile);
             };
 
             auto emit_gather3 = [&](uint32_t t) {
-                const uint32_t ks    = t % 3u;
-                const uint32_t bk    = tiles[t].bk;
-                const uint64_t sbase = tile_sbase(t);
+                const uint32_t ks      = t % 3u;
+                const uint32_t bk      = tiles[t].bk;
+                const uint64_t sbase   = tile_sbase(t);
+                const uint64_t k_bf_va = col_scaled ? sp.s_va[ks] : sp.k_va[ks];
+                const bool     wr_bf   = !fp8_pv || col_scaled;
                 ::ge::ChainOpSpec& op = next_op();
                 op.engine_group           = ::ge::kScalGroupTpc;
-                op.wait_before            = ::ge::ChainBarrierMode::kNone;
+                op.wait_before            = (t >= 3u) ? ::ge::ChainBarrierMode::kWaitTpc : ::ge::ChainBarrierMode::kNone;
                 op.flags                  = ::ge::kChainOpExplicitSobSlots;
                 op.signal_sob_slot        = kSobTpcG[ks];
-                op.wait_sob_mask          = 0u;
+                op.wait_sob_mask          = (t >= 3u) ? (1u << kSobTpcM[(t - 3u) & 1u]) : 0u;
                 op.tpc.kernel_text_hbm_va = gather_va;
                 op.tpc.code_hash          = gather_hash;
                 op.tpc.small_vlm          = gather_sv;
@@ -3209,29 +3493,63 @@ struct MmeAttnCache {
                 op.tpc.tensors[1] = lp.win_cache_t;
                 op.tpc.tensors[2] = ::ge::make_tpc_tensor_2d(sbase, ::ge::kTpcDtInt32, bk, 1u);
                 op.tpc.tensors[3] = ::ge::make_tpc_tensor_2d(sbase + 4096ULL, ::ge::kTpcDtInt32, bk, 1u);
-                op.tpc.tensors[4] = fp8_pv ? dum : ::ge::make_tpc_tensor_2d(sram_k_va[ks], ::ge::kTpcDtBf16, kMmeAttnDim, bk);
-                op.tpc.tensors[5] = ::ge::make_tpc_tensor_2d(sram_kf8_va[ks], ::ge::kTpcDtFp8_143, kMmeAttnDim, bk);
-                op.tpc.tensors[6] = ::ge::make_tpc_tensor_2d(sram_ksc_va[ks], ::ge::kTpcDtFp32, bk, 1u);
+                op.tpc.tensors[4] = wr_bf ? ::ge::make_tpc_tensor_2d(k_bf_va, ::ge::kTpcDtBf16, kMmeAttnDim, bk) : dum;
+                op.tpc.tensors[5] = ::ge::make_tpc_tensor_2d(sp.kf8_va[ks], ::ge::kTpcDtFp8_143, kMmeAttnDim, bk);
+                op.tpc.tensors[6] = ::ge::make_tpc_tensor_2d(sp.ksc_va[ks], ::ge::kTpcDtFp32, bk, 1u);
                 op.tpc.srfs.resize(2u);
                 op.tpc.srfs[0] = bk;
-                op.tpc.srfs[1] = fp8_pv ? 2u : 1u;
+                op.tpc.srfs[1] = wr_bf ? 1u : 2u;
+            };
+
+            auto emit_quant_v3 = [&](uint32_t t) {
+                const uint32_t ks = t % 3u;
+                const uint32_t bk = tiles[t].bk;
+                ::ge::ChainOpSpec& op = next_op();
+                op.engine_group           = ::ge::kScalGroupTpc;
+                op.wait_before            = ::ge::ChainBarrierMode::kWaitTpc;
+                op.flags                  = ::ge::kChainOpExplicitSobSlots;
+                op.signal_sob_slot        = kSobTpcV[ks];
+                op.wait_sob_mask          = 1u << kSobTpcG[ks];
+                op.tpc.kernel_text_hbm_va = merge_va;
+                op.tpc.code_hash          = merge_hash;
+                op.tpc.small_vlm          = merge_sv;
+                op.tpc.grid_size[0]       = 2u;
+                op.tpc.grid_size[1]       = 1u;
+                op.tpc.box_size[0]        = 1u;
+                op.tpc.box_size[1]        = 1u;
+                op.tpc.tensors.resize(8u);
+                op.tpc.tensors[0] = ::ge::make_tpc_tensor_2d(sp.s_va[ks], ::ge::kTpcDtBf16, kMmeAttnDim, bk);
+                op.tpc.tensors[1] = ::ge::make_tpc_tensor_2d(sp.vf8_va[ks], ::ge::kTpcDtFp8_143, kMmeAttnDim, bk);
+                op.tpc.tensors[2] = ::ge::make_tpc_tensor_2d(sp.vgsc_va[ks], ::ge::kTpcDtFp32, 64u, 2u);
+                op.tpc.tensors[3] = dum;
+                op.tpc.tensors[4] = dum;
+                op.tpc.tensors[5] = dum;
+                op.tpc.tensors[6] = dum;
+                op.tpc.tensors[7] = dum;
+                op.tpc.srfs.resize(13u);
+                op.tpc.srfs[0] = 4u; op.tpc.srfs[1] = 0u; op.tpc.srfs[2] = 0u; op.tpc.srfs[3] = bk;
+                op.tpc.srfs[4] = 0u; op.tpc.srfs[5] = 0u; op.tpc.srfs[6] = 0u; op.tpc.srfs[7] = 0u;
+                op.tpc.srfs[8] = 0u; op.tpc.srfs[9] = 0u; op.tpc.srfs[10] = 0u; op.tpc.srfs[11] = 0u;
+                op.tpc.srfs[12] = 0u;
             };
 
             auto emit_qk3 = [&](uint32_t t) {
                 const uint32_t ks = t % 3u;
                 const uint32_t qb = q_bank[t];
                 const uint32_t bk = tiles[t].bk;
+                const uint32_t ti = mme_attn_bk_tier_idx(bk);
                 ::ge::ChainOpSpec& op = next_op();
                 op.engine_group    = ::ge::kScalGroupMme;
                 op.wait_before     = ::ge::ChainBarrierMode::kWaitTpc;
                 op.flags           = ::ge::kChainOpExplicitSobSlots;
                 op.signal_sob_slot = kSobMmeQK[ks];
-                op.wait_sob_mask   = (1u << kSobTpcG[ks]) | (need_q_quant[t] ? (1u << kSobTpcQ[qb]) : 0u);
+                op.wait_sob_mask   = (1u << (col_scaled ? kSobTpcV[ks] : kSobTpcG[ks])) |
+                                     (need_q_quant[t] ? (1u << kSobTpcQ[qb]) : 0u);
                 op.mme_tmpl        = &pi.qk_f8_tmpl_for(bq, bk);
-                op.mme_addr_a      = sram_qf8_va[qb];
-                op.mme_addr_b      = sram_kf8_va[ks];
-                op.mme_addr_c      = sram_s_va[ks];
-                CompactMoeCache::stamp_compact_mme_footprint(op);
+                op.mme_addr_a      = sp.qf8_va[qb];
+                op.mme_addr_b      = sp.kf8_va[ks];
+                op.mme_addr_c      = sp.s_va[ks];
+                CompactMoeCache::stamp_compact_mme_footprint_fast(op, pi.qk_f8_fp_for(bq, ti));
             };
 
             auto emit_softmax3 = [&](uint32_t t) {
@@ -3242,10 +3560,11 @@ struct MmeAttnCache {
                 const uint64_t sbase = tile_sbase(t);
                 ::ge::ChainOpSpec& op = next_op();
                 op.engine_group           = ::ge::kScalGroupTpc;
-                op.wait_before            = ::ge::ChainBarrierMode::kWaitMme;
+                op.wait_before            = (t >= 2u) ? ::ge::ChainBarrierMode::kWaitAll : ::ge::ChainBarrierMode::kWaitMme;
                 op.flags                  = ::ge::kChainOpExplicitSobSlots;
                 op.signal_sob_slot        = kSobTpcSM[po];
-                op.wait_sob_mask          = 1u << (::ge::ChainSyncConfig::kNumTpcSobs + kSobMmeQK[ks]);
+                op.wait_sob_mask          = (1u << (::ge::ChainSyncConfig::kNumTpcSobs + kSobMmeQK[ks])) |
+                                            ((t >= 2u) ? (1u << kSobTpcM[po]) : 0u);
                 op.tpc.kernel_text_hbm_va = softmax_va;
                 op.tpc.code_hash          = softmax_hash;
                 op.tpc.small_vlm          = softmax_sv;
@@ -3254,12 +3573,12 @@ struct MmeAttnCache {
                 op.tpc.box_size[0]        = row_box;
                 op.tpc.box_size[1]        = 1u;
                 op.tpc.tensors.resize(6u);
-                op.tpc.tensors[0] = ::ge::make_tpc_tensor_2d(sram_s_va[ks], ::ge::kTpcDtFp32, bk, m_tile);
+                op.tpc.tensors[0] = ::ge::make_tpc_tensor_2d(sp.s_va[ks], ::ge::kTpcDtFp32, bk, m_tile);
                 op.tpc.tensors[1] = ::ge::make_tpc_tensor_2d(sbase + 8192ULL, ::ge::kTpcDtUint32, kMmeAttnMaskW, bq);
-                op.tpc.tensors[2] = ::ge::make_tpc_tensor_2d(sram_p_va[po], fp8_pv ? ::ge::kTpcDtFp8_143 : ::ge::kTpcDtBf16, bk, m_tile);
-                op.tpc.tensors[3] = ::ge::make_tpc_tensor_2d(sram_ml_va[po], ::ge::kTpcDtFp32, 4u, m_tile);
-                op.tpc.tensors[4] = ::ge::make_tpc_tensor_2d(sram_qsc_va[qb], ::ge::kTpcDtFp32, m_tile, 1u);
-                op.tpc.tensors[5] = ::ge::make_tpc_tensor_2d(sram_ksc_va[ks], ::ge::kTpcDtFp32, bk, 1u);
+                op.tpc.tensors[2] = ::ge::make_tpc_tensor_2d(sp.p_va[po], fp8_pv ? ::ge::kTpcDtFp8_143 : ::ge::kTpcDtBf16, bk, m_tile);
+                op.tpc.tensors[3] = ::ge::make_tpc_tensor_2d(sp.ml_va[po], ::ge::kTpcDtFp32, 4u, m_tile);
+                op.tpc.tensors[4] = ::ge::make_tpc_tensor_2d(sp.qsc_va[qb], ::ge::kTpcDtFp32, m_tile, 1u);
+                op.tpc.tensors[5] = ::ge::make_tpc_tensor_2d(sp.ksc_va[ks], ::ge::kTpcDtFp32, bk, 1u);
                 op.tpc.srfs.resize(9u);
                 op.tpc.srfs[0] = bk; op.tpc.srfs[1] = 0u; op.tpc.srfs[2] = 0u;
                 op.tpc.srfs[3] = bq; op.tpc.srfs[4] = bk; op.tpc.srfs[5] = 0u;
@@ -3270,6 +3589,7 @@ struct MmeAttnCache {
                 const uint32_t ks = t % 3u;
                 const uint32_t po = t & 1u;
                 const uint32_t bk = tiles[t].bk;
+                const uint32_t ti = mme_attn_bk_tier_idx(bk);
                 ::ge::ChainOpSpec& op = next_op();
                 op.engine_group    = ::ge::kScalGroupMme;
                 op.wait_before     = ::ge::ChainBarrierMode::kWaitTpc;
@@ -3278,25 +3598,29 @@ struct MmeAttnCache {
                 op.wait_sob_mask   = (1u << kSobTpcSM[po]) | ((t >= 2u) ? (1u << kSobTpcM[po]) : 0u);
                 if (fp8_pv) {
                     op.mme_tmpl   = &pi.pv_f8_tmpl_for(bq, bk);
-                    op.mme_addr_a = sram_p_va[po];
-                    op.mme_addr_b = sram_kf8_va[ks];
-                    op.mme_addr_c = sram_o_va[po];
+                    op.mme_addr_a = sp.p_va[po];
+                    op.mme_addr_b = col_scaled ? sp.vf8_va[ks] : sp.kf8_va[ks];
+                    op.mme_addr_c = sp.o_va[po];
+                    CompactMoeCache::stamp_compact_mme_footprint_fast(op, pi.pv_f8_fp_for(bq, ti));
                 } else {
                     op.mme_tmpl   = &pi.pv_tmpl_for(bq, bk);
-                    op.mme_addr_a = sram_p_va[po];
-                    op.mme_addr_b = sram_k_va[ks];
-                    op.mme_addr_c = sram_o_va[po];
+                    op.mme_addr_a = sp.p_va[po];
+                    op.mme_addr_b = sp.k_va[ks];
+                    op.mme_addr_c = sp.o_va[po];
+                    CompactMoeCache::stamp_compact_mme_footprint_fast(op, pi.pv_fp_for(bq, ti));
                 }
-                CompactMoeCache::stamp_compact_mme_footprint(op);
             };
 
             auto emit_merge3 = [&](uint32_t t) {
+                const uint32_t ks      = t % 3u;
                 const uint32_t po      = t & 1u;
                 const uint32_t kind    = tiles[t].kind;
                 const uint32_t q_start = tiles[t].qc * bq;
                 const bool rst         = (kind == 0u || kind == 1u);
                 const bool fin         = (kind == 0u || kind == 3u);
-                const uint32_t mf      = (rst ? kPfFlagResetAcc : 0u) | (fin ? (kPfFlagFinalize | kPfFlagSink) : 0u);
+                const uint32_t mf      = (rst ? kPfFlagResetAcc : 0u) |
+                                         (fin ? (kPfFlagFinalize | kPfFlagSink) : 0u) |
+                                         (col_scaled ? kPfFlagColScale : 0u);
                 ::ge::ChainOpSpec& op = next_op();
                 op.engine_group           = ::ge::kScalGroupTpc;
                 op.wait_before            = ::ge::ChainBarrierMode::kWaitMme;
@@ -3311,14 +3635,16 @@ struct MmeAttnCache {
                 op.tpc.box_size[0]        = row_box;
                 op.tpc.box_size[1]        = 1u;
                 op.tpc.tensors.resize(8u);
-                op.tpc.tensors[0] = ::ge::make_tpc_tensor_2d(sram_o_va[po], ::ge::kTpcDtFp32, kMmeAttnDim, m_tile);
-                op.tpc.tensors[1] = ::ge::make_tpc_tensor_2d(sram_ml_va[po], ::ge::kTpcDtFp32, 4u, m_tile);
+                op.tpc.tensors[0] = ::ge::make_tpc_tensor_2d(sp.o_va[po], ::ge::kTpcDtFp32, kMmeAttnDim, m_tile);
+                op.tpc.tensors[1] = ::ge::make_tpc_tensor_2d(sp.ml_va[po], ::ge::kTpcDtFp32, 4u, m_tile);
                 op.tpc.tensors[2] = oacc_t;
                 op.tpc.tensors[3] = mla_t;
                 op.tpc.tensors[4] = fin ? lp.out_t : dum;
                 op.tpc.tensors[5] = dum;
                 op.tpc.tensors[6] = fin ? lp.attn_sink_t : dum;
-                op.tpc.tensors[7] = dum;
+                op.tpc.tensors[7] = col_scaled
+                                        ? ::ge::make_tpc_tensor_2d(sp.vgsc_va[ks], ::ge::kTpcDtFp32, 64u, 2u)
+                                        : dum;
                 op.tpc.srfs.resize(13u);
                 op.tpc.srfs[0] = 3u; op.tpc.srfs[1] = mf; op.tpc.srfs[2] = 0u; op.tpc.srfs[3] = 0u;
                 op.tpc.srfs[4] = kMmeAttnHq; op.tpc.srfs[5] = q_start; op.tpc.srfs[6] = 0u;
@@ -3326,12 +3652,14 @@ struct MmeAttnCache {
                 op.tpc.srfs[10] = 0u; op.tpc.srfs[11] = 0u; op.tpc.srfs[12] = 0u;
             };
 
-            // Prologue: [Q(0)]->G(0)->QK(0) || [Q(1)]->G(1)->QK(1).
+            // Prologue: [Q(0)]->G(0)->[V(0)]->QK(0) || [Q(1)]->G(1)->[V(1)]->QK(1).
             if (need_q_quant[0] != 0u) emit_quant_q3(0u);
             emit_gather3(0u);
+            if (col_scaled) emit_quant_v3(0u);
             emit_qk3(0u);
             if (need_q_quant[1] != 0u) emit_quant_q3(1u);
             emit_gather3(1u);
+            if (col_scaled) emit_quant_v3(1u);
             emit_qk3(1u);
 
             for (uint32_t t = 0u; t < n_tiles; ++t) {
@@ -3343,6 +3671,7 @@ struct MmeAttnCache {
                 if (t + 2u < n_tiles) {
                     if (need_q_quant[t + 2u] != 0u) emit_quant_q3(t + 2u);
                     emit_gather3(t + 2u);
+                    if (col_scaled) emit_quant_v3(t + 2u);
                     emit_qk3(t + 2u);
                 }
             }
@@ -3350,44 +3679,44 @@ struct MmeAttnCache {
             return;
         }
 
-        // 2-bank explicit-SOB fallback when SRAM holds only 2 FP8 banks.
-        static constexpr uint8_t  kSobTpcGather  = 0u;
-        static constexpr uint8_t  kSobTpcSoftmax = 1u;
-        static constexpr uint8_t  kSobTpcMerge   = 2u;
-        static constexpr uint8_t  kSobTpcQuantQ  = 3u;
-        static constexpr uint8_t  kSobMmeQk      = 0u;
-        static constexpr uint8_t  kSobMmePv      = 1u;
-        static constexpr uint32_t kWaitGather    = 1u << kSobTpcGather;
-        static constexpr uint32_t kWaitSoftmax   = 1u << kSobTpcSoftmax;
-        static constexpr uint32_t kWaitQuantQ    = 1u << kSobTpcQuantQ;
-        static constexpr uint32_t kWaitQk        = 1u << (::ge::ChainSyncConfig::kNumTpcSobs + kSobMmeQk);
-        static constexpr uint32_t kWaitPv        = 1u << (::ge::ChainSyncConfig::kNumTpcSobs + kSobMmePv);
+        // 2-bank explicit-SOB ping-pong with per-bank SOB slots and dual-bank O[0..1]
+        // (used by bq=128 Stage 1 FP8_QK+BF16_PV at 41.10 MiB and constrained-SRAM Stage 2 fallback at 36.10 MiB).
+        static constexpr uint8_t kSobTpcG[2]  = {0u, 1u};
+        static constexpr uint8_t kSobTpcV[2]  = {2u, 3u};
+        static constexpr uint8_t kSobTpcSM[2] = {4u, 5u};
+        static constexpr uint8_t kSobTpcM[2]  = {6u, 7u};
+        static constexpr uint8_t kSobTpcQ[2]  = {8u, 9u};
+        static constexpr uint8_t kSobMmeQK[2] = {0u, 1u};
+        static constexpr uint8_t kSobMmePV[2] = {2u, 3u};
 
         auto emit_quant_q = [&](uint32_t t) {
             const uint32_t qb         = q_bank[t];
+            const int32_t  prev_t     = q_wait_prev_t[t];
             const uint32_t q_start    = tiles[t].qc * bq;
             const uint64_t q_chunk_va = lp.q_va + uint64_t(q_start) * kMmeAttnHq * kMmeAttnDim * 2ULL;
             ::ge::ChainOpSpec& op = next_op();
             op.engine_group    = ::ge::kScalGroupTpc;
-            op.wait_before     = ::ge::ChainBarrierMode::kNone;
+            op.wait_before     = (prev_t >= 0) ? ::ge::ChainBarrierMode::kWaitTpc : ::ge::ChainBarrierMode::kNone;
             op.flags           = ::ge::kChainOpExplicitSobSlots;
-            op.signal_sob_slot = kSobTpcQuantQ;
-            op.wait_sob_mask   = 0u;
+            op.signal_sob_slot = kSobTpcQ[qb];
+            op.wait_sob_mask   = (prev_t >= 0) ? (1u << kSobTpcSM[static_cast<uint32_t>(prev_t) & 1u]) : 0u;
             op.tpc = make_bf16_to_f8_quant_params(bf16_to_f8_va, bf16_to_f8_hash, bf16_to_f8_sv,
-                                                  q_chunk_va, sram_qf8_va[qb], sram_qsc_va[qb], dummy_va,
+                                                  q_chunk_va, sp.qf8_va[qb], sp.qsc_va[qb], dummy_va,
                                                   kMmeAttnDim, m_tile);
         };
 
         auto emit_gather = [&](uint32_t t) {
-            const uint32_t b     = t & 1u;
-            const uint32_t bk    = tiles[t].bk;
-            const uint64_t sbase = tile_sbase(t);
+            const uint32_t b       = t & 1u;
+            const uint32_t bk      = tiles[t].bk;
+            const uint64_t sbase   = tile_sbase(t);
+            const uint64_t k_bf_va = col_scaled ? sp.s_va[b] : sp.k_va[b];
+            const bool     wr_bf   = !fp8_pv || col_scaled;
             ::ge::ChainOpSpec& op = next_op();
             op.engine_group           = ::ge::kScalGroupTpc;
-            op.wait_before            = ::ge::ChainBarrierMode::kNone;
+            op.wait_before            = (t >= 2u) ? ::ge::ChainBarrierMode::kWaitTpc : ::ge::ChainBarrierMode::kNone;
             op.flags                  = ::ge::kChainOpExplicitSobSlots;
-            op.signal_sob_slot        = kSobTpcGather;
-            op.wait_sob_mask          = 0u;
+            op.signal_sob_slot        = kSobTpcG[b];
+            op.wait_sob_mask          = (t >= 2u) ? (1u << kSobTpcM[b]) : 0u;
             op.tpc.kernel_text_hbm_va = gather_va;
             op.tpc.code_hash          = gather_hash;
             op.tpc.small_vlm          = gather_sv;
@@ -3400,29 +3729,63 @@ struct MmeAttnCache {
             op.tpc.tensors[1] = lp.win_cache_t;
             op.tpc.tensors[2] = ::ge::make_tpc_tensor_2d(sbase, ::ge::kTpcDtInt32, bk, 1u);
             op.tpc.tensors[3] = ::ge::make_tpc_tensor_2d(sbase + 4096ULL, ::ge::kTpcDtInt32, bk, 1u);
-            op.tpc.tensors[4] = fp8_pv ? dum : ::ge::make_tpc_tensor_2d(sram_k_va[b], ::ge::kTpcDtBf16, kMmeAttnDim, bk);
-            op.tpc.tensors[5] = ::ge::make_tpc_tensor_2d(sram_kf8_va[b], ::ge::kTpcDtFp8_143, kMmeAttnDim, bk);
-            op.tpc.tensors[6] = ::ge::make_tpc_tensor_2d(sram_ksc_va[b], ::ge::kTpcDtFp32, bk, 1u);
+            op.tpc.tensors[4] = wr_bf ? ::ge::make_tpc_tensor_2d(k_bf_va, ::ge::kTpcDtBf16, kMmeAttnDim, bk) : dum;
+            op.tpc.tensors[5] = ::ge::make_tpc_tensor_2d(sp.kf8_va[b], ::ge::kTpcDtFp8_143, kMmeAttnDim, bk);
+            op.tpc.tensors[6] = ::ge::make_tpc_tensor_2d(sp.ksc_va[b], ::ge::kTpcDtFp32, bk, 1u);
             op.tpc.srfs.resize(2u);
             op.tpc.srfs[0] = bk;
-            op.tpc.srfs[1] = fp8_pv ? 2u : 1u;
+            op.tpc.srfs[1] = wr_bf ? 1u : 2u;
+        };
+
+        auto emit_quant_v = [&](uint32_t t) {
+            const uint32_t b  = t & 1u;
+            const uint32_t bk = tiles[t].bk;
+            ::ge::ChainOpSpec& op = next_op();
+            op.engine_group           = ::ge::kScalGroupTpc;
+            op.wait_before            = ::ge::ChainBarrierMode::kWaitTpc;
+            op.flags                  = ::ge::kChainOpExplicitSobSlots;
+            op.signal_sob_slot        = kSobTpcV[b];
+            op.wait_sob_mask          = 1u << kSobTpcG[b];
+            op.tpc.kernel_text_hbm_va = merge_va;
+            op.tpc.code_hash          = merge_hash;
+            op.tpc.small_vlm          = merge_sv;
+            op.tpc.grid_size[0]       = 2u;
+            op.tpc.grid_size[1]       = 1u;
+            op.tpc.box_size[0]        = 1u;
+            op.tpc.box_size[1]        = 1u;
+            op.tpc.tensors.resize(8u);
+            op.tpc.tensors[0] = ::ge::make_tpc_tensor_2d(sp.s_va[b], ::ge::kTpcDtBf16, kMmeAttnDim, bk);
+            op.tpc.tensors[1] = ::ge::make_tpc_tensor_2d(sp.vf8_va[b], ::ge::kTpcDtFp8_143, kMmeAttnDim, bk);
+            op.tpc.tensors[2] = ::ge::make_tpc_tensor_2d(sp.vgsc_va[b], ::ge::kTpcDtFp32, 64u, 2u);
+            op.tpc.tensors[3] = dum;
+            op.tpc.tensors[4] = dum;
+            op.tpc.tensors[5] = dum;
+            op.tpc.tensors[6] = dum;
+            op.tpc.tensors[7] = dum;
+            op.tpc.srfs.resize(13u);
+            op.tpc.srfs[0] = 4u; op.tpc.srfs[1] = 0u; op.tpc.srfs[2] = 0u; op.tpc.srfs[3] = bk;
+            op.tpc.srfs[4] = 0u; op.tpc.srfs[5] = 0u; op.tpc.srfs[6] = 0u; op.tpc.srfs[7] = 0u;
+            op.tpc.srfs[8] = 0u; op.tpc.srfs[9] = 0u; op.tpc.srfs[10] = 0u; op.tpc.srfs[11] = 0u;
+            op.tpc.srfs[12] = 0u;
         };
 
         auto emit_qk = [&](uint32_t t) {
             const uint32_t b  = t & 1u;
             const uint32_t qb = q_bank[t];
             const uint32_t bk = tiles[t].bk;
+            const uint32_t ti = mme_attn_bk_tier_idx(bk);
             ::ge::ChainOpSpec& op = next_op();
             op.engine_group    = ::ge::kScalGroupMme;
             op.wait_before     = ::ge::ChainBarrierMode::kWaitTpc;
             op.flags           = ::ge::kChainOpExplicitSobSlots;
-            op.signal_sob_slot = kSobMmeQk;
-            op.wait_sob_mask   = kWaitGather | (need_q_quant[t] ? kWaitQuantQ : 0u);
+            op.signal_sob_slot = kSobMmeQK[b];
+            op.wait_sob_mask   = (1u << (col_scaled ? kSobTpcV[b] : kSobTpcG[b])) |
+                                 (need_q_quant[t] ? (1u << kSobTpcQ[qb]) : 0u);
             op.mme_tmpl        = &pi.qk_f8_tmpl_for(bq, bk);
-            op.mme_addr_a      = sram_qf8_va[qb];
-            op.mme_addr_b      = sram_kf8_va[b];
-            op.mme_addr_c      = sram_s_va[b];
-            CompactMoeCache::stamp_compact_mme_footprint(op);
+            op.mme_addr_a      = sp.qf8_va[qb];
+            op.mme_addr_b      = sp.kf8_va[b];
+            op.mme_addr_c      = sp.s_va[b];
+            CompactMoeCache::stamp_compact_mme_footprint_fast(op, pi.qk_f8_fp_for(bq, ti));
         };
 
         auto emit_softmax = [&](uint32_t t) {
@@ -3434,8 +3797,8 @@ struct MmeAttnCache {
             op.engine_group           = ::ge::kScalGroupTpc;
             op.wait_before            = ::ge::ChainBarrierMode::kWaitMme;
             op.flags                  = ::ge::kChainOpExplicitSobSlots;
-            op.signal_sob_slot        = kSobTpcSoftmax;
-            op.wait_sob_mask          = kWaitQk;
+            op.signal_sob_slot        = kSobTpcSM[b];
+            op.wait_sob_mask          = 1u << (::ge::ChainSyncConfig::kNumTpcSobs + kSobMmeQK[b]);
             op.tpc.kernel_text_hbm_va = softmax_va;
             op.tpc.code_hash          = softmax_hash;
             op.tpc.small_vlm          = softmax_sv;
@@ -3444,12 +3807,12 @@ struct MmeAttnCache {
             op.tpc.box_size[0]        = row_box;
             op.tpc.box_size[1]        = 1u;
             op.tpc.tensors.resize(6u);
-            op.tpc.tensors[0] = ::ge::make_tpc_tensor_2d(sram_s_va[b], ::ge::kTpcDtFp32, bk, m_tile);
+            op.tpc.tensors[0] = ::ge::make_tpc_tensor_2d(sp.s_va[b], ::ge::kTpcDtFp32, bk, m_tile);
             op.tpc.tensors[1] = ::ge::make_tpc_tensor_2d(sbase + 8192ULL, ::ge::kTpcDtUint32, kMmeAttnMaskW, bq);
-            op.tpc.tensors[2] = ::ge::make_tpc_tensor_2d(sram_p_va[b], fp8_pv ? ::ge::kTpcDtFp8_143 : ::ge::kTpcDtBf16, bk, m_tile);
-            op.tpc.tensors[3] = ::ge::make_tpc_tensor_2d(sram_ml_va[b], ::ge::kTpcDtFp32, 4u, m_tile);
-            op.tpc.tensors[4] = ::ge::make_tpc_tensor_2d(sram_qsc_va[qb], ::ge::kTpcDtFp32, m_tile, 1u);
-            op.tpc.tensors[5] = ::ge::make_tpc_tensor_2d(sram_ksc_va[b], ::ge::kTpcDtFp32, bk, 1u);
+            op.tpc.tensors[2] = ::ge::make_tpc_tensor_2d(sp.p_va[b], fp8_pv ? ::ge::kTpcDtFp8_143 : ::ge::kTpcDtBf16, bk, m_tile);
+            op.tpc.tensors[3] = ::ge::make_tpc_tensor_2d(sp.ml_va[b], ::ge::kTpcDtFp32, 4u, m_tile);
+            op.tpc.tensors[4] = ::ge::make_tpc_tensor_2d(sp.qsc_va[qb], ::ge::kTpcDtFp32, m_tile, 1u);
+            op.tpc.tensors[5] = ::ge::make_tpc_tensor_2d(sp.ksc_va[b], ::ge::kTpcDtFp32, bk, 1u);
             op.tpc.srfs.resize(9u);
             op.tpc.srfs[0] = bk; op.tpc.srfs[1] = 0u; op.tpc.srfs[2] = 0u;
             op.tpc.srfs[3] = bq; op.tpc.srfs[4] = bk; op.tpc.srfs[5] = 0u;
@@ -3459,24 +3822,26 @@ struct MmeAttnCache {
         auto emit_pv = [&](uint32_t t) {
             const uint32_t b  = t & 1u;
             const uint32_t bk = tiles[t].bk;
+            const uint32_t ti = mme_attn_bk_tier_idx(bk);
             ::ge::ChainOpSpec& op = next_op();
             op.engine_group    = ::ge::kScalGroupMme;
             op.wait_before     = ::ge::ChainBarrierMode::kWaitTpc;
             op.flags           = ::ge::kChainOpExplicitSobSlots;
-            op.signal_sob_slot = kSobMmePv;
-            op.wait_sob_mask   = kWaitSoftmax;
+            op.signal_sob_slot = kSobMmePV[b];
+            op.wait_sob_mask   = (1u << kSobTpcSM[b]) | ((t >= 2u) ? (1u << kSobTpcM[b]) : 0u);
             if (fp8_pv) {
                 op.mme_tmpl   = &pi.pv_f8_tmpl_for(bq, bk);
-                op.mme_addr_a = sram_p_va[b];
-                op.mme_addr_b = sram_kf8_va[b];
-                op.mme_addr_c = sram_o_va[b];
+                op.mme_addr_a = sp.p_va[b];
+                op.mme_addr_b = col_scaled ? sp.vf8_va[b] : sp.kf8_va[b];
+                op.mme_addr_c = sp.o_va[b];
+                CompactMoeCache::stamp_compact_mme_footprint_fast(op, pi.pv_f8_fp_for(bq, ti));
             } else {
                 op.mme_tmpl   = &pi.pv_tmpl_for(bq, bk);
-                op.mme_addr_a = sram_p_va[b];
-                op.mme_addr_b = sram_k_va[b];
-                op.mme_addr_c = sram_o_va[b];
+                op.mme_addr_a = sp.p_va[b];
+                op.mme_addr_b = sp.k_va[b];
+                op.mme_addr_c = sp.o_va[b];
+                CompactMoeCache::stamp_compact_mme_footprint_fast(op, pi.pv_fp_for(bq, ti));
             }
-            CompactMoeCache::stamp_compact_mme_footprint(op);
         };
 
         auto emit_merge = [&](uint32_t t) {
@@ -3485,13 +3850,15 @@ struct MmeAttnCache {
             const uint32_t q_start = tiles[t].qc * bq;
             const bool rst         = (kind == 0u || kind == 1u);
             const bool fin         = (kind == 0u || kind == 3u);
-            const uint32_t mf      = (rst ? kPfFlagResetAcc : 0u) | (fin ? (kPfFlagFinalize | kPfFlagSink) : 0u);
+            const uint32_t mf      = (rst ? kPfFlagResetAcc : 0u) |
+                                     (fin ? (kPfFlagFinalize | kPfFlagSink) : 0u) |
+                                     (col_scaled ? kPfFlagColScale : 0u);
             ::ge::ChainOpSpec& op = next_op();
             op.engine_group           = ::ge::kScalGroupTpc;
             op.wait_before            = ::ge::ChainBarrierMode::kWaitMme;
             op.flags                  = ::ge::kChainOpExplicitSobSlots;
-            op.signal_sob_slot        = kSobTpcMerge;
-            op.wait_sob_mask          = kWaitPv;
+            op.signal_sob_slot        = kSobTpcM[b];
+            op.wait_sob_mask          = 1u << (::ge::ChainSyncConfig::kNumTpcSobs + kSobMmePV[b]);
             op.tpc.kernel_text_hbm_va = merge_va;
             op.tpc.code_hash          = merge_hash;
             op.tpc.small_vlm          = merge_sv;
@@ -3500,14 +3867,16 @@ struct MmeAttnCache {
             op.tpc.box_size[0]        = row_box;
             op.tpc.box_size[1]        = 1u;
             op.tpc.tensors.resize(8u);
-            op.tpc.tensors[0] = ::ge::make_tpc_tensor_2d(sram_o_va[b], ::ge::kTpcDtFp32, kMmeAttnDim, m_tile);
-            op.tpc.tensors[1] = ::ge::make_tpc_tensor_2d(sram_ml_va[b], ::ge::kTpcDtFp32, 4u, m_tile);
+            op.tpc.tensors[0] = ::ge::make_tpc_tensor_2d(sp.o_va[b], ::ge::kTpcDtFp32, kMmeAttnDim, m_tile);
+            op.tpc.tensors[1] = ::ge::make_tpc_tensor_2d(sp.ml_va[b], ::ge::kTpcDtFp32, 4u, m_tile);
             op.tpc.tensors[2] = oacc_t;
             op.tpc.tensors[3] = mla_t;
             op.tpc.tensors[4] = fin ? lp.out_t : dum;
             op.tpc.tensors[5] = dum;
             op.tpc.tensors[6] = fin ? lp.attn_sink_t : dum;
-            op.tpc.tensors[7] = dum;
+            op.tpc.tensors[7] = col_scaled
+                                    ? ::ge::make_tpc_tensor_2d(sp.vgsc_va[b], ::ge::kTpcDtFp32, 64u, 2u)
+                                    : dum;
             op.tpc.srfs.resize(13u);
             op.tpc.srfs[0] = 3u; op.tpc.srfs[1] = mf; op.tpc.srfs[2] = 0u; op.tpc.srfs[3] = 0u;
             op.tpc.srfs[4] = kMmeAttnHq; op.tpc.srfs[5] = q_start; op.tpc.srfs[6] = 0u;
@@ -3517,6 +3886,7 @@ struct MmeAttnCache {
 
         if (need_q_quant[0] != 0u) emit_quant_q(0u);
         emit_gather(0u);
+        if (col_scaled) emit_quant_v(0u);
         emit_qk(0u);
         for (uint32_t t = 0u; t < n_tiles; ++t) {
             emit_softmax(t);
@@ -3524,6 +3894,7 @@ struct MmeAttnCache {
             if (t + 1u < n_tiles) {
                 if (need_q_quant[t + 1u] != 0u) emit_quant_q(t + 1u);
                 emit_gather(t + 1u);
+                if (col_scaled) emit_quant_v(t + 1u);
                 emit_qk(t + 1u);
             }
             emit_merge(t);
@@ -6954,12 +7325,14 @@ struct MmeAttnCache {
                 }
                 return true;
             };
-            const bool    use_pingpong = mme_attn_pingpong_on() && ((bq > 64u) ? sram128_dual_bank : sram_dual_bank);
-            const bool    is_deep_bq   = pi.deep_usable && (bq == pi.deep_bq);
-            const bool    use_fp8      = use_pingpong && bq <= 64u && mme_attn_fp8_on() && sram_fp8_ready &&
-                                         (is_deep_bq ? pi.deep_fp8_usable : pi.fp8_usable) && lp.rows >= 256u;
-            const bool    use_fp8_pv   = use_fp8 && mme_attn_fp8_pv_on() && fp8_pv_sram_ready &&
-                                         (is_deep_bq ? pi.deep_fp8_pv_usable : pi.fp8_pv_usable);
+            const bool    use_pingpong   = mme_attn_pingpong_on() && ((bq > 64u) ? sram128_dual_bank : sram_dual_bank);
+            const bool    is_deep_bq     = pi.deep_usable && (bq == pi.deep_bq);
+            const bool    fp8_sram_ok    = (bq > 64u) ? sram128_fp8_ready : sram_fp8_ready;
+            const bool    fp8_pv_sram_ok = (bq > 64u) ? sram128_fp8_pv_ready : fp8_pv_sram_ready;
+            const bool    use_fp8        = use_pingpong && bq <= 128u && mme_attn_fp8_on() && fp8_sram_ok &&
+                                           (is_deep_bq ? pi.deep_fp8_usable : pi.fp8_usable) && lp.rows >= 256u;
+            const bool    use_fp8_pv     = use_fp8 && mme_attn_fp8_pv_on() && fp8_pv_sram_ok &&
+                                           (is_deep_bq ? pi.deep_fp8_pv_usable : pi.fp8_pv_usable);
             const uint8_t mode_tag     = !use_fp8 ? kMmeAttnModeBf16
                                                   : (use_fp8_pv ? kMmeAttnModeFp8Pv : kMmeAttnModeFp8Qk);
             if (use_pingpong) {

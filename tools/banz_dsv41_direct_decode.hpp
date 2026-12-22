@@ -10,7 +10,7 @@
 //   - BANZ_DSV41_DIRECT_DECODE_AR_DRAIN : "1" restores the host drain ahead of every RoCE AllReduce
 //                                         (default "0": the collective fences itself behind in-flight chains).
 //
-// Supported row buckets: {6, 8, 24, 48, 64, 72, 96} (bounded by BANZ_DSV41_DIRECT_DECODE_MAX_ROWS).
+// Supported row buckets: {6, 8, 12, 16, 24, 48, 64, 72, 96} (bounded by BANZ_DSV41_DIRECT_DECODE_MAX_ROWS).
 //
 // Architecture:
 //   1. Zero-D2H / Zero-H2D Direct-PCIe Fast-AR for rows <= 8 (`DirectPcieFastAr`):
@@ -114,8 +114,8 @@ inline constexpr uint64_t kDirectDecodeG2TotalSramBytes   = 50329600ULL;        
 inline constexpr uint32_t kDirectDecodeInvalidOffset      = 0xFFFFFFFFu;
 inline constexpr uint32_t kDirectDecodePendingNUsed       = 0xFFFFFFFFu;
 
-inline constexpr std::array<uint32_t, 7> kDirectDecodeSupportedBuckets = {
-    6u, 8u, 24u, 48u, 64u, 72u, 96u
+inline constexpr std::array<uint32_t, 9> kDirectDecodeSupportedBuckets = {
+    6u, 8u, 12u, 16u, 24u, 48u, 64u, 72u, 96u
 };
 
 // Real decode TPC kernel symbols (verified present in `kernels/src/` & `tpc_elfs/`).
@@ -140,9 +140,25 @@ struct DirectDecodeKernelNames {
     static constexpr const char* kEngramGateBf16   = "banz_dsv4_engram_gate_bf16";
     static constexpr const char* kKvPrepFusedBf16  = "banz_dsv4_kv_prep_fused_bf16";
     // 3 optional floor-cut ELFs (the StepExecutor's collapse kernel and its on-card Vector-MoE pair)
-    static constexpr const char* kHcNormQ32Bf16    = "banz_dsv4_hc_norm_q32_bf16";
-    static constexpr const char* kMoeActivePlanI32 = "banz_dsv4_moe_active_plan_i32";
-    static constexpr const char* kVmoeF8           = "banz_dsv4_mxfp4_vmoe_f8";
+    static constexpr const char* kHcNormQ32Bf16       = "banz_dsv4_hc_norm_q32_bf16";
+    static constexpr const char* kMoeActivePlanI32    = "banz_dsv4_moe_active_plan_i32";
+    static constexpr const char* kVmoeF8              = "banz_dsv4_mxfp4_vmoe_f8";
+    // 4 optional batched MME paged-attention ELFs (`BANZ_DSV41_DD_MME_ATTN=1`, rows in {6,8,24,48,64,72,96})
+    static constexpr const char* kKvGatherBf16        = "banz_dsv4_kv_gather_bf16";
+    static constexpr const char* kMmeDsaSoftmaxBf16   = "banz_mme_dsa_softmax_bf16";
+    static constexpr const char* kMmePrefillFlashSink = "banz_mme_prefill_flash_sink_bf16";
+    static constexpr const char* kDdKvKeylist         = "banz_dsv4_dd_kv_keylist";
+    // 4 optional TP4 SRAM Ping-Pong MoE + Device QMAN ELFs (`BANZ_DSV41_DD_TP4_PINGPONG=1`, rows <= 6)
+    static constexpr const char* kTp4SramPackQman     = "banz_dsv4_tp4_sram_pack_qman";
+    static constexpr const char* kTp4DeqBatchedF8     = "banz_dsv4_mxfp4_deq_tp4_batched_f8";
+    static constexpr const char* kTp4SramSwigluF8     = "banz_dsv4_sram_swiglu_f8";
+    static constexpr const char* kTp4MmeReduceF8      = "banz_dsv4_mxfp4_mme_reduce_f8";
+    // Optional TP4 shared-expert boot slicer (`BANZ_DSV41_DD_SHARED_TP4=1`) + VMoE A2 split ELFs (`BANZ_DSV41_DD_VMOE_A2=1`)
+    static constexpr const char* kSliceSharedTp4      = "banz_dsv4_slice_shared_tp4";
+    static constexpr const char* kRepackVmoeA2        = "banz_dsv4_mxfp4_repack_a2";
+    static constexpr const char* kUnpackSramF8A2      = "banz_dsv4_mxfp4_unpack_sram_f8_a2";
+    static constexpr const char* kVmoeA2M0            = "banz_dsv4_mxfp4_vmoe_a2_m0";
+    static constexpr const char* kVmoeA2M1            = "banz_dsv4_mxfp4_vmoe_a2_m1";
 };
 
 inline constexpr uint64_t dd_align_up(uint64_t v, uint64_t align) noexcept {
@@ -360,13 +376,19 @@ struct DirectDecodeConfig {
     bool     dual_tile_comp_kv  = false; // Optional split window(256)+comp(512) MME tiles
     bool     use_3op_rmw_moe    = true;  // 3-OP overlapped 4-slot SRAM RMW-MoE schedule
     bool     use_host_ecb       = true;  // Patch pre-compiled Host-ECB in place (<10 us)
-    bool     use_pcie_tpc_io    = true;  // Overridden to false by from_env() unless BANZ_DSV41_DIRECT_DECODE_PCIE_IO=1
+    bool     use_pcie_tpc_io    = false; // Strictly device HBM by default; opt-in only via BANZ_DSV41_DIRECT_DECODE_PCIE_IO=1
     bool     drain_before_roce_ar = false; // Host drain ahead of every RoCE AllReduce (BANZ_DSV41_DIRECT_DECODE_AR_DRAIN=1)
     // Floor cuts, each with a "0" bisect flag:
     bool     shared_rank0_only  = true;  // BANZ_DSV41_DD_SHARED_R0_ONLY: ranks 1..3 skip the shared expert they never add
+    bool     shared_tp4         = false; // BANZ_DSV41_DD_SHARED_TP4: shard shared expert TP4 (I/4=576/rank, 0 extra AR)
     bool     attn_compact       = true;  // BANZ_DSV41_DD_ATTN_COMPACT: collapse + norm + per-32 FP8 quant in one launch
     bool     inline_vmoe        = false; // BANZ_DSV41_DD_VMOE: rows <= 16 run the routed MoE on card, no route read
+    bool     vmoe_a2            = false; // BANZ_DSV41_DD_VMOE_A2: 3-VPU-op A2 split two-ELF VMoE (rows <= 16, boot repack)
     bool     rmw_double_buf     = false; // BANZ_DSV41_DD_4OP_MOE: rows >= 24 double-buffer the w13 SRAM tile
+    bool     batched_mme_attn   = false; // BANZ_DSV41_DD_MME_ATTN: rows >= 24 run paged attention via batched MME
+    bool     tp4_pingpong       = false; // BANZ_DSV41_DD_TP4_PINGPONG: TP4 SRAM Ping-Pong MoE + Device QMAN (rows <= 6)
+    bool     ep4_pingpong       = false; // BANZ_DSV41_DD_EP4_PINGPONG: EP4 SRAM Ping-Pong MoE + Device QMAN (rows <= 6)
+    bool     async_ordered_hooks = true; // BANZ_DSV41_DD_ASYNC_HOOKS: elide pre-hook drains when hooks order on compute0
     double   chain_timeout_ms   = 5000.0;
     uint64_t fast_ar_spin_limit = 500000000ULL;
 
@@ -377,9 +399,15 @@ struct DirectDecodeConfig {
         c.use_pcie_tpc_io      = direct_decode_pcie_tpc_io_on();
         c.drain_before_roce_ar = direct_decode_ar_drain_on();
         c.shared_rank0_only    = dd_env_flag("BANZ_DSV41_DD_SHARED_R0_ONLY", true);
+        c.shared_tp4           = dd_env_flag("BANZ_DSV41_DD_SHARED_TP4", false);
         c.attn_compact         = dd_env_flag("BANZ_DSV41_DD_ATTN_COMPACT", true);
         c.inline_vmoe          = dd_env_flag("BANZ_DSV41_DD_VMOE", false);
+        c.vmoe_a2              = dd_env_flag("BANZ_DSV41_DD_VMOE_A2", false);
         c.rmw_double_buf       = dd_env_flag("BANZ_DSV41_DD_4OP_MOE", false);
+        c.batched_mme_attn     = dd_env_flag("BANZ_DSV41_DD_MME_ATTN", false);
+        c.tp4_pingpong         = dd_env_flag("BANZ_DSV41_DD_TP4_PINGPONG", false);
+        c.ep4_pingpong         = dd_env_flag("BANZ_DSV41_DD_EP4_PINGPONG", false);
+        c.async_ordered_hooks  = dd_env_flag("BANZ_DSV41_DD_ASYNC_HOOKS", true);
         return c;
     }
 };
@@ -402,7 +430,8 @@ struct DirectDecodeDims {
     uint32_t o_group_in         = 4096u; // 8 heads * 512
     uint32_t o_lora_rank        = 1024u;
     uint32_t wob_in             = 2048u; // o_local_groups * o_lora_rank
-    uint32_t shared_inter       = 2304u; // Unsharded replicated shared expert (gate+up = 4608)
+    uint32_t shared_inter       = 2304u; // Full shared expert intermediate (gate+up = 4608)
+    bool     shared_tp_sharded  = false; // true => TP4-sharded shared expert (`rank_shared_inter() = 576`, all 4 ranks add)
     uint32_t moe_inter          = 2304u; // Routed expert I = 2304, the whole expert (11.25 MiB FP8 per matrix)
     uint32_t num_routed_experts = 384u;
     uint32_t local_experts      = 96u;   // 384 / 4: the experts of one route set
@@ -427,6 +456,10 @@ struct DirectDecodeDims {
     float    gate_temp          = 1.0f;
     float    route_scale        = 1.5f;
 
+    // Intermediate width this rank holds of the shared expert: 2304 (replicated) or 576 (TP4-sharded).
+    constexpr uint32_t rank_shared_inter() const noexcept {
+        return shared_tp_sharded ? shared_inter / std::max(1u, world_size) : shared_inter;
+    }
     // Intermediate width this rank holds of a routed expert: 2304 (EP4) or 576 (TP4-sharded).
     constexpr uint32_t rank_moe_inter() const noexcept {
         return moe_tp_sharded ? moe_inter / std::max(1u, world_size) : moe_inter;
@@ -794,8 +827,9 @@ struct DirectDecodeAttnSramLayout {
         s.wob_s         = ab.alloc("wob_s", R * 4ULL);
         s.attn_raw      = ab.alloc("attn_raw", R * d.hidden_size * 2ULL);
         s.router_logits = ab.alloc("router_logits", R * d.num_routed_experts * 4ULL);
-        s.se_gu_raw     = ab.alloc("se_gu_raw", R * (2ULL * d.shared_inter) * 2ULL);
-        s.se_hq         = ab.alloc("se_hq", R * d.shared_inter * 1ULL);
+        const uint64_t sh_i = static_cast<uint64_t>(d.rank_shared_inter());
+        s.se_gu_raw     = ab.alloc("se_gu_raw", R * (2ULL * sh_i) * 2ULL);
+        s.se_hq         = ab.alloc("se_hq", R * sh_i * 1ULL);
         s.se_hs         = ab.alloc("se_hs", R * 4ULL);
         s.se_out_raw    = ab.alloc("se_out_raw", R * d.hidden_size * 2ULL);
         // Allocated last and only for the buckets that run the inline Vector-MoE: every other bucket keeps
@@ -1246,8 +1280,12 @@ enum class EcbPatchTag : uint16_t {
     kRmwWeightAddr       = 18u,
     kFinDstAddr          = 19u,
     kFinRowsSrf          = 20u,
-    kPerExpertFp4        = 21u, // Per-slot non-contiguous .bnzw FP4 VA (exp_slot + exp_kind)
-    kCount               = 22u,
+    // Batched MME paged attention per-step key-list & mask bases (group offsets kept in addend)
+    kDdAttnGatherPbAddr  = 21u,
+    kDdAttnGatherSlAddr  = 22u,
+    kDdAttnMaskAddr      = 23u,
+    kPerExpertFp4        = 24u, // Per-slot non-contiguous .bnzw FP4 VA (exp_slot + exp_kind)
+    kCount               = 25u,
 };
 
 enum class PerExpertFp4Kind : uint8_t {
@@ -1619,7 +1657,8 @@ inline bool scan_ecb_image_for_patches(const std::vector<uint8_t>& img,
                                        bool single_static,
                                        bool is_mme,
                                        std::vector<EcbPatchSite>& out_sites,
-                                       std::string* err = nullptr) {
+                                       std::string* err = nullptr,
+                                       bool has_dyn_hbm_qman = false) {
     out_sites.clear();
     if (img.empty()) return true;
     const uint32_t stat_base = static_cast<uint32_t>(stat_chunks) * ::ge::kEcbChunkBytes;
@@ -1656,6 +1695,9 @@ inline bool scan_ecb_image_for_patches(const std::vector<uint8_t>& img,
                 ::ge::EngCmdStaticDescV2 sd{};
                 std::memcpy(&sd, img.data() + p, sizeof(sd));
                 p += sizeof(::ge::EngCmdStaticDescV2);
+                if (has_dyn_hbm_qman && sd.addr_index == ::ge::kDynHbmQmanRecipeBaseIndex) {
+                    continue; // Device-generated HBM QMAN stage lives in recipe_base[1], not inside img
+                }
                 const std::pair<uint32_t, uint32_t> span{sd.addr_offset, static_cast<uint32_t>(sd.size)};
                 if (sd.size >= 8u &&
                     std::find(seen_spans.begin(), seen_spans.end(), span) == seen_spans.end()) {
@@ -1684,12 +1726,19 @@ inline bool scan_ecb_image_for_patches(const std::vector<uint8_t>& img,
 // EngCmdListSize + EngCmdStaticDescV2 + QMAN WREG_BULK TPC/MME descriptor payloads).
 inline bool build_synthetic_chain_ecb(const std::vector<::ge::ChainOpSpec>& ops,
                                       ::ge::CompiledChainImages& out,
-                                      std::string* err = nullptr) {
+                                      std::string* err = nullptr,
+                                      uint64_t mme_rw_qman_hbm_va = 0ULL) {
     out = ::ge::CompiledChainImages{};
     std::vector<uint8_t> tpc_payload;
     std::vector<uint8_t> mme_payload;
-    std::vector<std::pair<uint32_t, uint32_t>> tpc_descs;
-    std::vector<std::pair<uint32_t, uint32_t>> mme_descs;
+    struct SynthDesc {
+        uint32_t off        = 0u;
+        uint32_t sz         = 0u;
+        uint8_t  addr_index = 0u;
+        bool     abs_off    = false;
+    };
+    std::vector<SynthDesc> tpc_descs;
+    std::vector<SynthDesc> mme_descs;
 
     auto append_wreg_bulk = [](std::vector<uint8_t>& buf, uint16_t reg, const uint32_t* dws, uint32_t num_dws) {
         const uint32_t qwords = (num_dws + 1u) / 2u;
@@ -1729,34 +1778,52 @@ inline bool build_synthetic_chain_ecb(const std::vector<::ge::ChainOpSpec>& ops,
                 if (err != nullptr) *err = "Synthetic TPC descriptor exceeds 8191 B";
                 return false;
             }
-            tpc_descs.emplace_back(start, sz);
+            tpc_descs.push_back(SynthDesc{start, sz, 0u, false});
         } else if (op.engine_group == ::ge::kScalGroupMme) {
             ++out.mme_op_count;
-            const uint32_t start = static_cast<uint32_t>(mme_payload.size());
-            std::array<uint32_t, 182> dws{};
-            if (op.mme_tmpl != nullptr && !op.mme_tmpl->dwords.empty()) {
-                const size_t n = std::min(dws.size(), op.mme_tmpl->dwords.size());
-                std::memcpy(dws.data(), op.mme_tmpl->dwords.data(), n * sizeof(uint32_t));
+            if (op.kind == ::ge::ChainOpKind::kDynHbmQmanMme) {
+                if (!::ge::is_valid_g2_hbm_qman_va(mme_rw_qman_hbm_va)) {
+                    if (err != nullptr) *err = "Synthetic kDynHbmQmanMme requires valid HBM mme_rw_qman_hbm_va";
+                    return false;
+                }
+                ++out.dyn_hbm_qman_count;
+                const uint32_t sz = (op.mme_engine_mask & 1u) ? op.dyn_qman_size[0] : op.dyn_qman_size[1];
+                const uint32_t of = (op.mme_engine_mask & 1u) ? op.dyn_qman_off[0] : op.dyn_qman_off[1];
+                if (sz == 0u || sz > ::ge::kDynHbmQmanMaxStageBytes || (sz & 7u) != 0u || (of & 255u) != 0u) {
+                    if (err != nullptr) *err = "Synthetic kDynHbmQmanMme invalid dyn_qman_off/size";
+                    return false;
+                }
+                mme_descs.push_back(SynthDesc{of, sz, ::ge::kDynHbmQmanRecipeBaseIndex, true});
+            } else {
+                const uint32_t start = static_cast<uint32_t>(mme_payload.size());
+                std::array<uint32_t, 182> dws{};
+                if (op.mme_tmpl != nullptr && !op.mme_tmpl->dwords.empty()) {
+                    const size_t n = std::min(dws.size(), op.mme_tmpl->dwords.size());
+                    std::memcpy(dws.data(), op.mme_tmpl->dwords.data(), n * sizeof(uint32_t));
+                }
+                const int64_t da = (op.mme_tmpl != nullptr) ? op.mme_tmpl->delta_a : 0LL;
+                const int64_t db = (op.mme_tmpl != nullptr) ? op.mme_tmpl->delta_b : 0LL;
+                const int64_t dc = (op.mme_tmpl != nullptr) ? op.mme_tmpl->delta_c : 0LL;
+                auto stamp64 = [&](size_t dw_idx, uint64_t va) {
+                    dws[dw_idx]      = static_cast<uint32_t>(va & 0xFFFFFFFFULL);
+                    dws[dw_idx + 1u] = static_cast<uint32_t>(va >> 32u);
+                };
+                stamp64(0u, op.mme_addr_cout1);
+                stamp64(2u, static_cast<uint64_t>(static_cast<int64_t>(op.mme_addr_c) + dc));
+                stamp64(4u, static_cast<uint64_t>(static_cast<int64_t>(op.mme_addr_a) + da));
+                stamp64(6u, static_cast<uint64_t>(static_cast<int64_t>(op.mme_addr_b) + db));
+                append_wreg_bulk(mme_payload, ::ge::kRegMmeBaseAddrCout1Lo, dws.data(), 182u);
+                const uint32_t sz = static_cast<uint32_t>(mme_payload.size()) - start;
+                mme_descs.push_back(SynthDesc{start, sz, 0u, false});
             }
-            const int64_t da = (op.mme_tmpl != nullptr) ? op.mme_tmpl->delta_a : 0LL;
-            const int64_t db = (op.mme_tmpl != nullptr) ? op.mme_tmpl->delta_b : 0LL;
-            const int64_t dc = (op.mme_tmpl != nullptr) ? op.mme_tmpl->delta_c : 0LL;
-            auto stamp64 = [&](size_t dw_idx, uint64_t va) {
-                dws[dw_idx]      = static_cast<uint32_t>(va & 0xFFFFFFFFULL);
-                dws[dw_idx + 1u] = static_cast<uint32_t>(va >> 32u);
-            };
-            stamp64(0u, op.mme_addr_cout1);
-            stamp64(2u, static_cast<uint64_t>(static_cast<int64_t>(op.mme_addr_c) + dc));
-            stamp64(4u, static_cast<uint64_t>(static_cast<int64_t>(op.mme_addr_a) + da));
-            stamp64(6u, static_cast<uint64_t>(static_cast<int64_t>(op.mme_addr_b) + db));
-            append_wreg_bulk(mme_payload, ::ge::kRegMmeBaseAddrCout1Lo, dws.data(), 182u);
-            const uint32_t sz = static_cast<uint32_t>(mme_payload.size()) - start;
-            mme_descs.emplace_back(start, sz);
         }
+    }
+    if (out.dyn_hbm_qman_count > 0u || mme_rw_qman_hbm_va != 0ULL) {
+        out.mme_rw_qman_hbm_va = mme_rw_qman_hbm_va;
     }
 
     auto assemble = [](const std::vector<uint8_t>& payload,
-                       const std::vector<std::pair<uint32_t, uint32_t>>& descs,
+                       const std::vector<SynthDesc>& descs,
                        std::vector<uint8_t>& img,
                        uint16_t& stat_chunks) {
         if (descs.empty()) return;
@@ -1787,13 +1854,13 @@ inline bool build_synthetic_chain_ecb(const std::vector<::ge::ChainOpSpec>& ops,
         std::memcpy(img.data() + ::ge::kEcbChunkBytes, &stat_ls, sizeof(stat_ls));
 
         uint32_t cur = ::ge::kEcbChunkBytes + 4u;
-        for (const auto& [off, sz] : descs) {
+        for (const SynthDesc& d : descs) {
             ::ge::EngCmdStaticDescV2 sd{};
             sd.cmd_type    = ::ge::kEcbStaticDescV2;
             sd.cpu_index   = ::ge::kCpuIndexAll;
-            sd.size        = static_cast<uint16_t>(sz);
-            sd.addr_index  = 0u;
-            sd.addr_offset = payload_base + off;
+            sd.size        = static_cast<uint16_t>(d.sz);
+            sd.addr_index  = d.addr_index;
+            sd.addr_offset = d.abs_off ? d.off : (payload_base + d.off);
             std::memcpy(img.data() + cur, &sd, sizeof(sd));
             cur += sizeof(sd);
         }
@@ -1880,7 +1947,12 @@ struct DirectDecodeKernelBank {
     DirectDecodeKernelEntry engram_gate_bf16;  // banz_dsv4_engram_gate_bf16 (5T, 4 SRF)
     DirectDecodeKernelEntry kv_prep_fused_bf16;// banz_dsv4_kv_prep_fused_bf16 (7T, 4 SRF; Mode 1/3 O-inv-rope+quant)
     // Optional: the StepExecutor's collapse + RMSNorm + per-32 act_quant kernel (5T or 13T, 2 SRF)
-    DirectDecodeKernelEntry hc_norm_q32;       // banz_dsv4_hc_norm_q32_bf16
+    DirectDecodeKernelEntry hc_norm_q32;            // banz_dsv4_hc_norm_q32_bf16
+    // Optional: batched MME paged-attention ELFs (`BANZ_DSV41_DD_MME_ATTN=1`)
+    DirectDecodeKernelEntry kv_gather_bf16;         // banz_dsv4_kv_gather_bf16 (5T, 2 SRF in mode 0)
+    DirectDecodeKernelEntry mme_dsa_softmax_bf16;   // banz_mme_dsa_softmax_bf16 (4T, 9 SRF)
+    DirectDecodeKernelEntry mme_prefill_flash_sink; // banz_mme_prefill_flash_sink_bf16 (8T, 13 SRF)
+    DirectDecodeKernelEntry dd_kv_keylist;          // banz_dsv4_dd_kv_keylist (7T, 8 SRF; on-device key list)
     // The loaded `rmw_2op_f8` ELF takes an intermediate that ends in a 64 wide tail (Mode 1 SwiGLU and the `w2`
     // unpack at 576 = 2 x 256 + 64). The session vouches for it; an ELF built before the tail must leave it false.
     bool                    rmw_inter_tail64 = false;
@@ -1890,6 +1962,9 @@ struct DirectDecodeKernelBank {
                mla_pv_oq_bf16.valid() && route_rmw_i32.valid() && rmw_2op_f8.valid() &&
                bf16_to_f8_row.valid() && hc_sinkhorn_f32.valid() && shared_mid_f8.valid() &&
                router_f32.valid();
+    }
+    bool mme_attn_complete() const noexcept {
+        return kv_gather_bf16.valid() && mme_dsa_softmax_bf16.valid() && mme_prefill_flash_sink.valid();
     }
 };
 
@@ -1917,6 +1992,11 @@ struct DirectDecodeMmeBank {
     ::ge::MmeDescriptorTemplate moe_w13_cap32{};
     ::ge::MmeDescriptorTemplate moe_w2_cap32{};
 
+    // Optional batched MME paged-attention BGEMM templates (`BANZ_DSV41_DD_MME_ATTN=1`, rows >= 24)
+    uint32_t                    dd_mme_attn_keys = 0u;
+    ::ge::MmeDescriptorTemplate dd_mme_attn_qk{}; // [g][16][512] x [g][keys][512] BF16 -> FP32
+    ::ge::MmeDescriptorTemplate dd_mme_attn_pv{}; // [g][16][keys] x [g][keys][512] BF16 -> FP32
+
     static bool tmpl_ready(const ::ge::MmeDescriptorTemplate& t) noexcept {
         return t.key.m > 0u && t.key.k > 0u && t.key.n > 0u &&
                (!t.descs.empty() || t.dwords[0] != 0u || t.dwords[10] != 0u);
@@ -1932,6 +2012,9 @@ struct DirectDecodeMmeBank {
     }
     bool moe_cap32_ready() const noexcept {
         return tmpl_ready(moe_w13_cap32) && tmpl_ready(moe_w2_cap32);
+    }
+    bool dd_mme_attn_ready() const noexcept {
+        return dd_mme_attn_keys > 0u && tmpl_ready(dd_mme_attn_qk) && tmpl_ready(dd_mme_attn_pv);
     }
 };
 
@@ -2087,6 +2170,11 @@ struct DirectDecodeWorkspaceVas {
     uint64_t idx_qr_fp8_va       = 0ULL; // [1280, R] FP8_143 HBM q_lat surviving kv_source/idx hook
     uint64_t idx_qr_s_va         = 0ULL; // [R] FP32 HBM q_lat scale surviving kv_source/idx hook
     uint64_t idx_q_all_va        = 0ULL; // [512, 16, R] BF16 HBM q_all surviving kv_source/idx hook
+    // Optional HBM key-list & bitmask buffers for batched MME paged attention (`BANZ_DSV41_DD_MME_ATTN=1`)
+    uint64_t dd_mme_attn_pb_va    = 0ULL; // I32 [keys, max_rows]
+    uint64_t dd_mme_attn_sl_va    = 0ULL; // I32 [keys, max_rows]
+    uint64_t dd_mme_attn_mask_va  = 0ULL; // U32 [keys / 32, max_rows]
+    uint32_t dd_mme_attn_max_keys = 0u;   // Capacity in keys_per_row allocated in the 3 buffers above
     // PCIe-mapped host 4-byte mailbox where `banz_dsv4_dec_route_rmw_i32` writes `n_used` async!
     volatile uint32_t*      host_n_used_ptr          = nullptr;
     uint64_t                host_n_used_dev_va       = 0ULL;
@@ -2126,6 +2214,9 @@ struct DirectDecodeStepHooks {
     LayerHookFn  target_tap_fn;     // MTP hidden tap capture on L37/L38/L39
     StepHookFn   after_layers_fn;   // Final L39 post-FFN mHC + final norm + lm_head -> step.logits
     PhaseDebugFn debug_phase_fn;    // Optional 1-shot Layer-0 oracle capture (unset in prod)
+    // Caller-certified: every bound hook orders its device work on force-ordered `compute0` with no
+    // mid-step PDMA readback of in-flight compute outputs, allowing the engine to elide pre-hook drains.
+    bool         async_ordered_hooks = false;
 };
 
 // Dynamic per-step metadata passed into `try_step(...)` (updated via Host-ECB in < 0.2 us/layer).
@@ -2153,6 +2244,10 @@ struct DirectDecodeStepRequest {
     // Optional per-layer KV slot address overrides (when non-empty, size == num_layers).
     std::vector<uint64_t> layer_win_kv_va;
     std::vector<uint64_t> layer_comp_kv_va;
+    // Optional per-layer batched MME attention key-list & mask overrides (empty => workspace buffers).
+    std::vector<uint64_t> layer_dd_attn_pb_va;
+    std::vector<uint64_t> layer_dd_attn_sl_va;
+    std::vector<uint64_t> layer_dd_attn_mask_va;
 };
 
 struct DirectDecodeStepStats {
@@ -2172,6 +2267,10 @@ struct DirectDecodeStepStats {
     uint32_t warm_entry_chains   = 0u; // Chains launched without a first-op I-cache invalidate
     uint32_t route_reads         = 0u; // Per-layer route counts brought to the host (mailbox spin or D2H read)
     uint32_t vmoe_layers         = 0u; // Layers whose routed MoE ran as the inline on-card Vector-MoE chain
+    uint32_t vmoe_a2_layers      = 0u; // Layers whose routed MoE ran as the 3-VPU-op A2 split two-ELF VMoE chain
+    uint32_t tp4_pp_layers       = 0u; // Layers whose routed MoE ran via TP4 SRAM Ping-Pong + Device QMAN
+    uint32_t ep4_pp_layers       = 0u; // Layers whose routed MoE ran via EP4 SRAM Ping-Pong + Device QMAN
+    uint32_t mme_attn_layers     = 0u; // Layers whose paged attention ran via batched MME attention
     // Routed tiles this rank ran per layer over the layers that read their route (0 layers: all three stay 0).
     uint32_t n_used_min          = 0u;
     uint32_t n_used_max          = 0u;
@@ -2319,6 +2418,7 @@ inline constexpr uint32_t mme_sob_bit(uint32_t slot) noexcept {
 } // namespace detail_dag
 } // namespace banz::dsv41
 #include "banz_dsv41_dd_4op_moe.hpp"
+#include "banz_dsv41_dd_mme_attn.hpp"
 namespace banz::dsv41 {
 namespace detail_dag {
 
@@ -2790,9 +2890,16 @@ inline void build_paged_attn_chain_ops(uint32_t layer_id,
                                        uint64_t comm_rx_va,
                                        uint64_t comm_tx_va,
                                        std::vector<::ge::ChainOpSpec>& out_pre_ops,
-                                       std::vector<::ge::ChainOpSpec>& out_post_ops) {
+                                       std::vector<::ge::ChainOpSpec>& out_post_ops,
+                                       const DdMmeAttnPlan* mme_attn_plan = nullptr,
+                                       std::vector<DdMmeAttnPatchSite>* out_mme_patch_sites = nullptr,
+                                       bool* out_used_mme_attn = nullptr,
+                                       bool* out_used_ondev_keylist = nullptr) {
     out_pre_ops.clear();
     out_post_ops.clear();
+    if (out_mme_patch_sites != nullptr) out_mme_patch_sites->clear();
+    if (out_used_mme_attn != nullptr) *out_used_mme_attn = false;
+    if (out_used_ondev_keylist != nullptr) *out_used_ondev_keylist = false;
     out_pre_ops.reserve(16u);
     if (pa.split_for_idx) out_post_ops.reserve(10u);
 
@@ -2983,8 +3090,68 @@ inline void build_paged_attn_chain_ops(uint32_t layer_id,
 
     std::vector<::ge::ChainOpSpec>& post_dst = pa.split_for_idx ? out_post_ops : out_pre_ops;
 
-    // Op 6 (TPC): Proven `mla_dsa_attn_decode_sink_bf16` (>= 24 WGs!) reading `S.q_all` -> writing `S.mla_pv` (BF16)
-    {
+    // Op 6: Batched MME paged attention (`BANZ_DSV41_DD_MME_ATTN=1`, rows >= 24) when planned and valid,
+    // else fail-closed to the proven TPC `mla_dsa_attn_decode_sink_bf16` launch reading `S.q_all` -> `S.mla_pv`.
+    bool emitted_mme_attn = false;
+    if (mme_attn_plan != nullptr) {
+        ::ge::TpcLaunchParams mla_patched = pa.mla_attn;
+        auto set_va = [](::ge::BlockTpcTensor& t, uint64_t va) noexcept {
+            t.base_addr_low  = static_cast<uint32_t>(va & 0xFFFFFFFFULL);
+            t.base_addr_high = static_cast<uint32_t>(va >> 32u);
+        };
+        if (mla_patched.tensors.size() >= 10u) {
+            if (lw.comp_kv_base_va != 0ULL && dd_tensor_va(mla_patched.tensors[1]) == lw.comp_kv_base_va) {
+                set_va(mla_patched.tensors[1], make_ecb_sentinel_va(EcbPatchTag::kCompKvAddr));
+            }
+            if (lw.win_kv_base_va != 0ULL && dd_tensor_va(mla_patched.tensors[9]) == lw.win_kv_base_va) {
+                set_va(mla_patched.tensors[9], win_sent);
+            }
+        }
+        const bool     use_ondev_kl = kb.dd_kv_keylist.valid();
+        const uint32_t kl_mode      = (mme_attn_plan->shape.keys_per_row <= kDdMmeAttnShortKeys)
+                                          ? kDdKvKeylistModeDense
+                                          : kDdKvKeylistModeSparse;
+        const uint64_t kl_pb_va = (mme_attn_plan->gather_pb_va != 0ULL) ? mme_attn_plan->gather_pb_va
+                                                                        : ws.dd_mme_attn_pb_va;
+        const uint64_t kl_sl_va = (mme_attn_plan->gather_sl_va != 0ULL) ? mme_attn_plan->gather_sl_va
+                                                                        : ws.dd_mme_attn_sl_va;
+        const uint64_t kl_mk_va = (mme_attn_plan->mask_va != 0ULL) ? mme_attn_plan->mask_va
+                                                                   : ws.dd_mme_attn_mask_va;
+        // On non-split layers wait on `kT1_GlueM0` so the current token's KV is guaranteed written to
+        // `win_cache` before `kv_keylist` signals `G0` (`gather_entry_wait_mask`) to read it.
+        const uint32_t    kl_wait_mask = pa.split_for_idx ? 0u : tpc_sob_bit(kT1_GlueM0);
+        DdKvKeylistParams klp{};
+        ::ge::ChainOpSpec kl_op{};
+        const bool kl_ok = use_ondev_kl &&
+            DdKvKeylistParams::from_paged_attn(
+                mla_patched, kb.dd_kv_keylist, rows, mme_attn_plan->shape.keys_per_row, kl_mode,
+                kl_pb_va, kl_sl_va, kl_mk_va, kl_wait_mask, kDdKvKeylistSobSlot, klp) &&
+            build_dd_kv_keylist_tpc_op(klp, kl_op);
+        const auto slots = kl_ok ? DdMmeAttnChainSlots::paged_with_keylist(pa.split_for_idx)
+                                 : DdMmeAttnChainSlots::paged(pa.split_for_idx);
+        DdMmeAttnChain mme_chain{};
+        if (DdBatchedMmeAttn::emit_batched_mme_attn(*mme_attn_plan, mla_patched, S.q_all, S.mla_pv,
+                                                    slots, mme_chain)) {
+            post_dst.reserve(post_dst.size() + (kl_ok ? 1u : 0u) + mme_chain.ops.size());
+            if (kl_ok) {
+                post_dst.push_back(std::move(kl_op));
+            }
+            const uint32_t op_base = static_cast<uint32_t>(post_dst.size());
+            for (::ge::ChainOpSpec& op : mme_chain.ops) {
+                post_dst.push_back(std::move(op));
+            }
+            if (out_mme_patch_sites != nullptr) {
+                for (DdMmeAttnPatchSite& site : mme_chain.patch_sites) {
+                    site.op_index += op_base;
+                }
+                *out_mme_patch_sites = std::move(mme_chain.patch_sites);
+            }
+            if (out_used_mme_attn != nullptr) *out_used_mme_attn = true;
+            if (out_used_ondev_keylist != nullptr) *out_used_ondev_keylist = kl_ok;
+            emitted_mme_attn = true;
+        }
+    }
+    if (!emitted_mme_attn) {
         ::ge::ChainOpSpec aop{};
         aop.engine_group    = ::ge::kScalGroupTpc;
         aop.kind            = ::ge::ChainOpKind::kNormal;
@@ -3149,15 +3316,16 @@ inline void append_shared_expert_ops(std::vector<::ge::ChainOpSpec>& ops,
 
     // Op 4 (TPC): `banz_dsv4_shared_mid_f8` (5T, 4 SRF; waits shared_up -> signals `t_swiglu`)
     // Writes `se_hs_hbm_va` into HBM so Mode 2 RMW-MoE epilogue reads it after SRAM multiplex.
+    const uint32_t sh_i = d.rank_shared_inter();
     std::vector<::ge::BlockTpcTensor> t = {
-        dd_make_tpc_tensor_2d(S.se_gu_raw, ::ge::kTpcDtBf16, 2u * d.shared_inter, rows),
+        dd_make_tpc_tensor_2d(S.se_gu_raw, ::ge::kTpcDtBf16, 2u * sh_i, rows),
         dd_make_tpc_tensor_1d(ws.ffn_x_scale_va, ::ge::kTpcDtFp32, rows),
-        dd_make_tpc_tensor_1d(lw.shared_up_s_va, ::ge::kTpcDtFp32, 2u * d.shared_inter),
-        dd_make_tpc_tensor_2d(S.se_hq, ::ge::kTpcDtFp8_143, d.shared_inter, rows),
+        dd_make_tpc_tensor_1d(lw.shared_up_s_va, ::ge::kTpcDtFp32, 2u * sh_i),
+        dd_make_tpc_tensor_2d(S.se_hq, ::ge::kTpcDtFp8_143, sh_i, rows),
         dd_make_tpc_tensor_1d(ws.se_hs_hbm_va, ::ge::kTpcDtFp32, rows),
     };
     ops.push_back(make_tpc_op(kb.shared_mid_f8, std::move(t),
-                              {dd_f32_bits(d.swiglu_limit), rows, d.shared_inter, 0u /*Q32 on*/},
+                              {dd_f32_bits(d.swiglu_limit), rows, sh_i, 0u /*Q32 on*/},
                               rows, dd_active_tpcs(rows), mme_sob_bit(static_cast<uint32_t>(m_shared_up)),
                               t_swiglu));
 
@@ -3174,10 +3342,11 @@ inline void append_shared_expert_ops(std::vector<::ge::ChainOpSpec>& ops,
 // `mhc_sinkhorn_f32` run asynchronously. `two_tier_route` binds the cap=8 tables as tier A and the
 // cap=32 tables as tier B: experts routed <= 8 rows stay on M=8 tiles and only hot experts pay M=32.
 struct FfnStageOptions {
-    bool     write_host_n_used_pcie = true;  // Route counts also go to the PCIe mailbox word
+    bool     write_host_n_used_pcie = false; // Strictly device HBM unless explicitly opted in
     bool     two_tier_route         = false; // cap=8 tier A + cap=32 tier B route tables
     bool     with_shared_expert     = true;  // false on a rank whose epilogue drops the shared expert
-    bool     emit_route             = true;  // false: the inline Vector-MoE plans the experts on card
+    bool     emit_route             = true;  // false: the inline Vector-MoE or TP4 Ping-Pong plans on card
+    bool     want_fp8_codes         = false; // true: always emit ffn_x_fp8 + ffn_x_scale even when shared/route off
     uint64_t x_q32_va               = 0ULL;  // Nonzero: also write the BF16 act_quant rows (`ffn_in_q8`) there
 };
 
@@ -3271,8 +3440,8 @@ inline std::vector<::ge::ChainOpSpec> build_ffn_stage_ops(uint32_t rows,
                            DirectDecodeMmeBank::tmpl_ready(mb.hc_proj_bf16) && lw.hc_ffn_fn_va != 0ULL &&
                            lw.hc_ffn_scale_va != 0ULL && lw.hc_ffn_base_va != 0ULL;
     const bool want_q32  = (o.x_q32_va != 0ULL);
-    // The FP8 codes of `ffn_in`: read by the shared expert and by the RMW-MoE gathers behind a route.
-    const bool want_codes = o.with_shared_expert || o.emit_route;
+    // The FP8 codes of `ffn_in`: read by the shared expert, RMW-MoE gathers, and TP4 Ping-Pong pack_qman.
+    const bool want_codes = o.with_shared_expert || o.emit_route || o.want_fp8_codes;
     const bool fold_q32  = want_q32 ||
                            (inline_hc && stage_norm_q32_foldable(cfg, kb, ws.ffn_x_fp8_va, ws.ffn_x_scale_va,
                                                                  d.hidden_size, rows));
@@ -3464,7 +3633,7 @@ inline std::vector<::ge::ChainOpSpec> build_ffn_prep_chain_ops(uint32_t layer_id
                                                                const DirectDecodeLayerWeights& lw,
                                                                const DirectDecodeWorkspaceVas& ws,
                                                                uint64_t comm_rx_va,
-                                                               bool write_host_n_used_pcie = true,
+                                                               bool write_host_n_used_pcie = false,
                                                                bool two_tier_route = false,
                                                                bool with_shared_expert = true) {
     (void)layer_id;
@@ -4333,6 +4502,87 @@ using detail_dag::DdVmoeLayoutKind;
 using detail_dag::DirectDecodeVmoeBinding;
 using detail_dag::DirectDecodeVmoeLayerWeights;
 
+// Boot-time TP4 Shared-Expert FP8 weight slice layout (`BANZ_DSV41_DD_SHARED_TP4=1`).
+// Slices `dsv4_shared_up` `[H, 2*I]` -> `[H, 2*I_loc]`, `shared_up_s` `[2*I]` -> `[2*I_loc]`,
+// and `dsv4_shared_down` `[I, H]` -> `[I_loc, H]` (~8.44 MiB/layer = 337.7 MiB/rank for 40L)
+// without modifying `DenseFp8Cache` (preserving StepExecutor/CP4 prefill fallback intact).
+struct SharedTp4SliceLayout {
+    uint64_t up_w_bytes   = 0ULL;
+    uint64_t up_s_bytes   = 0ULL;
+    uint64_t down_w_bytes = 0ULL;
+    uint64_t layer_stride = 0ULL;
+    uint64_t total_bytes  = 0ULL;
+
+    static constexpr SharedTp4SliceLayout compute(const DirectDecodeDims& d) noexcept {
+        SharedTp4SliceLayout l{};
+        const uint64_t i_loc = d.shared_inter / std::max(1u, d.world_size);
+        l.up_w_bytes   = dd_align_up(uint64_t(d.hidden_size) * (2ULL * i_loc), 256ULL);
+        l.up_s_bytes   = dd_align_up((2ULL * i_loc) * 4ULL, 256ULL);
+        l.down_w_bytes = dd_align_up(i_loc * uint64_t(d.hidden_size), 256ULL);
+        l.layer_stride = l.up_w_bytes + l.up_s_bytes + l.down_w_bytes;
+        l.total_bytes  = l.layer_stride * uint64_t(d.num_layers);
+        return l;
+    }
+
+    constexpr uint64_t up_w_va(uint64_t base, uint32_t li) const noexcept {
+        return base + uint64_t(li) * layer_stride;
+    }
+    constexpr uint64_t up_s_va(uint64_t base, uint32_t li) const noexcept {
+        return up_w_va(base, li) + up_w_bytes;
+    }
+    constexpr uint64_t down_w_va(uint64_t base, uint32_t li) const noexcept {
+        return up_s_va(base, li) + up_s_bytes;
+    }
+};
+
+namespace detail_dag {
+
+// Builds a single `banz_dsv4_slice_shared_tp4` TPC launch (`mode = 0` for `shared_up` + scales,
+// `mode = 1` for `shared_down`). `small_vlm = true` (0 B VLM).
+inline ::ge::TpcLaunchParams make_slice_shared_tp4_launch(const DirectDecodeKernelEntry& kern,
+                                                          uint32_t mode,
+                                                          uint32_t rank,
+                                                          const DirectDecodeDims& d,
+                                                          uint64_t src_w_va,
+                                                          uint64_t dst_w_va,
+                                                          uint64_t src_s_va,
+                                                          uint64_t dst_s_va,
+                                                          uint32_t n_tpc = kDirectDecodeDefaultTpcCores) {
+    ::ge::TpcLaunchParams p{};
+    p.kernel_text_hbm_va = kern.hbm_va;
+    p.code_hash          = kern.code_hash;
+    p.small_vlm          = kern.small_vlm;
+    const uint32_t i_loc = d.shared_inter / std::max(1u, d.world_size);
+    if (mode == 0u) {
+        p.tensors = {
+            dd_make_tpc_tensor_2d(src_w_va, ::ge::kTpcDtUint8, d.hidden_size, 2u * d.shared_inter),
+            dd_make_tpc_tensor_2d(dst_w_va, ::ge::kTpcDtUint8, d.hidden_size, 2u * i_loc),
+            dd_make_tpc_tensor_1d(src_s_va, ::ge::kTpcDtFp32, 2u * d.shared_inter),
+            dd_make_tpc_tensor_1d(dst_s_va, ::ge::kTpcDtFp32, 2u * i_loc),
+        };
+    } else {
+        p.tensors = {
+            dd_make_tpc_tensor_2d(src_w_va, ::ge::kTpcDtUint8, d.shared_inter, d.hidden_size),
+            dd_make_tpc_tensor_2d(dst_w_va, ::ge::kTpcDtUint8, i_loc, d.hidden_size),
+            dd_make_tpc_tensor_1d(src_s_va != 0ULL ? src_s_va : dst_w_va, ::ge::kTpcDtFp32, 1u),
+            dd_make_tpc_tensor_1d(dst_s_va != 0ULL ? dst_s_va : dst_w_va, ::ge::kTpcDtFp32, 1u),
+        };
+    }
+    p.srfs = {mode, rank, d.world_size, d.shared_inter};
+    const uint32_t g0 = std::max(1u, std::min(n_tpc, 24u));
+    p.grid_size[0] = g0;
+    p.box_size[0]  = 1u;
+    return p;
+}
+
+} // namespace detail_dag
+
+} // namespace banz::dsv41
+#include "banz_dsv41_tp4_pingpong.hpp"
+#include "banz_dsv41_ep4_pingpong.hpp"
+#include "banz_dsv41_vmoe_a2.hpp"
+namespace banz::dsv41 {
+
 // ============================================================================
 // 8. Host-ECB Memory Pool (SCAL `host_shared` on Linux, aligned CPU pool offline)
 // ============================================================================
@@ -4426,20 +4676,32 @@ public:
     HostEcbSlice alloc(size_t bytes) noexcept {
         if (bytes == 0u || slabs_.empty()) return {};
         const size_t aligned = static_cast<size_t>(dd_align_up(bytes, ::ge::kEcbChunkBytes));
-        if (slabs_.back().cursor + aligned > slabs_.back().cap) {
+        Slab* target = nullptr;
+        for (auto& sl : slabs_) {
+            if (sl.cursor + aligned <= sl.cap) {
+                target = &sl;
+                break;
+            }
+        }
+        if (target == nullptr) {
             const size_t next_sz = std::max<size_t>(slab_bytes_, static_cast<size_t>(dd_align_up(aligned, 4096ULL)));
             if (!add_slab(next_sz, nullptr)) return {};
+            target = &slabs_.back();
         }
-        Slab& cur = slabs_.back();
-        if (cur.cursor + aligned > cur.cap) return {};
+        if (target->cursor + aligned > target->cap) return {};
         HostEcbSlice s{};
-        s.host_ptr  = cur.host_base + cur.cursor;
-        s.dev_va    = cur.dev_base + cur.cursor;
-        s.core_addr = cur.core_base + static_cast<uint32_t>(cur.cursor);
+        s.host_ptr  = target->host_base + target->cursor;
+        s.dev_va    = target->dev_base + target->cursor;
+        s.core_addr = target->core_base + static_cast<uint32_t>(target->cursor);
         s.bytes     = static_cast<uint32_t>(aligned);
-        cur.cursor += aligned;
+        target->cursor += aligned;
         total_used_ += aligned;
         return s;
+    }
+
+    void rewind_slabs() noexcept {
+        for (auto& sl : slabs_) sl.cursor = 0u;
+        total_used_ = 0u;
     }
 
     void reset() noexcept {
@@ -4469,6 +4731,19 @@ public:
     size_t used_bytes() const noexcept { return total_used_; }
     size_t capacity_bytes() const noexcept { return total_cap_; }
     size_t slab_count() const noexcept { return slabs_.size(); }
+
+    bool overlaps_dev_va(uint64_t va, uint64_t bytes) const noexcept {
+        if (va == 0ULL || bytes == 0ULL) return false;
+        const uint64_t end = (va <= std::numeric_limits<uint64_t>::max() - bytes)
+                                 ? (va + bytes)
+                                 : std::numeric_limits<uint64_t>::max();
+        for (const Slab& sl : slabs_) {
+            if (sl.dev_base == 0ULL || sl.cap == 0u) continue;
+            const uint64_t sl_end = sl.dev_base + static_cast<uint64_t>(sl.cap);
+            if (va < sl_end && sl.dev_base < end) return true;
+        }
+        return false;
+    }
 
 private:
     struct Slab {
@@ -4576,12 +4851,28 @@ struct DirectDecodeBucketState {
     std::vector<PatchedHostEcbChain>       rmw_cap8_ring;
     std::vector<PatchedHostEcbChain>       rmw_cap32_ring;
     PatchedHostEcbChain                    zero_expert_send;   // 1-op fallback when n_used == 0
-    std::vector<PatchedHostEcbChain>       vmoe_chains;        // [num_layers] FFN stage + inline Vector-MoE (rows <= 16)
-    bool                                   vmoe_ready         = false; // true => `run_ffn` launches `vmoe_chains`
-    bool                                   two_tier_route     = false; // true => cap=8 tier A + cap=32 tier B route
-    bool                                   use_per_expert_fp4 = false; // true => real .bnzw per-expert VA Host-ECB patching
-    bool                                   paged_attn_attached = false;
-    bool                                   ready               = false;
+    std::vector<PatchedHostEcbChain>              vmoe_chains;          // [num_layers] FFN stage + inline Vector-MoE (rows <= 16)
+    std::vector<PatchedHostEcbChain>              vmoe_a2_chains;       // [num_layers] FFN stage + VMoE A2 split two-ELF (rows <= 16)
+    std::vector<PatchedHostEcbChain>              tp4_pp_chains;        // [num_layers] FFN stage + TP4 SRAM Ping-Pong MoE (rows <= 6)
+    std::vector<PatchedHostEcbChain>              ep4_pp_chains;        // [num_layers] FFN stage + EP4 SRAM Ping-Pong MoE (rows <= 6)
+    std::vector<PatchedHostEcbChain>              ep4_pp_fallback_chains; // [num_layers] wider k_sram fallback EP4 Ping-Pong
+    DdMmeAttnPlan                                 mme_attn_plan{};      // Active batched MME paged-attn plan
+    std::vector<std::vector<DdMmeAttnPatchSite>>  mme_attn_patch_sites; // [num_layers] recorded Host-ECB patch sites
+    uint64_t                                      mme_attn_layer_mask    = 0ULL; // bit `li` set => layer `li` uses batched MME attn
+    uint32_t                                      mme_attn_keys_per_row  = 0u;   // Planned K (256 or 640) for this bucket
+    uint32_t                                      mme_attn_keylist_mode  = 0u;   // 0=dense (K<=256), 1=sparse (K>256)
+    bool                                          mme_attn_active        = false;
+    bool                                          mme_attn_ondev_keylist = false; // true => on-device kv_keylist (0 host drains)
+    bool                                          vmoe_ready          = false; // true => `run_ffn` launches `vmoe_chains`
+    bool                                          vmoe_a2_ready       = false; // true => `run_ffn` launches `vmoe_a2_chains`
+    bool                                          tp4_pp_ready        = false; // true => `run_ffn` launches `tp4_pp_chains`
+    bool                                          ep4_pp_ready        = false; // true => `run_ffn` launches `ep4_pp_chains`
+    bool                                          ep4_pp_fallback_ready = false; // true => overflow-safe wider k_sram tier staged
+    bool                                          ep4_pp_using_fallback = false; // true => promoted to wider k_sram tier after spike
+    bool                                          two_tier_route      = false; // true => cap=8 tier A + cap=32 tier B route
+    bool                                          use_per_expert_fp4  = false; // true => real .bnzw per-expert VA Host-ECB patching
+    bool                                          paged_attn_attached = false;
+    bool                                          ready               = false;
 };
 
 // Compiler + launcher adapter allowing zero-overhead live `ge::DirectScalCard` binding AND
@@ -4621,6 +4912,9 @@ struct DirectDecodeBackend {
     };
     using ReadRouteMetaFn =
         std::function<bool(const RouteReadRequest& rq, RoutePublish& out, std::string* err)>;
+    using StageHbmMmeFn =
+        std::function<bool(const std::vector<uint8_t>& mme_img, ::ge::PreparedChain& io_chain, std::string* err)>;
+    using FreeHbmChainFn = std::function<void(::ge::PreparedChain& ch)>;
 
     void*           owner_scal        = nullptr;
     uint64_t        owner_instance_id = 0ULL;
@@ -4638,6 +4932,8 @@ struct DirectDecodeBackend {
     LaunchAsyncFn   launch_async_fn;
     WaitChainFn     wait_chain_fn;
     ReadRouteMetaFn read_route_meta_fn;
+    StageHbmMmeFn   stage_hbm_mme_fn;
+    FreeHbmChainFn  free_hbm_chain_fn;
 
     // Template binder for real `ge::DirectScalCard` (instantiated only when linked with `banz_f1`).
     template <typename CardT>
@@ -4671,6 +4967,14 @@ struct DirectDecodeBackend {
         b.wait_chain_fn = [&card](double timeout_ms, std::string* err) -> bool {
             return card.wait_chain(err, timeout_ms);
         };
+        b.stage_hbm_mme_fn = [&card](const std::vector<uint8_t>& mme_img,
+                                     ::ge::PreparedChain& io_chain,
+                                     std::string* err) -> bool {
+            return card.stage_hbm_mme_chain_image(mme_img, io_chain, err);
+        };
+        b.free_hbm_chain_fn = [&card](::ge::PreparedChain& ch) noexcept {
+            card.free_prepared_chain(ch);
+        };
         return b;
     }
 
@@ -4679,10 +4983,10 @@ struct DirectDecodeBackend {
         DirectDecodeBackend b{};
         b.use_scal_host_ecb = false;
         b.compile_fn        = [](const std::vector<::ge::ChainOpSpec>& ops,
-                          const ::ge::ChainBuildOptions&,
+                          const ::ge::ChainBuildOptions& opts,
                           ::ge::CompiledChainImages& out,
                           std::string* err) -> bool {
-            return detail_ecb::build_synthetic_chain_ecb(ops, out, err);
+            return detail_ecb::build_synthetic_chain_ecb(ops, out, err, opts.mme_rw_qman_hbm_va);
         };
         b.launch_async_fn = on_launch ? on_launch
                                       : LaunchAsyncFn{[](const ::ge::PreparedChain&, std::string*) { return true; }};
@@ -4691,6 +4995,25 @@ struct DirectDecodeBackend {
         };
         b.wait_chain_fn   = on_wait ? on_wait
                                     : WaitChainFn{[](double, std::string*) { return true; }};
+        b.read_route_meta_fn = [](const RouteReadRequest&, RoutePublish& out, std::string*) -> bool {
+            out = RoutePublish{};
+            return true;
+        };
+        auto mock_hbm_lo = std::make_shared<uint32_t>(0x02000000u);
+        b.stage_hbm_mme_fn = [mock_hbm_lo](const std::vector<uint8_t>& mme_img,
+                                           ::ge::PreparedChain& io_chain,
+                                           std::string* err) -> bool {
+            if (!::ge::validate_dyn_hbm_qman_va(io_chain.mme_rw_qman_hbm_va, err)) return false;
+            const uint32_t aligned = static_cast<uint32_t>(
+                dd_align_up(mme_img.size(), ::ge::kDynHbmQmanOffsetAlignBytes));
+            const uint64_t hi_mask = io_chain.mme_rw_qman_hbm_va & 0xFFFFFFFF00000000ULL;
+            const uint32_t lo      = *mock_hbm_lo;
+            *mock_hbm_lo += aligned;
+            io_chain.mme_exec_dev_va   = hi_mask | static_cast<uint64_t>(lo);
+            io_chain.mme_dyn_core_addr = 0x41000000u + (lo - 0x02000000u);
+            io_chain.mme_image_bytes   = static_cast<uint32_t>(mme_img.size());
+            return true;
+        };
         return b;
     }
 };
@@ -4833,6 +5156,9 @@ public:
     }
 
     void clear() noexcept {
+        detach_vmoe_a2();
+        detach_tp4_pingpong();
+        detach_ep4_pingpong();
         buckets_.clear();
         mme_banks_.clear();
         host_ecb_.reset();
@@ -4846,7 +5172,7 @@ public:
     }
 
     bool uses_pcie_route_mailbox() const noexcept {
-        return cfg_.use_pcie_tpc_io || !backend_.read_route_meta_fn;
+        return cfg_.use_pcie_tpc_io;
     }
 
     void sync_fast_ar_seq(uint64_t seq) noexcept { fast_ar_.seq = seq; }
@@ -4873,6 +5199,10 @@ public:
             for (auto& ch : bs.rmw_cap8_ring) stamp(ch);
             for (auto& ch : bs.rmw_cap32_ring) stamp(ch);
             for (auto& ch : bs.vmoe_chains) stamp(ch);
+            for (auto& ch : bs.vmoe_a2_chains) stamp(ch);
+            for (auto& ch : bs.tp4_pp_chains) stamp(ch);
+            for (auto& ch : bs.ep4_pp_chains) stamp(ch);
+            for (auto& ch : bs.ep4_pp_fallback_chains) stamp(ch);
             stamp(bs.zero_expert_send);
         }
     }
@@ -4887,9 +5217,16 @@ public:
         return (it != buckets_.end()) ? it->second.get() : nullptr;
     }
 
+    const DirectDecodeMmeBank* mme_bank(uint32_t rows) const noexcept {
+        const auto it = mme_banks_.find(rows);
+        return (it != mme_banks_.end()) ? &it->second : nullptr;
+    }
+
     const DirectDecodeWorkspaceVas& workspace() const noexcept { return ws_; }
     const DirectDecodeKernelBank&   kernels() const noexcept { return kernels_; }
     const DirectDecodeDims&         dims() const noexcept { return dims_; }
+    const DirectDecodeConfig&       config() const noexcept { return cfg_; }
+    bool backend_collective_orders_after_chains() const noexcept { return backend_.collective_orders_after_chains; }
     const DirectDecodeLayerWeights* layer_weights(uint32_t li) const noexcept {
         return (li < layers_.size()) ? &layers_[li] : nullptr;
     }
@@ -4928,21 +5265,73 @@ public:
         const uint64_t comm_rx_va   = use_fast_ar ? fast_ar_.recv_dev_va : ws_.comm_rx_hbm_va;
         const uint64_t comm_tx_va   = use_fast_ar ? fast_ar_.send_dev_va : ws_.comm_tx_hbm_va;
 
-        std::vector<PatchedHostEcbChain> new_pre(dims_.num_layers);
-        std::vector<PatchedHostEcbChain> new_post(dims_.num_layers);
-        std::vector<::ge::ChainOpSpec>   pre_ops;
-        std::vector<::ge::ChainOpSpec>   post_ops;
+        // Opt-in batched MME paged attention (`BANZ_DSV41_DD_MME_ATTN=1`, rows in {6,8,24,48,64,72,96}): fail-closed
+        // to TPC `mla_dsa_attn_decode_sink_bf16` whenever any kernel, BGEMM template, workspace buffer or SRAM tile fails.
+        DdMmeAttnPlan mme_plan{};
+        bool          try_mme_attn = false;
+        if (cfg_.batched_mme_attn && rows >= kDdMmeAttnMinRows && DdMmeAttnShape::is_bucket(rows) &&
+            kernels_.mme_attn_complete() && mit->second.dd_mme_attn_ready() && ws_.dd_mme_attn_pb_va != 0ULL &&
+            ws_.dd_mme_attn_sl_va != 0ULL && ws_.dd_mme_attn_mask_va != 0ULL &&
+            mit->second.dd_mme_attn_keys <= ws_.dd_mme_attn_max_keys) {
+            const uint32_t keys = mit->second.dd_mme_attn_keys;
+            if (DdMmeAttnShape::plan(rows, keys, DdMmeAttnSramLayout::free_after(bs.attn_sram), mme_plan.shape) &&
+                DdMmeAttnSramLayout::build_after(bs.attn_sram, mme_plan.shape, mme_plan.sram) &&
+                mme_plan.sram.combined_bytes() <= kDirectDecodeMaxSramBytes) {
+                mme_plan.kernels      = DdMmeAttnKernels{kernels_.kv_gather_bf16, kernels_.mme_dsa_softmax_bf16,
+                                                         kernels_.mme_prefill_flash_sink};
+                mme_plan.qk_tmpl      = &mit->second.dd_mme_attn_qk;
+                mme_plan.pv_tmpl      = &mit->second.dd_mme_attn_pv;
+                mme_plan.gather_pb_va = make_ecb_sentinel_va(EcbPatchTag::kDdAttnGatherPbAddr);
+                mme_plan.gather_sl_va = make_ecb_sentinel_va(EcbPatchTag::kDdAttnGatherSlAddr);
+                mme_plan.mask_va      = make_ecb_sentinel_va(EcbPatchTag::kDdAttnMaskAddr);
+                try_mme_attn          = true;
+            }
+        }
+
+        std::vector<PatchedHostEcbChain>             new_pre(dims_.num_layers);
+        std::vector<PatchedHostEcbChain>             new_post(dims_.num_layers);
+        std::vector<std::vector<DdMmeAttnPatchSite>> new_mme_sites(dims_.num_layers);
+        std::vector<::ge::ChainOpSpec>               pre_ops;
+        std::vector<::ge::ChainOpSpec>               post_ops;
+        uint64_t                                     mme_mask         = 0ULL;
+        bool                                         all_mme_ondev_kl = true;
         for (uint32_t li = 0u; li < dims_.num_layers; ++li) {
+            bool used_mme      = false;
+            bool used_ondev_kl = false;
             detail_dag::build_paged_attn_chain_ops(
                 li, rows, dims_, cfg_, bs.attn_sram, kernels_, mit->second, layers_[li], ws_,
-                paged_layers[li], comm_rx_va, comm_tx_va, pre_ops, post_ops);
+                paged_layers[li], comm_rx_va, comm_tx_va, pre_ops, post_ops,
+                try_mme_attn ? &mme_plan : nullptr, &new_mme_sites[li], &used_mme, &used_ondev_kl);
             if (!compile_and_stage_chain(pre_ops, new_pre[li], err)) return false;
             if (!post_ops.empty()) {
                 if (!compile_and_stage_chain(post_ops, new_post[li], err)) return false;
             }
+            if (used_mme) {
+                if (li < 64u) mme_mask |= (1ULL << li);
+                if (!used_ondev_kl) all_mme_ondev_kl = false;
+            }
         }
-        bs.attn_chains         = std::move(new_pre);
-        bs.attn_post_chains    = std::move(new_post);
+        bs.attn_chains          = std::move(new_pre);
+        bs.attn_post_chains     = std::move(new_post);
+        bs.mme_attn_patch_sites = std::move(new_mme_sites);
+        bs.mme_attn_layer_mask  = mme_mask;
+        bs.mme_attn_active      = (mme_mask != 0ULL);
+        if (bs.mme_attn_active) {
+            mme_plan.gather_pb_va    = ws_.dd_mme_attn_pb_va;
+            mme_plan.gather_sl_va    = ws_.dd_mme_attn_sl_va;
+            mme_plan.mask_va         = ws_.dd_mme_attn_mask_va;
+            bs.mme_attn_plan         = mme_plan;
+            bs.mme_attn_ondev_keylist = all_mme_ondev_kl;
+            bs.mme_attn_keys_per_row  = mme_plan.shape.keys_per_row;
+            bs.mme_attn_keylist_mode  = (mme_plan.shape.keys_per_row <= kDdMmeAttnShortKeys)
+                                            ? kDdKvKeylistModeDense
+                                            : kDdKvKeylistModeSparse;
+        } else {
+            bs.mme_attn_plan          = DdMmeAttnPlan{};
+            bs.mme_attn_ondev_keylist = false;
+            bs.mme_attn_keys_per_row  = 0u;
+            bs.mme_attn_keylist_mode  = 0u;
+        }
         bs.paged_attn_attached = true;
         return true;
     }
@@ -4970,7 +5359,10 @@ public:
         uint32_t attached = 0u;
         for (auto& kv : buckets_) {
             DirectDecodeBucketState& bs = *kv.second;
-            if (!bs.ready || bs.rows > detail_dag::kDdVmoeMaxRows) continue;
+            if (!bs.ready || bs.rows > detail_dag::kDdVmoeMaxRows || bs.tp4_pp_ready || bs.ep4_pp_ready ||
+                bs.vmoe_a2_ready) {
+                continue;
+            }
             if (!attach_vmoe_bucket(bs, b, err)) {
                 detach_vmoe();
                 return false;
@@ -4995,6 +5387,229 @@ public:
         return bs != nullptr && bs->vmoe_ready;
     }
     const char* vmoe_layout_name() const noexcept { return vmoe_layout_.name(); }
+
+    // Attaches TP4 SRAM Ping-Pong MoE + Device-Generated HBM QMAN (`BANZ_DSV41_DD_TP4_PINGPONG=1`)
+    // to prepared buckets with `rows <= 6`. Strictly disjoint from `inline_vmoe` and `rmw_moe`,
+    // enforces HBM-only `recipe_base[1]` (`validate_dyn_hbm_qman_pair` + HostEcbArena non-overlap),
+    // and fails closed cleanly on any invariant violation.
+    bool attach_tp4_pingpong(const DirectDecodeTp4PingPongBinding& b, std::string* err = nullptr) {
+        auto fail = [err](std::string why) {
+            if (err != nullptr) *err = std::move(why);
+            return false;
+        };
+        if (!ready()) return fail("DirectDecodeEngine not initialized");
+        if (!cfg_.tp4_pingpong) return fail("BANZ_DSV41_DD_TP4_PINGPONG is off");
+        if (!dims_.moe_tp_sharded || dims_.rank_moe_inter() != kTp4PingPongInter ||
+            dims_.rank_experts() != kTp4PingPongExperts || dims_.hidden_size != kTp4PingPongHidden) {
+            return fail("tp4_pingpong: requires TP4-sharded MoE pack (I_rank=576, E=384, H=5120)");
+        }
+        if (!b.valid(err)) return false;
+        if (host_ecb_.overlaps_dev_va(b.ws.slab_base_va, b.ws.slab_bytes) ||
+            host_ecb_.overlaps_dev_va(b.ws.qman_hbm_va, b.ws.qman_hbm_bytes)) {
+            return fail("tp4_pingpong: workspace or qman_hbm overlaps HostEcbArena (forbidden)");
+        }
+        for (uint32_t li = 0u; li < dims_.num_layers; ++li) {
+            if (!layers_[li].fp4_contiguous_w13) {
+                return fail("tp4_pingpong: requires contiguous FP4 w1||w3 weights at L" + std::to_string(li));
+            }
+        }
+        uint32_t attached = 0u;
+        for (auto& kv : buckets_) {
+            DirectDecodeBucketState& bs = *kv.second;
+            if (!bs.ready || bs.rows > kTp4PingPongMaxRows || bs.vmoe_ready || bs.vmoe_a2_ready || bs.ep4_pp_ready) {
+                continue;
+            }
+            if (!stage_tp4_pingpong_chains(bs, b, err)) {
+                detach_tp4_pingpong();
+                return false;
+            }
+            ++attached;
+        }
+        if (attached == 0u) return fail("tp4_pingpong: no eligible prepared bucket with rows <= 6");
+        return true;
+    }
+
+    void detach_tp4_pingpong() noexcept {
+        for (auto& kv : buckets_) {
+            if (!kv.second) continue;
+            for (auto& ch : kv.second->tp4_pp_chains) {
+                release_hbm_chain(ch);
+            }
+            kv.second->tp4_pp_ready = false;
+            kv.second->tp4_pp_chains.clear();
+        }
+    }
+
+    bool tp4_pingpong_active(uint32_t rows) const noexcept {
+        const DirectDecodeBucketState* bs = bucket_state(rows);
+        return bs != nullptr && bs->tp4_pp_ready;
+    }
+
+    // Attaches EP4 SRAM Ping-Pong MoE + Device-Generated HBM QMAN (`BANZ_DSV41_DD_EP4_PINGPONG=1`)
+    // to prepared buckets with `rows <= 6`. Strictly disjoint from `inline_vmoe` and `rmw_moe`,
+    // supports both live 4D-strided EP4 `.bnzw` packs and contiguous `w1||w3` EP4 packs,
+    // enforces HBM-only `recipe_base[1]` (`validate_dyn_hbm_qman_pair` + HostEcbArena non-overlap),
+    // and fails closed cleanly on any invariant violation.
+    bool attach_ep4_pingpong(const DirectDecodeEp4PingPongBinding& b, std::string* err = nullptr) {
+        auto fail = [err](std::string why) {
+            if (err != nullptr) *err = std::move(why);
+            return false;
+        };
+        if (!ready()) return fail("DirectDecodeEngine not initialized");
+        if (!cfg_.ep4_pingpong) return fail("BANZ_DSV41_DD_EP4_PINGPONG is off");
+        if (dims_.moe_tp_sharded || dims_.rank_moe_inter() != kEp4PingPongInter ||
+            dims_.rank_experts() != kEp4PingPongLocalExperts || dims_.hidden_size != kEp4PingPongHidden) {
+            return fail("ep4_pingpong: requires EP4 MoE pack (I_rank=2304, E_local=96, H=5120)");
+        }
+        if (!b.valid(err)) return false;
+        if (host_ecb_.overlaps_dev_va(b.ws.slab_base_va, b.ws.slab_bytes) ||
+            host_ecb_.overlaps_dev_va(b.ws.qman_hbm_va, b.ws.qman_hbm_bytes)) {
+            return fail("ep4_pingpong: workspace or qman_hbm overlaps HostEcbArena (forbidden)");
+        }
+        uint32_t attached = 0u;
+        for (auto& kv : buckets_) {
+            DirectDecodeBucketState& bs = *kv.second;
+            if (!bs.ready || bs.rows > kEp4PingPongMaxRows || bs.vmoe_ready || bs.vmoe_a2_ready || bs.tp4_pp_ready) {
+                continue;
+            }
+            if (!stage_ep4_pingpong_chains(bs, b, err)) {
+                detach_ep4_pingpong();
+                return false;
+            }
+            ++attached;
+        }
+        if (attached == 0u) return fail("ep4_pingpong: no eligible prepared bucket with rows <= 6");
+        return true;
+    }
+
+    void detach_ep4_pingpong() noexcept {
+        for (auto& kv : buckets_) {
+            if (!kv.second) continue;
+            for (auto& ch : kv.second->ep4_pp_chains) {
+                release_hbm_chain(ch);
+            }
+            for (auto& ch : kv.second->ep4_pp_fallback_chains) {
+                release_hbm_chain(ch);
+            }
+            kv.second->ep4_pp_ready          = false;
+            kv.second->ep4_pp_fallback_ready = false;
+            kv.second->ep4_pp_using_fallback = false;
+            kv.second->ep4_pp_chains.clear();
+            kv.second->ep4_pp_fallback_chains.clear();
+        }
+    }
+
+    bool attach_ep4_pingpong_fallback(const DirectDecodeEp4PingPongBinding& b, std::string* err = nullptr) {
+        auto fail = [err](std::string why) {
+            if (err != nullptr) *err = std::move(why);
+            return false;
+        };
+        if (!ready()) return fail("DirectDecodeEngine not initialized");
+        if (!cfg_.ep4_pingpong) return fail("BANZ_DSV41_DD_EP4_PINGPONG is off");
+        if (!b.valid(err)) return false;
+        if (host_ecb_.overlaps_dev_va(b.ws.slab_base_va, b.ws.slab_bytes) ||
+            host_ecb_.overlaps_dev_va(b.ws.qman_hbm_va, b.ws.qman_hbm_bytes)) {
+            return fail("ep4_pingpong_fallback: workspace or qman_hbm overlaps HostEcbArena (forbidden)");
+        }
+        uint32_t attached = 0u;
+        for (auto& kv : buckets_) {
+            DirectDecodeBucketState& bs = *kv.second;
+            if (!bs.ready || !bs.ep4_pp_ready || bs.rows > kEp4PingPongMaxRows) continue;
+            if (!stage_ep4_pingpong_chains_into(bs, b, bs.ep4_pp_fallback_chains, err)) {
+                for (auto& kv2 : buckets_) {
+                    if (!kv2.second) continue;
+                    for (auto& ch : kv2.second->ep4_pp_fallback_chains) release_hbm_chain(ch);
+                    kv2.second->ep4_pp_fallback_ready = false;
+                    kv2.second->ep4_pp_using_fallback = false;
+                    kv2.second->ep4_pp_fallback_chains.clear();
+                }
+                return false;
+            }
+            bs.ep4_pp_fallback_ready = true;
+            ++attached;
+        }
+        if (attached == 0u) return fail("ep4_pingpong_fallback: no active primary EP4 Ping-Pong bucket");
+        return true;
+    }
+
+    bool promote_ep4_pingpong_to_fallback(uint32_t rows) noexcept {
+        auto it = buckets_.find(rows);
+        if (it == buckets_.end() || !it->second || !it->second->ep4_pp_fallback_ready) return false;
+        it->second->ep4_pp_using_fallback = true;
+        return true;
+    }
+
+    bool ep4_pingpong_using_fallback(uint32_t rows) const noexcept {
+        const DirectDecodeBucketState* bs = bucket_state(rows);
+        return bs != nullptr && bs->ep4_pp_using_fallback;
+    }
+
+    bool ep4_pingpong_active(uint32_t rows) const noexcept {
+        const DirectDecodeBucketState* bs = bucket_state(rows);
+        return bs != nullptr && bs->ep4_pp_ready;
+    }
+
+    // Attaches the 3-VPU-op VMoE A2 split two-ELF path (`BANZ_DSV41_DD_VMOE_A2=1`) to prepared
+    // EP4 buckets with `rows <= 16`. Mutually exclusive with `vmoe`, `tp4_pingpong`, `ep4_pingpong`
+    // because A2 repacks weights in-place from SWZ-0x100 to A2 layout.
+    bool attach_vmoe_a2(const DirectDecodeVmoeA2Binding& b, std::string* err = nullptr) {
+        auto fail = [err](std::string why) {
+            if (err != nullptr) *err = std::move(why);
+            return false;
+        };
+        if (!ready()) return fail("DirectDecodeEngine not initialized");
+        if (!cfg_.vmoe_a2) return fail("BANZ_DSV41_DD_VMOE_A2 is off");
+        if (dims_.moe_tp_sharded || dims_.hidden_size != kDdVmoeA2W13K || dims_.rank_moe_inter() != kDdVmoeA2W2K) {
+            return fail("vmoe_a2: requires EP4 MoE pack (H=5120, I_rank=2304)");
+        }
+        if (!b.kernels_loaded()) {
+            return fail("vmoe_a2: banz_dsv4_moe_active_plan_i32 / vmoe_a2_m0 / vmoe_a2_m1 not loaded");
+        }
+        if (!b.repacked_in_place) {
+            return fail("vmoe_a2: weights must be boot-repacked to A2 layout before attaching");
+        }
+        if (b.layers.size() != dims_.num_layers) return fail("vmoe_a2: layer weight count mismatch");
+        for (uint32_t li = 0u; li < dims_.num_layers; ++li) {
+            if (!b.layers[li].valid()) return fail("vmoe_a2: missing expert weight window at L" + std::to_string(li));
+        }
+        uint32_t attached = 0u;
+        for (auto& kv : buckets_) {
+            DirectDecodeBucketState& bs = *kv.second;
+            if (!bs.ready || bs.rows > kDdVmoeA2MaxRows || bs.tp4_pp_ready || bs.ep4_pp_ready || bs.vmoe_ready) {
+                continue;
+            }
+            const auto mit = mme_banks_.find(bs.rows);
+            if (mit == mme_banks_.end()) {
+                detach_vmoe_a2();
+                return fail("vmoe_a2: no MME bank for bucket " + std::to_string(bs.rows));
+            }
+            const uint64_t need = detail_dag::dd_vmoe_scratch_bytes(DdVmoeLayout::ep4(dims_), bs.rows, dims_.topk);
+            if (b.scratch_va == 0ULL || b.scratch_bytes < need) {
+                detach_vmoe_a2();
+                return fail("vmoe_a2: scratch slab too small for bucket " + std::to_string(bs.rows));
+            }
+            if (!stage_vmoe_a2_chains(bs, mit->second, b, err)) {
+                detach_vmoe_a2();
+                return false;
+            }
+            ++attached;
+        }
+        if (attached == 0u) return fail("vmoe_a2: no eligible prepared bucket with rows <= 16");
+        return true;
+    }
+
+    void detach_vmoe_a2() noexcept {
+        for (auto& kv : buckets_) {
+            if (!kv.second) continue;
+            kv.second->vmoe_a2_ready = false;
+            kv.second->vmoe_a2_chains.clear();
+        }
+    }
+
+    bool vmoe_a2_active(uint32_t rows) const noexcept {
+        const DirectDecodeBucketState* bs = bucket_state(rows);
+        return bs != nullptr && bs->vmoe_a2_ready;
+    }
 
     // Fail-closed eligibility gate + full 40-layer unbroken-chain decode execution.
     // Returns `false` with empty `err` when declining (caller falls back cleanly to standard `step_launch`).
@@ -5023,6 +5638,9 @@ public:
         run.ar_elems       = static_cast<size_t>(run.bs.rows) * static_cast<size_t>(dims_.hidden_size);
         run.elide_ar_drain = !run.use_fast_ar && backend_.collective_orders_after_chains &&
                              !cfg_.drain_before_roce_ar;
+        run.elide_hook_drain = run.elide_ar_drain && cfg_.async_ordered_hooks &&
+                               req.hooks.async_ordered_hooks && !req.hooks.debug_phase_fn &&
+                               (!run.bs.mme_attn_active || run.bs.mme_attn_ondev_keylist);
         if (run.comm_tx_va == 0ULL) {
             if (err != nullptr) *err = "DirectDecodeEngine null comm_tx_va (DMAR guard)";
             return false;
@@ -5041,10 +5659,13 @@ public:
     bool can_handle_request(const DirectDecodeStepRequest& req) const noexcept {
         if (!ready()) return false;
         if (req.world_size != kDirectDecodeWorldSize) return false;
-        if (req.has_tree_meta || req.has_custom_rope_pos || req.is_mtp_graph) return false;
+        if (req.is_mtp_graph) return false;
+        if (req.has_custom_rope_pos && (ws_.kv_pos_va == 0ULL || ws_.kv_pos_va == ws_.rope_pos_va)) return false;
         if (req.active_rows == 0u || req.active_rows > req.bucket_rows) return false;
         if (!is_direct_decode_bucket(req.bucket_rows, cfg_.max_rows)) return false;
-        if (buckets_.find(req.bucket_rows) == buckets_.end()) return false;
+        const auto it = buckets_.find(req.bucket_rows);
+        if (it == buckets_.end() || !it->second->ready) return false;
+        if (req.has_tree_meta && (!it->second->paged_attn_attached || it->second->mme_attn_active)) return false;
         if (req.require_full_step_hooks) {
             if (!req.hooks.before_layers_fn || !req.hooks.after_layers_fn) return false;
             if (req.has_engram && !req.hooks.engram_layer_fn) return false;
@@ -5079,9 +5700,10 @@ private:
         uint64_t                       comm_tx_va     = 0ULL;
         uint64_t                       comm_rx_va     = 0ULL;
         size_t                         ar_elems       = 0u;
-        bool                           use_fast_ar    = false;
-        bool                           elide_ar_drain = false;
-        bool                           chain_pending  = false; // A chain was launched since the last host drain
+        bool                           use_fast_ar      = false;
+        bool                           elide_ar_drain   = false;
+        bool                           elide_hook_drain = false;
+        bool                           chain_pending    = false; // A chain was launched since the last host drain
         uint64_t                       tpc_isa        = 0ULL;  // Kernel every TPC engine ran last (0 = unknown)
         // RMW-MoE images launched since the last drain; tracked on TP4-sharded packs only (`settle_image_reuse`).
         std::vector<const PatchedHostEcbChain*> pending_rmw_images;
@@ -5166,15 +5788,18 @@ private:
         return (run.use_fast_ar || !run.elide_ar_drain) ? drain_chains(run) : true;
     }
 
-    // Runs one host hook behind a full drain: hooks move device buffers over PDMA (not ordered against
-    // compute0) and launch their own kernels, so no TPC engine's I-cache content is known afterwards.
+    // Runs one host hook. Drains in-flight chains first unless `elide_hook_drain` is active (hooks
+    // certified to submit force-ordered `compute0` work with no mid-step PDMA readback). Always
+    // clears `tpc_isa` because hook chains launch kernels this engine does not track.
     template <typename HookFn, typename... Args>
     bool run_hook(StepRun& run, const HookFn& fn, Args... args) {
         if (!fn) return true;
-        if (!drain_chains(run)) return false;
+        if (!run.elide_hook_drain && !drain_chains(run)) return false;
         const bool prof = run.req.profile_timing;
         const auto th0  = prof ? StepClock::now() : StepClock::time_point{};
-        if (!fn(args..., run.err)) return false;
+        const bool ok   = fn(args..., run.err);
+        if (run.elide_hook_drain) run.chain_pending = true;
+        if (!ok) return false;
         if (prof) run.stats.hooks_us += us_since(th0);
         run.tpc_isa = 0ULL;
         return true;
@@ -5218,7 +5843,7 @@ private:
             is_split || DirectDecodeTopology::is_kv_source(li) ||
             (run.req.has_index_sources && DirectDecodeTopology::is_index_source(li));
         if (want_kv_idx_hook && run.req.hooks.kv_source_layer_fn) {
-            if (!drain_chains(run)) return false;
+            if (!run.elide_hook_drain && !drain_chains(run)) return false;
             if (prof) run.stats.attn_us += us_since(seg0);
             if (!run_hook(run, run.req.hooks.kv_source_layer_fn, li)) return false;
             ++run.stats.kv_source_hooks_run;
@@ -5226,6 +5851,7 @@ private:
         }
         if (is_split && !launch_chain(run, bs.attn_post_chains[li])) return false;
         ++run.stats.attn_chains_run;
+        if (li < 64u && (bs.mme_attn_layer_mask & (1ULL << li)) != 0ULL) ++run.stats.mme_attn_layers;
         if (!settle_before_allreduce(run)) return false;
         if (prof) run.stats.attn_us += us_since(seg0);
         return true;
@@ -5251,6 +5877,26 @@ private:
         pv.set_va(EcbPatchTag::kWinKvAddr, win_va);
         pv.set_va(EcbPatchTag::kCompKvAddr, comp_va);
         pv.set_va(EcbPatchTag::kFinDstAddr, run.comm_tx_va);
+        if (li < 64u && (run.bs.mme_attn_layer_mask & (1ULL << li)) != 0ULL) {
+            const uint64_t pb_va = (li < req.layer_dd_attn_pb_va.size() && req.layer_dd_attn_pb_va[li] != 0ULL)
+                                       ? req.layer_dd_attn_pb_va[li]
+                                       : ws_.dd_mme_attn_pb_va;
+            const uint64_t sl_va = (li < req.layer_dd_attn_sl_va.size() && req.layer_dd_attn_sl_va[li] != 0ULL)
+                                       ? req.layer_dd_attn_sl_va[li]
+                                       : ws_.dd_mme_attn_sl_va;
+            const uint64_t mk_va = (li < req.layer_dd_attn_mask_va.size() && req.layer_dd_attn_mask_va[li] != 0ULL)
+                                       ? req.layer_dd_attn_mask_va[li]
+                                       : ws_.dd_mme_attn_mask_va;
+            if (pb_va == 0ULL || sl_va == 0ULL || mk_va == 0ULL) {
+                if (run.err != nullptr) {
+                    *run.err = "DirectDecodeEngine null batched MME attn list/mask VA at L" + std::to_string(li);
+                }
+                return false;
+            }
+            pv.set_va(EcbPatchTag::kDdAttnGatherPbAddr, pb_va);
+            pv.set_va(EcbPatchTag::kDdAttnGatherSlAddr, sl_va);
+            pv.set_va(EcbPatchTag::kDdAttnMaskAddr, mk_va);
+        }
         size_t n_pat = 0u;
         if (!run.bs.attn_chains[li].patch(pv, &n_pat) ||
             (is_split && !run.bs.attn_post_chains[li].patch(pv, &n_pat))) {
@@ -5292,7 +5938,13 @@ private:
     bool run_ffn(StepRun& run, uint32_t li) {
         const bool prof = run.req.profile_timing;
         const auto tm0  = prof ? StepClock::now() : StepClock::time_point{};
-        if (run.bs.vmoe_ready) {
+        if (run.bs.tp4_pp_ready) {
+            if (!run_ffn_tp4_pingpong(run, li)) return false;
+        } else if (run.bs.vmoe_a2_ready) {
+            if (!run_ffn_vmoe_a2(run, li)) return false;
+        } else if (run.bs.ep4_pp_ready) {
+            if (!run_ffn_ep4_pingpong(run, li)) return false;
+        } else if (run.bs.vmoe_ready) {
             if (!run_ffn_vmoe(run, li)) return false;
         } else {
             RouteTiles tiles{};
@@ -5304,6 +5956,33 @@ private:
         }
         if (!settle_before_allreduce(run)) return false;
         if (prof) run.stats.moe_us += us_since(tm0);
+        return true;
+    }
+
+    // Phases C + D as ONE unbroken TP4 SRAM Ping-Pong + Device QMAN chain per layer (0 drains, 0 route reads).
+    bool run_ffn_tp4_pingpong(StepRun& run, uint32_t li) {
+        if (!launch_chain(run, run.bs.tp4_pp_chains[li])) return false;
+        ++run.stats.ffn_prep_chains_run;
+        ++run.stats.tp4_pp_layers;
+        return true;
+    }
+
+    // Phases C + D as ONE unbroken EP4 SRAM Ping-Pong + Device QMAN chain per layer (0 drains, 0 route reads).
+    bool run_ffn_ep4_pingpong(StepRun& run, uint32_t li) {
+        const auto& chains = (run.bs.ep4_pp_using_fallback && run.bs.ep4_pp_fallback_ready)
+                                 ? run.bs.ep4_pp_fallback_chains
+                                 : run.bs.ep4_pp_chains;
+        if (!launch_chain(run, chains[li])) return false;
+        ++run.stats.ffn_prep_chains_run;
+        ++run.stats.ep4_pp_layers;
+        return true;
+    }
+
+    // Phases C + D as ONE unbroken 3-VPU-op VMoE A2 split two-ELF chain per layer (0 drains, 0 route reads).
+    bool run_ffn_vmoe_a2(StepRun& run, uint32_t li) {
+        if (!launch_chain(run, run.bs.vmoe_a2_chains[li])) return false;
+        ++run.stats.ffn_prep_chains_run;
+        ++run.stats.vmoe_a2_layers;
         return true;
     }
 
@@ -5436,16 +6115,26 @@ private:
         if (!compiled.tpc_img.empty() &&
             !detail_ecb::scan_ecb_image_for_patches(
                 compiled.tpc_img, compiled.tpc_stat_chunks, compiled.tpc_eng_off_chunks,
-                backend_.num_tpc, compiled.tpc_single_static, /*is_mme=*/false, pt.tpc_sites, err)) {
+                backend_.num_tpc, compiled.tpc_single_static, /*is_mme=*/false, pt.tpc_sites, err,
+                /*has_dyn_hbm_qman=*/false)) {
             return false;
         }
         if (!compiled.mme_img.empty() &&
             !detail_ecb::scan_ecb_image_for_patches(
                 compiled.mme_img, compiled.mme_stat_chunks, compiled.mme_eng_off_chunks,
-                backend_.num_mme, compiled.mme_single_static, /*is_mme=*/true, pt.mme_sites, err)) {
+                backend_.num_mme, compiled.mme_single_static, /*is_mme=*/true, pt.mme_sites, err,
+                /*has_dyn_hbm_qman=*/compiled.dyn_hbm_qman_count > 0u)) {
             return false;
         }
         return true;
+    }
+
+    void release_hbm_chain(PatchedHostEcbChain& ch) noexcept {
+        if (backend_.free_hbm_chain_fn &&
+            (ch.prepared.mme_scal_buf != nullptr || ch.prepared.mme_slab_block.valid() ||
+             ch.prepared.tpc_scal_buf != nullptr || ch.prepared.tpc_slab_block.valid())) {
+            backend_.free_hbm_chain_fn(ch.prepared);
+        }
     }
 
     // Copies one compiled chain image into the PCIe-mapped Host-ECB arena.
@@ -5477,15 +6166,39 @@ private:
             ch.prepared.tpc_image_bytes    = static_cast<uint32_t>(compiled.tpc_img.size());
         }
         if (!compiled.mme_img.empty()) {
-            HostEcbSlice s{};
-            if (!stage_host_ecb(compiled.mme_img, "MME", s, err)) return false;
-            ch.mme_host_ptr                = s.host_ptr;
-            ch.prepared.mme_exec_dev_va    = s.dev_va;
-            ch.prepared.mme_dyn_core_addr  = s.core_addr;
-            ch.prepared.mme_stat_chunks    = compiled.mme_stat_chunks;
-            ch.prepared.mme_eng_off_chunks = compiled.mme_eng_off_chunks;
-            ch.prepared.mme_single_static  = compiled.mme_single_static;
-            ch.prepared.mme_image_bytes    = static_cast<uint32_t>(compiled.mme_img.size());
+            if (compiled.dyn_hbm_qman_count > 0u || compiled.mme_rw_qman_hbm_va != 0ULL) {
+                if (!backend_.stage_hbm_mme_fn) {
+                    if (err != nullptr) {
+                        *err = "DirectDecodeEngine: kDynHbmQmanMme requires stage_hbm_mme_fn "
+                               "(MME image must reside in hbm_shared, not HostEcbArena)";
+                    }
+                    return false;
+                }
+                ch.mme_host_ptr                = nullptr;
+                ch.prepared.mme_stat_chunks    = compiled.mme_stat_chunks;
+                ch.prepared.mme_eng_off_chunks = compiled.mme_eng_off_chunks;
+                ch.prepared.mme_single_static  = compiled.mme_single_static;
+                ch.prepared.mme_image_bytes    = static_cast<uint32_t>(compiled.mme_img.size());
+                if (!backend_.stage_hbm_mme_fn(compiled.mme_img, ch.prepared, err)) {
+                    return false;
+                }
+                if (!::ge::validate_dyn_hbm_qman_pair(ch.prepared.mme_exec_dev_va,
+                                                      ch.prepared.mme_rw_qman_hbm_va, err)) {
+                    release_hbm_chain(ch);
+                    return false;
+                }
+                ch.patches.mme_sites.clear(); // HBM-staged MME ECB is immutable / never host-patched
+            } else {
+                HostEcbSlice s{};
+                if (!stage_host_ecb(compiled.mme_img, "MME", s, err)) return false;
+                ch.mme_host_ptr                = s.host_ptr;
+                ch.prepared.mme_exec_dev_va    = s.dev_va;
+                ch.prepared.mme_dyn_core_addr  = s.core_addr;
+                ch.prepared.mme_stat_chunks    = compiled.mme_stat_chunks;
+                ch.prepared.mme_eng_off_chunks = compiled.mme_eng_off_chunks;
+                ch.prepared.mme_single_static  = compiled.mme_single_static;
+                ch.prepared.mme_image_bytes    = static_cast<uint32_t>(compiled.mme_img.size());
+            }
         }
         return true;
     }
@@ -5497,7 +6210,8 @@ private:
     bool compile_and_stage_chain(const std::vector<::ge::ChainOpSpec>& ops,
                                  PatchedHostEcbChain& out,
                                  std::string* err,
-                                 bool cold_entry = true) {
+                                 bool cold_entry = true,
+                                 uint64_t mme_rw_qman_hbm_va = 0ULL) {
         const uint64_t uniform_isa = detail_dag::chain_uniform_tpc_isa(ops, backend_.num_tpc);
         if (!cold_entry && uniform_isa == 0ULL) {
             if (err != nullptr) {
@@ -5515,6 +6229,7 @@ private:
         opts.enable_mme_hw_autosignal      = true;
         opts.enable_qman_compaction        = true;
         opts.enable_qman_delta_compaction  = false; // Keep explicit tensor/MME base packets for O(1) patching
+        opts.mme_rw_qman_hbm_va            = mme_rw_qman_hbm_va;
 
         ::ge::CompiledChainImages compiled{};
         if (!backend_.compile_fn(ops, opts, compiled, err)) return false;
@@ -5535,6 +6250,8 @@ private:
         ch.prepared.tpc_op_count       = compiled.tpc_op_count;
         ch.prepared.mme_op_count       = compiled.mme_op_count;
         ch.prepared.barrier_count      = compiled.barrier_count;
+        ch.prepared.dyn_hbm_qman_count = compiled.dyn_hbm_qman_count;
+        ch.prepared.mme_rw_qman_hbm_va = compiled.mme_rw_qman_hbm_va;
         ch.prepared.in_chain_sob_reset = compiled.in_chain_sob_reset;
         ch.prepared.used_sobs          = compiled.used_sobs;
         if (!stage_chain_images(compiled, ch, err)) return false;
@@ -5548,7 +6265,7 @@ private:
         auto bs  = std::make_unique<DirectDecodeBucketState>();
         bs->rows = rows;
 
-        const bool vmoe_bucket = cfg_.inline_vmoe && rows <= detail_dag::kDdVmoeMaxRows;
+        const bool vmoe_bucket = (cfg_.inline_vmoe || cfg_.vmoe_a2) && rows <= detail_dag::kDdVmoeMaxRows;
         if (!DirectDecodeAttnSramLayout::build(backend_.sram_base, backend_.sram_bytes, rows, dims_,
                                                bs->attn_sram, err, /*with_ffn_x_q32=*/vmoe_bucket)) {
             return false;
@@ -5573,10 +6290,11 @@ private:
         return true;
     }
 
-    // The replicated shared expert is added ONCE, on Rank 0, before the AllReduce.
-    bool adds_shared_expert() const noexcept { return rank_ == 0u; }
+    // When TP4-sharded (`shared_tp_sharded`), every rank computes 1/4 of the shared expert and adds it
+    // before the existing FFN AllReduce (0 extra AllReduce). Otherwise replicated Rank 0 adds it once.
+    bool adds_shared_expert() const noexcept { return dims_.shared_tp_sharded || (rank_ == 0u); }
 
-    // Ranks 1..3 never add the shared expert, so they only run it when the bisect flag asks for the old chain.
+    // Ranks 1..3 skip the replicated shared expert unless bisect disables it; TP4-sharded runs on all ranks.
     bool runs_shared_expert() const noexcept { return adds_shared_expert() || !cfg_.shared_rank0_only; }
 
     // One bucket's share of `attach_vmoe`: its MME bank, enough scratch for its rows, then its 40 chains.
@@ -5618,6 +6336,108 @@ private:
         }
         bs.vmoe_chains = std::move(chains);
         bs.vmoe_ready  = true;
+        return true;
+    }
+
+    bool stage_tp4_pingpong_chains(DirectDecodeBucketState& bs,
+                                   const DirectDecodeTp4PingPongBinding& b,
+                                   std::string* err) {
+        const auto mit = mme_banks_.find(bs.rows);
+        if (mit == mme_banks_.end()) {
+            if (err != nullptr) *err = "tp4_pingpong: no MME bank for bucket " + std::to_string(bs.rows);
+            return false;
+        }
+        const bool     use_fast_ar = uses_pcie_fast_ar(bs.rows);
+        const uint64_t comm_rx_va  = use_fast_ar ? fast_ar_.recv_dev_va : ws_.comm_rx_hbm_va;
+        const uint64_t comm_tx_va  = use_fast_ar ? fast_ar_.send_dev_va : ws_.comm_tx_hbm_va;
+        std::vector<PatchedHostEcbChain> chains(dims_.num_layers);
+        for (uint32_t li = 0u; li < dims_.num_layers; ++li) {
+            const auto ops = detail_dag::build_ffn_tp4_pingpong_chain_ops(
+                bs.rows, rank_, dims_, cfg_, bs.attn_sram, kernels_, mit->second, layers_[li], ws_, b,
+                comm_rx_va, comm_tx_va, runs_shared_expert(), adds_shared_expert());
+            if (ops.empty()) {
+                for (uint32_t k = 0u; k < li; ++k) release_hbm_chain(chains[k]);
+                if (err != nullptr) {
+                    *err = "tp4_pingpong: failed to build chain ops at L" + std::to_string(li);
+                }
+                return false;
+            }
+            if (!compile_and_stage_chain(ops, chains[li], err, /*cold_entry=*/true, b.ws.qman_hbm_va)) {
+                for (uint32_t k = 0u; k < li; ++k) release_hbm_chain(chains[k]);
+                return false;
+            }
+        }
+        bs.tp4_pp_chains = std::move(chains);
+        bs.tp4_pp_ready  = true;
+        return true;
+    }
+
+    bool stage_ep4_pingpong_chains_into(DirectDecodeBucketState& bs,
+                                        const DirectDecodeEp4PingPongBinding& b,
+                                        std::vector<PatchedHostEcbChain>& dst_chains,
+                                        std::string* err) {
+        const auto mit = mme_banks_.find(bs.rows);
+        if (mit == mme_banks_.end()) {
+            if (err != nullptr) *err = "ep4_pingpong: no MME bank for bucket " + std::to_string(bs.rows);
+            return false;
+        }
+        const bool     use_fast_ar = uses_pcie_fast_ar(bs.rows);
+        const uint64_t comm_rx_va  = use_fast_ar ? fast_ar_.recv_dev_va : ws_.comm_rx_hbm_va;
+        const uint64_t comm_tx_va  = use_fast_ar ? fast_ar_.send_dev_va : ws_.comm_tx_hbm_va;
+        std::vector<PatchedHostEcbChain> chains(dims_.num_layers);
+        for (uint32_t li = 0u; li < dims_.num_layers; ++li) {
+            std::string berr;
+            const auto ops = detail_dag::build_ffn_ep4_pingpong_chain_ops(
+                bs.rows, rank_, dims_, cfg_, bs.attn_sram, kernels_, mit->second, layers_[li], ws_, b,
+                comm_rx_va, comm_tx_va, runs_shared_expert(), adds_shared_expert(), &berr);
+            if (ops.empty()) {
+                for (uint32_t k = 0u; k < li; ++k) release_hbm_chain(chains[k]);
+                if (err != nullptr) {
+                    *err = berr.empty() ? ("ep4_pingpong: failed to build chain ops at L" + std::to_string(li))
+                                        : ("ep4_pingpong: L" + std::to_string(li) + ": " + berr);
+                }
+                return false;
+            }
+            if (!compile_and_stage_chain(ops, chains[li], err, /*cold_entry=*/true, b.ws.qman_hbm_va)) {
+                for (uint32_t k = 0u; k < li; ++k) release_hbm_chain(chains[k]);
+                return false;
+            }
+        }
+        dst_chains = std::move(chains);
+        return true;
+    }
+
+    bool stage_ep4_pingpong_chains(DirectDecodeBucketState& bs,
+                                   const DirectDecodeEp4PingPongBinding& b,
+                                   std::string* err) {
+        if (!stage_ep4_pingpong_chains_into(bs, b, bs.ep4_pp_chains, err)) return false;
+        bs.ep4_pp_ready = true;
+        return true;
+    }
+
+    bool stage_vmoe_a2_chains(DirectDecodeBucketState& bs,
+                              const DirectDecodeMmeBank& mb,
+                              const DirectDecodeVmoeA2Binding& b,
+                              std::string* err) {
+        const bool     use_fast_ar = uses_pcie_fast_ar(bs.rows);
+        const uint64_t comm_rx_va  = use_fast_ar ? fast_ar_.recv_dev_va : ws_.comm_rx_hbm_va;
+        const uint64_t comm_tx_va  = use_fast_ar ? fast_ar_.send_dev_va : ws_.comm_tx_hbm_va;
+        std::vector<PatchedHostEcbChain> chains(dims_.num_layers);
+        for (uint32_t li = 0u; li < dims_.num_layers; ++li) {
+            const auto ops = detail_dag::build_ffn_vmoe_a2_chain_ops(
+                bs.rows, rank_, dims_, cfg_, bs.attn_sram, bs.rmw_sram, kernels_, mb, layers_[li], ws_, b,
+                b.layers[li], comm_rx_va, comm_tx_va, runs_shared_expert(), adds_shared_expert(),
+                backend_.num_tpc);
+            if (ops.empty()) {
+                if (err != nullptr) {
+                    *err = "DirectDecodeEngine vmoe_a2: failed to build chain ops at L" + std::to_string(li);
+                }
+                return false;
+            }
+            if (!compile_and_stage_chain(ops, chains[li], err)) return false;
+        }
+        bs.vmoe_a2_chains = std::move(chains);
+        bs.vmoe_a2_ready  = true;
         return true;
     }
 

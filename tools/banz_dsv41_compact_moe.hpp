@@ -20,6 +20,7 @@
 #include "banz_dsv41_fp8_mme.hpp"
 #include "banz_dsv41_eplb.hpp"
 #include "banz_dsv41_arc_wave.hpp"
+#include "banz_dsv41_compact_b8_ondev.hpp"
 
 #include "banz/dsv41_driver.hpp"
 #include "banz/native_mme_desc.hpp"
@@ -2923,8 +2924,9 @@ public:
                 k_max = static_cast<uint32_t>(std::min<uint64_t>(budget_b / per_k_b, pi.n_local));
             } else {
                 // Auto-size Backbone to `free_hbm - 4.0 GiB` (leaving strict headroom for VmoeHotFp8 /
-                // MtpHotFp8 / b=2048 FP8 scratch / EPLB), capped at min(n_local, 16) experts/layer.
-                k_max = std::min<uint32_t>(pi.n_local, 16u);
+                // MtpHotFp8 / b=2048 FP8 scratch / EPLB), capped at ~1/6 of local experts (min 16:
+                // 16/96 on EP4, 64/384 on TP4-sharded at 1/4 width = identical HBM ceiling).
+                k_max = std::min<uint32_t>(pi.n_local, std::max<uint32_t>(16u, pi.n_local / 6u));
                 eff_budget_mib = static_cast<uint32_t>((static_cast<uint64_t>(k_max) * per_k_b) / (1024ULL * 1024ULL));
             }
         } else {
@@ -2933,7 +2935,7 @@ public:
             k_max = static_cast<uint32_t>(std::min<uint64_t>(budget_b / per_k_b, pi.n_local));
         }
         if (k_max == 0u) return false;
-        const uint32_t min_cov_pct = compact_moe_hot_min_pct();
+        const uint32_t min_cov_pct = compact_moe_hot_per_layer_on() ? 0u : compact_moe_hot_min_pct();
         if (!compact_moe_hot_coverage_ok(k_max, pi.n_local, min_cov_pct)) {
             if (rank == 0u) {
                 std::fprintf(stderr,
@@ -3315,6 +3317,50 @@ struct CompactMoeCache {
     CompactMoeWaveCache                                arc_wave_cache{};
     ArcV17WaveBridge                                   arc_v17_bridge{};
     bool                                               arc_wave_logged = false;
+
+    // On-device zero-host-sync CompactMoE cache (`BANZ_DSV41_COMPACT_B8_ONDEV=1`).
+    struct CompactB8MmeTemplates {
+        bool                        ready = false;
+        ::ge::MmeDescriptorTemplate tmpl_w13{};
+        ::ge::MmeDescriptorTemplate tmpl_w2{};
+    };
+    struct CompactB8CachedLayer {
+        bool                attempted   = false;
+        bool                usable      = false;
+        uint32_t            rows        = 0u;
+        uint32_t            cap         = 0u;
+        uint32_t            num_slots   = 0u;
+        uint32_t            num_patches = 0u;
+        uint32_t            mme_ecb_b   = 0u;
+        ::ge::HbmAlloc      ws_alloc{};
+        ::ge::HbmAlloc      patch_recs_alloc{};
+        ::ge::PreparedChain stage1_chain{};
+        ::ge::PreparedChain wave_chain{};
+    };
+    std::string                                          cb8_elfs_dir;
+    RoceFp32Kernel                                       cb8_route_k{};
+    bool                                                 cb8_route_borrowed = false;
+    uint64_t                                             cb8_route_va       = 0ULL;
+    uint64_t                                             cb8_route_hash     = 0ULL;
+    bool                                                 cb8_route_sv       = true;
+    RoceFp32Kernel                                       cb8_moe_k{};
+    bool                                                 cb8_moe_borrowed   = false;
+    uint64_t                                             cb8_moe_va         = 0ULL;
+    uint64_t                                             cb8_moe_hash       = 0ULL;
+    bool                                                 cb8_moe_sv         = true;
+    RoceFp32Kernel                                       cb8_patch_k{};
+    bool                                                 cb8_patch_borrowed = false;
+    uint64_t                                             cb8_patch_va       = 0ULL;
+    uint64_t                                             cb8_patch_hash     = 0ULL;
+    bool                                                 cb8_patch_sv       = true;
+    bool                                                 cb8_kernels_tried  = false;
+    bool                                                 cb8_kernels_ok     = false;
+    std::unordered_map<uint64_t, CompactB8MmeTemplates>  cb8_mme_tmpls;
+    std::unordered_map<uint64_t, CompactB8CachedLayer>   cb8_layers;
+    uint32_t                                             cb8_active_layers  = 0u;
+    bool                                                 cb8_summary_logged = false;
+    bool                                                 cb8_warn_logged    = false;
+
     std::unordered_map<uint64_t, CompactMoePlanIndex>  plans;
 
     // Reusable per-rank host packing buffers (owner thread only).
@@ -3910,6 +3956,7 @@ struct CompactMoeCache {
         if (fp8_act_alloc.valid() && fp8_act_bytes >= aligned) return true;
         if (fp8_act_alloc.valid() && dev.is_open()) {
             // Invalidate any other cached FP8 plan that baked the previous scratch VA.
+            clear_cb8_layers(dev);
             for (auto& kv : plans) {
                 if (&kv.second != keep_pi && kv.second.use_fp8) {
                     free_plan_chains(dev, kv.second);
@@ -4230,7 +4277,422 @@ struct CompactMoeCache {
         pi.tight_dual_down_hbm = 0u;
     }
 
+    void clear_cb8_layers(::ge::DirectScalCard& dev) noexcept {
+        if (dev.is_open()) {
+            for (auto& kv : cb8_layers) {
+                CompactB8CachedLayer& c = kv.second;
+                if (c.stage1_chain.valid()) dev.free_prepared_chain(c.stage1_chain);
+                if (c.wave_chain.valid())   dev.free_prepared_chain(c.wave_chain);
+                if (c.ws_alloc.valid())     dev.free_hbm(c.ws_alloc);
+                if (c.patch_recs_alloc.valid()) dev.free_hbm(c.patch_recs_alloc);
+            }
+        }
+        cb8_layers.clear();
+        cb8_active_layers  = 0u;
+        cb8_summary_logged = false;
+        cb8_warn_logged    = false;
+    }
+
+    bool ensure_cb8_kernels(::ge::DirectScalCard& dev, RankDriver& d, std::string* err) {
+        if (cb8_kernels_ok) return true;
+        if (cb8_kernels_tried) {
+            if (err != nullptr) *err = "compact_b8: kernel load previously failed";
+            return false;
+        }
+        cb8_kernels_tried = true;
+
+        auto load_one = [&](const char* reg_name, const char* file_name,
+                            RoceFp32Kernel& kobj, bool& borrowed,
+                            uint64_t& va, uint64_t& hash, bool& sv) -> bool {
+            if (const ::ge::TpcKernelSlot* slot = d.executor().tpc_registry().find(reg_name)) {
+                borrowed = true;
+                va       = slot->hbm_va;
+                hash     = slot->code_hash != 0ULL ? slot->code_hash : slot->fnv1a_hash;
+                sv       = slot->image.small_vlm;
+                return va != 0ULL;
+            }
+            std::string lerr;
+            if (cb8_elfs_dir.empty() || !load_roce_kernel_file(dev, cb8_elfs_dir, file_name, kobj, lerr)) {
+                if (err != nullptr) {
+                    *err = std::string("compact_b8: failed loading ") + file_name +
+                           (lerr.empty() ? "" : (": " + lerr));
+                }
+                return false;
+            }
+            borrowed = false;
+            va       = kobj.dev_va();
+            hash     = kobj.code_hash;
+            sv       = kobj.small_vlm;
+            return va != 0ULL;
+        };
+
+        if (!load_one("banz_dsv4_compact_b8_route_i32", kCompactB8RouteFile,
+                      cb8_route_k, cb8_route_borrowed, cb8_route_va, cb8_route_hash, cb8_route_sv) ||
+            !load_one("banz_dsv4_compact_b8_moe_f8", kCompactB8MoeFile,
+                      cb8_moe_k, cb8_moe_borrowed, cb8_moe_va, cb8_moe_hash, cb8_moe_sv) ||
+            !load_one("banz_patch_mme_ecb", kCompactB8PatchEcbFile,
+                      cb8_patch_k, cb8_patch_borrowed, cb8_patch_va, cb8_patch_hash, cb8_patch_sv)) {
+            return false;
+        }
+        cb8_kernels_ok = true;
+        return true;
+    }
+
+    bool is_fp8_a2_active(RankDriver& d) const noexcept {
+        if (fp8_scales.unpack_va == 0ULL) return false;
+        if (!fp8_scales.unpack_borrowed) {
+            if (fp8_scales.unpack_kernel.dev_va() != 0ULL &&
+                fp8_scales.unpack_va != fp8_scales.unpack_kernel.dev_va()) {
+                return true;
+            }
+        } else {
+            const ::ge::TpcKernelSlot* swz_slot =
+                d.executor().tpc_registry().find(kDsv41Fp8UnpackKernelName);
+            if (swz_slot == nullptr || fp8_scales.unpack_va != swz_slot->hbm_va) {
+                return true;
+            }
+        }
+        const ::ge::TpcKernelSlot* a2_slot =
+            d.executor().tpc_registry().find("banz_dsv4_mxfp4_unpack_sram_f8_a2");
+        if (a2_slot != nullptr && a2_slot->hbm_va != 0ULL &&
+            fp8_scales.unpack_va == a2_slot->hbm_va) {
+            return true;
+        }
+        return false;
+    }
+
+    CompactB8CachedLayer* get_or_prepare_cb8_layer(::ge::DirectScalCard& dev,
+                                                   RankDriver& d,
+                                                   const CompactMoePlanIndex& pi,
+                                                   const CompactMoeLayerPlan& lp,
+                                                   int32_t lid,
+                                                   uint32_t rank) {
+        const uint64_t key = (uint64_t(lp.rows) << 32u) | static_cast<uint32_t>(lid);
+        CompactB8CachedLayer& cached = cb8_layers[key];
+        if (cached.attempted) return cached.usable ? &cached : nullptr;
+        cached.attempted = true;
+
+        std::string cb8_err;
+        auto fail_closed = [&](const std::string& reason) -> CompactB8CachedLayer* {
+            if (dev.is_open()) {
+                if (cached.stage1_chain.valid())     dev.free_prepared_chain(cached.stage1_chain);
+                if (cached.wave_chain.valid())       dev.free_prepared_chain(cached.wave_chain);
+                if (cached.ws_alloc.valid())         dev.free_hbm(cached.ws_alloc);
+                if (cached.patch_recs_alloc.valid()) dev.free_hbm(cached.patch_recs_alloc);
+            }
+            cached.usable = false;
+            if (!cb8_warn_logged && rank == 0u) {
+                cb8_warn_logged = true;
+                std::fprintf(stderr,
+                             "[WARN] dsv41 compact_b8_ondev: L%d rows=%u fail-closed to tight_m (%s)\n",
+                             lid, lp.rows, reason.c_str());
+            }
+            return nullptr;
+        };
+
+        if (!pi.use_fp8 || lp.n_local == 0u || lp.n_local > 384u ||
+            lp.hidden == 0u || (lp.hidden % 256u) != 0u ||
+            lp.inter == 0u || (lp.inter % 64u) != 0u ||
+            lp.ffn_in_q8_va == 0ULL || lp.x_f8_va == 0ULL || lp.x_row_scale_va == 0ULL ||
+            lp.topk_ids_va == 0ULL || lp.topk_w_va == 0ULL ||
+            lp.slot_row_va == 0ULL || lp.moe_rout_va == 0ULL ||
+            fp8_scales.row_va == 0ULL) {
+            return fail_closed("missing FP8 or activation buffer VAs");
+        }
+        if (lp.up_expands.size() < 2u * lp.n_local || lp.down_expands.size() < lp.n_local) {
+            return fail_closed("layer lacks complete per-expert up/down expand descriptors");
+        }
+        if (!ensure_cb8_kernels(dev, d, &cb8_err)) {
+            return fail_closed(cb8_err);
+        }
+
+        // Extract per-expert VAs directly from `up_expands[2*e]` (W1), `up_expands[2*e+1]` (W3),
+        // `down_expands[e]` (W2), and `fp8_scales` — supports BOTH live 4D-strided EP4 `.bnzw`
+        // packs (where `w2` sits between `w1` and `w3`) AND contiguous 3D `w1||w3` packs!
+        const uint32_t E = lp.n_local;
+        std::vector<uint64_t> v_w1_pk(E), v_w1_st(E), v_w3_pk(E), v_w3_st(E);
+        std::vector<uint64_t> v_w2_pk(E), v_w2_st(E);
+        std::vector<uint64_t> v_cc13(E), v_cs13(E), v_cc2(E), v_cs2(E);
+        bool any_swz = false, any_lin = false;
+        for (uint32_t e = 0u; e < E; ++e) {
+            const auto& u1 = lp.up_expands[2u * e];
+            const auto& u3 = lp.up_expands[2u * e + 1u];
+            const auto& dn = lp.down_expands[e];
+            if (u1.size() != 1u || u3.size() != 1u || dn.size() != 1u ||
+                u1[0].tensors.size() < 2u || u3[0].tensors.size() < 2u || dn[0].tensors.size() < 2u ||
+                u1[0].srfs.size() < 3u || u3[0].srfs.size() < 3u || dn[0].srfs.size() < 3u) {
+                return fail_closed("incomplete per-expert expand TPC launch descriptor");
+            }
+            const uint32_t m1 = u1[0].srfs[2], m3 = u3[0].srfs[2], m2 = dn[0].srfs[2];
+            if ((m1 != 1u && m1 != 2u) || m3 != m1 || m2 != m1) {
+                return fail_closed("unsupported or mixed FP4 pack mode across W1/W3/W2");
+            }
+            if (m1 == 1u) any_swz = true;
+            else          any_lin = true;
+
+            v_w1_pk[e] = tpc_tensor_va(u1[0].tensors[0]);
+            v_w1_st[e] = tpc_tensor_va(u1[0].tensors[1]);
+            v_w3_pk[e] = tpc_tensor_va(u3[0].tensors[0]);
+            v_w3_st[e] = tpc_tensor_va(u3[0].tensors[1]);
+            v_w2_pk[e] = tpc_tensor_va(dn[0].tensors[0]);
+            v_w2_st[e] = tpc_tensor_va(dn[0].tensors[1]);
+            v_cc13[e]  = fp8_scales.w1_code_va(lid, e);
+            if (fp8_scales.w3_code_va(lid, e) != v_cc13[e] + uint64_t(lp.inter)) {
+                return fail_closed("non-contiguous W1/W3 c_code layout");
+            }
+            v_cs13[e]  = fp8_scales.up_scale_va(lid, e);
+            v_cc2[e]   = fp8_scales.w2_code_va(lid, e);
+            v_cs2[e]   = fp8_scales.w2_scale_va(lid, e);
+        }
+        if (any_swz && any_lin) {
+            return fail_closed("mixed SWZ and linear experts in layer");
+        }
+        CompactB8LayerVas resolved_vas{};
+        if (!resolve_compact_b8_expert_layout(lp.hidden, lp.inter, E,
+                                              v_w1_pk.data(), v_w1_st.data(),
+                                              v_w3_pk.data(), v_w3_st.data(),
+                                              v_w2_pk.data(), v_w2_st.data(),
+                                              v_cc13.data(), v_cs13.data(),
+                                              v_cc2.data(), v_cs2.data(),
+                                              resolved_vas, &cb8_err)) {
+            return fail_closed(cb8_err);
+        }
+
+        const uint32_t cap_ovr = compact_b8_cap_override();
+        const uint32_t cap = (cap_ovr != 0u) ? cap_ovr : ((lp.rows <= 64u) ? 8u : 16u);
+        const uint32_t max_rout_slots = lp.cap / cap;
+        const uint32_t num_slots = std::min<uint32_t>(max_rout_slots, compact_b8_max_slots()) & ~1u;
+        if (num_slots < 2u || uint64_t(num_slots) * cap > lp.cap) {
+            return fail_closed("insufficient moe_rout capacity for wave slots");
+        }
+        if (pi.owner.tp_sharded && num_slots < std::min<uint32_t>(lp.rows * lp.top_k, E)) {
+            return fail_closed("TP-sharded active experts exceed configured wave slots");
+        }
+
+        const std::optional<::ge::SramWindow> sram_win = dev.query_sram_window();
+        if (!sram_win.has_value() || !sram_win->valid()) {
+            return fail_closed("SRAM window unavailable");
+        }
+        uint64_t sram_base = sram_win->base;
+        if (lp.up_bank_vas.size() >= 2u && lp.up_bank_vas[0] >= sram_win->base &&
+            lp.up_bank_vas[1] >= sram_win->base) {
+            sram_base = std::min(lp.up_bank_vas[0], lp.up_bank_vas[1]);
+        }
+        const uint64_t sram_hi = sram_win->base + sram_win->bytes;
+        if (sram_base >= sram_hi) {
+            return fail_closed("invalid SRAM base");
+        }
+
+        CompactB8Geometry geom{};
+        geom.hidden        = lp.hidden;
+        geom.inter         = lp.inter;
+        geom.local_experts = E;
+        geom.cap           = cap;
+        geom.num_slots     = num_slots;
+        geom.swiglu_limit  = 10.0f;
+
+        CompactB8SramLayout sram{};
+        if (!CompactB8SramLayout::build(sram_base, sram_hi - sram_base, geom, sram, &cb8_err) ||
+            !sram.validate()) {
+            return fail_closed(cb8_err.empty() ? "SRAM layout validation failed" : cb8_err);
+        }
+
+        // Cache compiled FP8_143->BF16 MME templates across layers sharing (hidden, inter, cap).
+        const uint64_t tmpl_key = (uint64_t(lp.hidden) << 32u) | (uint64_t(lp.inter) << 12u) | uint64_t(cap);
+        CompactB8MmeTemplates& tmpls = cb8_mme_tmpls[tmpl_key];
+        if (!tmpls.ready) {
+            if (!compile_compact_b8_mme_templates(geom, tmpls.tmpl_w13, tmpls.tmpl_w2, &cb8_err)) {
+                return fail_closed(cb8_err);
+            }
+            tmpls.ready = true;
+        }
+
+        // Allocate small per-layer HBM route workspace (wave_eid, wave_cnt, slot_tok, slot_w, wave_meta, dummy_addr_tbl).
+        const uint64_t eid_b  = detail::align_up_256(uint64_t(num_slots) * sizeof(int32_t));
+        const uint64_t cnt_b  = detail::align_up_256(uint64_t(num_slots) * sizeof(int32_t));
+        const uint64_t tok_b  = detail::align_up_256(uint64_t(num_slots) * cap * sizeof(int32_t));
+        const uint64_t sw_b   = detail::align_up_256(uint64_t(num_slots) * cap * sizeof(float));
+        const uint64_t meta_b = detail::align_up_256(64ULL * sizeof(int32_t));
+        const uint64_t dtbl_b = detail::align_up_256(uint64_t(E) * 2ULL * sizeof(uint32_t));
+        const uint64_t ws_tot = eid_b + cnt_b + tok_b + sw_b + meta_b + dtbl_b;
+        cached.ws_alloc = dev.alloc_hbm(ws_tot, &cb8_err);
+        if (!cached.ws_alloc.valid()) {
+            return fail_closed("HBM workspace alloc failed: " + cb8_err);
+        }
+
+        uint64_t wcur = cached.ws_alloc.dev_va;
+        CompactB8WaveBuildArgs wa{};
+        wa.geom               = geom;
+        wa.sram               = &sram;
+        wa.tmpl_w13           = &tmpls.tmpl_w13;
+        wa.tmpl_w2            = &tmpls.tmpl_w2;
+        wa.kernels.route_va   = cb8_route_va;
+        wa.kernels.route_hash = cb8_route_hash;
+        wa.kernels.route_sv   = cb8_route_sv;
+        wa.kernels.moe_va     = cb8_moe_va;
+        wa.kernels.moe_hash   = cb8_moe_hash;
+        wa.kernels.moe_sv     = cb8_moe_sv;
+        wa.kernels.patch_va   = cb8_patch_va;
+        wa.kernels.patch_hash = cb8_patch_hash;
+        wa.kernels.patch_sv   = cb8_patch_sv;
+
+        wa.vas                   = resolved_vas;
+        wa.vas.topk_ids          = lp.topk_ids_va;
+        wa.vas.topk_w            = lp.topk_w_va;
+        wa.vas.positions         = 0ULL;
+        wa.vas.x_hbm_f8          = lp.x_f8_va;
+        wa.vas.xs_hbm_f32        = lp.x_row_scale_va;
+        wa.vas.slot_row_va       = lp.slot_row_va;
+        wa.vas.moe_rout_va       = lp.moe_rout_va;
+        wa.vas.wave_eid_va       = wcur; wcur += eid_b;
+        wa.vas.wave_cnt_va       = wcur; wcur += cnt_b;
+        wa.vas.slot_tok_va       = wcur; wcur += tok_b;
+        wa.vas.slot_w_va         = wcur; wcur += sw_b;
+        wa.vas.wave_meta_va      = wcur; wcur += meta_b;
+        wa.vas.dummy_addr_tbl_va = wcur;
+
+        wa.rows            = lp.rows;
+        wa.top_k           = lp.top_k;
+        wa.rank            = pi.owner.rank;
+        wa.world           = pi.owner.world;
+        wa.strided         = true;
+        wa.check_pos       = false;
+        // Keep `no_nan` strictly false unless scale tables have been host-verified finite via
+        // `verify_no_nan_ue8m0_scales`.
+        wa.linear_w        = any_lin;
+        wa.no_nan          = false;
+        wa.apply_q32       = true;
+        wa.w_in_sw         = true;
+        wa.add_shared      = false;
+        wa.zero_acc        = false;
+        wa.write_slot_row  = true;
+        wa.rout_store_mode = true;
+
+        CompactB8BuiltWave built{};
+        if (!build_compact_b8_ondev_wave(wa, built, &cb8_err) ||
+            built.route_and_patch_ops.empty() || built.wave_ops.empty()) {
+            return fail_closed(cb8_err.empty() ? "wave build failed" : cb8_err);
+        }
+
+        // Compile Stage 2 wave ECB and scan EVERY MME engine's `MME_CTRL_LO_CMD` offsets.
+        ::ge::ChainSyncConfig sync_cfg{};
+        if (!dev.get_chain_sync_config(sync_cfg, &cb8_err)) {
+            return fail_closed("get_chain_sync_config failed: " + cb8_err);
+        }
+        ::ge::ChainBuildOptions wave_opts = default_chain_opts();
+        wave_opts.in_chain_sob_reset = true;
+
+        ::ge::CompiledChainImages compiled{};
+        if (!::ge::compile_chain_images(built.wave_ops, sync_cfg, wave_opts, compiled, &cb8_err)) {
+            return fail_closed("compile_chain_images failed: " + cb8_err);
+        }
+        std::vector<CompactMoeOnChipPatchRecord> recs;
+        if (!scan_compact_b8_mme_patch_records(compiled.mme_img, compiled.mme_stat_chunks,
+                                               compiled.mme_eng_off_chunks, sync_cfg.num_mme,
+                                               built.wave_ops, built.mme_bindings, recs, &cb8_err) ||
+            recs.empty()) {
+            return fail_closed(cb8_err.empty() ? "MME ECB patch scan failed" : cb8_err);
+        }
+
+        // Prepare Stage 2 `wave_chain` and strictly pin its MME ECB image into `hbm_shared`
+        // (host spill forbidden) so `banz_patch_mme_ecb.o` performs ZERO host-PCIe stores!
+        if (!dev.prepare_chain(built.wave_ops, cached.wave_chain, wave_opts, &cb8_err)) {
+            return fail_closed("prepare_chain(wave) failed: " + cb8_err);
+        }
+        if (!dev.stage_hbm_mme_chain_image(compiled.mme_img, cached.wave_chain, &cb8_err)) {
+            return fail_closed("stage_hbm_mme_chain_image failed: " + cb8_err);
+        }
+        if (cached.wave_chain.mme_exec_dev_va == 0ULL ||
+            (cached.wave_chain.mme_exec_dev_va & 3ULL) != 0ULL ||
+            cached.wave_chain.mme_image_bytes != compiled.mme_img.size()) {
+            return fail_closed("staged HBM MME ECB VA/size verification failed");
+        }
+
+        // Upload static patch records once to HBM.
+        const uint64_t recs_bytes = uint64_t(recs.size()) * sizeof(CompactMoeOnChipPatchRecord);
+        cached.patch_recs_alloc = dev.alloc_hbm(detail::align_up_256(recs_bytes), &cb8_err);
+        if (!cached.patch_recs_alloc.valid() ||
+            !copy_h2d(dev, cached.patch_recs_alloc.dev_va, recs.data(), static_cast<size_t>(recs_bytes), &cb8_err)) {
+            return fail_closed("patch records H2D upload failed: " + cb8_err);
+        }
+
+        // Build Stage 1 static chain:
+        //   Op 0: BF16 -> FP8_143 row quant (`ffn_in_q8_va -> x_f8_va + x_row_scale_va`)
+        //   Op 1: 1-TPC on-device route bucketing (`banz_dsv4_compact_b8_route_i32.o`, writes `wave_eid` + `slot_row`)
+        //   Op 2: 4-TPC in-place HBM MME ECB patcher (`banz_patch_mme_ecb.o`, active vs hardware NULL_DESC)
+        std::vector<::ge::ChainOpSpec> stage1_ops;
+        stage1_ops.reserve(3u);
+        {
+            ::ge::ChainOpSpec qop{};
+            qop.engine_group = ::ge::kScalGroupTpc;
+            qop.wait_before  = ::ge::ChainBarrierMode::kNone;
+            qop.tpc          = make_bf16_to_f8_quant_params(
+                fp8_scales.row_va, fp8_scales.row_hash, fp8_scales.row_small_vlm,
+                lp.ffn_in_q8_va, lp.x_f8_va, lp.x_row_scale_va, lp.dummy_sc_va, lp.hidden, lp.rows);
+            stage1_ops.push_back(std::move(qop));
+        }
+        {
+            ::ge::ChainOpSpec rop = std::move(built.route_and_patch_ops[0]);
+            rop.wait_before       = ::ge::ChainBarrierMode::kWaitTpc;
+            stage1_ops.push_back(std::move(rop));
+        }
+        {
+            ::ge::ChainOpSpec pop{};
+            pop.engine_group = ::ge::kScalGroupTpc;
+            pop.wait_before  = ::ge::ChainBarrierMode::kWaitTpc;
+            pop.tpc          = make_onchip_patch_mme_ecb_params(
+                cb8_patch_va, cb8_patch_hash, cb8_patch_sv,
+                wa.vas.wave_eid_va, wa.vas.dummy_addr_tbl_va, cached.patch_recs_alloc.dev_va,
+                cached.wave_chain.mme_exec_dev_va,
+                static_cast<uint32_t>(recs.size()), geom.num_slots, E,
+                cached.wave_chain.mme_image_bytes / 4u, 4u);
+            stage1_ops.push_back(std::move(pop));
+        }
+
+        if (!dev.prepare_chain(stage1_ops, cached.stage1_chain, wave_opts, &cb8_err)) {
+            return fail_closed("prepare_chain(stage1) failed: " + cb8_err);
+        }
+
+        cached.rows        = lp.rows;
+        cached.cap         = cap;
+        cached.num_slots   = num_slots;
+        cached.num_patches = static_cast<uint32_t>(recs.size());
+        cached.mme_ecb_b   = cached.wave_chain.mme_image_bytes;
+        cached.usable      = true;
+        ++cb8_active_layers;
+
+        if (!cb8_summary_logged && rank == 0u && lid == pi.last_layer_idx) {
+            cb8_summary_logged = true;
+            std::fprintf(stderr,
+                         "[INFO] dsv41 compact_b8_ondev: enabled (rows=%u, active_layers=%u/%zu, cap=%u, "
+                         "slots=%u, layout=%s, pack=%s, mme_patches=%u, mme_ecb=%u B HBM, no_nan=0)\n",
+                         lp.rows, cb8_active_layers, pi.layers.size(), cap, num_slots,
+                         resolved_vas.w13_is_4d ? "4D_strided" : "3D_contig",
+                         any_lin ? "linear" : "swz",
+                         cached.num_patches, cached.mme_ecb_b);
+        }
+        return &cached;
+    }
+
     void clear(::ge::DirectScalCard& dev) noexcept {
+        clear_cb8_layers(dev);
+        cb8_mme_tmpls.clear();
+        if (dev.is_open()) {
+            if (!cb8_route_borrowed && cb8_route_k.text_alloc.valid()) dev.free_hbm(cb8_route_k.text_alloc);
+            if (!cb8_moe_borrowed   && cb8_moe_k.text_alloc.valid())   dev.free_hbm(cb8_moe_k.text_alloc);
+            if (!cb8_patch_borrowed && cb8_patch_k.text_alloc.valid()) dev.free_hbm(cb8_patch_k.text_alloc);
+        }
+        cb8_route_k        = RoceFp32Kernel{};
+        cb8_moe_k          = RoceFp32Kernel{};
+        cb8_patch_k        = RoceFp32Kernel{};
+        cb8_route_borrowed = false;
+        cb8_moe_borrowed   = false;
+        cb8_patch_borrowed = false;
+        cb8_route_va = cb8_moe_va = cb8_patch_va = 0ULL;
+        cb8_route_hash = cb8_moe_hash = cb8_patch_hash = 0ULL;
+        cb8_kernels_tried = false;
+        cb8_kernels_ok    = false;
+        cb8_elfs_dir.clear();
         arc_wave_cache.clear(dev);
         arc_v17_bridge.clear();
         arc_wave_logged = false;
@@ -4265,6 +4727,7 @@ struct CompactMoeCache {
             !dev.has_qman_chain_sync()) {
             return nullptr;
         }
+        if (!elfs_dir.empty()) cb8_elfs_dir = elfs_dir;
         uint32_t rows = 0u;
         int32_t  probe_lid = -1;
         for (const OpDispatchRecord& op : d.trace().ops) {
@@ -4639,7 +5102,7 @@ struct CompactMoeCache {
         }
 
         // Optional Dual-MME (BANZ_DSV41_DUAL_MME=1): compile `single_engine_independent` templates
-        // whenever `batch == 1 && N % 512 == 0` (0 B HBM; supports both BF16 and FP8 MME).
+        // whenever `batch == 1 && N >= 64 && N % 64 == 0` (0 B HBM; supports BF16 and FP8 MME).
         if (dual_mme_on()) {
             if (dual_mme_shape_eligible(up_key)) {
                 std::string derr;
@@ -4739,7 +5202,7 @@ struct CompactMoeCache {
                 }
 
                 // Opt-in HBM-B FP8_143 MME templates for Hot-Expert HBM Cache (0 overhead when disabled/bypassed).
-                if (use_fp8 && !owner.tp_sharded && hot_fp8_cache.want_hot_fp8_for_tight_m(n_local)) {
+                if (use_fp8 && hot_fp8_cache.want_hot_fp8_for_tight_m(n_local)) {
                     auto uh = compile_fp8_mme_template(uk_b, false, ::ge::MmeMemorySpace::HBM, nullptr);
                     auto dh = compile_fp8_mme_template(dk_b, false, ::ge::MmeMemorySpace::HBM, nullptr);
                     if (uh.has_value() && dh.has_value()) {
@@ -5620,7 +6083,7 @@ struct CompactMoeCache {
                 eplb_bank.register_rank(dev, egeom, rank, local_vas, fp8_scales);
             }
         }
-        if (pi.usable && pi.use_fp8 && pi.tight_m_ready && !owner.tp_sharded && hot_fp8_cache.want_hot_fp8()) {
+        if (pi.usable && pi.use_fp8 && pi.tight_m_ready && hot_fp8_cache.want_hot_fp8()) {
             std::string hot_err;
             (void)hot_fp8_cache.ensure_initialized(dev, &d, &bufs, elfs_dir, pi, hidden, inter, rank, world, &hot_err);
         }
@@ -5641,11 +6104,12 @@ struct CompactMoeCache {
                          static_cast<unsigned>(pi.tight_dual_down),
                          pi.lazy_fixed_chain ? "lazy" : "eager",
                          pi.uses_tail_scratch ? 1u : 0u,
-                         (pi.use_fp8 && compact_moe_fused_mid_on()) ? 1u : 0u,
+                         (pi.use_fp8 && compact_moe_fused_mid_on() && (inter & 255u) == 0u && inter <= 6144u) ? 1u : 0u,
                          (pi.use_fp8 && compact_moe_fused_gather_f8_on()) ? 1u : 0u,
                          (pi.use_fp8 && compact_moe_pair_unpack_up_on(rows)) ? 1u : 0u,
                          (pi.use_fp8 && compact_moe_pair_unpack_down_on(rows)) ? 1u : 0u,
-                         (pi.use_fp8 && pi.rmw_sram_ready && compact_moe_rmw3op_on() && rows <= 128u) ? 1u : 0u,
+                         (pi.use_fp8 && pi.rmw_sram_ready && compact_moe_rmw3op_on() &&
+                          (inter & 255u) == 0u && inter <= 6144u && rows <= 128u) ? 1u : 0u,
                          pi.rmw_max_m,
                          hot_fp8_cache.active() ? hot_fp8_cache.k_per_layer() : 0u, n_local,
                          (hot_fp8_cache.active() && !compact_moe_hot_per_layer_on() && !hot_fp8_cache.coverage_ok_for(n_local))
@@ -5684,7 +6148,7 @@ struct CompactMoeCache {
         // When `BANZ_DSV41_COMPACT_MOE_HOT_PER_LAYER=1`, evaluate hot-FP8 eligibility per layer (supporting
         // skew-weighted variable k_L per layer); otherwise retain legacy global k/n_local >= min_pct gate.
         const CompactMoeOwner& own      = pi.owner;  // whose picks this plan takes (one owner world when TP-sharded)
-        const bool hot_fp8_active_layer = hot_fp8_cache.active() && !own.tp_sharded;
+        const bool hot_fp8_active_layer = hot_fp8_cache.active();
         const bool hot_fp8_per_layer    = compact_moe_hot_per_layer_on();
         const bool hot_fp8_step_active  = hot_fp8_active_layer &&
                                           (hot_fp8_per_layer || hot_fp8_cache.coverage_ok_for(pi.n_local));
@@ -5779,6 +6243,41 @@ struct CompactMoeCache {
                 }
             }
         };
+
+        // On-device zero-host-sync CompactMoE path (`BANZ_DSV41_COMPACT_B8_ONDEV=1`):
+        // replaces host D2H -> CPU bucketing -> H2D -> per-layer temp-chain compile with
+        // cached Stage 1 (BF16->FP8 quant -> 1-TPC route -> HBM MME ECB patch) + Stage 2
+        // (double-buffered 24-TPC SwiGLU + 15-op/19-op unpack static wave).
+        // Fail-closed when VMoE A2 repacked weights are active (`fp8_scales.unpack_va` swapped
+        // to `banz_dsv4_mxfp4_unpack_sram_f8_a2.o`) so A2 nibbles are never mis-decoded!
+        if (compact_b8_ondev_on() && pi.use_fp8 && !eplb_active_cfg &&
+            lp.rows >= compact_b8_min_rows() && lp.rows <= compact_b8_max_rows() &&
+            eff_rows == lp.rows && lp.top_k > 0u) {
+            if (is_fp8_a2_active(d)) {
+                if (!cb8_warn_logged && rank == 0u) {
+                    cb8_warn_logged = true;
+                    std::fprintf(stderr,
+                                 "[INFO] dsv41 compact_b8_ondev: deferred to compact_moe (VMoE A2 repacked weights active)\n");
+                }
+            } else {
+                CompactB8CachedLayer* cb8 = get_or_prepare_cb8_layer(dev, d, pi, lp, lid, rank);
+                if (cb8 != nullptr && cb8->usable) {
+                    if (can_async_main) {
+                        const ::ge::PreparedChain* pair[2] = {&cb8->stage1_chain, &cb8->wave_chain};
+                        if (!dev.launch_chains_batch_async(pair, 2u, err)) return false;
+                    } else {
+                        if (!dev.launch_chain_sync(cb8->stage1_chain, nullptr, err, 5000.0)) return false;
+                        if (!dev.launch_chain_sync(cb8->wave_chain, nullptr, err, 5000.0)) return false;
+                    }
+                    if (prof_on && rank == 0u) {
+                        auto pt1_cb8 = std::chrono::steady_clock::now();
+                        p_chain += pms(pt0, pt1_cb8);
+                    }
+                    finish_layer_epilogue();
+                    return true;
+                }
+            }
+        }
 
         auto reset_host_buffers = [&]() {
             if (h_slot_row.size() != n_tk) h_slot_row.resize(n_tk);

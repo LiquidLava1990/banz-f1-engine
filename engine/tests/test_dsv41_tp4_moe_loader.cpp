@@ -1457,8 +1457,8 @@ void test_compact_moe_plans_tp4_shard(const std::string& root) {
             CHECK(fp8_templates_compile(d, own, why), tag + "FP8 MME templates of every Tight-M bucket: " + why);
             const ::ge::MmeShapeKey uk = compact_moe_up_key({}, 128u, kHidden, own.inter);
             const ::ge::MmeShapeKey dk = compact_moe_down_key({}, 128u, kHidden, own.inter);
-            CHECK(dual_mme_shape_eligible(dk) && dual_mme_shape_eligible(uk) == !tp,
-                  tag + "the down GEMM stays Dual-MME eligible; a 576 wide up GEMM runs single (N off the 256 grid)");
+            CHECK(dual_mme_shape_eligible(dk) && dual_mme_shape_eligible(uk),
+                  tag + "both down and up GEMMs stay Dual-MME eligible (N >= 64, N % 64 == 0 including TP4 inter=576)");
             CHECK(tiles_name_the_shards_experts(d, st.addrs, shard, why), tag + "tile addresses: " + why);
             const ::ge::TpcLaunchParams w2 =
                 make_fp8_unpack_sram_params(0x10u, 0x20u, true, 0x100u, 0x200u, 0x300u, 0x400u, 0x500u, own.inter, kHidden, true);

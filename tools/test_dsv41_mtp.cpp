@@ -358,7 +358,7 @@ void test_speculative_tree_generation_and_masks() {
         for (uint32_t r = 0u; r < 8u; ++r) {
             check_u32(t.nodes[r].tree_mask, want_masks[r], "tree_d0_mask");
             check_u32(t.nodes[r].depth, want_depths[r], "tree_d0_depth");
-            check_u32(t.meta_words[r], ((r & 7u) << 8u) | want_masks[r], "tree_d0_meta_word");
+            check_u32(t.meta_words[r], pack_tree_meta(r, want_masks[r]), "tree_d0_meta_word");
         }
     }
 

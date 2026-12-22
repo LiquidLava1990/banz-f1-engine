@@ -474,7 +474,7 @@ BlockTpcNonTensorDesc make_tpc_non_tensor_desc(
     uint8_t wr_rate_limit_rst_token = kTpcDefaultWrRateLimitRstToken,
     uint8_t rd_rate_limit_rst_token = kTpcDefaultRdRateLimitRstToken) noexcept;
 
-// Optional hardware PDMA H2D in-flight reduction configuration (Silicon Win #13 / Opus A P1-7).
+// Optional hardware PDMA H2D in-flight reduction configuration (Silicon Win #13 / P1-7).
 // Note: PDMA reduction is valid ONLY for H2D (`kPdmaHost2Dev`). Intel HCL uses `has_payload=1`
 // with SOB addressing (unproven with `signal_to_cg=1` on `pdma_tx0`).
 struct PdmaReductionOpt {
@@ -503,6 +503,17 @@ public:
 
     // Emits UPDATE_RECIPE_BASE_V2 setting recipe_base[0..2] = base_addr.
     void emit_update_recipe_base0(uint64_t base_addr, const uint8_t* eng_groups, uint8_t num_groups);
+
+    // Emits UPDATE_RECIPE_BASE_V2 setting recipe_base[0] = base0, recipe_base[1] = base1,
+    // and recipe_base[2] = base0 (binds an HBM-only dynamic QMAN buffer on addr_index=1;
+    // base0 and base1 must share hi32 because Gaudi 2 MME ARC tracks one CQ_PTR_HI_4 shadow).
+    void emit_update_recipe_base_pair(uint64_t base0,
+                                      uint64_t base1,
+                                      const uint8_t* eng_groups,
+                                      uint8_t num_groups);
+    void emit_update_recipe_base_pair(uint64_t base0, uint64_t base1, uint8_t eng_group) {
+        emit_update_recipe_base_pair(base0, base1, &eng_group, 1u);
+    }
 
     // Emits ALLOC_BARRIER_V2 for a completion group & engine group list.
     void emit_alloc_barrier_v2(uint8_t cg_index,

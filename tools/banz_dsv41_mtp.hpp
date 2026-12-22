@@ -30,6 +30,7 @@ namespace banz::dsv41::mtp {
 inline constexpr std::string_view kEnvNextN           = "BANZ_DSV41_NEXTN";
 inline constexpr std::string_view kEnvMtpTree         = "BANZ_DSV41_MTP_TREE";
 inline constexpr std::string_view kEnvMtpTreeSplitP   = "BANZ_DSV41_MTP_TREE_SPLIT_P";
+inline constexpr std::string_view kEnvMtpTreeMinP2    = "BANZ_DSV41_MTP_TREE_MIN_P2";
 inline constexpr std::string_view kEnvMtpTreeMaxRows  = "BANZ_DSV41_MTP_TREE_MAX_ROWS";
 inline constexpr std::string_view kEnvMtpConfGate          = "BANZ_DSV41_MTP_CONF_GATE";
 inline constexpr std::string_view kEnvMtpConfMinP          = "BANZ_DSV41_MTP_CONF_MIN_P";
@@ -49,10 +50,11 @@ inline constexpr uint32_t         kDefaultWindow      = 128u;
 inline constexpr uint32_t         kNumTargetLayer     = 3u;
 inline constexpr float            kDefaultTreeSplitP  = 0.65f;
 inline constexpr float            kDefaultTreeMinP2   = 0.15f;
+inline constexpr float            kDefaultTreeMinP2Large = 0.08f;
 inline constexpr float            kDefaultConfMinP    = 0.12f;
 inline constexpr float            kDefaultConfHighP   = 0.35f;
 inline constexpr uint32_t         kDefaultTreeMaxRows = 6u;
-inline constexpr uint32_t         kMaxTreeNodes       = 8u;
+inline constexpr uint32_t         kMaxTreeNodes       = 16u;
 inline constexpr uint32_t         kMaxTreeDrafts      = kMaxTreeNodes - 1u;
 
 enum class MtpMode : uint8_t {
@@ -282,6 +284,70 @@ inline Top2Softmax compute_top2_softmax(const int32_t* ids, const float* scores,
     return out;
 }
 
+// Exact softmax top-K (up to K=4) distinct valid candidates in descending (score, -id) order.
+template <uint32_t K>
+struct TopKSoftmax {
+    std::array<int32_t, K> ids{};
+    std::array<float, K>   zs{};
+    std::array<float, K>   probs{};
+    uint32_t               count = 0u;
+};
+
+template <uint32_t K = 4u>
+inline TopKSoftmax<K> compute_topk_softmax(const int32_t* ids, const float* scores, uint32_t k_in,
+                                           const spec::PairTables& tables) noexcept {
+    TopKSoftmax<K> out{};
+    out.ids.fill(-1);
+    out.zs.fill(-std::numeric_limits<float>::infinity());
+    out.probs.fill(0.0f);
+    for (uint32_t k = 0u; k < k_in; ++k) {
+        const int32_t cid = ids[k];
+        if (!tables.has(cid)) continue;
+        const float z = scores[k];
+        if (!std::isfinite(z)) continue;
+        bool dup = false;
+        for (uint32_t i = 0u; i < out.count; ++i) {
+            if (out.ids[i] == cid) {
+                dup = true;
+                break;
+            }
+        }
+        if (dup) continue;
+        uint32_t pos = out.count;
+        while (pos > 0u &&
+               (z > out.zs[pos - 1u] || (z == out.zs[pos - 1u] && cid < out.ids[pos - 1u]))) {
+            if (pos < K) {
+                out.ids[pos] = out.ids[pos - 1u];
+                out.zs[pos]  = out.zs[pos - 1u];
+            }
+            --pos;
+        }
+        if (pos < K) {
+            out.ids[pos] = cid;
+            out.zs[pos]  = z;
+            if (out.count < K) ++out.count;
+        }
+    }
+    if (out.count == 0u) return out;
+    const double z_max = static_cast<double>(out.zs[0]);
+    double       denom = 0.0;
+    for (uint32_t k = 0u; k < k_in; ++k) {
+        const int32_t cid = ids[k];
+        if (!tables.has(cid)) continue;
+        const float z = scores[k];
+        if (!std::isfinite(z)) continue;
+        denom += std::exp(static_cast<double>(z) - z_max);
+    }
+    if (!(denom > 0.0) || !std::isfinite(denom)) {
+        out.probs[0] = 1.0f;
+        return out;
+    }
+    for (uint32_t i = 0u; i < out.count; ++i) {
+        out.probs[i] = static_cast<float>(std::exp(static_cast<double>(out.zs[i]) - z_max) / denom);
+    }
+    return out;
+}
+
 inline void score_markov_row(const spec::PairTables& tables, const int32_t* ids, const float* unary, uint32_t k_in,
                              int32_t prev, DotF32Fn dot_fn, float* score_out) noexcept {
     constexpr uint32_t kPrefetch = 8u;
@@ -388,8 +454,8 @@ inline MtpConfig parse_mtp_config(const char* env_val, bool* ok = nullptr) {
 
 // Populates tree drafting & confidence-gate policy knobs from process environment variables.
 inline void apply_mtp_policy_env(MtpConfig& cfg) noexcept {
-    cfg.tree_enabled = detail::parse_bool_flag(std::getenv(kEnvMtpTree.data()), false);
-    cfg.tree_split_p = detail::parse_unit_prob(std::getenv(kEnvMtpTreeSplitP.data()), kDefaultTreeSplitP);
+    cfg.tree_enabled  = detail::parse_bool_flag(std::getenv(kEnvMtpTree.data()), false);
+    cfg.tree_split_p  = detail::parse_unit_prob(std::getenv(kEnvMtpTreeSplitP.data()), kDefaultTreeSplitP);
     cfg.tree_max_rows = kDefaultTreeMaxRows;
     if (const char* raw_rows = std::getenv(kEnvMtpTreeMaxRows.data())) {
         const std::string trimmed = detail::trim_ascii(raw_rows);
@@ -403,6 +469,8 @@ inline void apply_mtp_policy_env(MtpConfig& cfg) noexcept {
             }
         }
     }
+    const float default_min_p2 = (cfg.tree_max_rows > 8u) ? kDefaultTreeMinP2Large : kDefaultTreeMinP2;
+    cfg.tree_min_p2 = detail::parse_unit_prob(std::getenv(kEnvMtpTreeMinP2.data()), default_min_p2);
     cfg.conf_gate            = detail::parse_bool_flag(std::getenv(kEnvMtpConfGate.data()), false);
     cfg.conf_min_p           = detail::parse_unit_prob(std::getenv(kEnvMtpConfMinP.data()), kDefaultConfMinP);
     cfg.high_batch_block     = kDefaultHighBatchBlock;
@@ -687,25 +755,28 @@ inline VerifyResult verify_draft_greedy_rows(std::span<const int32_t> draft_toke
 // ---- Confidence-Guided Speculative Tree Drafting (BANZ_DSV41_MTP_TREE=1) ----
 
 enum class TreeSplitKind : uint8_t {
-    Linear = 0u, // High confidence at depth 0 & 1: single linear chain (fits in b=6)
-    Depth0,      // Split at root (depth 0): node 0 -> A [1->2->3->4] + B [5->6->7] (fits in b=8)
-    Depth1,      // Split after node 1 (depth 1): 0 -> 1 -> A [2->3->4] + B [5->6->7] (fits in b=8)
+    Linear = 0u, // High confidence: single linear chain (fits in b=6)
+    Depth0,      // Split at root (depth 0): fits in b=6 or b=8
+    Depth1,      // Split after node 1 (depth 1): fits in b=6 or b=8
+    Priority,    // Multi-split best-first probability-priority DAG tree (up to 16 nodes: b=12 / b=16)
 };
 
 struct TreeNode {
     int32_t  token     = -1;  // token ID fed at this verify row (node 0 == anchor)
     int32_t  parent    = -1;  // parent node index (-1 for root node 0)
-    uint32_t depth     = 0u;  // logical tree depth (0 for root, 1..4 for drafts)
-    uint8_t  tree_mask = 0u;  // bit j == 1 iff node j is an ancestor of this node or j == this node
+    uint32_t depth     = 0u;  // logical tree depth (0 for root, 1..5 for drafts)
+    uint16_t tree_mask = 0u;  // bit j == 1 iff node j is an ancestor of this node or j == this node (j in 0..15)
 };
 
-inline constexpr uint32_t pack_tree_meta(uint32_t node_idx, uint8_t mask8) noexcept {
-    return ((node_idx & 7u) << 8u) | static_cast<uint32_t>(mask8);
+// Packs 16-node speculative tree metadata into `int32_t seq_meta[2]` (bits [0..19], strictly positive,
+// matching `kernels/src/mla_dsa_attn_decode_bf16.c` 16-bit tree mask extraction bit-for-bit).
+inline constexpr uint32_t pack_tree_meta(uint32_t node_idx, uint16_t mask16) noexcept {
+    return ((node_idx & 0xFu) << 16u) | static_cast<uint32_t>(mask16 & 0xFFFFu);
 }
 
 struct DraftTree {
     TreeSplitKind                 kind = TreeSplitKind::Linear;
-    std::vector<TreeNode>         nodes;       // nodes[0] is root anchor; size <= kMaxTreeNodes (8)
+    std::vector<TreeNode>         nodes;       // nodes[0] is root anchor; size <= kMaxTreeNodes (16)
     std::vector<spec::SparseDist> q_rows;      // aligned with `nodes` (q_rows[0] empty)
     std::vector<uint32_t>         meta_words;  // packed seq_meta[2] word per node
     float                         root_p1 = 0.0f;
@@ -718,15 +789,15 @@ struct DraftTree {
     uint32_t num_drafts() const noexcept { return nodes.size() > 1u ? static_cast<uint32_t>(nodes.size() - 1u) : 0u; }
 };
 
-// Recomputes exact 8-bit ancestor masks (bit j == 1 iff j is an ancestor of r or j == r) and packed seq_meta[2] words.
+// Recomputes exact 16-bit ancestor masks (bit j == 1 iff j is an ancestor of r or j == r) and packed seq_meta[2] words.
 inline void compute_tree_masks(DraftTree& tree) {
     const size_t n = std::min<size_t>(tree.nodes.size(), kMaxTreeNodes);
     tree.meta_words.assign(n, 0u);
     for (size_t r = 0u; r < n; ++r) {
-        uint8_t mask = 0u;
-        int32_t cur  = static_cast<int32_t>(r);
+        uint16_t mask = 0u;
+        int32_t  cur  = static_cast<int32_t>(r);
         for (uint32_t guard = 0u; cur >= 0 && static_cast<size_t>(cur) < n && guard < kMaxTreeNodes; ++guard) {
-            mask = static_cast<uint8_t>(mask | (1u << static_cast<uint32_t>(cur)));
+            mask = static_cast<uint16_t>(mask | static_cast<uint16_t>(1u << static_cast<uint32_t>(cur)));
             cur  = tree.nodes[static_cast<size_t>(cur)].parent;
         }
         tree.nodes[r].tree_mask = mask;
@@ -734,8 +805,11 @@ inline void compute_tree_masks(DraftTree& tree) {
     }
 }
 
-// Builds either a branched 8-node speculative tree (Depth0 or Depth1 split when `cfg.tree_enabled` and
-// `p1 < cfg.tree_split_p && p2 >= cfg.tree_min_p2`) or a high-confidence linear chain from per-step candidate rows.
+// Builds either:
+//   - a multi-branch best-first probability-priority DAG tree (up to 16 nodes when `cfg.tree_enabled` and
+//     `max_draft_nodes > 7u`, e.g. `tree_max_rows = 12..16`),
+//   - a legacy single-split 6/8-node speculative tree (`Depth0` or `Depth1` when `max_draft_nodes <= 7u`), or
+//   - a high-confidence linear chain (`Linear`, stays in b=6).
 inline DraftTree build_draft_tree_candidates(const MtpConfig& cfg, const spec::PairTables& tables,
                                              const int32_t* cand_ids, const float* unary_logits,
                                              uint32_t k_in, uint32_t steps, int32_t anchor_token,
@@ -811,7 +885,116 @@ inline DraftTree build_draft_tree_candidates(const MtpConfig& cfg, const spec::P
     tree.root_p2 = r0.p2;
 
     const uint32_t cap_drafts = std::min(max_draft_nodes, kMaxTreeDrafts);
-    const bool     split_d0 =
+
+    // Best-first probability-priority multi-split tree expansion for R=9..16 (`tree_max_rows` in 9..16).
+    // Preserves strict topological ordering (`parent < node_idx`) and exact 16-bit ancestor bitmasks.
+    if (cfg.tree_enabled && cap_drafts > 7u) {
+        struct CandNode {
+            int32_t          parent_idx = 0;
+            uint32_t         step       = 0u; // 0-based draft step; child depth = step + 1
+            int32_t          token      = -1;
+            double           cum_prob   = 0.0;
+            bool             is_primary = false;
+            spec::SparseDist q_row{};
+        };
+        auto heap_less = [](const CandNode& a, const CandNode& b) noexcept {
+            if (a.is_primary != b.is_primary) return !a.is_primary; // keep primary greedy chain guaranteed
+            if (a.cum_prob != b.cum_prob) return a.cum_prob < b.cum_prob;
+            if (a.step != b.step) return a.step > b.step;
+            return a.token > b.token;
+        };
+
+        const double min_branch_p = static_cast<double>(std::min(cfg.tree_min_p2, kDefaultTreeMinP2Large));
+        std::vector<CandNode> heap;
+        heap.reserve(32u);
+
+        auto push_children = [&](int32_t parent_idx, int32_t parent_tok, uint32_t step,
+                                 double parent_cum, bool parent_primary) {
+            if (step >= eff_steps) return;
+            if (parent_idx > 0 && eos_token >= 0 && parent_tok == eos_token) return;
+            const int32_t* ids   = cand_ids + static_cast<size_t>(step) * k_in;
+            const float*   unary = unary_logits + static_cast<size_t>(step) * k_in;
+            detail::score_markov_row(tables, ids, unary, k_in, parent_tok, dot_fn, score.data());
+            const auto tk = detail::compute_topk_softmax<4u>(ids, score.data(), k_in, tables);
+            if (tk.count == 0u || tk.ids[0] < 0) return;
+            if (parent_idx == 1 && step == 1u) {
+                tree.d1_p1 = tk.probs[0];
+                tree.d1_p2 = (tk.count >= 2u) ? tk.probs[1] : 0.0f;
+            }
+            spec::SparseDist shaped_q;
+            if (!greedy) {
+                spec::shape_dist(std::span<const int32_t>(ids, k_in),
+                                 std::span<const float>(score.data(), k_in), shape, shaped_q);
+            }
+            for (uint32_t ci = 0u; ci < tk.count; ++ci) {
+                const int32_t tok = tk.ids[ci];
+                if (tok < 0) continue;
+                const double cp   = parent_cum * static_cast<double>(tk.probs[ci]);
+                const bool   prim = parent_primary && (ci == 0u);
+                if (!prim) {
+                    if (ci == 0u) {
+                        // Greedy continuation of an already-opened branch.
+                        if (cp < min_branch_p * 0.25) continue;
+                    } else {
+                        // New sibling split: require sufficient branch mass and cumulative probability.
+                        if (static_cast<double>(tk.probs[ci]) < min_branch_p || cp < min_branch_p) continue;
+                        if (tk.probs[0] >= cfg.tree_split_p && cp < static_cast<double>(cfg.tree_min_p2)) continue;
+                    }
+                }
+                CandNode cand{};
+                cand.parent_idx = parent_idx;
+                cand.step       = step;
+                cand.token      = tok;
+                cand.cum_prob   = cp;
+                cand.is_primary = prim;
+                if (greedy) {
+                    cand.q_row.ids.push_back(tok);
+                    cand.q_row.probs.push_back(1.0);
+                } else {
+                    cand.q_row = shaped_q;
+                }
+                heap.push_back(std::move(cand));
+                std::push_heap(heap.begin(), heap.end(), heap_less);
+            }
+        };
+
+        push_children(/*parent_idx=*/0, anchor_token, /*step=*/0u, /*parent_cum=*/1.0, /*parent_primary=*/true);
+
+        const uint32_t max_nodes = std::min<uint32_t>(kMaxTreeNodes, 1u + cap_drafts);
+        bool           has_branch = false;
+        std::array<uint8_t, kMaxTreeNodes> child_count{};
+        while (!heap.empty() && tree.nodes.size() < max_nodes) {
+            std::pop_heap(heap.begin(), heap.end(), heap_less);
+            CandNode best = std::move(heap.back());
+            heap.pop_back();
+            // Prevent duplicate sibling tokens under the same parent.
+            bool dup_sib = false;
+            for (size_t i = 1u; i < tree.nodes.size(); ++i) {
+                if (tree.nodes[i].parent == best.parent_idx && tree.nodes[i].token == best.token) {
+                    dup_sib = true;
+                    break;
+                }
+            }
+            if (dup_sib) continue;
+
+            const int32_t cur_idx = static_cast<int32_t>(tree.nodes.size());
+            if (best.parent_idx >= 0 && static_cast<size_t>(best.parent_idx) < kMaxTreeNodes) {
+                if (++child_count[static_cast<size_t>(best.parent_idx)] > 1u) has_branch = true;
+            }
+            tree.nodes.push_back(TreeNode{best.token, best.parent_idx, best.step + 1u, 0u});
+            tree.q_rows.push_back(std::move(best.q_row));
+
+            if (tree.nodes.size() < max_nodes) {
+                push_children(cur_idx, best.token, best.step + 1u, best.cum_prob, best.is_primary);
+            }
+        }
+
+        tree.kind = has_branch ? TreeSplitKind::Priority : TreeSplitKind::Linear;
+        compute_tree_masks(tree);
+        return tree;
+    }
+
+    const bool split_d0 =
         cfg.tree_enabled && cap_drafts >= 2u && r0.p1 < cfg.tree_split_p && r0.p2 >= cfg.tree_min_p2 &&
         r0.id2 >= 0 && r0.id2 != r0.id1;
 

@@ -37,6 +37,7 @@
 #include "banz_dsv41_mhc_pre_fused.hpp"
 #include "banz_dsv41_mme_attn.hpp"
 #include "banz_dsv41_mme_idx.hpp"
+#include "banz_dsv41_mme_indexer.hpp"
 #include "banz_dsv41_meta_batch.hpp"
 #include "banz_dsv41_mtp.hpp"
 #include "banz_dsv41_roce_fp32.hpp"
@@ -1229,10 +1230,83 @@ struct DdStagedHookChain {
     uint64_t                                 last_use = 0ULL;
 };
 
-struct DdHookChainCache {
-    static constexpr size_t kMaxChains = 192u; // ~20 chains per bucket step; LRU beyond that
+enum class DdHookKind : uint8_t {
+    kEmbed       = 0u,
+    kEngram      = 1u,
+    kKvPre       = 2u,
+    kKvPost      = 3u,
+    kAfterFull   = 4u,
+    kAfterSkipLm = 5u,
+    kTargetTap   = 6u,
+};
 
-    std::unordered_map<uint64_t, DdStagedHookChain> chains;           // Keyed by the op-list hash
+struct DdDirectHookKey {
+    uint64_t bind_key    = 0ULL;
+    uint64_t extra_va    = 0ULL;
+    uint32_t bucket_rows = 0u;
+    uint32_t layer_idx   = 0u;
+    uint32_t s_act       = 0u;
+    uint8_t  kind        = 0u;
+    uint8_t  flags       = 0u;
+
+    bool operator==(const DdDirectHookKey& o) const noexcept {
+        return bind_key == o.bind_key && extra_va == o.extra_va &&
+               bucket_rows == o.bucket_rows && layer_idx == o.layer_idx &&
+               s_act == o.s_act && kind == o.kind && flags == o.flags;
+    }
+};
+
+struct DdDirectHookKeyHash {
+    size_t operator()(const DdDirectHookKey& k) const noexcept {
+        uint64_t h = 14695981039346656037ULL;
+        auto mix = [&](uint64_t v) noexcept {
+            h ^= v;
+            h *= 1099511628211ULL;
+        };
+        mix(k.bind_key);
+        mix(k.extra_va);
+        mix((uint64_t(k.bucket_rows) << 32u) | uint64_t(k.layer_idx));
+        mix((uint64_t(k.s_act) << 16u) | (uint64_t(k.kind) << 8u) | uint64_t(k.flags));
+        return static_cast<size_t>(h);
+    }
+};
+
+struct DdBucketKvLayerIndex {
+    std::vector<const banz::OpDispatchRecord*> pre_full;
+    std::vector<const banz::OpDispatchRecord*> pre_skip;
+    const banz::OpDispatchRecord*              ar_rec        = nullptr;
+    uint64_t                                   ar_full_va    = 0ULL;
+    size_t                                     ar_full_elems = 0u;
+    bool                                       ar_full_valid = false;
+    std::vector<const banz::OpDispatchRecord*> post_full;
+    std::vector<const banz::OpDispatchRecord*> post_skip;
+};
+
+struct DdBucketEngramLayerIndex {
+    const banz::OpDispatchRecord* wkv_op  = nullptr;
+    const banz::OpDispatchRecord* gate_op = nullptr;
+};
+
+struct DdBucketHookIndex {
+    uint64_t                                               bind_key      = 0ULL;
+    uint64_t                                               arena_va      = 0ULL;
+    const banz::OpDispatchRecord*                          trace_data    = nullptr;
+    size_t                                                 trace_size    = 0u;
+    uint64_t                                               step_hc_va    = 0ULL;
+    bool                                                   has_step_hc   = false;
+    std::vector<const act::PlannedBuffer*>                 step_in_bufs;
+    std::vector<const banz::OpDispatchRecord*>             emb_ops;
+    std::unordered_map<uint32_t, DdBucketEngramLayerIndex> engram_layers;
+    std::vector<DdBucketKvLayerIndex>                      kv_layers;
+    const banz::OpDispatchRecord*                          final_norm_op = nullptr;
+    const banz::OpDispatchRecord*                          lm_head_op    = nullptr;
+};
+
+struct DdHookChainCache {
+    static constexpr size_t kMaxChains = 256u; // ~20 chains per bucket step; LRU beyond that
+
+    std::unordered_map<uint64_t, DdStagedHookChain>                        chains;      // Keyed by op-list hash
+    std::unordered_map<DdDirectHookKey, DdStagedHookChain*, DdDirectHookKeyHash> direct_map; // O(1) per-hook lookup
     uint64_t                                        epoch       = 0ULL; // Kernel epoch the images were built for
     uint64_t                                        tick        = 0ULL;
     uint64_t                                        hits        = 0ULL;
@@ -1243,6 +1317,7 @@ struct DdHookChainCache {
         if (dev.is_open()) {
             for (auto& kv : chains) dev.free_prepared_chain(kv.second.chain);
         }
+        direct_map.clear();
         chains.clear();
         pool_closed = false;
     }
@@ -1259,22 +1334,112 @@ struct DirectDecodeLiveRuntime {
     std::unordered_map<uint64_t, ::ge::MmeDescriptorTemplate> aux_bf16_tmpls;
     std::unordered_map<uint32_t, uint64_t>                    paged_bucket_epoch;
     DdHookChainCache                  hook_chains;
+    std::unordered_map<uint32_t, DdBucketHookIndex>           bucket_hook_indices;
+    std::vector<ct::Card::PutSlice>                           hook_put_slices;
     uint64_t                          route_abi_epoch     = 0ULL; // Kernel epoch `dev_route_meta[2]` was cleared for
     ::ge::HbmAlloc                    vmoe_scratch{};                 // Inline Vector-MoE plan + `mid` slab
     bool                              vmoe_on             = false;    // BANZ_DSV41_DD_VMOE attached to a bucket
     bool                              vmoe_logged         = false;    // `[DIRECT] vmoe=on` printed for its first launch
+    ::ge::HbmAlloc                    vmoe_a2_scratch{};              // VMoE A2 split two-ELF plan + `mid` slab
+    dw::DirectDecodeKernelEntry       vmoe_a2_unpack_kern{};          // A2-native FP8 SRAM unpacker for backbone CompactMoE
+    bool                              vmoe_a2_on          = false;    // BANZ_DSV41_DD_VMOE_A2 attached to a bucket
+    bool                              vmoe_a2_logged      = false;    // `[DIRECT] vmoe_a2=on` printed for its first launch
+    ::ge::HbmAlloc                    shared_tp4_slab{};              // TP4-sharded shared expert FP8 weights + scales (~338 MiB)
+    bool                              shared_tp4_on       = false;    // BANZ_DSV41_DD_SHARED_TP4 active
+    ::ge::HbmAlloc                    tp4_pp_slab{};                  // TP4 SRAM Ping-Pong MoE workspace tensors (~5.05 MiB global_hbm)
+    void*                             tp4_pp_qman_scal_buf  = nullptr; // 64 KiB dynamic HBM QMAN buffer in hbm_shared (matches mme_exec_dev_va hi32)
+    ::ge::ChainSlabAllocator::Block   tp4_pp_qman_slab_blk{};          // ChainSlabAllocator block if hbm_shared_pool_ fell back to chain_slab_
+    uint64_t                          tp4_pp_qman_dev_va    = 0ULL;    // 256B-aligned VA in hbm_shared (recipe_base[1])
+    uint32_t                          tp4_pp_qman_core_addr = 0u;
+    uint64_t                          tp4_pp_tok_active_va  = 0ULL;    // I32 [6] per-step active-token mask in HBM
+    bool                              tp4_pp_on             = false;   // BANZ_DSV41_DD_TP4_PINGPONG attached (rows <= 6)
+    bool                              tp4_pp_logged         = false;   // `[DIRECT] tp4_pingpong=on` printed once
+    ::ge::HbmAlloc                    ep4_pp_slab{};                  // EP4 SRAM Ping-Pong MoE workspace tensors (~7.43 MiB global_hbm)
+    void*                             ep4_pp_qman_scal_buf  = nullptr; // 192 KiB dynamic HBM QMAN buffer in hbm_shared (matches mme_exec_dev_va hi32)
+    ::ge::ChainSlabAllocator::Block   ep4_pp_qman_slab_blk{};          // ChainSlabAllocator block if hbm_shared_pool_ fell back to chain_slab_
+    uint64_t                          ep4_pp_qman_dev_va    = 0ULL;    // 256B-aligned VA in hbm_shared (recipe_base[1])
+    uint32_t                          ep4_pp_qman_core_addr = 0u;
+    uint64_t                          ep4_pp_tok_active_va    = 0ULL;    // I32 [6] per-step active-token mask in HBM
+    uint64_t                          ep4_pp_overflow_flag_va = 0ULL;    // I32 [64] sticky overflow latch (1 if any layer n_act > k_sram)
+    bool                              ep4_pp_on               = false;   // BANZ_DSV41_DD_EP4_PINGPONG attached (rows <= 6)
+    bool                              ep4_pp_logged           = false;   // `[DIRECT] ep4_pingpong=on` printed once
+    ::ge::HbmAlloc                    ep4_pp_fb_cfg_slab{};              // Optional wider k_sram fallback cfg_u32[256] (4 KiB)
+    void*                             ep4_pp_fb_qman_scal_buf  = nullptr; // Optional wider k_sram fallback dynamic HBM QMAN
+    ::ge::ChainSlabAllocator::Block   ep4_pp_fb_qman_slab_blk{};
+    uint64_t                          ep4_pp_fb_qman_dev_va    = 0ULL;
+    uint32_t                          ep4_pp_fb_qman_core_addr = 0u;
+    bool                              ep4_pp_fb_on             = false;
+    uint32_t                          mme_attn_keys_per_row = 0u;     // Planned keys_per_row for BANZ_DSV41_DD_MME_ATTN
+    std::vector<int32_t>              mme_attn_pb_host;               // Reusable host staging [rows * keys]
+    std::vector<int32_t>              mme_attn_sl_host;               // Reusable host staging [rows * keys]
+    std::vector<uint32_t>             mme_attn_mask_host;             // Reusable host staging [rows * (keys / 32)]
+    std::vector<int32_t>              mme_attn_idx_tmp;               // D2H scratch for on-card indexer sparse list
 
     void clear(::ge::DirectScalCard& dev, dw::DirectDecodeEngine& eng) noexcept {
         eng.clear();
         hook_chains.clear(dev);
+        bucket_hook_indices.clear();
+        hook_put_slices.clear();
         route_abi_epoch = 0ULL;
         fp8_scales.clear(dev);
         aux_bf16_tmpls.clear();
         paged_bucket_epoch.clear();
+        mme_attn_keys_per_row = 0u;
+        mme_attn_pb_host.clear();
+        mme_attn_sl_host.clear();
+        mme_attn_mask_host.clear();
+        mme_attn_idx_tmp.clear();
         if (dev.is_open() && vmoe_scratch.valid()) dev.free_hbm(vmoe_scratch);
         vmoe_scratch = {};
         vmoe_on      = false;
         vmoe_logged  = false;
+        if (dev.is_open() && vmoe_a2_scratch.valid()) dev.free_hbm(vmoe_a2_scratch);
+        vmoe_a2_scratch     = {};
+        vmoe_a2_unpack_kern = {};
+        vmoe_a2_on          = false;
+        vmoe_a2_logged      = false;
+        if (dev.is_open() && shared_tp4_slab.valid()) dev.free_hbm(shared_tp4_slab);
+        shared_tp4_slab = {};
+        shared_tp4_on   = false;
+        if (dev.is_open()) {
+            if (tp4_pp_qman_scal_buf != nullptr || tp4_pp_qman_slab_blk.valid()) {
+                dev.free_hbm_shared_qman(tp4_pp_qman_scal_buf, tp4_pp_qman_slab_blk);
+            }
+            if (tp4_pp_slab.valid()) dev.free_hbm(tp4_pp_slab);
+        }
+        tp4_pp_slab           = {};
+        tp4_pp_qman_scal_buf  = nullptr;
+        tp4_pp_qman_slab_blk  = {};
+        tp4_pp_qman_dev_va    = 0ULL;
+        tp4_pp_qman_core_addr = 0u;
+        tp4_pp_tok_active_va  = 0ULL;
+        tp4_pp_on             = false;
+        tp4_pp_logged         = false;
+        if (dev.is_open()) {
+            if (ep4_pp_qman_scal_buf != nullptr || ep4_pp_qman_slab_blk.valid()) {
+                dev.free_hbm_shared_qman(ep4_pp_qman_scal_buf, ep4_pp_qman_slab_blk);
+            }
+            if (ep4_pp_slab.valid()) dev.free_hbm(ep4_pp_slab);
+            if (ep4_pp_fb_qman_scal_buf != nullptr || ep4_pp_fb_qman_slab_blk.valid()) {
+                dev.free_hbm_shared_qman(ep4_pp_fb_qman_scal_buf, ep4_pp_fb_qman_slab_blk);
+            }
+            if (ep4_pp_fb_cfg_slab.valid()) dev.free_hbm(ep4_pp_fb_cfg_slab);
+        }
+        ep4_pp_slab             = {};
+        ep4_pp_qman_scal_buf    = nullptr;
+        ep4_pp_qman_slab_blk    = {};
+        ep4_pp_qman_dev_va      = 0ULL;
+        ep4_pp_qman_core_addr   = 0u;
+        ep4_pp_tok_active_va    = 0ULL;
+        ep4_pp_overflow_flag_va = 0ULL;
+        ep4_pp_on               = false;
+        ep4_pp_logged           = false;
+        ep4_pp_fb_cfg_slab      = {};
+        ep4_pp_fb_qman_scal_buf = nullptr;
+        ep4_pp_fb_qman_slab_blk = {};
+        ep4_pp_fb_qman_dev_va   = 0ULL;
+        ep4_pp_fb_qman_core_addr = 0u;
+        ep4_pp_fb_on            = false;
         if (dev.is_open()) {
             if (ws_slab.valid()) dev.free_hbm(ws_slab);
             for (auto& k : loaded_kernels) {
@@ -1299,20 +1464,61 @@ struct DirectDecodeLiveRuntime {
 };
 
 struct DirectMtpLiveRuntime {
-    bool                            ready      = false;
+    bool                            ready               = false;
     ::ge::HbmAlloc                  ws_slab{};
+    dw::MoeChanScaleTable           fp8_scales{};
     std::vector<dw::RoceFp32Kernel> loaded_kernels;
+    void*                           host_mailbox_ptr    = nullptr;
+    uint64_t                        host_mailbox_dev_va = 0ULL;
+    size_t                          host_mailbox_bytes  = 0u;
+    uint64_t                        commit_tap_va[2]    = {0ULL, 0ULL};
+    uint64_t                        commit_pos_va[2]    = {0ULL, 0ULL};
+    uint64_t                        commit_slots_va[2]  = {0ULL, 0ULL};
+    uint32_t                        commit_buf_idx      = 0u;
+    uint32_t                        commit_inflight     = 0u;
+    std::vector<uint16_t>           scratch_tap;
+    std::vector<int32_t>            scratch_tok;
+    std::vector<int32_t>            scratch_pos;
+    std::vector<int32_t>            scratch_slots;
+    std::vector<uint16_t>           scratch_win_mask;
+    std::vector<float>              scratch_pre_mix;
 
     void clear(::ge::DirectScalCard& dev, dw::direct_mtp::DirectMtpEngine& eng) noexcept {
         eng.clear();
+        fp8_scales.clear(dev);
         if (dev.is_open()) {
             if (ws_slab.valid()) dev.free_hbm(ws_slab);
             for (auto& k : loaded_kernels) {
                 if (k.text_alloc.valid()) dev.free_hbm(k.text_alloc);
             }
+            if (host_mailbox_dev_va != 0ULL) {
+                dev.unmap_host(host_mailbox_dev_va);
+            }
         }
         ws_slab = {};
         loaded_kernels.clear();
+        host_mailbox_dev_va = 0ULL;
+#if defined(__linux__)
+        if (host_mailbox_ptr != nullptr && host_mailbox_bytes > 0u) {
+            ::munmap(host_mailbox_ptr, host_mailbox_bytes);
+        }
+#endif
+        host_mailbox_ptr   = nullptr;
+        host_mailbox_bytes = 0u;
+        commit_tap_va[0]   = 0ULL;
+        commit_tap_va[1]   = 0ULL;
+        commit_pos_va[0]   = 0ULL;
+        commit_pos_va[1]   = 0ULL;
+        commit_slots_va[0] = 0ULL;
+        commit_slots_va[1] = 0ULL;
+        commit_buf_idx     = 0u;
+        commit_inflight    = 0u;
+        scratch_tap.clear();
+        scratch_tok.clear();
+        scratch_pos.clear();
+        scratch_slots.clear();
+        scratch_win_mask.clear();
+        scratch_pre_mix.clear();
         ready = false;
     }
 };
@@ -1354,6 +1560,37 @@ struct Tp4MoeLiveRuntime {
     }
 };
 
+struct SharedEngramState;
+
+struct AsyncEngramH2dSlot {
+    std::shared_ptr<SharedEngramState> st; // non-null only while background CPU gather is running
+    uint64_t key       = 0ULL;
+    uint64_t gen       = 0ULL;
+    uint64_t dst_off   = 0ULL;
+    uint64_t src_va    = 0ULL;
+    size_t   nbytes    = 0u;
+    uint32_t rank      = 0u;
+    bool     is_l14    = false;
+    bool     has_l14   = false;
+    bool     armed     = false;
+    bool     cpu_ready = false;
+    bool     submitted = false;
+    bool     completed = false;
+    uint64_t pdma_tgt  = 0ULL;
+
+    void reset() noexcept {
+        st.reset();
+        key = gen = dst_off = src_va = pdma_tgt = 0ULL;
+        nbytes = 0u;
+        armed = cpu_ready = submitted = completed = false;
+    }
+};
+
+struct Rank;
+inline bool async_engram_try_submit(Rank& r, AsyncEngramH2dSlot& slot, uint64_t arena_va, std::string* err);
+inline bool async_engram_finish(Rank& r, AsyncEngramH2dSlot& slot, uint64_t arena_va, std::string* err);
+inline void async_engram_drain_all(Rank& r) noexcept;
+
 struct Rank {
     Rank() = default;
     Rank(const Rank&)            = delete;
@@ -1370,6 +1607,7 @@ struct Rank {
         direct_decode_live.clear(card.dev(), direct_decode);
         tp4_moe_live.clear(card.dev());
         mme_idx.clear(card.dev());
+        mme_indexer.clear(card.dev());
         mme_attn.clear(card.dev());
         kv_prep_fused.clear(card.dev());
         mhc_pre_fused.clear(card.dev());
@@ -1486,6 +1724,7 @@ struct Rank {
     dw::SharedMidFusedCache               shared_mid_fused; // fused shared-expert rescale+SwiGLU/Q32+FP8 quant (BANZ_DSV41_SHARED_MID_FUSED=1)
     dw::MmeAttnCache                      mme_attn;     // cached MME FlashAttention chains (prefill)
     dw::MmeIdxCache                       mme_idx;      // cached FP8 MME DSA indexer chains (prefill)
+    dw::MmeIndexerCache                   mme_indexer;  // opt-in exact BF16 MME DSA indexer (BANZ_DSV41_MME_INDEXER=1)
     std::unordered_map<uint64_t, AsyncFfnArPlan> async_ffn_ar_plans; // per-arena async ffn_allreduce map
     PrefillArBf16Cache                           prefill_ar_bf16;    // opt-in prefill BF16 ffn_allreduce staging
     struct DirectRxReduceCache {
@@ -1520,9 +1759,15 @@ struct Rank {
     bool                                  shared_eg_map_fail = false;
     void (*shared_engram_join_hook)(const void*) = nullptr;
     std::unordered_map<std::string, uint64_t> step_in_dev_va;     // optional zero-copy dev VA overrides for fill_inputs
+    AsyncEngramH2dSlot                        async_eg_l1;        // async PDMA H2D overlap state for L1.eg_rows
+    AsyncEngramH2dSlot                        async_eg_l14;       // async PDMA H2D overlap state for L14.eg_rows
     std::function<bool(uint64_t, std::string*)> deferred_l1_hook;  // optional mid-step L1.eg_rows H2D hook after L0
     std::function<bool(uint64_t, std::string*)> deferred_l14_hook; // optional mid-step L14.eg_rows H2D hook after L13
     std::unordered_map<SlimLmHeadKey, ::ge::MmeDescriptorTemplate, SlimLmHeadKeyHash> slim_lm_head_tmpls;
+    const banz::OpDispatchRecord*             engram_ar_trace_data = nullptr;
+    size_t                                    engram_ar_trace_size = 0u;
+    bool                                      engram_has_l0_ar     = false;
+    bool                                      engram_has_l13_ar    = false;
 };
 
 // Chat slots of a rank's KV room (Config::max_slots, at least 1).
@@ -1548,10 +1793,17 @@ inline bool prefill_chunk(uint32_t& out, std::string& err) {
 }
 
 // Window ring rows of every sink layer: with the read split (mla_dsa_attn_decode_sink_bf16 reads window keys from the
-// ring at row p mod ring) the window plus one chunk, so no row of a chunk overwrites a key an earlier row of it still
-// reads; without it the window itself (the reader takes ring rows as list entries p mod window).
+// ring at row p mod ring) the window plus one chunk (or the CP4 per-rank macro-chunk when BANZ_DSV41_CP4_PREFILL=1),
+// so no row of a chunk overwrites a key an earlier row of it still reads; without it the window itself.
 inline uint32_t ring_rows(const Rank& r) {
-    return r.cfg->split ? kWindow + r.chunk : kWindow;
+    if (!r.cfg->split) return kWindow;
+    uint32_t room = r.chunk;
+    if (dw::cp4_prefill_on() && r.cfg->world == dw::kCp4WorldSize) {
+        const uint32_t cp4_tp = std::min<uint32_t>(
+            std::min<uint32_t>(dw::cp4_max_tp_per_rank(), dw::kCp4MaxTpPerRank), r.max_bucket);
+        room = std::max(room, cp4_tp);
+    }
+    return kWindow + room;
 }
 
 // Compressor tail rows a chat slot: room for a chunk from an unaligned start (banz_dsv41_csa_pool_f32 needs
@@ -1796,7 +2048,13 @@ inline bool alloc_indexer(Rank& r, std::string& err) {
 // The compressor tails of every chat slot: one tail of S x slots rows (S = tail_rows) is the same bytes as slots tails
 // of S rows, slot-major ({W, S, 1, C}), so the card tool's one slot allocation serves; page_slots sets C.
 inline bool alloc_slot_tails(Rank& r, std::string& err) {
-    const uint32_t rows = tail_rows(r.chunk);
+    uint32_t tail_chunk = r.chunk;
+    if (dw::cp4_prefill_on() && r.cfg->world == dw::kCp4WorldSize) {
+        const uint32_t cp4_tp = std::min<uint32_t>(
+            std::min<uint32_t>(dw::cp4_max_tp_per_rank(), dw::kCp4MaxTpPerRank), r.max_bucket);
+        tail_chunk = std::max(tail_chunk, cp4_tp);
+    }
+    const uint32_t rows = tail_rows(tail_chunk);
     if (!ct::alloc_tails(r.card, r.driver.graph(), rows * slots_of(r), r.views.tails, err)) return false;
     for (dw::CompressorTailsVa& t : r.views.tails) t.ring = rows;
     return true;
@@ -2410,10 +2668,11 @@ inline void open_roce_fp32(Rank& r, bool setup_ok) {
                 if (r.rank == 0u) {
                     std::fprintf(stderr,
                                  "[INFO] dsv41 roce_ksob: enabled in-chain HW kSob RoCEv2 AllReduce "
-                                 "(tx_sync=%d async=%d tx_stage=%d rs_ag_cache=%d bf16_wire=%d min_bytes=%zu no_host_wait_max_bytes=%zu)\n",
+                                 "(tx_sync=%d async=%d tx_stage=%d rs_ag_cache=%d bf16_wire=%d small_ring128=%d min_bytes=%zu no_host_wait_max_bytes=%zu)\n",
                                  dw::roce_ksob_tx_sync_on() ? 1 : 0, dw::roce_ksob_async_on() ? 1 : 0,
                                  r.roce_ksob.tx_stage_enabled() ? 1 : 0, r.roce_ksob.rs_ag_dst_cache_enabled() ? 1 : 0,
                                  r.roce_ksob.bf16_wire_ready() ? 1 : 0,
+                                 r.roce_ksob.small_ring128_active() ? 1 : 0,
                                  roce_ksob_min_bytes(), r.roce_ksob.no_host_wait_max_bytes());
                 }
             } else if (r.rank == 0u) {
@@ -2624,12 +2883,12 @@ inline void init_cp4_prefill(Rank& r, bool setup_ok) {
     const auto& spec = r.driver.graph().spec();
     const dw::Cp4ModelDims dims = build_cp4_dims_from_spec(spec, r);
     dw::Cp4Config cfg = dw::Cp4Config::from_env();
-    // Clamp max_tp_per_rank to min(2048, r.max_bucket, r.chunk) aligned to 64 so window rings never wrap.
-    const uint32_t max_b = std::min<uint32_t>(dw::kCp4DefaultMaxTp, std::min<uint32_t>(r.max_bucket, r.chunk));
-    const uint32_t clamped_tp = (max_b / dw::kCp4ShardAlignTokens) * dw::kCp4ShardAlignTokens;
+    // Resolve max_tp_per_rank from requested cap, largest row bucket, and window-ring headroom (2176 => full 2048).
+    const uint32_t clamped_tp = dw::resolve_cp4_max_tp_per_rank(
+        cfg.max_tp_per_rank, r.max_bucket, ring_rows(r), dims.sliding_window);
     if (clamped_tp < dw::kCp4ShardAlignTokens) {
         local_ok = false;
-        if (why.empty()) why = "r.chunk / r.max_bucket < 64";
+        if (why.empty()) why = "ring_rows / r.max_bucket too small for CP4 shard alignment (64)";
     } else {
         cfg.max_tp_per_rank = clamped_tp;
     }
@@ -2895,6 +3154,359 @@ inline void attach_direct_decode_vmoe(Rank& r, const dw::DirectDecodeDims& dims,
     log_direct_decode_vmoe_off(r, b.layout.name(), why);
 }
 
+inline void log_direct_decode_vmoe_a2_off(const Rank& r, const std::string& why) {
+    if (r.rank != 0u) return;
+    std::fprintf(stderr, "[DIRECT] vmoe_a2=off reason=%s\n", why.c_str());
+}
+
+// Boot-time in-place MXFP4 -> VMoE "A2" weight repack + split two-ELF attachment (`BANZ_DSV41_DD_VMOE_A2=1`).
+// Repacks all 40 layers' EP4 routed expert weights IN-PLACE (0 extra weight HBM) only after verifying
+// every kernel, weight window, and scratch buffer is valid.
+inline void attach_direct_decode_vmoe_a2(Rank& r,
+                                         const dw::DirectDecodeDims& dims,
+                                         const std::vector<dw::DirectDecodeLayerWeights>& layers,
+                                         dw::DirectDecodeVmoeA2Binding b) {
+    namespace dag = dw::detail_dag;
+    std::string why;
+    if (dims.moe_tp_sharded || dims.hidden_size != dw::kDdVmoeA2W13K ||
+        dims.rank_moe_inter() != dw::kDdVmoeA2W2K) {
+        log_direct_decode_vmoe_a2_off(r, "requires EP4 MoE pack (H=5120, I_rank=2304)");
+        return;
+    }
+    if (!b.kernels_loaded() || !b.repack_a2.valid() || !b.unpack_sram_a2.valid()) {
+        log_direct_decode_vmoe_a2_off(
+            r, "missing VMoE A2 ELFs (active_plan / repack_a2 / unpack_sram_f8_a2 / vmoe_a2_m0 / vmoe_a2_m1)");
+        return;
+    }
+    b.layers.resize(dims.num_layers);
+    bool ok = true;
+    for (uint32_t li = 0u; ok && li < dims.num_layers; ++li) {
+        ok = dag::build_vmoe_ep4_layer_weights(layers[li], dims, b.layers[li], &why);
+    }
+    if (ok) {
+        const uint64_t bytes =
+            dag::dd_vmoe_scratch_bytes(dw::DdVmoeLayout::ep4(dims), dw::kDdVmoeA2MaxRows, dims.topk);
+        r.direct_decode_live.vmoe_a2_scratch = r.card.dev().alloc_hbm(bytes, &why);
+        ok = r.direct_decode_live.vmoe_a2_scratch.valid() &&
+             zero_device(r, r.direct_decode_live.vmoe_a2_scratch.dev_va, bytes, why);
+        b.scratch_va    = r.direct_decode_live.vmoe_a2_scratch.dev_va;
+        b.scratch_bytes = bytes;
+    }
+    // Verify at least one eligible prepared bucket + collapse kernel BEFORE mutating HBM weights in-place.
+    if (ok) {
+        bool has_eligible = false;
+        for (uint32_t cand : dw::kDirectDecodeSupportedBuckets) {
+            if (cand > dw::kDdVmoeA2MaxRows) continue;
+            const auto* bs = r.direct_decode.bucket_state(cand);
+            const auto* mb = r.direct_decode.mme_bank(cand);
+            if (bs != nullptr && bs->ready && mb != nullptr && bs->attn_sram.ffn_x_q32 != 0ULL &&
+                !bs->tp4_pp_ready && !bs->ep4_pp_ready && !bs->vmoe_ready) {
+                has_eligible = true;
+                break;
+            }
+        }
+        if (!has_eligible || !r.direct_decode.kernels().hc_norm_q32.valid()) {
+            ok  = false;
+            why = !has_eligible ? "no eligible prepared bucket R<=16 with ffn_x_q32"
+                                : "banz_dsv4_hc_norm_q32_bf16.o required for VMoE A2";
+        }
+    }
+    // Boot-time in-place repack of all 40 layers' routed expert weights (SWZ-0x100 -> A2).
+    if (ok) {
+        const uint32_t n_tpc = r.card.dev().chain_num_tpc();
+        for (uint32_t li = 0u; ok && li < dims.num_layers; ++li) {
+            const auto p_up = dag::make_vmoe_a2_repack_launch(b.repack_a2, b.layers[li].up_w, true, n_tpc);
+            const auto p_dn = dag::make_vmoe_a2_repack_launch(b.repack_a2, b.layers[li].dn_w, true, n_tpc);
+            if (!r.card.dev().launch_tpc_sync(p_up, nullptr, &why) ||
+                !r.card.dev().launch_tpc_sync(p_dn, nullptr, &why)) {
+                ok = false;
+                why = "in-place A2 repack failed at L" + std::to_string(li) + ": " + why;
+            }
+        }
+        b.repacked_in_place = ok;
+    }
+    ok = ok && r.direct_decode.attach_vmoe_a2(b, &why);
+    r.direct_decode_live.vmoe_a2_on = ok;
+    if (ok) {
+        // Unified A2 weight compatibility: bind A2-native FP8 SRAM unpacker for backbone CompactMoE
+        // (`b=8..2048` prefill/decode) AND A2 split M0/M1 for backbone `r.vmoe` (`b=1, 5`), leaving
+        // MTP (`r.mtp_compact_moe` / `r.mtp_vmoe`) untouched on SWZ-0x100!
+        r.direct_decode_live.vmoe_a2_unpack_kern = b.unpack_sram_a2;
+        if (dw::compact_moe_mme_on() && dw::fp8_moe_mme_on()) {
+            std::string ign;
+            (void)r.compact_moe.fp8_scales.ensure_kernels(r.card.dev(), r.driver, r.cfg->elfs, &ign);
+            r.compact_moe.fp8_scales.unpack_va        = b.unpack_sram_a2.hbm_va;
+            r.compact_moe.fp8_scales.unpack_hash      = b.unpack_sram_a2.code_hash;
+            r.compact_moe.fp8_scales.unpack_small_vlm = b.unpack_sram_a2.small_vlm;
+        }
+        r.vmoe.enable_a2_mode(b.vmoe_a2_m0.hbm_va, b.vmoe_a2_m0.code_hash, b.vmoe_a2_m0.small_vlm,
+                              b.vmoe_a2_m1.hbm_va, b.vmoe_a2_m1.code_hash, b.vmoe_a2_m1.small_vlm);
+        if (r.rank == 0u) {
+            std::fprintf(stderr,
+                         "[INFO] dsv41 vmoe_a2: attached (EP4 3-VPU-op split M0/M1 + unified A2 CompactMoE/b1, "
+                         "R<=%u, repacked_40L_inplace=1, scratch=%.2f MiB)\n",
+                         dw::kDdVmoeA2MaxRows, double(b.scratch_bytes) / double(1ULL << 20u));
+        }
+        return;
+    }
+    if (r.direct_decode_live.vmoe_a2_scratch.valid()) r.card.dev().free_hbm(r.direct_decode_live.vmoe_a2_scratch);
+    r.direct_decode_live.vmoe_a2_scratch = {};
+    log_direct_decode_vmoe_a2_off(r, why);
+}
+
+inline void log_direct_decode_tp4_pp_off(const Rank& r, const std::string& why) {
+    if (r.rank != 0u) return;
+    std::fprintf(stderr, "[DIRECT] tp4_pingpong=off reason=%s\n", why.c_str());
+}
+
+// Allocates the ~5.05 MiB global_hbm workspace slab + 64 KiB hbm_shared dynamic QMAN buffer
+// (matching `mme_exec_dev_va` hi32 for `recipe_base[1]`), builds and uploads the static W13/W2 QMAN
+// stage headers + `cfg_u32[64]`, and attaches all 40 unbroken per-layer chains for `rows <= 6`.
+inline void attach_direct_decode_tp4_pingpong(Rank& r,
+                                              const dw::DirectDecodeDims& dims,
+                                              dw::Tp4PingPongKernels kernels) {
+    std::string why;
+    if (!dims.moe_tp_sharded || dims.rank_moe_inter() != dw::kTp4PingPongInter ||
+        dims.rank_experts() != dw::kTp4PingPongExperts) {
+        log_direct_decode_tp4_pp_off(r, "requires TP4-sharded MoE pack (I_rank=576, E=384)");
+        return;
+    }
+    if (!kernels.complete()) {
+        log_direct_decode_tp4_pp_off(
+            r, "missing Phase 2 ELFs (pack_qman / deq_tp4_batched_f8 / sram_swiglu_f8 / mme_reduce_f8)");
+        return;
+    }
+    const dw::DirectDecodeBucketState* bs = r.direct_decode.bucket_state(dw::kTp4PingPongMaxRows);
+    const dw::DirectDecodeMmeBank*     mb = r.direct_decode.mme_bank(dw::kTp4PingPongMaxRows);
+    if (bs == nullptr || !bs->ready || mb == nullptr || !mb->moe_cap8_ready()) {
+        log_direct_decode_tp4_pp_off(r, "bucket R=6 or cap=8 MME templates not prepared");
+        return;
+    }
+
+    dw::DirectDecodeTp4PingPongBinding bind{};
+    bind.kernels = std::move(kernels);
+    // Keep ~5.05 MiB workspace tensors in global_hbm and allocate ONLY the 64 KiB qman_hbm in hbm_shared
+    // so recipe_base[0] (mme_exec_dev_va) and recipe_base[1] (qman_hbm_va) share exact hi32 (CQ_PTR_HI_4).
+    const dw::Tp4PingPongWorkspaceLayout lay =
+        dw::Tp4PingPongWorkspaceLayout::compute(bs->rows, /*include_qman_in_slab=*/false);
+
+    bool ok = dw::Tp4PingPongSramLayout::build(r.card.dev().sram_base_addr(),
+                                               r.card.dev().sram_size_bytes(),
+                                               bs->attn_sram, bind.sram, &why);
+    if (ok) {
+        r.direct_decode_live.tp4_pp_slab = r.card.dev().alloc_hbm(lay.total_bytes, &why);
+        ok = r.direct_decode_live.tp4_pp_slab.valid();
+    }
+    if (ok) {
+        ok = r.card.dev().alloc_hbm_shared_qman(dw::kTp4PingPongQmanCapBytes,
+                                                r.direct_decode_live.tp4_pp_qman_scal_buf,
+                                                r.direct_decode_live.tp4_pp_qman_slab_blk,
+                                                r.direct_decode_live.tp4_pp_qman_dev_va,
+                                                r.direct_decode_live.tp4_pp_qman_core_addr,
+                                                &why);
+    }
+    if (ok) {
+        bind.ws = lay.bind(r.direct_decode_live.tp4_pp_slab.dev_va, /*with_tok_active=*/true,
+                           r.direct_decode_live.tp4_pp_qman_dev_va);
+        ok = dw::Tp4PingPongQmanPlan::build(mb->moe_w13_cap8, mb->moe_w2_cap8,
+                                            bind.ws, bind.sram, bind.plan, &why);
+    }
+    if (ok) {
+        ok = zero_device(r, r.direct_decode_live.tp4_pp_slab.dev_va, lay.total_bytes, why) &&
+             zero_device(r, bind.ws.qman_hbm_va, bind.ws.qman_hbm_bytes, why) &&
+             r.card.put(bind.ws.qman_hbm_va, bind.plan.qman_init_bytes.data(),
+                        bind.plan.qman_init_bytes.size(), why) &&
+             r.card.put(bind.ws.cfg_u32_va, bind.plan.cfg_u32.data(),
+                        bind.plan.cfg_u32.size() * sizeof(uint32_t), why);
+    }
+    ok = ok && r.direct_decode.attach_tp4_pingpong(bind, &why);
+    r.direct_decode_live.tp4_pp_on            = ok;
+    r.direct_decode_live.tp4_pp_tok_active_va = ok ? bind.ws.tok_active_va : 0ULL;
+    if (ok) {
+        if (r.rank == 0u) {
+            const uint64_t mme_base0_va =
+                (!bs->tp4_pp_chains.empty()) ? bs->tp4_pp_chains[0].prepared.mme_exec_dev_va : 0ULL;
+            std::fprintf(stderr,
+                         "[INFO] dsv41 tp4_pingpong: attached (R<=%u, hbm=%.2f MiB, qman=%zu B, "
+                         "sram_disjoint=%d, mme_base0_hi32=0x%08x recipe_base1=0x%llx)\n",
+                         dw::kTp4PingPongMaxRows,
+                         double(lay.total_bytes) / double(1ULL << 20u),
+                         bind.plan.qman_init_bytes.size(),
+                         bind.sram.disjoint_from_attn ? 1 : 0,
+                         static_cast<unsigned int>(mme_base0_va >> 32u),
+                         static_cast<unsigned long long>(bind.ws.qman_hbm_va));
+        }
+        return;
+    }
+    if (r.direct_decode_live.tp4_pp_qman_scal_buf != nullptr ||
+        r.direct_decode_live.tp4_pp_qman_slab_blk.valid()) {
+        r.card.dev().free_hbm_shared_qman(r.direct_decode_live.tp4_pp_qman_scal_buf,
+                                          r.direct_decode_live.tp4_pp_qman_slab_blk);
+    }
+    r.direct_decode_live.tp4_pp_qman_dev_va    = 0ULL;
+    r.direct_decode_live.tp4_pp_qman_core_addr = 0u;
+    if (r.direct_decode_live.tp4_pp_slab.valid()) r.card.dev().free_hbm(r.direct_decode_live.tp4_pp_slab);
+    r.direct_decode_live.tp4_pp_slab = {};
+    log_direct_decode_tp4_pp_off(r, why);
+}
+
+inline void log_direct_decode_ep4_pp_off(const Rank& r, const std::string& why) {
+    if (r.rank != 0u) return;
+    std::fprintf(stderr, "[DIRECT] ep4_pingpong=off reason=%s\n", why.c_str());
+}
+
+// Allocates the ~7.43 MiB global_hbm workspace slab + 192 KiB hbm_shared dynamic QMAN buffer
+// (matching `mme_exec_dev_va` hi32 for `recipe_base[1]`), builds and uploads the static W13/W2 QMAN
+// stage headers + `cfg_u32[256]`, and attaches all 40 unbroken per-layer chains for `rows <= 6`.
+inline void attach_direct_decode_ep4_pingpong(Rank& r,
+                                              const dw::DirectDecodeDims& dims,
+                                              dw::Ep4PingPongKernels kernels) {
+    std::string why;
+    if (dims.moe_tp_sharded || dims.rank_moe_inter() != dw::kEp4PingPongInter ||
+        dims.rank_experts() != dw::kEp4PingPongLocalExperts) {
+        log_direct_decode_ep4_pp_off(r, "requires EP4 MoE pack (I_rank=2304, E_local=96)");
+        return;
+    }
+    if (!kernels.complete()) {
+        log_direct_decode_ep4_pp_off(
+            r, "missing EP4 Ping-Pong ELFs (pack_qman / deq_ep4_batched_f8 / sram_swiglu_f8 / mme_reduce_f8)");
+        return;
+    }
+    const dw::DirectDecodeBucketState* bs = nullptr;
+    const dw::DirectDecodeMmeBank*     mb = nullptr;
+    for (uint32_t cand = dw::kEp4PingPongMaxRows; cand >= 1u; --cand) {
+        const dw::DirectDecodeBucketState* cand_bs = r.direct_decode.bucket_state(cand);
+        const dw::DirectDecodeMmeBank*     cand_mb = r.direct_decode.mme_bank(cand);
+        if (cand_bs != nullptr && cand_bs->ready && cand_mb != nullptr && cand_mb->moe_cap8_ready()) {
+            bs = cand_bs;
+            mb = cand_mb;
+            break;
+        }
+    }
+    if (bs == nullptr || mb == nullptr) {
+        log_direct_decode_ep4_pp_off(r, "no prepared bucket R<=6 with cap=8 MME templates");
+        return;
+    }
+
+    dw::DirectDecodeEp4PingPongBinding bind{};
+    bind.kernels = std::move(kernels);
+    const dw::Ep4PingPongWorkspaceLayout lay =
+        dw::Ep4PingPongWorkspaceLayout::compute(bs->rows, /*include_qman_in_slab=*/false);
+
+    bool ok = dw::Ep4PingPongSramLayout::build(r.card.dev().sram_base_addr(),
+                                               r.card.dev().sram_size_bytes(),
+                                               bs->attn_sram, bind.sram, &why);
+    if (ok) {
+        r.direct_decode_live.ep4_pp_slab = r.card.dev().alloc_hbm(lay.total_bytes, &why);
+        ok = r.direct_decode_live.ep4_pp_slab.valid();
+    }
+    if (ok) {
+        ok = r.card.dev().alloc_hbm_shared_qman(dw::kEp4PingPongQmanCapBytes,
+                                                r.direct_decode_live.ep4_pp_qman_scal_buf,
+                                                r.direct_decode_live.ep4_pp_qman_slab_blk,
+                                                r.direct_decode_live.ep4_pp_qman_dev_va,
+                                                r.direct_decode_live.ep4_pp_qman_core_addr,
+                                                &why);
+    }
+    if (ok) {
+        bind.ws = lay.bind(r.direct_decode_live.ep4_pp_slab.dev_va, /*with_tok_active=*/true,
+                           r.direct_decode_live.ep4_pp_qman_dev_va);
+        ok = dw::Ep4PingPongQmanPlan::build(mb->moe_w13_cap8, mb->moe_w2_cap8,
+                                            bind.ws, bind.sram, r.rank, bind.plan, &why, /*ep_strided=*/true);
+    }
+    if (ok) {
+        ok = zero_device(r, r.direct_decode_live.ep4_pp_slab.dev_va, lay.total_bytes, why) &&
+             zero_device(r, bind.ws.qman_hbm_va, bind.ws.qman_hbm_bytes, why) &&
+             r.card.put(bind.ws.qman_hbm_va, bind.plan.qman_init_bytes.data(),
+                        bind.plan.qman_init_bytes.size(), why) &&
+             r.card.put(bind.ws.cfg_u32_va, bind.plan.cfg_u32.data(),
+                        bind.plan.cfg_u32.size() * sizeof(uint32_t), why);
+    }
+    ok = ok && r.direct_decode.attach_ep4_pingpong(bind, &why);
+    r.direct_decode_live.ep4_pp_on               = ok;
+    r.direct_decode_live.ep4_pp_tok_active_va    = ok ? bind.ws.tok_active_va : 0ULL;
+    r.direct_decode_live.ep4_pp_overflow_flag_va = ok ? bind.ws.overflow_flag_va : 0ULL;
+    if (ok) {
+        // Optional overflow-safe dual-tier fallback (`BANZ_DSV41_DD_EP4_PP_FALLBACK_KSRAM=24` etc.).
+        const uint32_t fb_k = dw::ep4_pingpong_fallback_ksram(bind.plan.k_sram);
+        if (fb_k > bind.plan.k_sram) {
+            std::string fb_why;
+            bool fb_ok = true;
+            r.direct_decode_live.ep4_pp_fb_cfg_slab = r.card.dev().alloc_hbm(4096ULL, &fb_why);
+            fb_ok = r.direct_decode_live.ep4_pp_fb_cfg_slab.valid();
+            if (fb_ok) {
+                fb_ok = r.card.dev().alloc_hbm_shared_qman(dw::kEp4PingPongQmanCapBytes,
+                                                           r.direct_decode_live.ep4_pp_fb_qman_scal_buf,
+                                                           r.direct_decode_live.ep4_pp_fb_qman_slab_blk,
+                                                           r.direct_decode_live.ep4_pp_fb_qman_dev_va,
+                                                           r.direct_decode_live.ep4_pp_fb_qman_core_addr,
+                                                           &fb_why);
+            }
+            dw::DirectDecodeEp4PingPongBinding fb_bind = bind;
+            if (fb_ok) {
+                fb_bind.ws.qman_hbm_va = r.direct_decode_live.ep4_pp_fb_qman_dev_va;
+                fb_bind.ws.cfg_u32_va  = r.direct_decode_live.ep4_pp_fb_cfg_slab.dev_va;
+                fb_ok = dw::Ep4PingPongQmanPlan::build(mb->moe_w13_cap8, mb->moe_w2_cap8,
+                                                       fb_bind.ws, fb_bind.sram, r.rank, fb_bind.plan, &fb_why,
+                                                       /*ep_strided=*/true, dims.world_size, /*k_sram_override=*/fb_k);
+            }
+            if (fb_ok) {
+                fb_ok = zero_device(r, fb_bind.ws.qman_hbm_va, fb_bind.ws.qman_hbm_bytes, fb_why) &&
+                        r.card.put(fb_bind.ws.qman_hbm_va, fb_bind.plan.qman_init_bytes.data(),
+                                   fb_bind.plan.qman_init_bytes.size(), fb_why) &&
+                        r.card.put(fb_bind.ws.cfg_u32_va, fb_bind.plan.cfg_u32.data(),
+                                   fb_bind.plan.cfg_u32.size() * sizeof(uint32_t), fb_why) &&
+                        r.direct_decode.attach_ep4_pingpong_fallback(fb_bind, &fb_why);
+            }
+            r.direct_decode_live.ep4_pp_fb_on = fb_ok;
+            if (!fb_ok) {
+                if (r.direct_decode_live.ep4_pp_fb_qman_scal_buf != nullptr ||
+                    r.direct_decode_live.ep4_pp_fb_qman_slab_blk.valid()) {
+                    r.card.dev().free_hbm_shared_qman(r.direct_decode_live.ep4_pp_fb_qman_scal_buf,
+                                                      r.direct_decode_live.ep4_pp_fb_qman_slab_blk);
+                }
+                r.direct_decode_live.ep4_pp_fb_qman_dev_va    = 0ULL;
+                r.direct_decode_live.ep4_pp_fb_qman_core_addr = 0u;
+                if (r.direct_decode_live.ep4_pp_fb_cfg_slab.valid()) {
+                    r.card.dev().free_hbm(r.direct_decode_live.ep4_pp_fb_cfg_slab);
+                }
+                r.direct_decode_live.ep4_pp_fb_cfg_slab = {};
+                if (r.rank == 0u) {
+                    std::fprintf(stderr, "[WARN] dsv41 ep4_pingpong: fallback k_sram=%u declined (%s)\n",
+                                 fb_k, fb_why.c_str());
+                }
+            }
+        }
+        if (r.rank == 0u) {
+            const uint64_t mme_base0_va =
+                (!bs->ep4_pp_chains.empty()) ? bs->ep4_pp_chains[0].prepared.mme_exec_dev_va : 0ULL;
+            std::fprintf(stderr,
+                         "[INFO] dsv41 ep4_pingpong: attached (R<=%u, k_sram=%u, fb_k=%u, slim_qman=%d, hbm=%.2f MiB, "
+                         "qman=%zu B, sram_disjoint=%d, mme_base0_hi32=0x%08x recipe_base1=0x%llx)\n",
+                         bs->rows,
+                         bind.plan.k_sram,
+                         r.direct_decode_live.ep4_pp_fb_on ? fb_k : 0u,
+                         dw::ep4_pingpong_slim_qman_on() ? 1 : 0,
+                         double(lay.total_bytes) / double(1ULL << 20u),
+                         bind.plan.qman_init_bytes.size(),
+                         bind.sram.disjoint_from_attn ? 1 : 0,
+                         static_cast<unsigned int>(mme_base0_va >> 32u),
+                         static_cast<unsigned long long>(bind.ws.qman_hbm_va));
+        }
+        return;
+    }
+    if (r.direct_decode_live.ep4_pp_qman_scal_buf != nullptr ||
+        r.direct_decode_live.ep4_pp_qman_slab_blk.valid()) {
+        r.card.dev().free_hbm_shared_qman(r.direct_decode_live.ep4_pp_qman_scal_buf,
+                                          r.direct_decode_live.ep4_pp_qman_slab_blk);
+    }
+    r.direct_decode_live.ep4_pp_qman_dev_va    = 0ULL;
+    r.direct_decode_live.ep4_pp_qman_core_addr = 0u;
+    if (r.direct_decode_live.ep4_pp_slab.valid()) r.card.dev().free_hbm(r.direct_decode_live.ep4_pp_slab);
+    r.direct_decode_live.ep4_pp_slab = {};
+    log_direct_decode_ep4_pp_off(r, why);
+}
+
 // ---- Clean Unbroken-Chain Direct-SCAL Decode Setup (`BANZ_DSV41_DIRECT_DECODE=1`) ----
 // Route publish block of the Direct-Decode workspace: the tile counts (`dev_route_meta`), the cap=8 tile table
 // `[9, 96]` and the cap=32 tile table `[33, 96]`, back to back in HBM and mirrored byte for byte at the head of
@@ -3008,8 +3620,12 @@ inline void init_direct_decode(Rank& r, bool setup_ok) {
     }
 
     // 1. Load all 10 required core decode TPC ELFs (+ 3 optional aux ELFs) directly from `tpc_elfs/`.
-    dw::DirectDecodeKernelBank  kbank{};
-    dw::DirectDecodeVmoeBinding vmoe_bind{};
+    dw::DirectDecodeKernelBank    kbank{};
+    dw::DirectDecodeVmoeBinding   vmoe_bind{};
+    dw::DirectDecodeVmoeA2Binding vmoe_a2_bind{};
+    dw::DirectDecodeKernelEntry   slice_shared_tp4_kern{};
+    dw::Tp4PingPongKernels        tp4_pp_kernels{};
+    dw::Ep4PingPongKernels        ep4_pp_kernels{};
     // kernels/src/banz_dsv4_dec_rmw_2op_f8.c takes an intermediate ending in a 64 wide tail (Mode 1 SwiGLU and the
     // `w2` unpack). An ELF built before that must not be deployed next to a TP4-sharded pack.
     kbank.rmw_inter_tail64 = true;
@@ -3057,12 +3673,41 @@ inline void init_direct_decode(Rank& r, bool setup_ok) {
         }
         // Floor cuts (optional ELFs, each behind its bisect flag): the StepExecutor's collapse kernel folds the
         // stage input quant into the collapse launch, and its planner + FP8 MAC pair run the routed MoE on card.
-        if (local_ok && (cfg.attn_compact || cfg.inline_vmoe)) {
+        if (local_ok && (cfg.attn_compact || cfg.inline_vmoe || cfg.vmoe_a2)) {
             (void)load_kern(KN::kHcNormQ32Bf16, kbank.hc_norm_q32, false);
         }
-        if (local_ok && cfg.inline_vmoe) {
+        if (local_ok && cfg.shared_tp4) {
+            (void)load_kern(KN::kSliceSharedTp4, slice_shared_tp4_kern, false);
+        }
+        if (local_ok && cfg.vmoe_a2 && !dims.moe_tp_sharded) {
+            (void)load_kern(KN::kMoeActivePlanI32, vmoe_a2_bind.active_plan, false);
+            (void)load_kern(KN::kRepackVmoeA2, vmoe_a2_bind.repack_a2, false);
+            (void)load_kern(KN::kUnpackSramF8A2, vmoe_a2_bind.unpack_sram_a2, false);
+            (void)load_kern(KN::kVmoeA2M0, vmoe_a2_bind.vmoe_a2_m0, false);
+            (void)load_kern(KN::kVmoeA2M1, vmoe_a2_bind.vmoe_a2_m1, false);
+        }
+        if (local_ok && cfg.inline_vmoe && !cfg.vmoe_a2) {
             (void)load_kern(KN::kMoeActivePlanI32, vmoe_bind.active_plan, false);
             (void)load_kern(KN::kVmoeF8, vmoe_bind.vmoe_f8, false);
+        }
+        if (local_ok && cfg.batched_mme_attn) {
+            (void)load_kern(KN::kKvGatherBf16, kbank.kv_gather_bf16, false);
+            (void)load_kern(KN::kMmeDsaSoftmaxBf16, kbank.mme_dsa_softmax_bf16, false);
+            (void)load_kern(KN::kMmePrefillFlashSink, kbank.mme_prefill_flash_sink, false);
+            (void)load_kern(KN::kDdKvKeylist, kbank.dd_kv_keylist, false);
+        }
+        if (local_ok && cfg.tp4_pingpong) {
+            (void)load_kern(KN::kTp4SramPackQman, tp4_pp_kernels.pack_qman, false);
+            (void)load_kern(KN::kTp4DeqBatchedF8, tp4_pp_kernels.deq_batched_f8, false);
+            (void)load_kern(KN::kTp4SramSwigluF8, tp4_pp_kernels.sram_swiglu_f8, false);
+            (void)load_kern(KN::kTp4MmeReduceF8, tp4_pp_kernels.mme_reduce_f8, false);
+        }
+        if (local_ok && cfg.ep4_pingpong && !cfg.vmoe_a2 && !dims.moe_tp_sharded) {
+            using EKN = dw::Ep4PingPongKernelNames;
+            (void)load_kern(EKN::kPackQman, ep4_pp_kernels.pack_qman, false);
+            (void)load_kern(EKN::kDeqBatchedF8, ep4_pp_kernels.deq_batched_f8, false);
+            (void)load_kern(EKN::kSramSwigluF8, ep4_pp_kernels.sram_swiglu_f8, false);
+            (void)load_kern(EKN::kMmeReduceF8, ep4_pp_kernels.mme_reduce_f8, false);
         }
     }
 
@@ -3304,11 +3949,85 @@ inline void init_direct_decode(Rank& r, bool setup_ok) {
             }
         }
         (void)all_fp4_contiguous;
+
+        // Optional D1: Boot-time TP4 Shared-Expert weight slicing (`BANZ_DSV41_DD_SHARED_TP4=1`).
+        // Copies rank `r.rank`'s 1/4 slice of `dsv4_shared_up` + `shared_up_s` + `dsv4_shared_down`
+        // into a separate ~337.7 MiB HBM slab without mutating `DenseFp8Cache`, so all 4 ranks
+        // compute 1/4 of the shared expert in parallel and the existing FFN AllReduce sums it for free.
+        if (local_ok && cfg.shared_tp4) {
+            std::string sh_why;
+            bool sh_ok = slice_shared_tp4_kern.valid();
+            if (!sh_ok) sh_why = "banz_dsv4_slice_shared_tp4.o not loaded";
+            const dw::SharedTp4SliceLayout slay = dw::SharedTp4SliceLayout::compute(dims);
+            if (sh_ok) {
+                r.direct_decode_live.shared_tp4_slab = r.card.dev().alloc_hbm(slay.total_bytes, &sh_why);
+                sh_ok = r.direct_decode_live.shared_tp4_slab.valid();
+            }
+            if (sh_ok) {
+                const uint64_t sbase = r.direct_decode_live.shared_tp4_slab.dev_va;
+                const uint32_t n_tpc = r.card.dev().chain_num_tpc();
+                for (uint32_t li = 0u; sh_ok && li < dims.num_layers; ++li) {
+                    const uint64_t dst_uw = slay.up_w_va(sbase, li);
+                    const uint64_t dst_us = slay.up_s_va(sbase, li);
+                    const uint64_t dst_dw = slay.down_w_va(sbase, li);
+                    const auto p0 = dw::detail_dag::make_slice_shared_tp4_launch(
+                        slice_shared_tp4_kern, 0u, r.rank, dims, layers[li].shared_up_w_va, dst_uw,
+                        layers[li].shared_up_s_va, dst_us, n_tpc);
+                    const auto p1 = dw::detail_dag::make_slice_shared_tp4_launch(
+                        slice_shared_tp4_kern, 1u, r.rank, dims, layers[li].shared_down_w_va, dst_dw,
+                        0ULL, 0ULL, n_tpc);
+                    if (!r.card.dev().launch_tpc_sync(p0, nullptr, &sh_why) ||
+                        !r.card.dev().launch_tpc_sync(p1, nullptr, &sh_why)) {
+                        sh_ok = false;
+                        sh_why = "slice_shared_tp4 failed at L" + std::to_string(li) + ": " + sh_why;
+                    }
+                }
+                if (sh_ok) {
+                    for (uint32_t li = 0u; li < dims.num_layers; ++li) {
+                        layers[li].shared_up_w_va   = slay.up_w_va(sbase, li);
+                        layers[li].shared_up_s_va   = slay.up_s_va(sbase, li);
+                        layers[li].shared_down_w_va = slay.down_w_va(sbase, li);
+                    }
+                    dims.shared_tp_sharded = true;
+                    r.direct_decode_live.shared_tp4_on = true;
+                }
+            }
+            if (!sh_ok) {
+                if (r.direct_decode_live.shared_tp4_slab.valid()) {
+                    r.card.dev().free_hbm(r.direct_decode_live.shared_tp4_slab);
+                }
+                r.direct_decode_live.shared_tp4_slab = {};
+                if (r.rank == 0u) {
+                    std::fprintf(stderr, "[DIRECT] shared_tp4=off reason=%s\n", sh_why.c_str());
+                }
+            }
+        }
     }
 
     // 4. Allocate contiguous HBM workspace slab + PCIe host `n_used` mailbox.
     dw::DirectDecodeWorkspaceVas ws{};
     const uint32_t max_r = std::min<uint32_t>(cfg.max_rows, std::max<uint32_t>(dw::kDirectDecodeFastArMaxRows, r.max_bucket));
+    uint32_t dd_mme_attn_keys = 0u;
+    if (local_ok && cfg.batched_mme_attn && r.cfg->split && kbank.mme_attn_complete()) {
+        uint32_t max_lw = 0u;
+        for (const auto& kv : r.views.kv) max_lw = std::max(max_lw, kv.list_width);
+        uint32_t req_keys = 0u;
+        if (const char* kenv = std::getenv("BANZ_DSV41_DD_MME_ATTN_KEYS"); kenv != nullptr && kenv[0] != '\0') {
+            char* endp = nullptr;
+            const unsigned long parsed = std::strtoul(kenv, &endp, 10);
+            if (endp != kenv && *endp == '\0' && parsed >= dw::kDdMmeAttnKeyStep &&
+                parsed <= dw::kDdMmeAttnMaxKeys && (parsed % dw::kDdMmeAttnKeyStep) == 0ul) {
+                req_keys = static_cast<uint32_t>(parsed);
+            }
+        }
+        if (req_keys > 0u) {
+            dd_mme_attn_keys = req_keys;
+        } else if (max_lw > 0u) {
+            dd_mme_attn_keys = dw::DdMmeAttnShape::select_key_bucket(max_lw);
+        } else {
+            dd_mme_attn_keys = dw::kDdMmeAttnLongKeys;
+        }
+    }
     if (local_ok) {
         auto bump = [](uint64_t& cursor, uint64_t bytes) -> uint64_t {
             const uint64_t off = dw::dd_align_up(cursor, 256ULL);
@@ -3326,6 +4045,7 @@ inline void init_direct_decode(Rank& r, bool setup_ok) {
         const uint64_t off_f_post     = bump(cur, uint64_t(max_r) * 4ULL * 4ULL);
         const uint64_t off_f_comb     = bump(cur, uint64_t(max_r) * 16ULL * 4ULL);
         const uint64_t off_rope_pos   = bump(cur, uint64_t(max_r) * 4ULL);
+        const uint64_t off_kv_pos     = bump(cur, uint64_t(max_r) * 4ULL);
         const uint64_t off_row_slots  = bump(cur, uint64_t(max_r) * 4ULL);
         const uint64_t off_is_image   = bump(cur, uint64_t(max_r) * 4ULL);
         const uint64_t off_win_mask   = bump(cur, uint64_t(max_r) * dims.window_buf_cap * 2ULL);
@@ -3351,6 +4071,14 @@ inline void init_direct_decode(Rank& r, bool setup_ok) {
         const uint64_t off_comm_tx    = bump(cur, uint64_t(max_r) * dims.hidden_size * 2ULL);
         const uint64_t off_comm_rx    = bump(cur, uint64_t(max_r) * dims.hidden_size * 2ULL);
         const uint64_t off_zero_post  = bump(cur, uint64_t(max_r) * dims.hc_mult * 4ULL);
+        uint64_t       off_dd_attn_pb = 0ULL, off_dd_attn_sl = 0ULL, off_dd_attn_mask = 0ULL;
+        if (dd_mme_attn_keys > 0u) {
+            const uint64_t list_bytes = uint64_t(max_r) * dd_mme_attn_keys * sizeof(int32_t);
+            const uint64_t mask_bytes = uint64_t(max_r) * (dd_mme_attn_keys / 32u) * sizeof(uint32_t);
+            off_dd_attn_pb   = bump(cur, list_bytes);
+            off_dd_attn_sl   = bump(cur, list_bytes);
+            off_dd_attn_mask = bump(cur, mask_bytes);
+        }
 
         std::string aerr;
         r.direct_decode_live.ws_slab = r.card.dev().alloc_hbm(cur, &aerr);
@@ -3369,7 +4097,7 @@ inline void init_direct_decode(Rank& r, bool setup_ok) {
             ws.ffn_hc_post_va    = base + off_f_post;
             ws.ffn_hc_comb_va    = base + off_f_comb;
             ws.rope_pos_va       = base + off_rope_pos;
-            ws.kv_pos_va         = ws.rope_pos_va;
+            ws.kv_pos_va         = base + off_kv_pos;
             ws.row_slots_va      = base + off_row_slots;
             ws.is_image_va       = base + off_is_image;
             ws.rope_base_tab_va  = r.views.rope[0].va;
@@ -3394,6 +4122,13 @@ inline void init_direct_decode(Rank& r, bool setup_ok) {
             ws.comm_tx_hbm_va    = base + off_comm_tx;
             ws.comm_rx_hbm_va    = base + off_comm_rx;
             ws.zero_post_va      = base + off_zero_post;
+            if (dd_mme_attn_keys > 0u) {
+                ws.dd_mme_attn_pb_va    = base + off_dd_attn_pb;
+                ws.dd_mme_attn_sl_va    = base + off_dd_attn_sl;
+                ws.dd_mme_attn_mask_va  = base + off_dd_attn_mask;
+                ws.dd_mme_attn_max_keys = dd_mme_attn_keys;
+                r.direct_decode_live.mme_attn_keys_per_row = dd_mme_attn_keys;
+            }
 
             // Zero `comm_acc_f32` and `zero_post_va` once at boot (Mode 2 zeroes `comm_acc_f32` each layer), and
             // the route counts block, so the ABI tag word only ever holds what this boot's route kernel wrote.
@@ -3552,8 +4287,8 @@ inline void init_direct_decode(Rank& r, bool setup_ok) {
                 (oa_is_fp8 ? compile_mme(oa_fp8_key,  kSram, kHbm, kSram, bank.o_a,      &merr)
                            : compile_mme(oa_bf16_key, kSram, kHbm, kSram, bank.o_a_bf16, &merr)) &&
                 compile_mme(mk_fp8(rows, dims.wob_in,      dims.hidden_size), kSram, kHbm, kSram, bank.o_b, &merr) &&
-                compile_mme(mk_fp8(rows, dims.hidden_size, 2u * dims.shared_inter), kHbm, kHbm, kSram, bank.shared_up, &merr) &&
-                compile_mme(mk_fp8(rows, dims.shared_inter, dims.hidden_size), kSram, kHbm, kHbm, bank.shared_down, &merr) &&
+                compile_mme(mk_fp8(rows, dims.hidden_size, 2u * dims.rank_shared_inter()), kHbm, kHbm, kSram, bank.shared_up, &merr) &&
+                compile_mme(mk_fp8(rows, dims.rank_shared_inter(), dims.hidden_size), kSram, kHbm, kHbm, bank.shared_down, &merr) &&
                 compile_mme(mk_bf16(rows, dims.hidden_size, dims.num_routed_experts, 1u, 1u, ::ge::MmeDType::FP32),
                             kSram, kHbm, kSram, bank.router_bf16, &merr) &&
                 compile_mme(mk_bf16(dims.num_local_heads, dims.head_dim, dims.window_buf_cap, rows, 1u, ::ge::MmeDType::BF16),
@@ -3570,6 +4305,31 @@ inline void init_direct_decode(Rank& r, bool setup_ok) {
                     ok_b = false;
                 } else {
                     bank.hc_proj_bf16 = std::move(*hc_tmpl);
+                }
+            }
+            // Optional batched MME paged-attention BGEMMs (`BANZ_DSV41_DD_MME_ATTN=1`, rows >= 24, fail-closed).
+            if (ok_b && dd_mme_attn_keys > 0u && rows >= dw::kDdMmeAttnMinRows &&
+                dw::DdMmeAttnShape::is_bucket(rows)) {
+                dw::DirectDecodeAttnSramLayout tmp_attn_sram{};
+                dw::DdMmeAttnShape             attn_shape{};
+                if (dw::DirectDecodeAttnSramLayout::build(r.card.dev().sram_base_addr(),
+                                                          r.card.dev().sram_size_bytes(), rows, dims, tmp_attn_sram,
+                                                          nullptr, /*with_ffn_x_q32=*/false) &&
+                    dw::DdMmeAttnShape::plan(rows, dd_mme_attn_keys,
+                                             dw::DdMmeAttnSramLayout::free_after(tmp_attn_sram), attn_shape)) {
+                    ::ge::MmeDescriptorTemplate qk_t{}, pv_t{};
+                    std::string                 aerr;
+                    if (compile_mme(attn_shape.qk_key(), kSram, kSram, kSram, qk_t, &aerr) &&
+                        compile_mme(attn_shape.pv_key(), kSram, kSram, kSram, pv_t, &aerr)) {
+                        bank.dd_mme_attn_keys = dd_mme_attn_keys;
+                        bank.dd_mme_attn_qk   = std::move(qk_t);
+                        bank.dd_mme_attn_pv   = std::move(pv_t);
+                    } else if (r.rank == 0u) {
+                        std::fprintf(stderr,
+                                     "[WARN] dsv41 direct_decode: batched MME attn BGEMM declined for R=%u K=%u (%s); "
+                                     "keeping TPC paged attn\n",
+                                     rows, dd_mme_attn_keys, aerr.c_str());
+                    }
                 }
             }
             if (!ok_b) {
@@ -3634,20 +4394,30 @@ inline void init_direct_decode(Rank& r, bool setup_ok) {
     }
 
     r.direct_decode_live.ready = true;
-    if (cfg.inline_vmoe) attach_direct_decode_vmoe(r, dims, layers, std::move(vmoe_bind));
+    if (cfg.tp4_pingpong) attach_direct_decode_tp4_pingpong(r, dims, std::move(tp4_pp_kernels));
+    if (cfg.vmoe_a2) {
+        attach_direct_decode_vmoe_a2(r, dims, layers, std::move(vmoe_a2_bind));
+    } else {
+        if (cfg.ep4_pingpong) attach_direct_decode_ep4_pingpong(r, dims, std::move(ep4_pp_kernels));
+        if (cfg.inline_vmoe) attach_direct_decode_vmoe(r, dims, layers, std::move(vmoe_bind));
+    }
     if (r.rank == 0u) {
         const auto* bs0 = buckets_to_prep.empty() ? nullptr : r.direct_decode.bucket_state(buckets_to_prep.front());
         std::fprintf(stderr,
-                     "[INFO] dsv41 direct_decode: initialized (world=4, moe=%s %ux%u, max_rows=%u, buckets=%zu, "
-                     "ws=%.2f MiB, fp4=%s, oa=%s, pcie_tpc_io=%d, fast_ar=%d, roce_ksob_bf16=%d)\n",
+                     "[INFO] dsv41 direct_decode: initialized (world=4, moe=%s %ux%u, shared=%s %u, max_rows=%u, "
+                     "buckets=%zu, ws=%.2f MiB, fp4=%s, oa=%s, pcie_tpc_io=%d, fast_ar=%d, roce_ksob_bf16=%d, "
+                     "mme_attn_k=%u, ondev_kl=%d)\n",
                      dims.moe_tp_sharded ? "tp4_sharded" : "ep4", rank_experts, rank_inter,
+                     dims.shared_tp_sharded ? "tp4_sharded" : "replicated", dims.rank_shared_inter(),
                      max_r, buckets_to_prep.size(),
                      double(r.direct_decode_live.ws_slab.bytes) / double(1ULL << 20u),
                      (bs0 != nullptr && bs0->use_per_expert_fp4) ? "per_expert_bnzw" : "contiguous",
                      oa_is_fp8 ? "fp8" : "bf16",
                      cfg.use_pcie_tpc_io ? 1 : 0,
                      fast_shm_ar_ready(r) ? 1 : 0,
-                     (r.roce_ksob.ready() && r.roce_ksob.bf16_wire_ready()) ? 1 : 0);
+                     (r.roce_ksob.ready() && r.roce_ksob.bf16_wire_ready()) ? 1 : 0,
+                     dd_mme_attn_keys,
+                     kbank.dd_kv_keylist.valid() ? 1 : 0);
     }
 }
 
@@ -3698,68 +4468,767 @@ inline void init_cp4_direct_chain(Rank& r, bool setup_ok) {
     }
 }
 
-// ---- Opt-In Direct-SCAL 1-Layer MTP Drafter Setup (`BANZ_DSV41_DIRECT_MTP=1`) ----
+// ---- Opt-In Direct-SCAL 3-Stage DSpark MTP Drafter Setup (`BANZ_DSV41_DIRECT_MTP=1`) ----
 inline void init_direct_mtp(Rank& r, bool setup_ok) {
     r.direct_mtp_live.clear(r.card.dev(), r.direct_mtp);
     if (!dw::direct_mtp::direct_mtp_on()) return;
     if (!setup_ok || !r.card.dev().is_open() || r.cfg == nullptr || !r.cfg->mtp || r.mtp == nullptr ||
-        r.cfg->world != dw::direct_mtp::kDirectMtpWorldSize || r.rank >= dw::direct_mtp::kDirectMtpWorldSize) {
+        r.cfg->world != dw::direct_mtp::kDirectMtpWorldSize || r.rank >= dw::direct_mtp::kDirectMtpWorldSize ||
+        r.views.rope.empty() || r.mtp->views.kv.size() != dw::direct_mtp::kDirectMtpDSparkStages) {
         if (r.rank == 0u) {
             std::fprintf(stderr,
-                         "[WARN] dsv41 direct_mtp: disabled (requires BANZ_DSV41_NEXTN>0 and world=4); "
+                         "[WARN] dsv41 direct_mtp: disabled (requires BANZ_DSV41_NEXTN>0, 3 DSpark stages, and "
+                         "world=4); using DSpark StepExecutor\n");
+        }
+        return;
+    }
+    if (!r.dense_fp8.ready) {
+        if (r.rank == 0u) {
+            std::fprintf(stderr,
+                         "[WARN] dsv41 direct_mtp: disabled (requires BANZ_DSV41_DENSE_FP8=1); "
                          "using DSpark StepExecutor\n");
         }
         return;
     }
-    const dw::direct_mtp::DirectMtpConfig cfg = dw::direct_mtp::DirectMtpConfig::from_env();
-    dw::direct_mtp::DirectMtpDims dims{};
+
     const auto& spec = r.driver.graph().spec();
-    dims.world_size  = r.cfg->world;
-    dims.hidden_size = spec.hidden_size;
-    dims.vocab_size  = spec.vocab_size;
-    dims.hc_mult     = spec.residual.hc_mult;
-    // The loaded drafter is the DSpark block graph (`banz/dsv41_mtp_graph.hpp`: stages mtp.0..2, learned mHC
-    // Sinkhorn mixes, routed MoE, Markov + confidence heads). The engine is told that real depth so it declines
-    // by topology: its 1-layer embed + eh_proj chains compute a different network, and drafts must never come
-    // from a graph other than the one `mtp_draft_batch_topk*` runs.
-    dims.num_mtp_layers = dw::kDefaultMtpLayers;
-    const dw::DirectDecodeBackend backend = dw::DirectDecodeBackend::from_direct_scal_card(r.card.dev());
-    dw::direct_mtp::DirectMtpKernelBank   kbank{};
-    std::unordered_map<uint32_t, dw::direct_mtp::DirectMtpMmeBank> mme_banks;
-    dw::direct_mtp::DirectMtpLayerWeights weights{};
-    dw::direct_mtp::DirectMtpWorkspaceVas ws{};
-    dw::DirectPcieFastArHandle            fast_ar{};
-    if (fast_shm_ar_ready(r)) {
-        fast_ar = dw::DirectPcieFastArHandle::bind_session_arena(
-            *r.fast_ar_state->arena, r.rank, r.fast_ar_send_va, r.fast_ar_recv_va);
+    const uint32_t base_layer = spec.num_hidden_layers;
+    dw::direct_mtp::DirectMtpConfig cfg = dw::direct_mtp::DirectMtpConfig::from_env();
+    dw::direct_mtp::DirectMtpDims dims = dw::direct_mtp::DirectMtpDims::make_dspark_defaults();
+    dims.world_size    = r.cfg->world;
+    dims.hidden_size   = spec.hidden_size;
+    dims.vocab_size    = spec.vocab_size;
+    dims.hc_mult       = spec.residual.hc_mult;
+    dims.max_rope_seq  = std::max<uint32_t>(1u, r.views.rope[0].positions);
+    dims.kv_ring       = std::max<uint32_t>(1u, r.mtp->views.kv[0].ring);
+    dims.kv_slots      = std::max<uint32_t>(1u, r.mtp->views.kv[0].slots);
+    dims.concat_hidden = dims.hidden_size * dims.tap_count;
+    if (const auto* su0 = r.dense_fp8.find(static_cast<int32_t>(base_layer), "dsv4_shared_up");
+        su0 != nullptr && su0->n > 0u) {
+        dims.shared_inter = static_cast<uint32_t>(su0->n / 2u);
     }
-    dw::direct_mtp::DirectMtpArgmaxHandle argmax_handle{};
-    dw::direct_mtp::DirectMtpRoceArFn     roce_fn{};
-    if (r.roce_ksob.ready() && r.roce_ksob.bf16_wire_ready()) {
-        roce_fn = [&r](uint64_t src_va, uint64_t dst_va, size_t elems, std::string* e) -> bool {
-            return r.roce_ksob.allreduce_bf16(src_va, dst_va, elems, 30000.0, e);
+
+    bool local_ok = dims.supported_dspark_topology();
+    std::string why;
+    if (!local_ok) {
+        why = "unsupported 3-stage DSpark topology (hidden=" + std::to_string(dims.hidden_size) +
+              ", shared_inter=" + std::to_string(dims.shared_inter) +
+              ", kv_ring=" + std::to_string(dims.kv_ring) + ")";
+    }
+
+    // 1. Load DSpark commit + draft TPC kernel ELFs from resident registry or `tpc_elfs/`.
+    dw::direct_mtp::DirectMtpKernelBank kbank{};
+    auto load_kern = [&](const char* sym, dw::DirectDecodeKernelEntry& dst, bool required) -> bool {
+        if (const ::ge::TpcKernelSlot* slot = r.driver.executor().tpc_registry().find(sym)) {
+            dst.hbm_va    = slot->hbm_va;
+            dst.code_hash = (slot->code_hash != 0ULL) ? slot->code_hash : slot->fnv1a_hash;
+            dst.small_vlm = slot->image.small_vlm;
+            return true;
+        }
+        dw::RoceFp32Kernel loaded{};
+        std::string kerr;
+        const std::string file = std::string(sym) + ".o";
+        if (dw::load_roce_kernel_file(r.card.dev(), r.cfg->elfs, file.c_str(), loaded, kerr)) {
+            dst.hbm_va    = loaded.dev_va();
+            dst.code_hash = loaded.code_hash;
+            dst.small_vlm = loaded.small_vlm;
+            r.direct_mtp_live.loaded_kernels.push_back(std::move(loaded));
+            return true;
+        }
+        if (required) {
+            why = "missing required DSpark kernel " + file + ": " + kerr;
+            return false;
+        }
+        return true;
+    };
+
+    if (local_ok) {
+        using KN = dw::direct_mtp::DirectMtpKernelNames;
+        local_ok = load_kern(KN::kBf16ToF8Row,   kbank.bf16_to_f8_row,   true) &&
+                   load_kern(KN::kHcNormQ32Bf16, kbank.hc_norm_q32_bf16, true) &&
+                   load_kern(KN::kAttnGlueBf16,  kbank.attn_glue_bf16,   true) &&
+                   load_kern(KN::kKvWriteBf16,   kbank.kv_write_bf16,    true);
+        if (local_ok) {
+            (void)load_kern(KN::kEmbeddingLookupBf16, kbank.embedding_lookup_bf16, false);
+            (void)load_kern(KN::kHcFusedFp8,          kbank.hc_fused_fp8,          false);
+            (void)load_kern(KN::kDqPcieSendBf16,      kbank.dq_pcie_send_bf16,     false);
+            (void)load_kern(KN::kMlaPvOqBf16,         kbank.mla_pv_oq_bf16,        false);
+            (void)load_kern(KN::kKvPrepFusedBf16,     kbank.kv_prep_fused_bf16,    false);
+            (void)load_kern(KN::kSharedMidF8,         kbank.shared_mid_f8,         false);
+            (void)load_kern(KN::kHcSinkhornF32,       kbank.hc_sinkhorn_f32,       false);
+            (void)load_kern(KN::kRouterF32,           kbank.router_f32,            false);
+            (void)load_kern(KN::kRouteRmwI32,         kbank.route_rmw_i32,         false);
+            (void)load_kern(KN::kRmw2OpF8,            kbank.rmw_2op_f8,            false);
+            (void)load_kern(KN::kTopk64FastF32,       kbank.topk64_f32,            false);
+            (void)load_kern(KN::kTopk64FastBf16,      kbank.topk64_bf16,           false);
+            if (!kbank.topk64_bf16.valid()) {
+                (void)load_kern(KN::kTopk64Bf16, kbank.topk64_bf16, false);
+            }
+        }
+    }
+
+    // 2. Populate 3-stage DSpark weight VAs strictly from live session tables.
+    dw::direct_mtp::DirectMtpDSparkWeights weights{};
+    bool draft_eligible = false;
+    std::string draft_skip_reason;
+    bool any_stage_oa_fp8 = false;
+    bool any_stage_oa_bf16 = false;
+    if (local_ok) {
+        auto find_param = [&](const std::string& key) -> uint64_t {
+            const auto it = r.addrs.params.find(key);
+            return (it != r.addrs.params.end()) ? it->second : 0ULL;
         };
+        auto find_op_w = [&](const std::string& key) -> uint64_t {
+            const auto it = r.addrs.op_weight_vas.find(key);
+            return (it != r.addrs.op_weight_vas.end()) ? it->second : 0ULL;
+        };
+        auto find_stage_kv = [&](uint32_t stage, int32_t lid) -> const dw::DenseKvVa* {
+            for (const auto& kv : r.mtp->views.kv) {
+                if (kv.layer == lid) return &kv;
+            }
+            return (stage < r.mtp->views.kv.size()) ? &r.mtp->views.kv[stage] : nullptr;
+        };
+
+        const auto* mp = r.dense_fp8.find(static_cast<int32_t>(base_layer), "mtp_main_proj");
+        weights.embed_table_va    = find_param("embedding_lookup|emb_table");
+        weights.main_proj_w_va    = (mp != nullptr) ? mp->weight_f8_va : 0ULL;
+        weights.main_proj_s_va    = (mp != nullptr) ? mp->c_scale_va : 0ULL;
+        weights.main_norm_va      = find_param("L" + std::to_string(base_layer) + ".mtp_main_norm|weight");
+        weights.mtp_final_norm_va = find_param("mtp_final_norm|weight");
+        weights.lm_head_w_va      = find_op_w("lm_head_sram_shortlist");
+
+        const uint32_t local_e  = dims.local_routed_experts();
+        const uint64_t kW1Bytes = uint64_t(dims.moe_inter) * (uint64_t(dims.hidden_size) / 2ULL);
+        const uint64_t kS1Bytes = uint64_t(dims.moe_inter) * (uint64_t(dims.hidden_size) / 32ULL);
+
+        bool scales_ok = true;
+        std::vector<dw::MoeChanScaleTable::LayerScaleSource> scale_sources(dw::direct_mtp::kDirectMtpDSparkStages);
+        for (uint32_t s = 0u; s < dw::direct_mtp::kDirectMtpDSparkStages && scales_ok; ++s) {
+            auto& src = scale_sources[s];
+            src.layer_idx = static_cast<int32_t>(s);
+            src.up_scale_vas.resize(size_t(2u * local_e), 0ULL);
+            src.dn_scale_vas.resize(size_t(local_e), 0ULL);
+            const std::string epfx = "mtp." + std::to_string(s) + ".ffn.experts.";
+            for (uint32_t l = 0u; l < local_e; ++l) {
+                const uint32_t gid = dims.world_size * l + r.rank;
+                const std::string e = epfx + std::to_string(gid) + ".";
+                const auto s1 = r.addrs.sources.find(e + "w1.scale");
+                const auto s3 = r.addrs.sources.find(e + "w3.scale");
+                const auto s2 = r.addrs.sources.find(e + "w2.scale");
+                if (s1 == r.addrs.sources.end() || s3 == r.addrs.sources.end() || s2 == r.addrs.sources.end() ||
+                    s1->second == 0ULL || s3->second == 0ULL || s2->second == 0ULL) {
+                    scales_ok = false;
+                    draft_skip_reason = "missing DSpark FP4 expert scale VA at mtp." + std::to_string(s) +
+                                        " e=" + std::to_string(gid);
+                    break;
+                }
+                src.up_scale_vas[2u * l]      = s1->second;
+                src.up_scale_vas[2u * l + 1u] = s3->second;
+                src.dn_scale_vas[l]           = s2->second;
+            }
+        }
+        if (scales_ok && cfg.dspark_use_routed_moe) {
+            std::string serr;
+            if (!r.direct_mtp_live.fp8_scales.ensure_initialized(
+                    r.card.dev(), r.driver, r.cfg->elfs, local_e, dims.hidden_size, dims.moe_inter,
+                    scale_sources, r.rank, &serr)) {
+                scales_ok = false;
+                draft_skip_reason = "DSpark MoeChanScaleTable init failed: " + serr;
+            }
+        }
+
+        bool all_stages_fp4_found  = true;
+        for (uint32_t s = 0u; s < dw::direct_mtp::kDirectMtpDSparkStages && local_ok; ++s) {
+            const int32_t lid = static_cast<int32_t>(base_layer + s);
+            const std::string lp = "L" + std::to_string(lid) + ".";
+            auto& lw = weights.stages[s];
+
+            const dw::DenseKvVa* kv = find_stage_kv(s, lid);
+            const auto* qa = r.dense_fp8.find(lid, "mla_qkv_a_proj");
+            const auto* qb = r.dense_fp8.find(lid, "mla_q_b_proj");
+            const auto* oa = r.dense_fp8.find(lid, "attn_o_a_proj");
+            const auto* ob = r.dense_fp8.find(lid, "attn_o_b_proj");
+            const auto* su = r.dense_fp8.find(lid, "dsv4_shared_up");
+            const auto* sd = r.dense_fp8.find(lid, "dsv4_shared_down");
+            const auto* hc_a = r.hc_mixes_mme.ready ? r.hc_mixes_mme.find(lid, dw::kHcMixesPreAttnOpName) : nullptr;
+            const auto* hc_f = r.hc_mixes_mme.ready ? r.hc_mixes_mme.find(lid, dw::kHcMixesPreFfnOpName) : nullptr;
+
+            if (kv == nullptr || qa == nullptr) {
+                local_ok = false;
+                why = "missing DSpark stage " + std::to_string(s) + " KV ring or dense_fp8 mla_qkv_a_proj";
+                break;
+            }
+
+            const uint32_t slot_pool_rows   = kv->pool_rows / std::max<uint32_t>(1u, kv->slots);
+            const uint32_t stage_alloc_rows = kv->read_blocks * ::ge::kDsv41KvBlockTokens;
+            lw.kv_ring                      = std::max<uint32_t>(1u, kv->ring);
+            lw.kv_slots                     = std::max<uint32_t>(1u, kv->slots);
+            lw.kv_slot_elem_stride          = (slot_pool_rows > 0u)
+                                                  ? (slot_pool_rows * kv->kv_row)
+                                                  : (kv->kv_row * std::max(lw.kv_ring, stage_alloc_rows));
+            lw.kv_ring_tail_zeroed          = (stage_alloc_rows >= dims.window_buf_cap);
+            lw.win_kv_base_va               = kv->cache_va;
+
+            lw.qkv_a_w_va = qa->weight_f8_va;
+            lw.qkv_a_s_va = qa->c_scale_va;
+            lw.q_norm_va  = find_param(lp + "mla_q_norm|weight");
+            lw.kv_norm_va = find_param(lp + "mla_kv_norm|weight");
+
+            lw.attn_norm_va     = find_param(lp + "mhc_pre_attn_collapse|weight");
+            lw.attn_sink_va     = find_param(lp + "attn_causal_paged|attn_sink");
+            if (lw.attn_sink_va == 0ULL) lw.attn_sink_va = find_param(lp + "attn_mla_dsa_sparse|attn_sink");
+            lw.hc_attn_fn_va    = (hc_a != nullptr) ? hc_a->weight_bf16_va : 0ULL;
+            lw.hc_attn_scale_va = find_param(lp + "mhc_pre_attn_collapse|scale");
+            lw.hc_attn_base_va  = find_param(lp + "mhc_pre_attn_collapse|base");
+            lw.hc_ffn_fn_va     = (hc_f != nullptr) ? hc_f->weight_bf16_va : 0ULL;
+            lw.hc_ffn_scale_va  = find_param(lp + "mhc_pre_ffn_collapse|scale");
+            lw.hc_ffn_base_va   = find_param(lp + "mhc_pre_ffn_collapse|base");
+
+            lw.q_b_w_va         = (qb != nullptr) ? qb->weight_f8_va : 0ULL;
+            lw.q_b_s_va         = (qb != nullptr) ? qb->c_scale_va : 0ULL;
+            if (oa != nullptr) {
+                lw.o_a_is_fp8   = true;
+                lw.o_a_w_va     = oa->weight_f8_va;
+                lw.o_a_s_va     = oa->c_scale_va;
+                any_stage_oa_fp8 = true;
+            } else {
+                lw.o_a_is_fp8   = false;
+                lw.o_a_w_va     = find_op_w(lp + "attn_o_a_proj");
+                lw.o_a_s_va     = 0ULL;
+                any_stage_oa_bf16 = true;
+            }
+            lw.o_b_w_va         = (ob != nullptr) ? ob->weight_f8_va : 0ULL;
+            lw.o_b_s_va         = (ob != nullptr) ? ob->c_scale_va : 0ULL;
+            lw.ffn_norm_va      = find_param(lp + "mhc_pre_ffn_collapse|weight");
+            lw.shared_up_w_va   = (su != nullptr) ? su->weight_f8_va : 0ULL;
+            lw.shared_up_s_va   = (su != nullptr) ? su->c_scale_va : 0ULL;
+            lw.shared_down_w_va = (sd != nullptr) ? sd->weight_f8_va : 0ULL;
+            lw.shared_down_s_va = (sd != nullptr) ? sd->c_scale_va : 0ULL;
+            lw.gate_weight_va   = find_op_w(lp + "dsv4_moe_gate");
+            lw.gate_bias_va     = find_param(lp + "moe_route|bias");
+            lw.gate_bias_vl_va  = find_param(lp + "moe_route|bias_vl");
+            if (lw.gate_bias_vl_va == 0ULL) lw.gate_bias_vl_va = lw.gate_bias_va;
+
+            lw.expert_start_idx = r.rank;
+            lw.local_n_experts  = local_e;
+            if (scales_ok && cfg.dspark_use_routed_moe) {
+                const int32_t sid = static_cast<int32_t>(s);
+                lw.fp4_cc13_va = r.direct_mtp_live.fp8_scales.w1_code_va(sid, 0u);
+                lw.fp4_cs13_va = r.direct_mtp_live.fp8_scales.up_scale_va(sid, 0u);
+                lw.fp4_cc2_va  = r.direct_mtp_live.fp8_scales.w2_code_va(sid, 0u);
+                lw.fp4_cs2_va  = r.direct_mtp_live.fp8_scales.w2_scale_va(sid, 0u);
+            }
+
+            const std::string epfx = "mtp." + std::to_string(s) + ".ffn.experts.";
+            uint64_t w1_0 = 0ULL, s1_0 = 0ULL, w2_0 = 0ULL, s2_0 = 0ULL;
+            uint64_t w1_st = 0ULL, s1_st = 0ULL, w2_st = 0ULL, s2_st = 0ULL;
+            bool layer_contig = true;
+            bool all_e_found  = true;
+            for (uint32_t l = 0u; l < local_e; ++l) {
+                const uint32_t gid = dims.world_size * l + r.rank;
+                const std::string e = epfx + std::to_string(gid) + ".";
+                const auto iw1 = r.addrs.sources.find(e + "w1.weight");
+                const auto iw3 = r.addrs.sources.find(e + "w3.weight");
+                const auto is1 = r.addrs.sources.find(e + "w1.scale");
+                const auto is3 = r.addrs.sources.find(e + "w3.scale");
+                const auto iw2 = r.addrs.sources.find(e + "w2.weight");
+                const auto is2 = r.addrs.sources.find(e + "w2.scale");
+                if (iw1 == r.addrs.sources.end() || iw3 == r.addrs.sources.end() ||
+                    is1 == r.addrs.sources.end() || is3 == r.addrs.sources.end() ||
+                    iw2 == r.addrs.sources.end() || is2 == r.addrs.sources.end() ||
+                    iw1->second == 0ULL || iw3->second == 0ULL || is1->second == 0ULL ||
+                    is3->second == 0ULL || iw2->second == 0ULL || is2->second == 0ULL) {
+                    all_e_found  = false;
+                    layer_contig = false;
+                    break;
+                }
+                lw.w1_pk_va[l] = iw1->second;
+                lw.w1_st_va[l] = is1->second;
+                lw.w3_pk_va[l] = iw3->second;
+                lw.w3_st_va[l] = is3->second;
+                lw.w2_pk_va[l] = iw2->second;
+                lw.w2_st_va[l] = is2->second;
+                if (iw3->second != iw1->second + kW1Bytes || is3->second != is1->second + kS1Bytes) {
+                    layer_contig = false;
+                }
+                if (l == 0u) {
+                    w1_0 = iw1->second;
+                    s1_0 = is1->second;
+                    w2_0 = iw2->second;
+                    s2_0 = is2->second;
+                } else if (l == 1u) {
+                    if (iw1->second <= w1_0 || is1->second <= s1_0 || iw2->second <= w2_0 || is2->second <= s2_0) {
+                        layer_contig = false;
+                    } else {
+                        w1_st = iw1->second - w1_0;
+                        s1_st = is1->second - s1_0;
+                        w2_st = iw2->second - w2_0;
+                        s2_st = is2->second - s2_0;
+                        if (w1_st > std::numeric_limits<uint32_t>::max() ||
+                            s1_st > std::numeric_limits<uint32_t>::max() ||
+                            w2_st > std::numeric_limits<uint32_t>::max() ||
+                            s2_st > std::numeric_limits<uint32_t>::max()) {
+                            layer_contig = false;
+                        }
+                    }
+                } else if (layer_contig) {
+                    if (iw1->second != w1_0 + uint64_t(l) * w1_st ||
+                        is1->second != s1_0 + uint64_t(l) * s1_st ||
+                        iw2->second != w2_0 + uint64_t(l) * w2_st ||
+                        is2->second != s2_0 + uint64_t(l) * s2_st) {
+                        layer_contig = false;
+                    }
+                }
+            }
+            lw.fp4_contiguous_w13 = all_e_found && layer_contig;
+            if (!all_e_found) all_stages_fp4_found = false;
+            lw.fp4_pk13_va    = w1_0;
+            lw.fp4_st13_va    = s1_0;
+            lw.fp4_pk2_va     = w2_0;
+            lw.fp4_st2_va     = s2_0;
+            lw.fp4_w13_stride = lw.fp4_contiguous_w13 ? static_cast<uint32_t>(w1_st) : 0u;
+            lw.fp4_s13_stride = lw.fp4_contiguous_w13 ? static_cast<uint32_t>(s1_st) : 0u;
+            lw.fp4_w2_stride  = lw.fp4_contiguous_w13 ? static_cast<uint32_t>(w2_st) : 0u;
+            lw.fp4_s2_stride  = lw.fp4_contiguous_w13 ? static_cast<uint32_t>(s2_st) : 0u;
+        }
+
+        if (local_ok && !weights.valid_for_commit()) {
+            local_ok = false;
+            why      = "missing DSpark MtpCommit weight VAs (main_proj / main_norm / stage qkv_a)";
+        }
+
+        if (local_ok) {
+            const bool swz_ok        = swz_weights_on();
+            cfg.swz_weights_verified = swz_ok;
+            if (!kbank.dspark_draft_complete(cfg.dspark_use_routed_moe, cfg.dspark_use_inline_hc,
+                                             cfg.dspark_use_topk64, any_stage_oa_fp8, any_stage_oa_bf16)) {
+                draft_skip_reason = "missing draft TPC kernel ELF(s)";
+            } else if (!weights.valid_for_draft(cfg.dspark_use_routed_moe, cfg.dspark_use_inline_hc)) {
+                draft_skip_reason = "incomplete 3-stage draft weight VAs";
+            } else if (cfg.dspark_use_routed_moe && (!swz_ok || !all_stages_fp4_found)) {
+                draft_skip_reason = !swz_ok ? "BANZ_DSV41_SWZ_WEIGHTS=0"
+                                            : "missing DSpark routed FP4 expert weight VAs in pack";
+            } else {
+                draft_eligible = true;
+            }
+        }
     }
-    std::vector<uint32_t> buckets;
-    for (uint32_t b : dw::direct_mtp::kDirectMtpSupportedBuckets) {
-        if (b <= cfg.max_rows) buckets.push_back(b);
+
+    // 3. Allocate 256B-aligned HBM workspace slab + DMAR-safe pinned PCIe host bounce/mailbox.
+    dw::direct_mtp::DirectMtpDSparkWorkspaceVas ws{};
+    const uint32_t max_commit_r = std::min<uint32_t>(cfg.dspark_max_commit_rows,
+                                                     dw::direct_mtp::kDirectMtpDSparkDefaultMaxCommitRows);
+    const uint32_t max_draft_r  = std::min<uint32_t>(cfg.dspark_max_draft_rows,
+                                                     dw::direct_mtp::kDirectMtpDSparkDefaultMaxDraftRows);
+    const uint32_t max_ctrl_r   = std::max(max_commit_r, max_draft_r);
+    if (local_ok) {
+        auto bump = [](uint64_t& cursor, uint64_t bytes) -> uint64_t {
+            const uint64_t off = dw::dd_align_up(cursor, 256ULL);
+            cursor = dw::dd_align_up(off + std::max<uint64_t>(256ULL, bytes), 256ULL);
+            return off;
+        };
+        uint64_t cur = 0ULL;
+        const uint64_t off_x_res        = bump(cur, uint64_t(max_draft_r) * dims.hc_mult * dims.hidden_size * 2ULL);
+        const uint64_t off_hc_raw       = bump(cur, uint64_t(max_draft_r) * 24ULL * 4ULL);
+        const uint64_t off_hc_ms        = bump(cur, uint64_t(max_draft_r) * 4ULL);
+        const uint64_t off_pre_mix      = bump(cur, uint64_t(max_ctrl_r) * dims.hc_mult * 4ULL);
+        const uint64_t off_a_pre        = bump(cur, uint64_t(max_draft_r) * dims.hc_mult * 4ULL);
+        const uint64_t off_a_post       = bump(cur, uint64_t(max_draft_r) * dims.hc_mult * 4ULL);
+        const uint64_t off_a_comb       = bump(cur, uint64_t(max_draft_r) * dims.hc_mult * dims.hc_mult * 4ULL);
+        const uint64_t off_f_post       = bump(cur, uint64_t(max_draft_r) * dims.hc_mult * 4ULL);
+        const uint64_t off_f_comb       = bump(cur, uint64_t(max_draft_r) * dims.hc_mult * dims.hc_mult * 4ULL);
+        const uint64_t off_zero_post    = bump(cur, uint64_t(max_draft_r) * dims.hc_mult * 4ULL);
+        const uint64_t off_tok_ids      = bump(cur, uint64_t(max_draft_r) * 4ULL);
+        const uint64_t off_pos          = bump(cur, uint64_t(max_ctrl_r) * 4ULL);
+        const uint64_t off_slots        = bump(cur, uint64_t(max_ctrl_r) * 4ULL);
+        const uint64_t off_is_img       = bump(cur, uint64_t(max_draft_r) * 4ULL);
+        const uint64_t off_win_mask     = bump(cur, uint64_t(max_draft_r) * dims.window_buf_cap * 2ULL);
+        // Ping-pong commit input slots (disjoint from draft control buffers so async commit has 0 PDMA races).
+        const uint64_t off_ctap0        = bump(cur, uint64_t(max_commit_r) * dims.concat_hidden * 2ULL);
+        const uint64_t off_ctap1        = bump(cur, uint64_t(max_commit_r) * dims.concat_hidden * 2ULL);
+        const uint64_t off_cpos0        = bump(cur, uint64_t(max_commit_r) * 4ULL);
+        const uint64_t off_cpos1        = bump(cur, uint64_t(max_commit_r) * 4ULL);
+        const uint64_t off_cslots0      = bump(cur, uint64_t(max_commit_r) * 4ULL);
+        const uint64_t off_cslots1      = bump(cur, uint64_t(max_commit_r) * 4ULL);
+        const uint64_t off_sig          = bump(cur, 256ULL);
+        const uint64_t off_ones_f32     = bump(cur, uint64_t(dims.head_dim) * 4ULL);
+        const uint64_t off_ffn_x_f8     = bump(cur, uint64_t(max_draft_r) * dims.hidden_size);
+        const uint64_t off_ffn_x_sc     = bump(cur, uint64_t(max_draft_r) * 4ULL);
+        const uint64_t off_se_out       = bump(cur, uint64_t(max_draft_r) * dims.hidden_size * 2ULL);
+        const uint64_t off_se_hs        = bump(cur, uint64_t(max_draft_r) * 4ULL);
+        const uint64_t off_topk_idx     = bump(cur, uint64_t(max_draft_r) * dims.topk * 4ULL);
+        const uint64_t off_topk_w       = bump(cur, uint64_t(max_draft_r) * dims.topk * 4ULL);
+        // Keep `off_meta_c8` immediately behind `off_dev_meta` at offset `kDdRouteMetaCap8Off` with full
+        // `kDdRouteMetaCap8Bytes` capacity so `dd_route_read_bytes(rq)` matches the host mailbox layout byte-for-byte.
+        const uint64_t off_dev_meta     = bump(cur, kDdRouteCountsBytes);
+        const uint64_t off_meta_c8      = bump(cur, kDdRouteMetaCap8Bytes);
+        const uint64_t off_w_c8         = bump(cur, uint64_t(dw::direct_mtp::kDirectMtpDSparkRmwCap) *
+                                                        dw::direct_mtp::kDirectMtpDSparkRouteSlots * 4ULL);
+        const uint64_t off_comm_acc     = bump(cur, uint64_t(max_draft_r) * dims.hidden_size * 4ULL);
+        const uint64_t off_comm_tx      = bump(cur, uint64_t(max_draft_r) * dims.hidden_size * 2ULL);
+        const uint64_t off_comm_rx      = bump(cur, uint64_t(max_draft_r) * dims.hidden_size * 2ULL);
+        const uint64_t tk64_val_bytes   = kbank.topk64_f32.valid() ? 4ULL : 2ULL;
+        const uint64_t off_tk64_vals    = bump(cur, uint64_t(max_draft_r) * dw::direct_mtp::kDirectMtpDSparkTopk64 * tk64_val_bytes);
+        const uint64_t off_tk64_ids     = bump(cur, uint64_t(max_draft_r) * dw::direct_mtp::kDirectMtpDSparkTopk64 * 4ULL);
+        const uint64_t off_tk64_dummy   = bump(cur, 256ULL);
+        const uint64_t off_logits_hbm   = cfg.dspark_use_topk64
+                                              ? 0ULL
+                                              : bump(cur, uint64_t(max_draft_r) * dims.vocab_local() * 4ULL);
+
+        std::string aerr;
+        r.direct_mtp_live.ws_slab = r.card.dev().alloc_hbm(cur, &aerr);
+        if (!r.direct_mtp_live.ws_slab.valid()) {
+            local_ok = false;
+            why      = "DSpark workspace HBM alloc failed: " + aerr;
+        } else {
+            const uint64_t base = r.direct_mtp_live.ws_slab.dev_va;
+            ws.x_res_va           = base + off_x_res;
+            ws.hc_raw_mixes_va    = base + off_hc_raw;
+            ws.hc_ms_va           = base + off_hc_ms;
+            ws.pre_mix_va         = base + off_pre_mix;
+            ws.attn_hc_pre_va     = base + off_a_pre;
+            ws.attn_hc_post_va    = base + off_a_post;
+            ws.attn_hc_comb_va    = base + off_a_comb;
+            ws.ffn_hc_post_va     = base + off_f_post;
+            ws.ffn_hc_comb_va     = base + off_f_comb;
+            ws.zero_post_va       = base + off_zero_post;
+            ws.token_ids_va       = base + off_tok_ids;
+            ws.positions_va       = base + off_pos;
+            ws.row_slots_va       = base + off_slots;
+            ws.is_image_va        = base + off_is_img;
+            ws.rope_base_tab_va   = r.views.rope[0].va;
+            ws.win_mask_va        = base + off_win_mask;
+            ws.tap_hbm_va         = base + off_ctap0;
+            ws.sig_scratch_va     = base + off_sig;
+            ws.ones_f32_va        = base + off_ones_f32;
+            ws.ffn_x_fp8_va       = base + off_ffn_x_f8;
+            ws.ffn_x_scale_va     = base + off_ffn_x_sc;
+            ws.se_out_hbm_va      = base + off_se_out;
+            ws.se_hs_hbm_va       = base + off_se_hs;
+            ws.topk_idx_va        = base + off_topk_idx;
+            ws.topk_w_va          = base + off_topk_w;
+            ws.rmw_meta_cap8_va   = base + off_meta_c8;
+            ws.rmw_w_cap8_va      = base + off_w_c8;
+            ws.dev_route_meta_va  = base + off_dev_meta;
+            ws.comm_acc_f32_va    = base + off_comm_acc;
+            ws.comm_tx_hbm_va     = base + off_comm_tx;
+            ws.comm_rx_hbm_va     = base + off_comm_rx;
+            ws.topk64_vals_hbm_va = base + off_tk64_vals;
+            ws.topk64_ids_hbm_va  = base + off_tk64_ids;
+            ws.topk64_dummy_id_va = base + off_tk64_dummy;
+            ws.logits_hbm_va      = cfg.dspark_use_topk64 ? 0ULL : (base + off_logits_hbm);
+
+            r.direct_mtp_live.commit_tap_va[0]   = base + off_ctap0;
+            r.direct_mtp_live.commit_tap_va[1]   = base + off_ctap1;
+            r.direct_mtp_live.commit_pos_va[0]   = base + off_cpos0;
+            r.direct_mtp_live.commit_pos_va[1]   = base + off_cpos1;
+            r.direct_mtp_live.commit_slots_va[0] = base + off_cslots0;
+            r.direct_mtp_live.commit_slots_va[1] = base + off_cslots1;
+
+            const std::vector<uint8_t> zeros(size_t(max_draft_r) * dims.hidden_size * 4u, 0u);
+            const std::vector<float>   ones_f32(dims.head_dim, 1.0f);
+            std::vector<float> id_pre(size_t(max_ctrl_r) * dims.hc_mult, 0.0f);
+            for (uint32_t j = 0u; j < max_ctrl_r; ++j) id_pre[j] = 1.0f;
+            std::string zerr;
+            const std::vector<ct::Card::PutSlice> zslices = {
+                {ws.comm_acc_f32_va,    zeros.data(),    zeros.size(),                                   0ULL},
+                {ws.dev_route_meta_va,  zeros.data(),    kDdRouteCountsBytes,                            0ULL},
+                {ws.zero_post_va,       zeros.data(),    uint64_t(max_draft_r) * dims.hc_mult * 4ULL,    0ULL},
+                {ws.is_image_va,        zeros.data(),    uint64_t(max_draft_r) * 4ULL,                   0ULL},
+                {ws.topk64_dummy_id_va, zeros.data(),    256ULL,                                         0ULL},
+                {ws.ones_f32_va,        ones_f32.data(), ones_f32.size() * sizeof(float),                0ULL},
+                {ws.pre_mix_va,         id_pre.data(),   id_pre.size() * sizeof(float),                  0ULL},
+            };
+            if (!r.card.put_batch(zslices, zerr)) {
+                local_ok = false;
+                why      = "zero DSpark workspace buffers failed: " + zerr;
+            }
+        }
     }
-    std::string ierr;
-    if (!r.direct_mtp.init_multi_bucket(cfg, dims, backend, kbank, mme_banks, weights, ws, fast_ar,
-                                        argmax_handle, std::move(roce_fn), buckets, r.rank, &ierr)) {
+
+    // 4. Allocate DMAR-safe pinned host bounce buffer (32 KiB) for route counts & top-64 D2H readback.
+    if (local_ok && draft_eligible) {
+#if defined(__linux__)
+        constexpr size_t kMtpMailboxBytes = 32768u;
+        void* mp = ::mmap(nullptr, kMtpMailboxBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mp != MAP_FAILED) {
+            std::memset(mp, 0, kMtpMailboxBytes);
+            std::string merr;
+            const uint64_t dva = r.card.dev().map_host(mp, kMtpMailboxBytes, &merr);
+            if (dva != 0ULL) {
+                r.direct_mtp_live.host_mailbox_ptr    = mp;
+                r.direct_mtp_live.host_mailbox_dev_va = dva;
+                r.direct_mtp_live.host_mailbox_bytes  = kMtpMailboxBytes;
+                ws.host_rmw_meta_cap8_ptr             = reinterpret_cast<const volatile int32_t*>(
+                    static_cast<uint8_t*>(mp) + static_cast<size_t>(kDdRouteMetaCap8Off));
+            } else {
+                ::munmap(mp, kMtpMailboxBytes);
+                draft_eligible    = false;
+                draft_skip_reason = "map_host failed for DSpark bounce mailbox: " + merr;
+            }
+        } else {
+            draft_eligible    = false;
+            draft_skip_reason = "mmap failed for DSpark bounce mailbox";
+        }
+#else
+        draft_eligible    = false;
+        draft_skip_reason = "DSpark pinned host mailbox requires Linux host";
+#endif
+    }
+
+    // 5. Compile per-bucket Gaudi 2 MME templates for Commit {1..128} and Draft {5..40}.
+    const bool has_fast_ar = fast_shm_ar_ready(r);
+    const bool has_roce_ar = r.roce_ksob.ready() && r.roce_ksob.bf16_wire_ready();
+    std::vector<uint32_t> commit_buckets;
+    std::vector<uint32_t> draft_buckets;
+    std::unordered_map<uint32_t, dw::direct_mtp::DirectMtpMmeBank> commit_mme_banks;
+    std::unordered_map<uint32_t, dw::direct_mtp::DirectMtpMmeBank> draft_mme_banks;
+
+    if (local_ok) {
+        auto compile_mme = [](const ::ge::MmeShapeKey& key,
+                              ::ge::MmeMemorySpace ma,
+                              ::ge::MmeMemorySpace mb,
+                              ::ge::MmeMemorySpace mc,
+                              ::ge::MmeDescriptorTemplate& dst,
+                              std::string* err) -> bool {
+            ::ge::NativeMmeOptions opts{};
+            opts.mem_a = ma;
+            opts.mem_b = mb;
+            opts.mem_c = mc;
+            if (key.dtype == ::ge::MmeDType::FP8_143) {
+                opts.fp8_bias_a = 7u;
+                opts.fp8_bias_b = 7u;
+            }
+            auto res = ::ge::compile_gaudi2_mme_descriptor(key, opts);
+            if (!res.ok || res.tmpl.descs.empty()) {
+                if (err != nullptr) *err = res.error;
+                return false;
+            }
+            std::string verr;
+            if (!::ge::validate_gaudi2_mme_desc(res.tmpl, &verr, false)) {
+                if (err != nullptr) *err = verr;
+                return false;
+            }
+            dst = std::move(res.tmpl);
+            return true;
+        };
+
+        constexpr auto kHbm  = ::ge::MmeMemorySpace::HBM;
+        constexpr auto kSram = ::ge::MmeMemorySpace::SRAM;
+
+        auto mk_fp8 = [](uint32_t m, uint32_t k, uint32_t n, uint32_t batch = 1u) {
+            ::ge::MmeShapeKey key{};
+            key.m = m; key.k = k; key.n = n; key.batch = batch;
+            key.dtype = ::ge::MmeDType::FP8_143; key.out_dtype = ::ge::MmeDType::BF16;
+            key.trans_a = 0u; key.trans_b = 1u;
+            return key;
+        };
+        auto mk_bf16 = [](uint32_t m, uint32_t k, uint32_t n, uint32_t batch, uint8_t tb, ::ge::MmeDType out_dt) {
+            ::ge::MmeShapeKey key{};
+            key.m = m; key.k = k; key.n = n; key.batch = batch;
+            key.dtype = ::ge::MmeDType::BF16; key.out_dtype = out_dt;
+            key.trans_a = 0u; key.trans_b = tb;
+            return key;
+        };
+
+        std::string merr;
+        for (uint32_t rows : dw::direct_mtp::kDirectMtpDSparkCommitBuckets) {
+            if (rows > max_commit_r) continue;
+            dw::direct_mtp::DirectMtpMmeBank bank{};
+            if (!compile_mme(mk_fp8(rows, dims.concat_hidden, dims.hidden_size), kSram, kHbm, kSram, bank.main_proj,
+                             &merr) ||
+                !compile_mme(mk_fp8(rows, dims.hidden_size, dims.qa_kv_dim), kSram, kHbm, kSram, bank.qkv_a, &merr)) {
+                local_ok = false;
+                why      = "DSpark commit MME compile failed for R=" + std::to_string(rows) + ": " + merr;
+                break;
+            }
+            commit_buckets.push_back(rows);
+            commit_mme_banks.emplace(rows, std::move(bank));
+        }
+
+        if (local_ok && draft_eligible) {
+            ::ge::MmeDescriptorTemplate w13_c8{}, w2_c8{};
+            bool draft_mme_ok = true;
+            if (cfg.dspark_use_routed_moe) {
+                draft_mme_ok =
+                    compile_mme(mk_fp8(dw::direct_mtp::kDirectMtpDSparkRmwCap, dims.hidden_size, 2u * dims.moe_inter),
+                                kSram, kSram, kSram, w13_c8, &merr) &&
+                    compile_mme(mk_fp8(dw::direct_mtp::kDirectMtpDSparkRmwCap, dims.moe_inter, dims.hidden_size),
+                                kSram, kSram, kSram, w2_c8, &merr);
+                if (!draft_mme_ok) {
+                    draft_skip_reason = "DSpark RMW-MoE MME compile failed: " + merr;
+                }
+            }
+            for (uint32_t rows : dw::direct_mtp::kDirectMtpDSparkDraftBuckets) {
+                if (!draft_mme_ok) break;
+                if (rows > max_draft_r) continue;
+                const bool use_roce_ksob = has_roce_ar && !cfg.drain_before_roce_ar;
+                const bool need_fast_ar  = !use_roce_ksob && dw::direct_mtp::direct_mtp_uses_fast_ar(rows);
+                if (need_fast_ar && !has_fast_ar) continue;
+                if (!need_fast_ar && !has_roce_ar) continue;
+
+                dw::direct_mtp::DirectMtpMmeBank bank{};
+                bank.moe_w13_cap8 = w13_c8;
+                bank.moe_w2_cap8  = w2_c8;
+
+                auto oa_fp8_key = mk_fp8(rows, dims.o_group_in, dims.o_lora_rank, dims.o_local_groups);
+                oa_fp8_key.batch_interleaved = (dims.o_local_groups > 1u && rows > 1u);
+                auto oa_bf16_key = mk_bf16(rows, dims.o_group_in, dims.o_lora_rank, dims.o_local_groups, 1u,
+                                           ::ge::MmeDType::BF16);
+                oa_bf16_key.batch_interleaved = (dims.o_local_groups > 1u && rows > 1u);
+
+                // `banz_dsv4_dec_dq_pcie_send_bf16` Mode 1 strictly reads 256-col BF16 `s_win` and `win_mask`.
+                const uint32_t mla_w = dims.window_buf_cap;
+                bool ok_b =
+                    compile_mme(mk_fp8(rows, dims.hidden_size, dims.qa_kv_dim), kSram, kHbm, kSram, bank.qkv_a, &merr) &&
+                    compile_mme(mk_fp8(rows, dims.q_lora_rank, dims.qb_dim), kSram, kHbm, kSram, bank.q_b, &merr) &&
+                    (!any_stage_oa_fp8 || compile_mme(oa_fp8_key, kSram, kHbm, kSram, bank.o_a, &merr)) &&
+                    (!any_stage_oa_bf16 || compile_mme(oa_bf16_key, kSram, kHbm, kSram, bank.o_a_bf16, &merr)) &&
+                    compile_mme(mk_fp8(rows, dims.wob_in, dims.hidden_size), kSram, kHbm, kSram, bank.o_b, &merr) &&
+                    compile_mme(mk_fp8(rows, dims.hidden_size, 2u * dims.shared_inter), kHbm, kHbm, kSram,
+                                bank.shared_up, &merr) &&
+                    compile_mme(mk_fp8(rows, dims.shared_inter, dims.hidden_size), kSram, kHbm, kHbm,
+                                bank.shared_down, &merr) &&
+                    compile_mme(mk_bf16(rows * dims.num_local_heads, dims.head_dim, mla_w, 1u, 1u,
+                                        ::ge::MmeDType::BF16),
+                                kSram, kHbm, kSram, bank.mla_qk_w256_bf16, &merr) &&
+                    compile_mme(mk_bf16(rows * dims.num_local_heads, mla_w, dims.head_dim, 1u, 0u,
+                                        ::ge::MmeDType::FP32),
+                                kSram, kHbm, kSram, bank.mla_pv_w256_bf16, &merr);
+                if (ok_b && cfg.dspark_use_inline_hc) {
+                    auto hc_tmpl = dw::compile_hc_mixes_mme_template(24u, dims.hc_mult * dims.hidden_size, rows, &merr);
+                    if (!hc_tmpl.has_value()) {
+                        ok_b = false;
+                    } else {
+                        bank.hc_proj_bf16 = std::move(*hc_tmpl);
+                    }
+                }
+                if (ok_b && cfg.dspark_use_routed_moe) {
+                    ok_b = compile_mme(mk_bf16(rows, dims.hidden_size, dims.num_routed_experts, 1u, 1u,
+                                               ::ge::MmeDType::FP32),
+                                       kSram, kHbm, kSram, bank.router_bf16, &merr);
+                }
+                if (ok_b) {
+                    if (cfg.dspark_use_topk64) {
+                        bool f32_ok = false;
+                        if (kbank.topk64_f32.valid()) {
+                            std::string f32_err;
+                            f32_ok = compile_mme(mk_bf16(rows, dims.hidden_size, dims.vocab_local(), 1u, 1u,
+                                                         ::ge::MmeDType::FP32),
+                                                 kSram, kHbm, kSram, bank.lm_head_shortlist_f32, &f32_err);
+                        }
+                        const bool bf16_ok = compile_mme(mk_bf16(rows, dims.hidden_size, dims.vocab_local(), 1u, 1u,
+                                                                 ::ge::MmeDType::BF16),
+                                                         kSram, kHbm, kSram, bank.lm_head_shortlist_bf16, &merr);
+                        ok_b = f32_ok || bf16_ok;
+                    } else {
+                        ok_b = compile_mme(mk_bf16(rows, dims.hidden_size, dims.vocab_local(), 1u, 1u,
+                                                   ::ge::MmeDType::FP32),
+                                           kSram, kHbm, kHbm, bank.lm_head_bf16, &merr);
+                    }
+                }
+                if (!ok_b) {
+                    draft_mme_ok      = false;
+                    draft_skip_reason = "DSpark draft MME compile failed for R=" + std::to_string(rows) + ": " + merr;
+                    break;
+                }
+                draft_buckets.push_back(rows);
+                draft_mme_banks.emplace(rows, std::move(bank));
+            }
+            if (!draft_mme_ok || draft_buckets.empty()) {
+                draft_buckets.clear();
+                draft_mme_banks.clear();
+                if (draft_skip_reason.empty()) draft_skip_reason = "no eligible draft buckets with ready collective";
+            }
+        }
+    }
+
+    // 6. Bind DirectScalCard backend, DMAR-safe route readback, RoCEv2 BF16 AllReduce, and compact D2H.
+    if (local_ok) {
+        dw::DirectDecodeBackend backend = dw::DirectDecodeBackend::from_direct_scal_card(r.card.dev());
+        backend.collective_orders_after_chains = has_roce_ar;
+
+        const uint64_t mb_dev_va    = r.direct_mtp_live.host_mailbox_dev_va;
+        auto*          mb_host_ptr  = static_cast<uint8_t*>(r.direct_mtp_live.host_mailbox_ptr);
+        const size_t   mb_bytes     = r.direct_mtp_live.host_mailbox_bytes;
+        const uint64_t route_pub_va = ws.dev_route_meta_va;
+        if (mb_dev_va != 0ULL && mb_host_ptr != nullptr && route_pub_va != 0ULL) {
+            backend.read_route_meta_fn = [&r, mb_dev_va, mb_host_ptr, route_pub_va](
+                                             const dw::DirectDecodeBackend::RouteReadRequest& rq,
+                                             dw::DirectDecodeBackend::RoutePublish& out, std::string* e) -> bool {
+                if (!r.card.dev().memcpy_d2h(mb_dev_va, route_pub_va, dd_route_read_bytes(rq), nullptr, e)) {
+                    return false;
+                }
+                dd_parse_route_publish(mb_host_ptr, rq.sets, out);
+                return true;
+            };
+        }
+
+        dw::DirectPcieFastArHandle fast_ar{};
+        if (has_fast_ar) {
+            fast_ar = dw::DirectPcieFastArHandle::bind_session_arena(
+                *r.fast_ar_state->arena, r.rank, r.fast_ar_send_va, r.fast_ar_recv_va);
+        }
+        dw::direct_mtp::DirectMtpRoceArFn roce_fn{};
+        if (has_roce_ar) {
+            roce_fn = [&r](uint64_t src_va, uint64_t dst_va, size_t bytes, std::string* e) -> bool {
+                return r.roce_ksob.allreduce_bf16(src_va, dst_va, bytes / sizeof(uint16_t), 30000.0, e);
+            };
+        }
+        dw::direct_mtp::DirectMtpD2hFn d2h_fn{};
+        if (mb_dev_va != 0ULL && mb_host_ptr != nullptr && mb_bytes > 0u) {
+            d2h_fn = [&r, mb_dev_va, mb_host_ptr, mb_bytes](uint64_t src_va, void* dst, size_t bytes,
+                                                            std::string* e) -> bool {
+                auto* out_b = static_cast<uint8_t*>(dst);
+                size_t done = 0u;
+                while (done < bytes) {
+                    const size_t chunk = std::min(bytes - done, mb_bytes);
+                    if (!r.card.dev().memcpy_d2h(mb_dev_va, src_va + done, chunk, nullptr, e)) {
+                        return false;
+                    }
+                    std::memcpy(out_b + done, mb_host_ptr, chunk);
+                    done += chunk;
+                }
+                return true;
+            };
+        }
+
+        std::string ierr;
+        if (!r.direct_mtp.init_dspark_multi_bucket(cfg, dims, backend, kbank, commit_mme_banks, draft_mme_banks,
+                                                   weights, ws, fast_ar, std::move(roce_fn), commit_buckets,
+                                                   draft_buckets, r.rank, std::move(d2h_fn), &ierr)) {
+            local_ok = false;
+            why = r.direct_mtp.last_decline_reason().empty()
+                      ? (ierr.empty() ? "init_dspark_multi_bucket declined" : ierr)
+                      : r.direct_mtp.last_decline_reason();
+        }
+    }
+
+    if (!local_ok) {
         r.direct_mtp_live.clear(r.card.dev(), r.direct_mtp);
         if (r.rank == 0u) {
             std::fprintf(stderr,
                          "[WARN] dsv41 direct_mtp: disabled (%s); using DSpark StepExecutor\n",
-                         r.direct_mtp.last_decline_reason().empty()
-                             ? (ierr.empty() ? "init declined" : ierr.c_str())
-                             : r.direct_mtp.last_decline_reason().c_str());
+                         why.empty() ? "init declined" : why.c_str());
         }
         return;
     }
+
     r.direct_mtp_live.ready = true;
+    const bool uses_per_exp_fp4 = std::any_of(
+        weights.stages.begin(), weights.stages.end(),
+        [](const dw::direct_mtp::DirectMtpLayerWeights& lw) { return !lw.fp4_contiguous_w13; });
     if (r.rank == 0u) {
-        std::fprintf(stderr, "[INFO] dsv41 direct_mtp: initialized (world=4, max_rows=%u)\n", cfg.max_rows);
+        std::fprintf(stderr,
+                     "[INFO] dsv41 direct_mtp: dspark 3-stage ready (world=4, commit_buckets=%zu, draft_buckets=%zu, "
+                     "ws=%.2f MiB, roce_ksob_bf16=%d, topk64=%d, topk64_f32=%d, oa_bf16=%d, per_exp_fp4=%d%s%s)\n",
+                     commit_buckets.size(), draft_buckets.size(),
+                     double(r.direct_mtp_live.ws_slab.bytes) / double(1ULL << 20u),
+                     has_roce_ar ? 1 : 0, cfg.dspark_use_topk64 ? 1 : 0,
+                     kbank.topk64_f32.valid() ? 1 : 0,
+                     any_stage_oa_bf16 ? 1 : 0, uses_per_exp_fp4 ? 1 : 0,
+                     draft_buckets.empty() && !draft_skip_reason.empty() ? ", draft_fallback=" : "",
+                     draft_buckets.empty() && !draft_skip_reason.empty() ? draft_skip_reason.c_str() : "");
     }
 }
 
@@ -3874,6 +5343,7 @@ inline bool try_direct_mtp_draft_k_steps(Rank& r,
                                          std::string& err) {
     err.clear();
     if (!r.direct_mtp.ready() || !r.direct_mtp_live.ready) return false;
+    r.direct_mtp.sync_kernel_epoch(r.card.dev().kernel_epoch());
     return r.direct_mtp.try_draft_k_steps(req, out, &err);
 }
 
@@ -4342,11 +5812,29 @@ inline bool launch_active_idx_op(
     bool async_launch = false,
     const dw::MmeIdxPlanIndex* mi = nullptr,
     uint32_t mi_active_rows = 0u,
-    bool fuse_wproj = false) {
+    bool fuse_wproj = false,
+    const dw::MmeIndexerPlanIndex* mmi = nullptr,
+    uint32_t mmi_active_rows = 0u,
+    const int32_t* mmi_row_slots = nullptr,
+    size_t mmi_row_slots_count = 0u,
+    const int32_t* mmi_positions = nullptr,
+    size_t mmi_positions_count = 0u) {
     const banz::OpDispatchRecord* op = kind == 0u ? lo.score : (kind == 1u ? lo.cand_select : lo.select);
     if (op == nullptr) {
         if (err != nullptr) *err = "active_idx: missing op record for kind " + std::to_string(kind);
         return false;
+    }
+    if (kind == 0u && mmi != nullptr && !fuse_wproj && mmi->covers_layer(op->layer_idx)) {
+        std::string mmi_err;
+        if (r.mme_indexer.run_layer(r.card.dev(), *mmi, op->layer_idx, s_act, mmi_active_rows,
+                                    mmi_row_slots, mmi_row_slots_count, mmi_positions, mmi_positions_count,
+                                    r.rank, &mmi_err, async_launch)) {
+            return true;
+        }
+        if (!mmi_err.empty()) {
+            if (err != nullptr) *err = std::move(mmi_err);
+            return false;
+        }
     }
     if (kind == 0u && mi != nullptr) {
         std::string mi_err;
@@ -4483,8 +5971,16 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
                        std::string& err, const LmHeadHint* lm_hint = nullptr,
                        const std::vector<int32_t>* rope_positions = nullptr, bool has_tree_meta = false,
                        const std::vector<std::pair<uint32_t, const uint16_t*>>* vision_embeds = nullptr) {
+    struct AsyncEngramDrainGuard {
+        Rank& rank;
+        ~AsyncEngramDrainGuard() { async_engram_drain_all(rank); }
+    } async_eg_guard{r};
     if (!ct::fill_inputs(r.card, d.activation_plan(), arena, in, err,
                          r.step_in_dev_va.empty() ? nullptr : &r.step_in_dev_va)) {
+        return false;
+    }
+    if (!async_engram_try_submit(r, r.async_eg_l1, arena, &err) ||
+        !async_engram_try_submit(r, r.async_eg_l14, arena, &err)) {
         return false;
     }
     banz::LiveStepBuffers& bufs = d.step_buffers(arena);
@@ -4500,8 +5996,34 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
     AsyncIdxArState async_idx{};
     // Plan FP8 MME indexer before active_idx hooks and compact_moe so any freshly loaded ELFs
     // bump kernel_epoch before compact_moe calls prepare_chain.
-    dw::MmeIdxPlanIndex* mi             = nullptr;
-    uint32_t             mi_active_rows = 0u;
+    dw::MmeIdxPlanIndex*     mi                  = nullptr;
+    uint32_t                 mi_active_rows      = 0u;
+    dw::MmeIndexerPlanIndex* mmi                 = nullptr;
+    uint32_t                 mmi_active_rows     = 0u;
+    const int32_t*           mmi_row_slots       = nullptr;
+    size_t                   mmi_row_slots_count = 0u;
+    const int32_t*           mmi_positions       = nullptr;
+    size_t                   mmi_positions_count = 0u;
+    if (dw::mme_indexer_on() && r.cfg != nullptr && r.cfg->indexer && r.card.dev().is_open()) {
+        mmi = r.mme_indexer.plan_for(r.card.dev(), d, arena, bufs, r.cfg->elfs);
+        if (mmi != nullptr) {
+            r.mme_indexer.begin_step();
+            mmi_active_rows = mmi->rows;
+            if (const auto pit = in.find("step.positions"); pit != in.end() && (pit->second.size() % 4u) == 0u) {
+                mmi_positions       = reinterpret_cast<const int32_t*>(pit->second.data());
+                mmi_positions_count = pit->second.size() / sizeof(int32_t);
+                size_t last_real    = 0u;
+                for (size_t j = 0u; j < mmi_positions_count; ++j) {
+                    if (mmi_positions[j] >= 0) last_real = j + 1u;
+                }
+                mmi_active_rows = static_cast<uint32_t>(std::min<size_t>(last_real, mmi->rows));
+            }
+            if (const auto rit = in.find("step.row_slots"); rit != in.end() && (rit->second.size() % 4u) == 0u) {
+                mmi_row_slots       = reinterpret_cast<const int32_t*>(rit->second.data());
+                mmi_row_slots_count = rit->second.size() / sizeof(int32_t);
+            }
+        }
+    }
     if (dw::mme_idx_on() && r.cfg != nullptr && r.cfg->indexer && r.card.dev().is_open()) {
         mi = r.mme_idx.plan_for(r.card.dev(), d, arena, bufs, r.cfg->elfs, r.rank);
         if (mi != nullptr) {
@@ -4527,7 +6049,8 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
     const bool use_active_idx = active_idx_on();
     std::array<uint8_t, 128> idx_ar_handled{};
     std::array<uint8_t, 128> ksob_idx_mode{};
-    if ((use_active_idx || mi != nullptr) && r.cfg != nullptr && r.cfg->indexer && r.card.dev().is_open()) {
+    if ((use_active_idx || mi != nullptr || mmi != nullptr) && r.cfg != nullptr && r.cfg->indexer &&
+        r.card.dev().is_open()) {
         const ActiveIdxPlanIndex& idx = r.active_idx.index_for(d, arena);
         if (!idx.layers.empty()) {
             int32_t max_pos = -1;
@@ -4640,11 +6163,12 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
                         any_async_idx        = true;
                     }
                 }
-                if (mi != nullptr && mi->covers_layer(lid) && active_slots[ulid] == 0u) {
+                const bool mmi_handles_lid = (mmi != nullptr && mmi->covers_layer(lid));
+                if (((mi != nullptr && mi->covers_layer(lid)) || mmi_handles_lid) && active_slots[ulid] == 0u) {
                     mme_idx_untrimmed[ulid] = 1u;
                     any_mme_untrimmed       = true;
                 }
-                if (mi != nullptr && mi->can_fuse_wproj(lid) &&
+                if (!mmi_handles_lid && mi != nullptr && mi->can_fuse_wproj(lid) &&
                     (active_slots[ulid] != 0u || mme_idx_untrimmed[ulid] != 0u)) {
                     fuse_wproj_layers[ulid] = 1u;
                     any_fuse_wproj          = true;
@@ -4725,8 +6249,10 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
                 const bool ksob_async_on = dw::roce_ksob_async_on();
                 auto run_idx_score_and_kick = [&r, &d, arena, tpc_cb, &idx, active_slots, split_idx_layers,
                                                async_idx_kick, ksob_idx_mode, ksob_async_on, aidx_ptr,
-                                               mi, mi_active_rows](int32_t layer_idx, bool do_fuse_wproj,
-                                                                   std::string* e) -> bool {
+                                               mi, mi_active_rows, mmi, mmi_active_rows,
+                                               mmi_row_slots, mmi_row_slots_count,
+                                               mmi_positions, mmi_positions_count](int32_t layer_idx, bool do_fuse_wproj,
+                                                                                   std::string* e) -> bool {
                     const size_t   lid         = static_cast<size_t>(layer_idx);
                     const auto&    lo          = idx.layers.at(layer_idx);
                     const bool     is_trimmed  = (active_slots[lid] != 0u);
@@ -4735,7 +6261,9 @@ inline bool execute_on(Rank& r, dw::RankDriver& d, uint64_t arena, const Inputs&
                                                  (split_idx_layers[lid] != 0u ||
                                                   (ksob_idx_mode[lid] != 0u && ksob_async_on));
                     if (!launch_active_idx_op(r, d, arena, *tpc_cb, lo, 0u, eff_s, e, score_async,
-                                              mi, mi_active_rows, do_fuse_wproj)) {
+                                              mi, mi_active_rows, do_fuse_wproj,
+                                              mmi, mmi_active_rows, mmi_row_slots, mmi_row_slots_count,
+                                              mmi_positions, mmi_positions_count)) {
                         r.reduce->abort();
                         return false;
                     }
@@ -6896,6 +8424,11 @@ inline void prewarm_rank_kernels(Rank& r, uint32_t top_rows) {
         (void)r.compact_moe.ensure_gather_kernel(dev, r.driver, r.cfg->elfs, &ign);
         if (dw::fp8_moe_mme_on()) {
             (void)r.compact_moe.fp8_scales.ensure_kernels(dev, r.driver, r.cfg->elfs, &ign);
+            if (r.direct_decode_live.vmoe_a2_on && r.direct_decode_live.vmoe_a2_unpack_kern.valid()) {
+                r.compact_moe.fp8_scales.unpack_va        = r.direct_decode_live.vmoe_a2_unpack_kern.hbm_va;
+                r.compact_moe.fp8_scales.unpack_hash      = r.direct_decode_live.vmoe_a2_unpack_kern.code_hash;
+                r.compact_moe.fp8_scales.unpack_small_vlm = r.direct_decode_live.vmoe_a2_unpack_kern.small_vlm;
+            }
         }
     }
     if (dw::vmoe_on()) {
@@ -7534,15 +9067,23 @@ struct SharedEngramState {
     uint32_t                                  active_slot      = 0u;
     bool                                      dma_ready        = false;
     bool                                      dma_failed       = false;
-    // Background next-chunk Engram prefetch & deferred L1/L14 overlap (rank 0 only).
-    std::thread                               pf_th;
+    // Background next-chunk Engram prefetch & deferred L1/L14 overlap (rank 0 only) on one persistent worker.
+    std::mutex                                bg_mu;
+    std::condition_variable                   bg_cv;
+    std::thread                               bg_th;
+    std::function<void()>                     bg_task;
+    bool                                      bg_busy          = false;
+    bool                                      bg_stop          = false;
+    bool                                      bg_started       = false;
+    std::vector<int64_t>                      bg_ids;
+    std::vector<uint32_t>                     bg_row_slots;
+    std::vector<int64_t>                      bg_row_toks;
     uint64_t                                  pf_key           = 0ull;
     uint32_t                                  pf_slot          = 0u;
     size_t                                    pf_bkt           = 0u;
     bool                                      pf_ok            = false;
     bool                                      pf_valid         = false;
     std::string                               pf_err;
-    std::thread                               eg_th;
     uint64_t                                  l1_key           = 0ull;
     uint64_t                                  l1_gen           = 0ull;
     bool                                      l1_ok            = false;
@@ -7556,6 +9097,46 @@ struct SharedEngramState {
     bool                                      l14_deferred     = false;
     std::string                               l14_err;
     std::function<void()>                     deferred_pf_starter;
+
+    void start_bg_worker_locked() {
+        if (bg_started) return;
+        bg_stop = false;
+        bg_th = std::thread([this] {
+            for (;;) {
+                std::function<void()> fn;
+                {
+                    std::unique_lock<std::mutex> lk(bg_mu);
+                    bg_cv.wait(lk, [&] { return bg_stop || bg_task != nullptr; });
+                    if (bg_stop && bg_task == nullptr) return;
+                    fn      = std::move(bg_task);
+                    bg_task = nullptr;
+                }
+                fn();
+                {
+                    const std::lock_guard<std::mutex> lk(bg_mu);
+                    bg_busy = false;
+                }
+                bg_cv.notify_all();
+            }
+        });
+        bg_started = true;
+    }
+
+    void ensure_bg_worker() {
+        const std::lock_guard<std::mutex> lk(bg_mu);
+        start_bg_worker_locked();
+    }
+
+    void dispatch_bg(std::function<void()> fn) {
+        {
+            std::unique_lock<std::mutex> lk(bg_mu);
+            bg_cv.wait(lk, [&] { return !bg_busy; });
+            start_bg_worker_locked();
+            bg_task = std::move(fn);
+            bg_busy = true;
+        }
+        bg_cv.notify_one();
+    }
 
     void ensure_dma(uint32_t cap_rows, uint32_t layers, size_t row_bytes) noexcept {
 #if defined(__linux__)
@@ -7585,21 +9166,43 @@ struct SharedEngramState {
     }
 
     void join_eg() {
-        if (eg_th.joinable()) eg_th.join();
+        std::unique_lock<std::mutex> lk(bg_mu);
+        bg_cv.wait(lk, [&] { return !bg_busy; });
     }
 
     void join_prefetch() {
         join_eg();
         deferred_pf_starter = nullptr;
-        if (pf_th.joinable()) pf_th.join();
+    }
+
+    void shutdown_bg() {
+        std::thread to_join;
+        {
+            std::unique_lock<std::mutex> lk(bg_mu);
+            bg_cv.wait(lk, [&] { return !bg_busy; });
+            if (bg_started) {
+                bg_stop    = true;
+                bg_started = false;
+                to_join    = std::move(bg_th);
+            }
+        }
+        if (to_join.joinable()) {
+            bg_cv.notify_all();
+            to_join.join();
+        }
     }
 
     static void join_for_crew(const void* crew_key) {
-        if (crew_key != nullptr) for_crew(crew_key)->join_prefetch();
+        if (crew_key != nullptr) {
+            auto sp = for_crew(crew_key);
+            sp->join_prefetch();
+            sp->shutdown_bg();
+        }
     }
 
     ~SharedEngramState() {
         join_prefetch();
+        shutdown_bg();
 #if defined(__linux__)
         if (dma_host_ptr != nullptr && dma_bytes > 0u) {
             ::munmap(dma_host_ptr, dma_bytes);
@@ -7663,6 +9266,148 @@ inline bool has_layer_op(const dw::RankDriver& d, int32_t layer_idx, std::string
         if (op.layer_idx == layer_idx && op.op_name == op_name) return true;
     }
     return false;
+}
+
+inline bool engram_async_h2d_on() noexcept {
+    static const bool on = []() noexcept {
+        const char* v = std::getenv("BANZ_DSV41_ENGRAM_ASYNC_H2D");
+        return v == nullptr || std::strcmp(v, "0") != 0;
+    }();
+    return on;
+}
+
+// Non-blocking kick of an armed L1/L14 Engram H2D onto the independent PDMA H2D stream (`kPdmaHost2Dev`).
+// Only submits once the background CPU gather has populated the THP host slot; never drains `compute0`.
+inline bool async_engram_try_submit(Rank& r, AsyncEngramH2dSlot& slot, uint64_t arena_va, std::string* err) {
+    if (!slot.armed || slot.submitted || slot.completed) return true;
+    if (!slot.cpu_ready) {
+        if (!slot.st) {
+            slot.cpu_ready = true;
+        } else {
+            bool ready = false;
+            bool ok    = false;
+            std::string gerr;
+            {
+                const std::lock_guard<std::mutex> lk(slot.st->mu);
+                if (slot.is_l14) {
+                    ready = slot.st->l14_ready && slot.st->l14_key == slot.key && slot.st->l14_gen == slot.gen;
+                    if (ready) {
+                        ok   = slot.st->l14_ok;
+                        gerr = slot.st->l14_err;
+                    }
+                } else {
+                    ready = slot.st->l1_ready && slot.st->l1_key == slot.key && slot.st->l1_gen == slot.gen;
+                    if (ready) {
+                        ok   = slot.st->l1_ok;
+                        gerr = slot.st->l1_err;
+                    }
+                }
+            }
+            if (!ready) return true;
+            if (!ok) {
+                if (err != nullptr) {
+                    *err = !gerr.empty() ? gerr
+                                         : (slot.is_l14 ? "deferred L14.eg_rows failed" : "deferred L1.eg_rows failed");
+                }
+                return false;
+            }
+            slot.cpu_ready = true;
+            if (slot.rank == 0u && (slot.is_l14 || !slot.has_l14)) {
+                slot.st->join_eg();
+                if (slot.st->deferred_pf_starter) {
+                    auto fn = std::move(slot.st->deferred_pf_starter);
+                    slot.st->deferred_pf_starter = nullptr;
+                    fn();
+                }
+            }
+        }
+    }
+    auto& dev = r.card.dev();
+    constexpr uint64_t kMaxChunk = 64ULL * 1024ULL * 1024ULL;
+    uint64_t off = 0ULL;
+    uint64_t tgt = 0ULL;
+    while (off < slot.nbytes) {
+        const uint64_t chunk = std::min<uint64_t>(kMaxChunk, slot.nbytes - off);
+        if (!dev.submit_pdma_async(::ge::kPdmaHost2Dev, arena_va + slot.dst_off + off,
+                                   slot.src_va + off, chunk, &tgt, err)) {
+            if (off > 0ULL) {
+                std::string drain_err;
+                (void)dev.wait_pdma_cg(::ge::kPdmaHost2Dev, tgt, 5000.0, &drain_err);
+            }
+            return false;
+        }
+        off += chunk;
+    }
+    slot.pdma_tgt  = tgt;
+    slot.submitted = true;
+    return true;
+}
+
+// Completes an armed L1/L14 Engram H2D right before `engram_wkv` runs on `compute0`:
+// waits for CPU gather only if still unfinished, submits async PDMA if not already kicked,
+// then waits solely on the `kPdmaHost2Dev` CG target (never drains `compute0`).
+inline bool async_engram_finish(Rank& r, AsyncEngramH2dSlot& slot, uint64_t arena_va, std::string* err) {
+    if (!slot.armed || slot.completed) {
+        slot.reset();
+        return true;
+    }
+    if (!slot.cpu_ready && slot.st) {
+        {
+            std::unique_lock<std::mutex> lk(slot.st->mu);
+            const bool done = slot.st->cv.wait_for(lk, std::chrono::seconds(10), [&] {
+                return slot.is_l14
+                           ? (slot.st->l14_ready && slot.st->l14_key == slot.key && slot.st->l14_gen == slot.gen)
+                           : (slot.st->l1_ready && slot.st->l1_key == slot.key && slot.st->l1_gen == slot.gen);
+            });
+            if (!done) {
+                if (err != nullptr) {
+                    *err = slot.is_l14 ? "deferred L14.eg_rows timed out" : "deferred L1.eg_rows timed out";
+                }
+                return false;
+            }
+            const bool ok = slot.is_l14 ? slot.st->l14_ok : slot.st->l1_ok;
+            if (!ok) {
+                if (err != nullptr) {
+                    const std::string& gerr = slot.is_l14 ? slot.st->l14_err : slot.st->l1_err;
+                    *err = !gerr.empty() ? gerr
+                                         : (slot.is_l14 ? "deferred L14.eg_rows failed" : "deferred L1.eg_rows failed");
+                }
+                return false;
+            }
+        }
+        slot.cpu_ready = true;
+        if (slot.rank == 0u && (slot.is_l14 || !slot.has_l14)) {
+            slot.st->join_eg();
+            if (slot.st->deferred_pf_starter) {
+                auto fn = std::move(slot.st->deferred_pf_starter);
+                slot.st->deferred_pf_starter = nullptr;
+                fn();
+            }
+        }
+    }
+    if (!slot.submitted) {
+        if (!async_engram_try_submit(r, slot, arena_va, err)) return false;
+    }
+    if (slot.submitted && !slot.completed) {
+        if (!r.card.dev().wait_pdma_cg(::ge::kPdmaHost2Dev, slot.pdma_tgt, 5000.0, err)) {
+            return false;
+        }
+        slot.completed = true;
+    }
+    slot.reset();
+    return true;
+}
+
+inline void async_engram_drain_all(Rank& r) noexcept {
+    auto drain_one = [&](AsyncEngramH2dSlot& slot) noexcept {
+        if (slot.submitted && !slot.completed && r.card.dev().is_open()) {
+            std::string ign;
+            (void)r.card.dev().wait_pdma_cg(::ge::kPdmaHost2Dev, slot.pdma_tgt, 5000.0, &ign);
+        }
+        slot.reset();
+    };
+    drain_one(r.async_eg_l1);
+    drain_one(r.async_eg_l14);
 }
 
 // Advances per-slot NgramState for every row in `l` in O(1) per contiguous same-slot run, preserving exact token
@@ -7759,10 +9504,13 @@ inline void prewarm_shared_engram(Rank& r, uint32_t top) {
     st->ensure_dma(cap_rows, layers, row_bytes);
     if (r.rank == 0u) {
         const uint32_t workers = std::max(engram_threads(), 24u);
-        const std::lock_guard<std::mutex> lk(st->mu);
-        if (!st->pool || st->pool->workers() != workers) {
-            st->pool = std::make_unique<dw::EngramGatherPool>(*r.cfg->engram, workers);
+        {
+            const std::lock_guard<std::mutex> lk(st->mu);
+            if (!st->pool || st->pool->workers() != workers) {
+                st->pool = std::make_unique<dw::EngramGatherPool>(*r.cfg->engram, workers);
+            }
         }
+        st->ensure_bg_worker();
     }
     void*  dma_ptr = nullptr;
     size_t dma_b   = 0u;
@@ -7791,6 +9539,7 @@ inline void prewarm_shared_engram(Rank& r, uint32_t top) {
 
 inline bool batch_inputs(Rank& r, const BatchRow* rows, const Launch& l, const act::ActivationPlan& plan, Inputs& in,
                          std::string& err, const BatchRow* next_rows = nullptr, const Launch* next_l = nullptr) {
+    async_engram_drain_all(r);
     r.step_in_dev_va.clear();
     r.deferred_l1_hook  = nullptr;
     r.deferred_l14_hook = nullptr;
@@ -7815,6 +9564,16 @@ inline bool batch_inputs(Rank& r, const BatchRow* rows, const Launch& l, const a
         bool                                    hashed_local  = false;
         std::unordered_map<uint32_t, dw::NgramState> init_snap;
 
+        const auto& drv_ops = r.driver.trace().ops;
+        if (r.engram_ar_trace_data != drv_ops.data() || r.engram_ar_trace_size != drv_ops.size()) {
+            r.engram_ar_trace_data = drv_ops.data();
+            r.engram_ar_trace_size = drv_ops.size();
+            r.engram_has_l0_ar     = has_layer_op(r.driver, 0, "ffn_allreduce");
+            r.engram_has_l13_ar    = has_layer_op(r.driver, 13, "ffn_allreduce");
+        }
+        const bool has_l0_ffn_ar  = r.engram_has_l0_ar;
+        const bool has_l13_ffn_ar = r.engram_has_l13_ar;
+
         if (shared_engram_on() && r.cfg->world > 1u && r.reduce != nullptr && n >= 4u) {
             r.shared_engram_join_hook = &SharedEngramState::join_for_crew;
             const auto st = SharedEngramState::for_crew(r.reduce);
@@ -7831,12 +9590,17 @@ inline bool batch_inputs(Rank& r, const BatchRow* rows, const Launch& l, const a
             shared_key = key;
             if (!advance_ngram_fast(t, r.ngram, rows, l, err)) return false;
 
+            // For small decode buckets (`bkt < 32`, e.g. b=4/6/8/16), gather L1 eagerly on the 24-thread
+            // pool (~50 us) so `L1.eg_rows` rides inside `before_layers_fn`'s single merged `put_batch`
+            // with zero L1 `cv.wait_for` or extra `wait_pdma_cg`, while keeping L14 fully async on `bg_th`.
+            const size_t min_defer_l1_bkt  = engram_async_h2d_on() ? 32u : 128u;
+            const size_t min_defer_l14_bkt = engram_async_h2d_on() ? 4u : 128u;
             const bool can_defer_l1 = (layers >= 1u && !t.layer_ids.empty() && t.layer_ids[0] == 1u &&
-                                       r.driver.graph().spec().num_hidden_layers >= 2u && bkt >= 128u &&
-                                       has_layer_op(r.driver, 0, "ffn_allreduce"));
+                                       r.driver.graph().spec().num_hidden_layers >= 2u && bkt >= min_defer_l1_bkt &&
+                                       has_l0_ffn_ar);
             const bool can_defer_l14 = (layers == 2u && t.layer_ids.size() == 2u && t.layer_ids[1] == 14u &&
-                                        r.driver.graph().spec().num_hidden_layers >= 15u && bkt >= 128u &&
-                                        has_layer_op(r.driver, 13, "ffn_allreduce"));
+                                        r.driver.graph().spec().num_hidden_layers >= 15u && bkt >= min_defer_l14_bkt &&
+                                        has_l13_ffn_ar);
 
             if (r.rank == 0u) {
                 const uint32_t cap_rows = std::max<uint32_t>(
@@ -7959,25 +9723,23 @@ inline bool batch_inputs(Rank& r, const BatchRow* rows, const Launch& l, const a
                 defer_l1_on  = did_defer_l1;
                 defer_l14_on = did_defer_l14;
                 if (did_defer_l1) {
-                    std::vector<uint32_t> row_slots(n);
-                    std::vector<int64_t>  row_toks(n);
+                    st->bg_row_slots.resize(n);
+                    st->bg_row_toks.resize(n);
                     for (size_t j = 0u; j < n; ++j) {
-                        row_slots[j] = rows[l.at[j]].slot_id;
-                        row_toks[j]  = rows[l.at[j]].token;
+                        st->bg_row_slots[j] = rows[l.at[j]].slot_id;
+                        st->bg_row_toks[j]  = rows[l.at[j]].token;
                     }
                     uint16_t* const l1_out  = out_ptrs[0];
                     uint16_t* const l14_out = did_defer_l14 ? out_ptrs[1] : nullptr;
                     const uint32_t  world   = r.cfg->world;
-                    st->eg_th = std::thread([st_raw = st.get(), tp = &t, snap = init_snap,
-                                             row_slots = std::move(row_slots), row_toks = std::move(row_toks),
-                                             n, bkt, stride, row_bytes, world, l1_out, l14_out, did_defer_l14,
-                                             key, launch_gen]() mutable {
+                    st->dispatch_bg([st_raw = st.get(), tp = &t, snap = init_snap, n, bkt, stride, row_bytes, world,
+                                     l1_out, l14_out, did_defer_l14, key, launch_gen]() mutable {
                         std::string perr;
-                        std::vector<int64_t> eg_ids(n * stride);
-                        bool pok = engram_hash_runs(*tp, snap, row_slots.data(), row_toks.data(), n,
-                                                    eg_ids.data(), &perr);
+                        st_raw->bg_ids.resize(n * stride);
+                        bool pok = engram_hash_runs(*tp, snap, st_raw->bg_row_slots.data(),
+                                                    st_raw->bg_row_toks.data(), n, st_raw->bg_ids.data(), &perr);
                         if (pok) {
-                            pok = st_raw->pool->gather_layer(0u, eg_ids.data(), n, world, l1_out, &perr);
+                            pok = st_raw->pool->gather_layer(0u, st_raw->bg_ids.data(), n, world, l1_out, &perr);
                             if (pok && n < bkt) {
                                 std::memset(reinterpret_cast<uint8_t*>(l1_out) + n * row_bytes, 0,
                                             (bkt - n) * row_bytes);
@@ -7996,7 +9758,8 @@ inline bool batch_inputs(Rank& r, const BatchRow* rows, const Launch& l, const a
                             bool pok14 = pok;
                             std::string perr14 = pok ? std::string{} : perr;
                             if (pok14) {
-                                pok14 = st_raw->pool->gather_layer(1u, eg_ids.data(), n, world, l14_out, &perr14);
+                                pok14 = st_raw->pool->gather_layer(1u, st_raw->bg_ids.data(), n, world, l14_out,
+                                                                   &perr14);
                                 if (pok14 && n < bkt) {
                                     std::memset(reinterpret_cast<uint8_t*>(l14_out) + n * row_bytes, 0,
                                                 (bkt - n) * row_bytes);
@@ -8014,13 +9777,13 @@ inline bool batch_inputs(Rank& r, const BatchRow* rows, const Launch& l, const a
                         }
                     });
                 } else if (did_defer_l14) {
-                    std::vector<int64_t> l14_ids = r.cached_eg_ids;
-                    uint16_t* const l14_out      = out_ptrs[1];
-                    const uint32_t  world        = r.cfg->world;
-                    st->eg_th = std::thread([st_raw = st.get(), l14_ids = std::move(l14_ids), n, bkt, row_bytes,
-                                             world, l14_out, key, launch_gen]() mutable {
+                    st->bg_ids = r.cached_eg_ids;
+                    uint16_t* const l14_out = out_ptrs[1];
+                    const uint32_t  world   = r.cfg->world;
+                    st->dispatch_bg([st_raw = st.get(), n, bkt, row_bytes, world, l14_out, key, launch_gen]() mutable {
                         std::string perr;
-                        const bool pok = st_raw->pool->gather_layer(1u, l14_ids.data(), n, world, l14_out, &perr);
+                        const bool pok =
+                            st_raw->pool->gather_layer(1u, st_raw->bg_ids.data(), n, world, l14_out, &perr);
                         if (pok && n < bkt) {
                             std::memset(reinterpret_cast<uint8_t*>(l14_out) + n * row_bytes, 0, (bkt - n) * row_bytes);
                         }
@@ -8078,14 +9841,14 @@ inline bool batch_inputs(Rank& r, const BatchRow* rows, const Launch& l, const a
                                 st_raw->pf_ok    = false;
                                 st_raw->pf_valid = true;
                                 st_raw->pf_err.clear();
-                                st_raw->pf_th = std::thread([st_raw, tp, snap = std::move(snap),
-                                                             next_slots = std::move(next_slots),
-                                                             next_toks = std::move(next_toks), next_n, next_bkt,
-                                                             layers, stride, row_bytes, pf_slot, world]() mutable {
+                                st_raw->dispatch_bg([st_raw, tp, snap = std::move(snap),
+                                                     next_slots = std::move(next_slots),
+                                                     next_toks = std::move(next_toks), next_n, next_bkt,
+                                                     layers, stride, row_bytes, pf_slot, world]() mutable {
                                     std::string perr;
-                                    std::vector<int64_t> next_ids(next_n * stride);
+                                    st_raw->bg_ids.resize(next_n * stride);
                                     bool pok = engram_hash_runs(*tp, snap, next_slots.data(), next_toks.data(),
-                                                                next_n, next_ids.data(), &perr);
+                                                                next_n, st_raw->bg_ids.data(), &perr);
                                     if (pok) {
                                         std::vector<uint16_t*> ptrs(layers);
                                         uint8_t* base = static_cast<uint8_t*>(st_raw->dma_host_ptr) +
@@ -8094,7 +9857,8 @@ inline bool batch_inputs(Rank& r, const BatchRow* rows, const Launch& l, const a
                                             ptrs[li] = reinterpret_cast<uint16_t*>(
                                                 base + size_t(li) * st_raw->dma_layer_stride);
                                         }
-                                        pok = st_raw->pool->gather(next_ids.data(), next_n, world, ptrs.data(), &perr);
+                                        pok = st_raw->pool->gather(st_raw->bg_ids.data(), next_n, world, ptrs.data(),
+                                                                   &perr);
                                         if (pok && next_n < next_bkt) {
                                             const size_t copy_b = next_n * row_bytes;
                                             const size_t pad_b  = (next_bkt - next_n) * row_bytes;
@@ -8247,7 +10011,54 @@ inline bool batch_inputs(Rank& r, const BatchRow* rows, const Launch& l, const a
                     if (pb.name == ("L" + std::to_string(t.layer_ids[li]) + ".eg_rows")) {
                         if (pb.bytes != bkt * row_bytes) { direct_ok = false; break; }
                         if (dma_slot_dev != 0ULL) {
-                            if (defer_l1_on && li == 0u && st_shared) {
+                            const bool async_eg = engram_async_h2d_on() && r.card.dev().is_open();
+                            const bool use_l1_async =
+                                async_eg && li == 0u && t.layer_ids[0] == 1u &&
+                                r.driver.graph().spec().num_hidden_layers >= 2u &&
+                                has_l0_ffn_ar &&
+                                (defer_l1_on || (st_shared != nullptr && bkt >= 32u));
+                            const bool use_l14_async =
+                                async_eg && li == 1u && layers == 2u && t.layer_ids[1] == 14u &&
+                                r.driver.graph().spec().num_hidden_layers >= 15u &&
+                                has_l13_ffn_ar &&
+                                (defer_l14_on || st_shared != nullptr);
+                            if (use_l1_async) {
+                                r.step_in_dev_va[pb.name] = ~0ULL;
+                                auto& sl     = r.async_eg_l1;
+                                sl.reset();
+                                sl.st        = defer_l1_on ? st_shared : nullptr;
+                                sl.key       = shared_key;
+                                sl.gen       = shared_gen;
+                                sl.dst_off   = pb.offset;
+                                sl.src_va    = dma_slot_dev;
+                                sl.nbytes    = pb.bytes;
+                                sl.rank      = r.rank;
+                                sl.is_l14    = false;
+                                sl.has_l14   = defer_l14_on;
+                                sl.armed     = true;
+                                sl.cpu_ready = !defer_l1_on;
+                                r.deferred_l1_hook = [&r](uint64_t arena_va, std::string* e) -> bool {
+                                    return async_engram_finish(r, r.async_eg_l1, arena_va, e);
+                                };
+                            } else if (use_l14_async) {
+                                r.step_in_dev_va[pb.name] = ~0ULL;
+                                auto& sl     = r.async_eg_l14;
+                                sl.reset();
+                                sl.st        = defer_l14_on ? st_shared : nullptr;
+                                sl.key       = shared_key;
+                                sl.gen       = shared_gen;
+                                sl.dst_off   = pb.offset;
+                                sl.src_va    = dma_slot_dev + static_cast<uint64_t>(li) * dma_lstride;
+                                sl.nbytes    = pb.bytes;
+                                sl.rank      = r.rank;
+                                sl.is_l14    = true;
+                                sl.has_l14   = true;
+                                sl.armed     = true;
+                                sl.cpu_ready = !defer_l14_on;
+                                r.deferred_l14_hook = [&r](uint64_t arena_va, std::string* e) -> bool {
+                                    return async_engram_finish(r, r.async_eg_l14, arena_va, e);
+                                };
+                            } else if (defer_l1_on && li == 0u && st_shared) {
                                 r.step_in_dev_va[pb.name] = ~0ULL;
                                 const uint64_t src_va  = dma_slot_dev;
                                 const uint64_t dst_off = pb.offset;
@@ -8430,6 +10241,7 @@ inline bool read_batch_logits(Rank& r, const BucketPlan& b, const BatchRow* rows
 // the m = 1 path.
 inline bool step_row(Rank& r, const BatchRow& w, std::vector<float>& logits, std::string& err,
                      RankArgmax* argmax_out = nullptr, RankTopkRow* topk_out = nullptr) {
+    async_engram_drain_all(r);
     r.step_in_dev_va.clear();
     r.deferred_l1_hook  = nullptr;
     r.deferred_l14_hook = nullptr;
@@ -8810,8 +10622,52 @@ inline void dd_make_room_for_hook_chain(::ge::DirectScalCard& dev, DdHookChainCa
         });
     }
     if (victim == cache.chains.end()) return;
+    if (dev.has_async_chain()) (void)dev.wait_chain(nullptr, 10000.0);
+    DdStagedHookChain* const victim_ptr = &victim->second;
+    for (auto dit = cache.direct_map.begin(); dit != cache.direct_map.end();) {
+        if (dit->second == victim_ptr) dit = cache.direct_map.erase(dit);
+        else ++dit;
+    }
     dev.free_prepared_chain(victim->second.chain);
     cache.chains.erase(victim);
+}
+
+inline bool dd_hook_stage_enabled() noexcept {
+    static const bool stage_on = []() noexcept {
+        const char* v = std::getenv("BANZ_DSV41_DIRECT_DECODE_HOOK_STAGE");
+        return v == nullptr || std::strcmp(v, "0") != 0;
+    }();
+    return stage_on;
+}
+
+inline void dd_sync_hook_cache_epoch(::ge::DirectScalCard& dev, DdHookChainCache& cache,
+                                     double timeout_ms = 10000.0) noexcept {
+    if (cache.epoch != dev.kernel_epoch()) { // Images of an older kernel epoch can never launch again
+        if (dev.has_async_chain()) (void)dev.wait_chain(nullptr, timeout_ms);
+        cache.clear(dev);
+        cache.epoch = dev.kernel_epoch();
+    }
+}
+
+// Fast O(1) lookup & launch of a previously staged hook chain without re-binding TPC/MME params or hashing ops.
+inline bool dd_try_exec_direct_hook(Rank& r, const DdDirectHookKey& dkey, bool async,
+                                    bool& launch_ok, std::string* err = nullptr) {
+    constexpr double kHookChainTimeoutMs = 10000.0;
+    auto&             dev   = r.card.dev();
+    DdHookChainCache& cache = r.direct_decode_live.hook_chains;
+    dd_sync_hook_cache_epoch(dev, cache, kHookChainTimeoutMs);
+    if (!dd_hook_stage_enabled() || cache.pool_closed) return false;
+    const auto it = cache.direct_map.find(dkey);
+    if (it == cache.direct_map.end() || it->second == nullptr) return false;
+    DdStagedHookChain* staged = it->second;
+    ++cache.hits;
+    staged->last_use = ++cache.tick;
+    if (async && dev.has_async_chain()) {
+        launch_ok = dev.launch_chain_async(staged->chain, err);
+    } else {
+        launch_ok = dev.launch_chain_sync(staged->chain, nullptr, err, kHookChainTimeoutMs);
+    }
+    return true;
 }
 
 // Compiles `ops` once into a persistent chain image. Returns nullptr when the card cannot stage it.
@@ -8831,26 +10687,21 @@ inline DdStagedHookChain* dd_stage_hook_chain(Rank& r, uint64_t key, const std::
     return &cache.chains.emplace(key, std::move(staged)).first->second;
 }
 
-// Runs one Direct-Decode hook chain synchronously. The op list a hook builds is the same from step to step
-// (the trace binds fixed arena, workspace and weight VAs; per-step values travel as tensor contents), so its
-// compiled image is staged once and re-launched on an exact op-list match with no chain compile and no ECB
-// staging. Anything that changes an op (a kernel reload, a wider trimmed index window) simply stages one more
-// image. Should the card refuse to stage, the chain runs through the transient compile path instead.
-inline bool dd_exec_chain_sync(Rank& r, const std::vector<::ge::ChainOpSpec>& ops, std::string* err = nullptr) {
+// Runs one Direct-Decode hook chain (synchronously or async on force-ordered `compute0`). The op list a hook
+// builds is the same from step to step (the trace binds fixed arena, workspace and weight VAs; per-step values
+// travel as tensor contents), so its compiled image is staged once and re-launched on an exact op-list match
+// with no chain compile and no ECB staging. Anything that changes an op (a kernel reload, a wider trimmed index
+// window) simply stages one more image. Should the card refuse to stage or lack async chain support, the chain
+// falls back cleanly to the synchronous path.
+inline bool dd_exec_chain_impl(Rank& r, const std::vector<::ge::ChainOpSpec>& ops, bool async,
+                               std::string* err = nullptr, const DdDirectHookKey* dkey = nullptr) {
     constexpr double kHookChainTimeoutMs = 10000.0;
     if (ops.empty()) return true;
     auto&             dev   = r.card.dev();
     DdHookChainCache& cache = r.direct_decode_live.hook_chains;
-    if (cache.epoch != dev.kernel_epoch()) { // Images of an older kernel epoch can never launch again
-        cache.clear(dev);
-        cache.epoch = dev.kernel_epoch();
-    }
+    dd_sync_hook_cache_epoch(dev, cache, kHookChainTimeoutMs);
     // `BANZ_DSV41_DIRECT_DECODE_HOOK_STAGE=0` keeps every hook on the transient compile path (silicon A/B).
-    static const bool stage_on = []() noexcept {
-        const char* v = std::getenv("BANZ_DSV41_DIRECT_DECODE_HOOK_STAGE");
-        return v == nullptr || std::strcmp(v, "0") != 0;
-    }();
-    const bool stageable = stage_on && !cache.pool_closed &&
+    const bool stageable = dd_hook_stage_enabled() && !cache.pool_closed &&
                            std::none_of(ops.begin(), ops.end(), [](const ::ge::ChainOpSpec& op) {
                                return op.wave_op9 != nullptr;
                            });
@@ -8865,7 +10716,11 @@ inline bool dd_exec_chain_sync(Rank& r, const std::vector<::ge::ChainOpSpec>& op
             staged = dd_stage_hook_chain(r, key, ops, &stage_err);
         }
         if (staged != nullptr) {
+            if (dkey != nullptr) cache.direct_map[*dkey] = staged;
             staged->last_use = ++cache.tick;
+            if (async && dev.has_async_chain()) {
+                return dev.launch_chain_async(staged->chain, err);
+            }
             return dev.launch_chain_sync(staged->chain, nullptr, err, kHookChainTimeoutMs);
         }
         cache.pool_closed = true;
@@ -8875,6 +10730,16 @@ inline bool dd_exec_chain_sync(Rank& r, const std::vector<::ge::ChainOpSpec>& op
         }
     }
     return dev.launch_temp_chain_sync(ops, dd_hook_chain_options(), err, kHookChainTimeoutMs);
+}
+
+inline bool dd_exec_chain_sync(Rank& r, const std::vector<::ge::ChainOpSpec>& ops, std::string* err = nullptr,
+                               const DdDirectHookKey* dkey = nullptr) {
+    return dd_exec_chain_impl(r, ops, /*async=*/false, err, dkey);
+}
+
+inline bool dd_exec_chain_async(Rank& r, const std::vector<::ge::ChainOpSpec>& ops, std::string* err = nullptr,
+                                const DdDirectHookKey* dkey = nullptr) {
+    return dd_exec_chain_impl(r, ops, /*async=*/true, err, dkey);
 }
 
 inline bool dd_copy_hbm(Rank& r, uint64_t dst_va, uint64_t src_va, uint64_t bytes,
@@ -8899,6 +10764,53 @@ inline bool dd_copy_hbm(Rank& r, uint64_t dst_va, uint64_t src_va, uint64_t byte
         done += chunk;
     }
     return true;
+}
+
+// 1-op bit-exact HBM->HBM BF16 copy on force-ordered `compute0` via the loaded `banz_dsv41_kv_write_bf16`
+// kernel (`mode=0`, `d1=1, d3=1`, permanently zeroed `ws.zero_post_va` as `{pos=0, slot=0}`), eliminating
+// the blocking D2H->H2D PCIe bounce for MTP target hidden taps. Falls back fail-closed to PDMA `dd_copy_hbm`.
+inline bool dd_copy_hbm_tpc(Rank& r, BucketPlan& bp, uint64_t dst_va, uint64_t src_va, uint64_t bytes,
+                            bool async, std::string* err = nullptr, const DdDirectHookKey* dkey = nullptr) {
+    if (bytes == 0ULL || dst_va == src_va) return true;
+    const auto& ws = r.direct_decode.workspace();
+    const uint64_t bf16_elems = bytes / sizeof(uint16_t);
+    if (dkey != nullptr && ws.zero_post_va != 0ULL && (bytes % 256ULL) == 0ULL &&
+        bf16_elems > 0ULL && bf16_elems <= 0x7FFFFFFFULL) {
+        bool launch_ok = false;
+        if (dd_try_exec_direct_hook(r, *dkey, async, launch_ok, err)) return launch_ok;
+    }
+    const ::ge::TpcKernelSlot* slot = bp.driver.registry().find(::ge::kDsv41KvWriteKernel);
+    if (slot != nullptr && slot->loaded && slot->hbm_va != 0ULL && ws.zero_post_va != 0ULL &&
+        (bytes % 256ULL) == 0ULL && bf16_elems > 0ULL && bf16_elems <= 0x7FFFFFFFULL) {
+        const uint32_t W      = static_cast<uint32_t>(bf16_elems);
+        const uint32_t chunks = W / 128u;
+        constexpr uint32_t kTpcs = dw::kDirectDecodeDefaultTpcCores;
+        ::ge::TpcLaunchParams tp{};
+        tp.kernel_text_hbm_va = slot->hbm_va;
+        tp.code_hash          = slot->code_hash;
+        tp.small_vlm          = slot->image.small_vlm;
+        tp.grid_size[0]       = chunks;
+        tp.grid_size[1]       = 1u;
+        tp.grid_size[2]       = 1u;
+        tp.box_size[0]        = std::max(1u, (chunks + kTpcs - 1u) / kTpcs);
+        tp.box_size[1]        = 1u;
+        tp.box_size[2]        = 1u;
+        tp.tensors = {
+            dw::dd_make_tpc_tensor_2d(src_va, ::ge::kTpcDtBf16, W, 1u),
+            dw::dd_make_tpc_tensor_1d(ws.zero_post_va, ::ge::kTpcDtInt32, 1u),
+            dw::dd_make_tpc_tensor_1d(ws.zero_post_va, ::ge::kTpcDtInt32, 1u),
+            dw::dd_make_tpc_tensor_2d(ws.zero_post_va, ::ge::kTpcDtInt32, 1u, 1u),
+            dw::dd_make_tpc_tensor_4d(dst_va, ::ge::kTpcDtBf16, W, 1u, 1u, 1u),
+        };
+        tp.srfs = {0u /*mode=0: direct copy*/, 1u /*ratio*/};
+        std::vector<::ge::ChainOpSpec> copy_ops;
+        copy_ops.reserve(1u);
+        uint8_t last_group = 0xFFu;
+        dd_append_tpc_op(copy_ops, last_group, std::move(tp));
+        return async ? dd_exec_chain_async(r, copy_ops, err, dkey) : dd_exec_chain_sync(r, copy_ops, err, dkey);
+    }
+    if (async && r.card.dev().has_async_chain() && !r.card.dev().wait_chain(err, 10000.0)) return false;
+    return dd_copy_hbm(r, dst_va, src_va, bytes, err);
 }
 
 // Appends the post-FFN residual scatter (`banz_dsv4_dec_hc_fused_fp8` Mode 0, no ms) of the layer that just
@@ -9065,18 +10977,312 @@ inline bool ensure_direct_decode_paged_bucket(Rank& r, uint32_t rows, dw::RankDr
     if (!r.direct_decode.attach_paged_bucket(rows, paged_layers, err)) {
         return false;
     }
+    if (const dw::DirectDecodeBucketState* attached = r.direct_decode.bucket_state(rows);
+        attached != nullptr && attached->mme_attn_active && r.rank == 0u) {
+        const auto& sh = attached->mme_attn_plan.shape;
+        std::fprintf(stderr,
+                     "[INFO] dsv41 direct_decode: batched MME paged attn active on b=%u "
+                     "(keys=%u, groups=%u x %u, banks=%u, sram=%.2f MiB, ondev_kl=%d, mode=%s)\n",
+                     rows, sh.keys_per_row, sh.groups(), sh.group_rows, sh.banks,
+                     double(attached->mme_attn_plan.sram.combined_bytes()) / double(1ULL << 20u),
+                     attached->mme_attn_ondev_keylist ? 1 : 0,
+                     (attached->mme_attn_keylist_mode == dw::kDdKvKeylistModeDense) ? "dense" : "sparse");
+    }
     dd_precompile_roce_ar(r, rows);
     r.direct_decode_live.paged_bucket_epoch[rows] = cur_epoch;
     return true;
+}
+
+inline const int32_t* dd_bucket_table_host_ptr(const BucketPlan& bp, uint64_t block_va, size_t& out_stride) noexcept {
+    for (size_t t = 0u; t < bp.table_vas.size(); ++t) {
+        if (bp.table_vas[t] != block_va) continue;
+        out_stride = bp.table_per_row[t];
+        if (bp.table_host_ptr != nullptr && bp.table_dev_va != 0ULL) {
+            return reinterpret_cast<const int32_t*>(static_cast<const uint8_t*>(bp.table_host_ptr) +
+                                                    bp.table_offsets[t]);
+        }
+        if (t < bp.table_bufs.size()) return bp.table_bufs[t].values.data();
+        return nullptr;
+    }
+    return nullptr;
+}
+
+// Fail-closed pre-check before launching `try_step`: verifies host metadata buffers are present and every
+// active row's key count on every sink layer fits inside the bucket's planned `keys_per_row`.
+inline bool dd_check_mme_attn_step_fits(const Rank& r, const BucketPlan& bp, const dw::DirectDecodeBucketState& bs,
+                                        const int32_t* row_slots) noexcept {
+    if (!meta_slab_on() || bp.slab == nullptr || row_slots == nullptr || r.cfg == nullptr || !r.cfg->split) {
+        return false;
+    }
+    const uint32_t R        = bs.rows;
+    const uint32_t K        = bs.mme_attn_plan.shape.keys_per_row;
+    const bool     dense_kl = bs.mme_attn_ondev_keylist &&
+                              bs.mme_attn_keylist_mode == dw::kDdKvKeylistModeDense;
+    if (R == 0u || K == 0u || bp.views.kv.empty()) return false;
+    for (size_t i = 0u; i < bp.views.kv.size(); ++i) {
+        const dw::DenseKvVa& kv = bp.views.kv[i];
+        const auto&          sl = bp.slab->slice(i);
+        if (sl.seq_meta_bytes < size_t(R) * kSeqMetaBytes) return false;
+        const int32_t* sm = reinterpret_cast<const int32_t*>(bp.slab->data() + sl.seq_meta_offset);
+        bool           need_bt = false;
+        for (uint32_t q = 0u; q < R; ++q) {
+            const int32_t kv_len = sm[size_t(q) * 4u + 0u];
+            const int32_t q_pos  = sm[size_t(q) * 4u + 1u];
+            if (q_pos < 0 || kv_len <= 0) continue;
+            if (dense_kl) {
+                if (kv_len > static_cast<int32_t>(K)) return false;
+            } else {
+                const int32_t sc = std::min<int32_t>(sm[size_t(q) * 4u + 3u], static_cast<int32_t>(kv.list_width));
+                if (sc > static_cast<int32_t>(K)) return false;
+                if (!bs.mme_attn_ondev_keylist && dw::reads_compressed(kv) &&
+                    kv_len > static_cast<int32_t>(kv.window) && sc > static_cast<int32_t>(kv.window)) {
+                    need_bt = true;
+                }
+            }
+        }
+        if (need_bt) {
+            size_t bt_stride = 0u;
+            if (dd_bucket_table_host_ptr(bp, kv.block_va, bt_stride) == nullptr || bt_stride < kv.read_blocks) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+// Builds per-row `(pb, sl)` + bitmask words in `banz_dsv4_kv_gather_bf16` / `banz_mme_dsa_softmax_bf16` ABI
+// for `layer_id` (and every reader layer sharing its KV pool & sparse list) and stages them to HBM via `put_batch`.
+inline bool dd_stage_mme_attn_key_lists(Rank& r, const BucketPlan& bp, const dw::DirectDecodeBucketState& bs,
+                                        uint32_t layer_id, const int32_t* row_slots, std::string* err) {
+    size_t kv_idx = bp.views.kv.size();
+    for (size_t i = 0u; i < bp.views.kv.size(); ++i) {
+        if (bp.views.kv[i].layer == static_cast<int32_t>(layer_id)) {
+            kv_idx = i;
+            break;
+        }
+    }
+    if (kv_idx >= bp.views.kv.size() || bp.slab == nullptr || row_slots == nullptr) {
+        if (err != nullptr) *err = "dd_mme_attn: missing KV view or metadata slab at L" + std::to_string(layer_id);
+        return false;
+    }
+    const dw::DenseKvVa& kv     = bp.views.kv[kv_idx];
+    const auto&          ws     = r.direct_decode.workspace();
+    const uint32_t       R      = bs.rows;
+    const uint32_t       K      = bs.mme_attn_plan.shape.keys_per_row;
+    const uint32_t       mask_w = K / 32u;
+    if (ws.dd_mme_attn_pb_va == 0ULL || ws.dd_mme_attn_sl_va == 0ULL || ws.dd_mme_attn_mask_va == 0ULL || K == 0u) {
+        if (err != nullptr) *err = "dd_mme_attn: workspace key-list buffers not allocated";
+        return false;
+    }
+
+    const int32_t* seq_meta = reinterpret_cast<const int32_t*>(bp.slab->data() + bp.slab->slice(kv_idx).seq_meta_offset);
+    const int32_t  w        = static_cast<int32_t>(kv.window);
+    const int32_t  rr       = static_cast<int32_t>(kv.ring);
+    const int32_t  rs       = static_cast<int32_t>(kv.slots);
+    const int32_t  bt_tok   = static_cast<int32_t>(dw::read_block_rows(kv));
+    const int32_t  rb       = static_cast<int32_t>(kv.read_blocks);
+    const int32_t  n_cb     = (bt_tok > 0) ? static_cast<int32_t>(kv.pool_rows / static_cast<uint32_t>(bt_tok)) : 0;
+    const bool     comp     = dw::reads_compressed(kv);
+
+    bool any_comp = false;
+    if (comp) {
+        for (uint32_t q = 0u; q < R; ++q) {
+            const int32_t kv_len = seq_meta[size_t(q) * 4u + 0u];
+            const int32_t q_pos  = seq_meta[size_t(q) * 4u + 1u];
+            const int32_t sc     = std::min<int32_t>(seq_meta[size_t(q) * 4u + 3u], static_cast<int32_t>(kv.list_width));
+            if (q_pos >= 0 && kv_len > w && sc > w) {
+                any_comp = true;
+                break;
+            }
+        }
+    }
+
+    size_t         bt_stride = 0u;
+    const int32_t* bt_base   = nullptr;
+    const int32_t* lst_base  = nullptr;
+    if (any_comp) {
+        bt_base = dd_bucket_table_host_ptr(bp, kv.block_va, bt_stride);
+        if (bt_base == nullptr || bt_stride < kv.read_blocks) {
+            if (err != nullptr) *err = "dd_mme_attn: missing host block_tables at L" + std::to_string(layer_id);
+            return false;
+        }
+        if (r.cfg != nullptr && r.cfg->indexer) {
+            const size_t n_ints = size_t(R) * kv.list_width;
+            r.direct_decode_live.mme_attn_idx_tmp.resize(n_ints);
+            std::string gerr;
+            if (!r.card.get(kv.mask_va, r.direct_decode_live.mme_attn_idx_tmp.data(), n_ints * sizeof(int32_t), gerr)) {
+                if (err != nullptr) *err = "dd_mme_attn: sparse list D2H failed at L" + std::to_string(layer_id) + ": " + gerr;
+                return false;
+            }
+            lst_base = r.direct_decode_live.mme_attn_idx_tmp.data();
+        } else if (kv_idx < r.list_slice.size()) {
+            const auto& lsl = bp.slab->slice(r.list_slice[kv_idx]);
+            if (lsl.mask_bytes >= size_t(R) * kv.list_width * sizeof(int32_t)) {
+                lst_base = reinterpret_cast<const int32_t*>(bp.slab->data() + lsl.mask_offset);
+            }
+        }
+    }
+
+    auto& pb_buf   = r.direct_decode_live.mme_attn_pb_host;
+    auto& sl_buf   = r.direct_decode_live.mme_attn_sl_host;
+    auto& mask_buf = r.direct_decode_live.mme_attn_mask_host;
+    pb_buf.resize(size_t(R) * K);
+    sl_buf.resize(size_t(R) * K);
+    mask_buf.resize(size_t(R) * mask_w);
+    const dw::DdMmeAttnKeyLists lists{R, K, pb_buf.data(), sl_buf.data(), mask_buf.data()};
+
+    std::vector<int32_t> row_pb(K);
+    std::vector<int32_t> row_sl(K);
+    for (uint32_t q = 0u; q < R; ++q) {
+        const int32_t kv_len = seq_meta[size_t(q) * 4u + 0u];
+        const int32_t q_pos  = seq_meta[size_t(q) * 4u + 1u];
+        const int32_t sc     = std::min<int32_t>(seq_meta[size_t(q) * 4u + 3u], static_cast<int32_t>(kv.list_width));
+        const int32_t slot   = row_slots[q];
+        uint32_t      cnt    = 0u;
+        if (q_pos >= 0 && sc > 0 && kv_len > 0) {
+            if (w > 0 && rr > 0 && slot >= 0 && slot < rs) {
+                const int32_t qw      = q_pos % w;
+                const int32_t qr      = q_pos % rr;
+                const int32_t oldest  = qw + 1;
+                const int32_t ring_pb = dw::DdMmeAttnKeyLists::ring_block(static_cast<uint32_t>(slot));
+                const int32_t w_sc    = std::min<int32_t>(w, sc);
+                for (int32_t s = 0; s < w_sc; ++s) {
+                    int32_t e = oldest + s;
+                    if (e >= w) e -= w;
+                    if (e > q_pos || e >= kv_len) continue;
+                    int32_t back = qw - e;
+                    if (back < 0) back += w;
+                    int32_t rrow = qr - back;
+                    if (rrow < 0) rrow += rr;
+                    if (cnt >= K) {
+                        if (err != nullptr) *err = "dd_mme_attn: window key count exceeds keys_per_row";
+                        return false;
+                    }
+                    row_pb[cnt] = ring_pb;
+                    row_sl[cnt] = rrow;
+                    ++cnt;
+                }
+            }
+            if (any_comp && sc > w && kv_len > w && bt_base != nullptr && bt_tok > 0) {
+                const int32_t* bt_row = bt_base + size_t(q) * bt_stride;
+                const int32_t* lst    = (lst_base != nullptr) ? (lst_base + size_t(q) * kv.list_width) : nullptr;
+                for (int32_t s = w; s < sc; ++s) {
+                    const int32_t e = (lst != nullptr) ? lst[s] : s;
+                    if (e < w || e >= kv_len) continue;
+                    const int32_t ci = e - w;
+                    const int32_t lb = ci / bt_tok;
+                    if (lb < 0 || lb >= rb) continue;
+                    const int32_t phys = bt_row[lb];
+                    if (phys < 0 || phys >= n_cb) continue;
+                    if (cnt >= K) {
+                        if (err != nullptr) *err = "dd_mme_attn: sparse key count exceeds keys_per_row";
+                        return false;
+                    }
+                    row_pb[cnt] = phys;
+                    row_sl[cnt] = ci - lb * bt_tok;
+                    ++cnt;
+                }
+            }
+        }
+        if (!lists.set_row(q, row_pb.data(), row_sl.data(), cnt)) {
+            if (err != nullptr) *err = "dd_mme_attn: set_row failed at L" + std::to_string(layer_id);
+            return false;
+        }
+    }
+
+    std::string perr;
+    const std::vector<ct::Card::PutSlice> slices = {
+        {ws.dd_mme_attn_pb_va,   pb_buf.data(),   pb_buf.size() * sizeof(int32_t),    0ULL},
+        {ws.dd_mme_attn_sl_va,   sl_buf.data(),   sl_buf.size() * sizeof(int32_t),    0ULL},
+        {ws.dd_mme_attn_mask_va, mask_buf.data(), mask_buf.size() * sizeof(uint32_t), 0ULL},
+    };
+    if (!r.card.put_batch(slices, perr)) {
+        if (err != nullptr) *err = "dd_mme_attn: key-list H2D failed at L" + std::to_string(layer_id) + ": " + perr;
+        return false;
+    }
+    return true;
+}
+
+inline bool dd_is_idx_query_op(std::string_view name) noexcept {
+    return name == "idx_wq_b" || name == "idx_q_rope" || name == "idx_q_fp4" || name == "idx_wproj" ||
+           name == "idx_score" || name == "idx_allreduce" || name == "idx_cand_select" ||
+           name == "idx_cand_emit" || name == "idx_select" || name == "idx_emit";
 }
 
 inline bool dd_is_kv_idx_hook_op(std::string_view name) noexcept {
     return name == "csa_wkv_r1" || name == "csa_wkv" || name == "csa_wgate" || name == "csa_pool" ||
            name == "csa_norm" || name == "idx_wk" || name == "idx_k_norm" || name == "idx_k_rope" ||
            name == "idx_k_fp4" || name == "idx_k_write" || name == "csa_kv_rope" || name == "csa_kv_fp4" ||
-           name == "csa_kv_write" || name == "idx_wq_b" || name == "idx_q_rope" || name == "idx_q_fp4" ||
-           name == "idx_wproj" || name == "idx_score" || name == "idx_allreduce" ||
-           name == "idx_cand_select" || name == "idx_cand_emit" || name == "idx_select" || name == "idx_emit";
+           name == "csa_kv_write" || dd_is_idx_query_op(name);
+}
+
+// Pre-indexes all DirectDecode hook op records and StepIn buffers once per (bucket, bind_key, arena) so
+// steady-state decode steps do O(1) lookups with zero `trace_ops` linear scans.
+inline const DdBucketHookIndex& dd_bucket_hook_index_for(Rank& r, uint32_t R, const BucketPlan& bp,
+                                                         const banz::LiveStepBuffers& bufs) {
+    const auto& plan      = bp.driver.activation_plan();
+    const auto& trace_ops = bp.driver.trace().ops;
+    auto&       idx       = r.direct_decode_live.bucket_hook_indices[R];
+    if (idx.bind_key == bufs.tpc_bind_key && idx.arena_va == bp.arena &&
+        idx.trace_data == trace_ops.data() && idx.trace_size == trace_ops.size()) {
+        return idx;
+    }
+    idx            = {};
+    idx.bind_key   = bufs.tpc_bind_key;
+    idx.arena_va   = bp.arena;
+    idx.trace_data = trace_ops.data();
+    idx.trace_size = trace_ops.size();
+    for (const act::PlannedBuffer& pb : plan.buffers) {
+        if (pb.kind == act::Role::StepIn) idx.step_in_bufs.push_back(&pb);
+    }
+    if (const act::PlannedBuffer* hc_pb = plan.find("step.hc"); hc_pb != nullptr) {
+        idx.has_step_hc = true;
+        idx.step_hc_va  = bp.arena + hc_pb->offset;
+    }
+    const uint32_t n_layers =
+        std::max<uint32_t>(r.direct_decode.dims().num_layers, bp.driver.graph().spec().num_hidden_layers);
+    idx.kv_layers.resize(n_layers);
+    for (const banz::OpDispatchRecord& op : trace_ops) {
+        if (op.layer_idx == -1) {
+            if (op.op_kind == banz::StepOpKind::TPC && op.op_name.rfind("embedding_lookup/hc", 0u) == 0u) {
+                idx.emb_ops.push_back(&op);
+            }
+        } else if (op.layer_idx == -2) {
+            if (op.op_name == "final_norm") idx.final_norm_op = &op;
+            else if (op.op_name == "lm_head_sram_shortlist") idx.lm_head_op = &op;
+        } else if (op.layer_idx >= 0) {
+            const uint32_t li = static_cast<uint32_t>(op.layer_idx);
+            if (op.op_name == "engram_wkv") {
+                idx.engram_layers[li].wkv_op = &op;
+            } else if (op.op_name == "engram_gate") {
+                idx.engram_layers[li].gate_op = &op;
+            }
+            if (li < idx.kv_layers.size() && dd_is_kv_idx_hook_op(op.op_name)) {
+                auto& kv = idx.kv_layers[li];
+                if (op.op_name == "idx_allreduce") {
+                    kv.ar_rec = &op;
+                } else if (kv.ar_rec == nullptr) {
+                    kv.pre_full.push_back(&op);
+                } else {
+                    kv.post_full.push_back(&op);
+                }
+                if (!dd_is_idx_query_op(op.op_name)) {
+                    kv.pre_skip.push_back(&op);
+                }
+            }
+        }
+    }
+    for (auto& kv : idx.kv_layers) {
+        if (kv.ar_rec != nullptr) {
+            const act::PlannedBuffer* x = dw::collective_x(plan, *kv.ar_rec);
+            if (x != nullptr && x->dtype == ::ge::kTpcDtBf16 && (x->bytes % sizeof(uint16_t)) == 0u) {
+                kv.ar_full_valid = true;
+                kv.ar_full_va    = bp.arena + x->offset;
+                kv.ar_full_elems = x->bytes / sizeof(uint16_t);
+            }
+        }
+    }
+    return idx;
 }
 
 // Opt-in unbroken-chain Direct-SCAL decode dispatch hook (`BANZ_DSV41_DIRECT_DECODE=1`).
@@ -9084,20 +11290,20 @@ inline bool dd_is_kv_idx_hook_op(std::string_view name) noexcept {
 // request, or unattached paged bucket so standard `execute_on` runs without altering coherence.
 inline bool try_step_launch_direct_decode(Rank& r, BucketPlan& bp, const Inputs& in, const BatchRow* rows,
                                           const Launch& l, const LmHeadHint* lm_hint, bool has_tree_meta,
-                                          bool has_custom_rope_pos, std::string& err) {
+                                          bool has_custom_rope_pos, const std::vector<int32_t>* rope_positions,
+                                          std::string& err) {
     if (!r.direct_decode_live.ready || !r.direct_decode.supports_bucket(l.bucket) || r.cfg == nullptr) {
         return false;
     }
-    if (has_tree_meta || has_custom_rope_pos || bp.driver.traces_batch_diff() ||
-        r.cfg->world != dw::kDirectDecodeWorldSize) {
+    if (bp.driver.traces_batch_diff() || r.cfg->world != dw::kDirectDecodeWorldSize) {
         return false;
     }
-    // Direct Decode is strictly for decode and speculative verify (<= 8 tokens per slot);
+    // Direct Decode covers decode and speculative verify trees (<= 16 tokens per slot);
     // route multi-token prefill chunks through the dedicated prefill path (avoids cap=32 expert clamping).
-    if (rows != nullptr) {
+    if (rows != nullptr && l.at.size() > 16u) {
         std::unordered_map<uint32_t, uint32_t> slot_counts;
         for (size_t idx : l.at) {
-            if (++slot_counts[rows[idx].slot_id] > 8u) {
+            if (++slot_counts[rows[idx].slot_id] > 16u) {
                 return false;
             }
         }
@@ -9115,6 +11321,19 @@ inline bool try_step_launch_direct_decode(Rank& r, BucketPlan& bp, const Inputs&
     if (bs == nullptr || !bs->paged_attn_attached) {
         return false;
     }
+    const int32_t* dd_row_slots = nullptr;
+    if (const auto rs_it = in.find("step.row_slots");
+        rs_it != in.end() && rs_it->second.size() >= size_t(l.bucket) * sizeof(int32_t)) {
+        dd_row_slots = reinterpret_cast<const int32_t*>(rs_it->second.data());
+    }
+    const bool use_dd_mme_attn        = bs->mme_attn_active;
+    if (has_tree_meta && use_dd_mme_attn) {
+        return false; // Tree bitmask verify requires TPC mla_dsa_attn_decode_sink_bf16
+    }
+    const bool dd_mme_attn_host_stage = use_dd_mme_attn && !bs->mme_attn_ondev_keylist;
+    if (use_dd_mme_attn && !dd_check_mme_attn_step_fits(r, bp, *bs, dd_row_slots)) {
+        return false; // Fail-closed: row exceeds planned keys_per_row or host metadata unavailable
+    }
     if (!r.dense_fp8.ensure_scratch(r.card.dev(), l.bucket, 6144u, &p_err)) {
         return false;
     }
@@ -9130,17 +11349,63 @@ inline bool try_step_launch_direct_decode(Rank& r, BucketPlan& bp, const Inputs&
     const auto&    ws         = r.direct_decode.workspace();
     const bool     use_fast_ar = r.direct_decode.uses_pcie_fast_ar(R);
     const uint64_t comm_rx_va = use_fast_ar ? r.fast_ar_recv_va : ws.comm_rx_hbm_va;
-    banz::LiveStepBuffers& bufs = bp.driver.step_buffers(bp.arena);
-    const auto&            plan = bp.driver.activation_plan();
-    const auto&            trace_ops = bp.driver.trace().ops;
+    banz::LiveStepBuffers&    bufs = bp.driver.step_buffers(bp.arena);
+    const auto&               plan = bp.driver.activation_plan();
+    const DdBucketHookIndex&  bidx = dd_bucket_hook_index_for(r, R, bp, bufs);
 
     int32_t max_pos = -1;
+    std::vector<int32_t> step_positions;
     if (const auto pit = in.find("step.positions"); pit != in.end() && (pit->second.size() % 4u) == 0u) {
         const size_t npos = pit->second.size() / 4u;
+        step_positions.resize(npos, -1);
         for (size_t j = 0u; j < npos; ++j) {
             int32_t pv = -1;
             std::memcpy(&pv, pit->second.data() + j * 4u, 4u);
+            step_positions[j] = pv;
             if (pv > max_pos) max_pos = pv;
+        }
+    }
+    // Short-context indexer skip (`BANZ_DSV41_DD_SHORT_IDX_SKIP`, default 1): when every active row's
+    // compressed key count `C = (pos + 1) / ratio` fits inside `topk_tokens`, every compressed key
+    // `[0..C-1]` is selected unconditionally. Keep all KV/indexer-key writes (`csa_*`, `idx_k_*`) intact
+    // for future turns, skip the redundant query scoring + AllReduce + select/emit ops, and populate the
+    // exact contiguous `[voff..voff+C-1, -1..]` sparse list tail via the existing `before_layers_fn` H2D.
+    static const bool short_idx_skip_on = dw::dd_env_flag("BANZ_DSV41_DD_SHORT_IDX_SKIP", true);
+    uint64_t          short_idx_skip_mask = 0ULL;
+    const auto&       graph_spec          = bp.driver.graph().spec();
+    const uint32_t    idx_entry0          = graph_spec.attention.sliding_window_size;
+    if (short_idx_skip_on && r.cfg->indexer && step_positions.size() >= R) {
+        const auto&    si           = graph_spec.attention.sparse_indexer;
+        const uint32_t topk         = si.topk_tokens;
+        const uint32_t cand_blocks  = si.candidate_topk_blocks;
+        const uint32_t cand_blk_sz  = std::max(1u, si.candidate_block_size);
+        const int32_t  cand_src_lid = si.candidate_source_layer;
+        if (topk > 0u) {
+            for (const dw::IndexerVa& ix : bp.views.indexer) {
+                if (ix.layer < 0 || ix.layer >= 64 || ix.list_va == 0ULL || ix.list_width <= idx_entry0) continue;
+                const uint32_t li = static_cast<uint32_t>(ix.layer);
+                if (!graph_spec.is_index_source_layer(li)) continue;
+                const uint32_t ratio  = std::max(1u, graph_spec.compress_ratio(li));
+                const uint32_t c_max  = (max_pos < 0) ? 0u : (static_cast<uint32_t>(max_pos + 1) / ratio);
+                const uint32_t nb_max = (c_max + cand_blk_sz - 1u) / cand_blk_sz;
+                const uint32_t cap    = std::min(topk, ix.list_width - idx_entry0);
+                if (c_max <= cap && (ix.layer != cand_src_lid || nb_max <= cand_blocks)) {
+                    short_idx_skip_mask |= (1ULL << li);
+                }
+            }
+            // Only skip the candidate source layer when every downstream candidate-consuming index layer
+            // also skips (ensuring `cand_va` is never left stale for a non-skipped layer).
+            if (cand_src_lid >= 0 && cand_src_lid < 64 &&
+                (short_idx_skip_mask & (1ULL << static_cast<uint32_t>(cand_src_lid))) != 0ULL) {
+                const uint32_t n_layers = r.direct_decode.dims().num_layers;
+                for (uint32_t li = 0u; li < n_layers && li < 64u; ++li) {
+                    if (graph_spec.is_index_source_layer(li) && graph_spec.uses_candidates(li) &&
+                        (short_idx_skip_mask & (1ULL << li)) == 0ULL) {
+                        short_idx_skip_mask &= ~(1ULL << static_cast<uint32_t>(cand_src_lid));
+                        break;
+                    }
+                }
+            }
         }
     }
     const ActiveIdxPlanIndex* active_idx_ptr =
@@ -9151,6 +11416,18 @@ inline bool try_step_launch_direct_decode(Rank& r, BucketPlan& bp, const Inputs&
         (r.roce_ksob.ready() && r.roce_ksob.bf16_wire_ready()) ||
         (r.roce != nullptr && r.roce->has_deterministic_reduce_hook() &&
          r.roce->active_backend() == banz::RoceBackendKind::DirectHblRoce);
+
+    // Optional 1-shot Layer-0 + Logits oracle (`BANZ_DSV41_PROF_STEP=2`): runs DirectDecode on first REAL b=6 step
+    // (`max_pos >= 0`), dumps L0 intermediate norms + compares `step.final` and logits against gold StepExecutor!
+    static std::atomic<uint32_t> oracle_hits{0u};
+    const bool do_oracle =
+        (sl_prof_lvl >= 2 && R == 6u && max_pos >= 0 && oracle_hits.load(std::memory_order_relaxed) < 4u);
+    const bool use_async_hooks =
+        !use_fast_ar && !dd_mme_attn_host_stage && !do_oracle &&
+        r.card.dev().has_async_chain() &&
+        r.direct_decode.backend_collective_orders_after_chains() &&
+        r.direct_decode.config().async_ordered_hooks &&
+        !r.direct_decode.config().drain_before_roce_ar;
 
     dw::DirectDecodeStepRequest req{};
     req.bucket_rows             = R;
@@ -9166,17 +11443,46 @@ inline bool try_step_launch_direct_decode(Rank& r, BucketPlan& bp, const Inputs&
     req.has_index_sources       = r.cfg->indexer;
     req.has_target_taps         = static_cast<bool>(r.tap_sink);
     req.profile_timing          = sl_prof && r.rank == 0u;
+    req.hooks.async_ordered_hooks = use_async_hooks;
 
-    // Hook 1: Step inputs H2D (bp.arena + DirectDecodeEngine workspace) + 4-stream embedding into `ws.x_res_va`.
-    req.hooks.before_layers_fn = [&r, &bp, &in, &bufs, &plan, &trace_ops, &ws, rows, &l](std::string* e) -> bool {
+    // Hook 1: Step inputs H2D (bp.arena + DirectDecodeEngine workspace + any short-ctx skipped sparse list tails)
+    // coalesced into ONE single `put_batch` (`wait_pdma_cg`), then O(1) staged 4-stream embedding into `ws.x_res_va`.
+    req.hooks.before_layers_fn = [&r, &bp, &in, &bufs, &bidx, &ws, bs, rows, &l, &step_positions,
+                                  &graph_spec, R, idx_entry0, short_idx_skip_mask, use_async_hooks,
+                                  dd_mme_attn_host_stage, dd_row_slots, has_custom_rope_pos,
+                                  rope_positions](std::string* e) -> bool {
         std::string ferr;
-        if (!ct::fill_inputs(r.card, plan, bp.arena, in, ferr,
-                             r.step_in_dev_va.empty() ? nullptr : &r.step_in_dev_va)) {
-            if (e != nullptr) *e = "direct_decode before_layers fill_inputs: " + ferr;
-            return false;
+        auto& slices = r.direct_decode_live.hook_put_slices;
+        slices.clear();
+        slices.reserve(bidx.step_in_bufs.size() + 6u + (short_idx_skip_mask != 0ULL ? size_t(R) * 8u : 0u));
+        const auto* dev_va_overrides = r.step_in_dev_va.empty() ? nullptr : &r.step_in_dev_va;
+        for (const act::PlannedBuffer* pb_ptr : bidx.step_in_bufs) {
+            const act::PlannedBuffer& b = *pb_ptr;
+            if (dev_va_overrides != nullptr) {
+                if (const auto oit = dev_va_overrides->find(b.name);
+                    oit != dev_va_overrides->end() && oit->second != 0ULL) {
+                    if (oit->second == ~0ULL) continue;
+                    slices.push_back(ct::Card::PutSlice{bp.arena + b.offset, nullptr, b.bytes, oit->second});
+                    continue;
+                }
+            }
+            const auto it = in.find(b.name);
+            if (it == in.end()) {
+                if (e != nullptr) {
+                    *e = "direct_decode before_layers fill_inputs: no host bytes for step input " + b.name;
+                }
+                return false;
+            }
+            if (!it->second.empty() && it->second.size() != b.bytes) {
+                if (e != nullptr) {
+                    *e = "direct_decode before_layers fill_inputs: " + b.name + ": host " +
+                         std::to_string(it->second.size()) + " B, plan " + std::to_string(b.bytes) + " B";
+                }
+                return false;
+            }
+            slices.push_back(ct::Card::PutSlice{
+                bp.arena + b.offset, it->second.empty() ? nullptr : it->second.data(), b.bytes, 0ULL});
         }
-        std::vector<ct::Card::PutSlice> slices;
-        slices.reserve(5u);
         auto add_slice = [&](const char* name, uint64_t dst_va) -> bool {
             if (dst_va == 0ULL) return true;
             const auto it = in.find(name);
@@ -9187,94 +11493,189 @@ inline bool try_step_launch_direct_decode(Rank& r, BucketPlan& bp, const Inputs&
             slices.push_back(ct::Card::PutSlice{dst_va, it->second.data(), it->second.size(), 0ULL});
             return true;
         };
-        if (!add_slice("step.positions", ws.rope_pos_va)) return false;
+        if (has_custom_rope_pos && rope_positions != nullptr && rope_positions->size() == R) {
+            slices.push_back(ct::Card::PutSlice{ws.rope_pos_va, rope_positions->data(),
+                                                rope_positions->size() * sizeof(int32_t), 0ULL});
+        } else {
+            if (!add_slice("step.positions", ws.rope_pos_va)) return false;
+        }
         if (ws.kv_pos_va != 0ULL && ws.kv_pos_va != ws.rope_pos_va) {
             if (!add_slice("step.positions", ws.kv_pos_va)) return false;
         }
         if (!add_slice("step.row_slots", ws.row_slots_va)) return false;
         if (!add_slice("step.is_image", ws.is_image_va)) return false;
         if (!add_slice("step.ffn_pre", ws.pre_mix_va)) return false;
+        std::array<int32_t, dw::kTp4PingPongMaxRows> tp4_tok_active{};
+        if (r.direct_decode_live.tp4_pp_on && r.direct_decode_live.tp4_pp_tok_active_va != 0ULL &&
+            r.direct_decode.tp4_pingpong_active(bs->rows)) {
+            for (uint32_t t = 0u; t < bs->rows && t < tp4_tok_active.size(); ++t) {
+                tp4_tok_active[t] = (t < l.at.size()) ? 1 : 0;
+            }
+            slices.push_back(ct::Card::PutSlice{r.direct_decode_live.tp4_pp_tok_active_va, tp4_tok_active.data(),
+                                                size_t(bs->rows) * sizeof(int32_t), 0ULL});
+        }
+        std::array<int32_t, dw::kEp4PingPongMaxRows> ep4_tok_active{};
+        static constexpr int32_t kEp4OvfZero = 0;
+        if (r.direct_decode_live.ep4_pp_on && r.direct_decode_live.ep4_pp_tok_active_va != 0ULL &&
+            r.direct_decode.ep4_pingpong_active(bs->rows)) {
+            for (uint32_t t = 0u; t < bs->rows && t < ep4_tok_active.size(); ++t) {
+                ep4_tok_active[t] = (t < l.at.size()) ? 1 : 0;
+            }
+            slices.push_back(ct::Card::PutSlice{r.direct_decode_live.ep4_pp_tok_active_va, ep4_tok_active.data(),
+                                                size_t(bs->rows) * sizeof(int32_t), 0ULL});
+            if (r.direct_decode_live.ep4_pp_overflow_flag_va != 0ULL) {
+                slices.push_back(ct::Card::PutSlice{r.direct_decode_live.ep4_pp_overflow_flag_va, &kEp4OvfZero,
+                                                    sizeof(kEp4OvfZero), 0ULL});
+            }
+        }
+        // Populate exact contiguous `[voff..voff+C-1, -1..]` sparse list tails for short-context skipped layers
+        // inside the same single batched PDMA H2D (deque guarantees pointer stability across pushes).
+        std::deque<std::pair<uint64_t, std::vector<int32_t>>> short_idx_tails;
+        if (short_idx_skip_mask != 0ULL) {
+            for (const dw::IndexerVa& ix : bp.views.indexer) {
+                if (ix.layer < 0 || ix.layer >= 64) continue;
+                const uint32_t li = static_cast<uint32_t>(ix.layer);
+                if ((short_idx_skip_mask & (1ULL << li)) == 0ULL) continue;
+                const uint32_t tail_len = ix.list_width - idx_entry0;
+                const uint32_t ratio    = std::max(1u, graph_spec.compress_ratio(li));
+                const uint64_t tkey     = (uint64_t(ratio) << 32u) | uint64_t(tail_len);
+                std::vector<int32_t>* tbuf_ptr = nullptr;
+                for (auto& kv : short_idx_tails) {
+                    if (kv.first == tkey) { tbuf_ptr = &kv.second; break; }
+                }
+                if (tbuf_ptr == nullptr) {
+                    short_idx_tails.emplace_back(tkey, std::vector<int32_t>(size_t(R) * tail_len, -1));
+                    tbuf_ptr = &short_idx_tails.back().second;
+                    for (uint32_t j = 0u; j < R; ++j) {
+                        const int32_t pos = step_positions[j];
+                        if (pos < 0) continue;
+                        const uint32_t c_cnt = std::min(tail_len, static_cast<uint32_t>(pos + 1) / ratio);
+                        int32_t*       dst   = tbuf_ptr->data() + size_t(j) * tail_len;
+                        for (uint32_t k = 0u; k < c_cnt; ++k) {
+                            dst[k] = static_cast<int32_t>(idx_entry0 + k);
+                        }
+                    }
+                }
+                for (uint32_t j = 0u; j < R; ++j) {
+                    if (step_positions[j] < 0) continue;
+                    const uint64_t dst_va =
+                        ix.list_va + (uint64_t(j) * ix.list_width + idx_entry0) * sizeof(int32_t);
+                    slices.push_back(ct::Card::PutSlice{
+                        dst_va, tbuf_ptr->data() + size_t(j) * tail_len, uint64_t(tail_len) * sizeof(int32_t), 0ULL});
+                }
+            }
+        }
         if (!r.card.put_batch(slices, ferr)) {
             if (e != nullptr) *e = "direct_decode before_layers put_batch: " + ferr;
             return false;
         }
+        if (dd_mme_attn_host_stage && !dd_stage_mme_attn_key_lists(r, bp, *bs, 0u, dd_row_slots, e)) {
+            return false;
+        }
 
-        const act::PlannedBuffer* step_hc_pb = plan.find("step.hc");
-        if (step_hc_pb == nullptr) {
-            if (e != nullptr) *e = "direct_decode before_layers: missing step.hc buffer";
-            return false;
-        }
-        const uint64_t step_hc_va = bp.arena + step_hc_pb->offset;
-        std::vector<::ge::ChainOpSpec> emb_ops;
-        emb_ops.reserve(4u);
-        uint8_t last_group = 0xFFu;
-        for (const banz::OpDispatchRecord& op : trace_ops) {
-            if (op.layer_idx != -1 || op.op_kind != banz::StepOpKind::TPC) continue;
-            if (op.op_name.rfind("embedding_lookup/hc", 0u) != 0u) continue;
-            ::ge::TpcLaunchParams tp{};
-            if (!dd_bind_tpc_op(bp.driver, bufs, op, tp, e)) return false;
-            if (tp.tensors.size() < 3u) {
-                if (e != nullptr) *e = "direct_decode before_layers: embedding_lookup missing out tensor";
-                return false;
-            }
-            const uint64_t orig_va = dd_get_tensor_va(tp.tensors[2]);
-            const uint64_t hc_off  = (orig_va >= step_hc_va) ? (orig_va - step_hc_va) : 0ULL;
-            dd_set_tensor_va(tp.tensors[2], ws.x_res_va + hc_off);
-            dd_append_tpc_op(emb_ops, last_group, std::move(tp));
-        }
-        if (emb_ops.empty()) {
-            if (e != nullptr) *e = "direct_decode before_layers: no embedding_lookup ops found";
-            return false;
-        }
-        if (!dd_exec_chain_sync(r,emb_ops, e)) return false;
         std::vector<std::vector<uint16_t>> vis_payloads;
         std::vector<ct::Card::PutSlice>    vis_slices;
-        const uint32_t vis_hidden = bp.driver.graph().spec().hidden_size;
-        const uint32_t vis_hc     = bp.driver.graph().spec().residual.hc_mult;
-        const uint64_t vis_row_b  = uint64_t(vis_hc) * vis_hidden * sizeof(uint16_t);
         for (size_t j = 0u; j < l.at.size(); ++j) {
             const uint16_t* emb = rows[l.at[j]].embed;
             if (emb == nullptr) continue;
+            const uint32_t vis_hidden = bp.driver.graph().spec().hidden_size;
+            const uint32_t vis_hc     = bp.driver.graph().spec().residual.hc_mult;
+            const uint64_t vis_row_b  = uint64_t(vis_hc) * vis_hidden * sizeof(uint16_t);
             vis_payloads.push_back(banz::dsv41::vision_cpu::hc_payload(emb, 1u, vis_hidden, vis_hc));
             const auto& p = vis_payloads.back();
             vis_slices.push_back(ct::Card::PutSlice{ws.x_res_va + uint64_t(j) * vis_row_b,
                                                     p.data(), p.size() * sizeof(uint16_t), 0ULL});
         }
+        const bool            emb_async = use_async_hooks && vis_slices.empty();
+        const DdDirectHookKey emb_key{
+            bufs.tpc_bind_key, ws.x_res_va, R, 0u, 0u, static_cast<uint8_t>(DdHookKind::kEmbed), 0u};
+        bool emb_ok = false;
+        if (!dd_try_exec_direct_hook(r, emb_key, emb_async, emb_ok, e)) {
+            if (!bidx.has_step_hc) {
+                if (e != nullptr) *e = "direct_decode before_layers: missing step.hc buffer";
+                return false;
+            }
+            if (bidx.emb_ops.empty()) {
+                if (e != nullptr) *e = "direct_decode before_layers: no embedding_lookup ops found";
+                return false;
+            }
+            std::vector<::ge::ChainOpSpec> emb_ops;
+            emb_ops.reserve(bidx.emb_ops.size());
+            uint8_t last_group = 0xFFu;
+            for (const banz::OpDispatchRecord* op : bidx.emb_ops) {
+                ::ge::TpcLaunchParams tp{};
+                if (!dd_bind_tpc_op(bp.driver, bufs, *op, tp, e)) return false;
+                if (tp.tensors.size() < 3u) {
+                    if (e != nullptr) *e = "direct_decode before_layers: embedding_lookup missing out tensor";
+                    return false;
+                }
+                const uint64_t orig_va = dd_get_tensor_va(tp.tensors[2]);
+                const uint64_t hc_off  = (orig_va >= bidx.step_hc_va) ? (orig_va - bidx.step_hc_va) : 0ULL;
+                dd_set_tensor_va(tp.tensors[2], ws.x_res_va + hc_off);
+                dd_append_tpc_op(emb_ops, last_group, std::move(tp));
+            }
+            emb_ok = emb_async ? dd_exec_chain_async(r, emb_ops, e, &emb_key)
+                               : dd_exec_chain_sync(r, emb_ops, e, &emb_key);
+        }
+        if (!emb_ok) return false;
         if (!vis_slices.empty() && !r.card.put_batch(vis_slices, ferr)) {
             if (e != nullptr) *e = "direct_decode before_layers vision put_batch: " + ferr;
             return false;
         }
+        // Kick non-blocking PDMA H2D for L1/L14 Engram rows as soon as CPU gather completes,
+        // overlapping PCIe transfer with `emb_ops` and L0..L13 compute chains on `compute0`.
+        if (!async_engram_try_submit(r, r.async_eg_l1, bp.arena, e)) return false;
+        if (!async_engram_try_submit(r, r.async_eg_l14, bp.arena, e)) return false;
         return true;
     };
 
     // Hook 2: deferred Engram H2D, then ONE chain: L0/L13 post-FFN residual update + L1/L14 Engram wkv & gate
-    // into `ws.x_res_va`. The `eg_rows` H2D is PDMA into a StepIn buffer nothing reads before the wkv op, so it
-    // needs no compute drain and may precede the post-FFN scatter.
-    req.hooks.engram_layer_fn = [&r, &bp, &bufs, &trace_ops, &ws, R, comm_rx_va](uint32_t li, std::string* e) -> bool {
-        if (li == 1u && r.deferred_l1_hook) {
-            auto fn = std::move(r.deferred_l1_hook);
-            r.deferred_l1_hook = nullptr;
-            if (!fn(bp.arena, e)) return false;
+    // into `ws.x_res_va`. The `eg_rows` H2D runs on the independent PDMA H2D stream (`kPdmaHost2Dev`), so it
+    // needs zero `compute0` drain and only syncs its PDMA CG target right before submitting `engram_wkv`.
+    req.hooks.engram_layer_fn = [&r, &bp, &bufs, &bidx, &ws, R, comm_rx_va,
+                                 use_async_hooks](uint32_t li, std::string* e) -> bool {
+        if (li == 1u) {
+            if (r.deferred_l1_hook) {
+                auto fn = std::move(r.deferred_l1_hook);
+                r.deferred_l1_hook = nullptr;
+                if (!fn(bp.arena, e)) return false;
+            }
+            if (!async_engram_try_submit(r, r.async_eg_l14, bp.arena, e)) return false;
         } else if (li == 14u && r.deferred_l14_hook) {
             auto fn = std::move(r.deferred_l14_hook);
             r.deferred_l14_hook = nullptr;
             if (!fn(bp.arena, e)) return false;
         }
+        const bool            has_eg_cfg = (r.cfg->engram != nullptr);
+        const bool            has_eg_fp8 =
+            has_eg_cfg && (r.dense_fp8.find(static_cast<int32_t>(li), "engram_wkv") != nullptr);
+        const DdDirectHookKey eg_key{bufs.tpc_bind_key,
+                                     comm_rx_va,
+                                     R,
+                                     li,
+                                     0u,
+                                     static_cast<uint8_t>(DdHookKind::kEngram),
+                                     static_cast<uint8_t>((has_eg_cfg ? 1u : 0u) | (has_eg_fp8 ? 2u : 0u))};
+        bool eg_ok = false;
+        if (dd_try_exec_direct_hook(r, eg_key, use_async_hooks, eg_ok, e)) return eg_ok;
+
         std::vector<::ge::ChainOpSpec> eg_ops;
         eg_ops.reserve(7u);
         uint8_t last_group = 0xFFu;
         if (!dd_append_mhc_post_ffn_op(r, R, comm_rx_va, eg_ops, last_group, e)) return false;
         const banz::OpDispatchRecord* wkv_op  = nullptr;
         const banz::OpDispatchRecord* gate_op = nullptr;
-        if (r.cfg->engram != nullptr) {
-            for (const banz::OpDispatchRecord& op : trace_ops) {
-                if (op.layer_idx != static_cast<int32_t>(li)) continue;
-                if (op.op_name == "engram_wkv") wkv_op = &op;
-                else if (op.op_name == "engram_gate") gate_op = &op;
+        if (has_eg_cfg) {
+            if (const auto eit = bidx.engram_layers.find(li); eit != bidx.engram_layers.end()) {
+                wkv_op  = eit->second.wkv_op;
+                gate_op = eit->second.gate_op;
             }
         }
-        if (wkv_op == nullptr || gate_op == nullptr) return dd_exec_chain_sync(r,eg_ops, e);
-        if (r.dense_fp8.find(static_cast<int32_t>(li), "engram_wkv") != nullptr) {
+        if (wkv_op == nullptr || gate_op == nullptr) {
+            return use_async_hooks ? dd_exec_chain_async(r, eg_ops, e, &eg_key)
+                                   : dd_exec_chain_sync(r, eg_ops, e, &eg_key);
+        }
+        if (has_eg_fp8) {
             uint64_t a_va = 0ULL;
             uint64_t c_va = 0ULL;
             if (!bufs.mme_addrs_cb || !bufs.mme_addrs_cb(*wkv_op, a_va, c_va, e)) return false;
@@ -9295,18 +11696,25 @@ inline bool try_step_launch_direct_decode(Rank& r, BucketPlan& bp, const Inputs&
         dd_set_tensor_va(gtp.tensors[0], ws.x_res_va);
         dd_set_tensor_va(gtp.tensors[4], ws.x_res_va);
         dd_append_tpc_op(eg_ops, last_group, std::move(gtp));
-        return dd_exec_chain_sync(r,eg_ops, e);
+        return use_async_hooks ? dd_exec_chain_async(r, eg_ops, e, &eg_key)
+                               : dd_exec_chain_sync(r, eg_ops, e, &eg_key);
     };
 
     // Hook 3: KV-source compression (`csa_*`, `idx_k_*`) + DSA sparse indexer (`idx_wq_b`..`idx_emit`)
     // executed in exact topological trace order between `attn_pre` and `attn_post`.
-    req.hooks.kv_source_layer_fn = [&r, &bp, &bufs, &plan, &trace_ops, bs, R, max_pos,
-                                    active_idx_ptr, scratch_cap, has_device_bf16_ar](uint32_t li, std::string* e) -> bool {
-        const int32_t lid = static_cast<int32_t>(li);
-        uint32_t s_act    = 0u;
-        uint32_t full_s   = 0u;
-        uint64_t scores_va = 0ULL;
-        if (active_idx_ptr != nullptr) {
+    req.hooks.kv_source_layer_fn = [&r, &bp, &bufs, &bidx, &ws, bs, R, max_pos,
+                                    active_idx_ptr, scratch_cap, has_device_bf16_ar,
+                                    short_idx_skip_mask, use_async_hooks,
+                                    dd_mme_attn_host_stage, dd_row_slots,
+                                    has_custom_rope_pos](uint32_t li, std::string* e) -> bool {
+        if (li < 1u && !async_engram_try_submit(r, r.async_eg_l1, bp.arena, e)) return false;
+        if (li < 14u && !async_engram_try_submit(r, r.async_eg_l14, bp.arena, e)) return false;
+        const int32_t lid            = static_cast<int32_t>(li);
+        const bool    skip_idx_query = (li < 64u) && ((short_idx_skip_mask & (1ULL << li)) != 0ULL);
+        uint32_t      s_act          = 0u;
+        uint32_t      full_s         = 0u;
+        uint64_t      scores_va      = 0ULL;
+        if (!skip_idx_query && active_idx_ptr != nullptr) {
             if (const auto lit = active_idx_ptr->layers.find(lid); lit != active_idx_ptr->layers.end()) {
                 const auto& lo = lit->second;
                 full_s    = lo.full_slots;
@@ -9327,21 +11735,32 @@ inline bool try_step_launch_direct_decode(Rank& r, BucketPlan& bp, const Inputs&
                 }
             }
         }
-        const bool trimmed = (s_act > 0u && s_act < full_s && scores_va != 0ULL);
+        const bool trimmed = (!skip_idx_query && s_act > 0u && s_act < full_s && scores_va != 0ULL);
 
-        std::vector<const banz::OpDispatchRecord*> pre_recs;
-        std::vector<const banz::OpDispatchRecord*> post_recs;
-        const banz::OpDispatchRecord*              ar_rec = nullptr;
-        for (const banz::OpDispatchRecord& op : trace_ops) {
-            if (op.layer_idx != lid || !dd_is_kv_idx_hook_op(op.op_name)) continue;
-            if (op.op_name == "idx_allreduce") {
-                ar_rec = &op;
-            } else if (ar_rec == nullptr) {
-                pre_recs.push_back(&op);
+        static const DdBucketKvLayerIndex kEmptyKv{};
+        const DdBucketKvLayerIndex& kv_idx   = (li < bidx.kv_layers.size()) ? bidx.kv_layers[li] : kEmptyKv;
+        const auto&                 pre_recs = skip_idx_query ? kv_idx.pre_skip : kv_idx.pre_full;
+        const auto&                 post_recs = skip_idx_query ? kv_idx.post_skip : kv_idx.post_full;
+        const banz::OpDispatchRecord* ar_rec  = skip_idx_query ? nullptr : kv_idx.ar_rec;
+
+        uint64_t ar_va    = scores_va;
+        size_t   ar_elems = 0u;
+        if (ar_rec != nullptr) {
+            if (trimmed) {
+                ar_elems = static_cast<size_t>(s_act) * static_cast<size_t>(R);
             } else {
-                post_recs.push_back(&op);
+                if (!kv_idx.ar_full_valid) {
+                    if (e != nullptr) *e = "direct_decode kv_source: invalid idx_allreduce buffer";
+                    return false;
+                }
+                ar_va    = kv_idx.ar_full_va;
+                ar_elems = kv_idx.ar_full_elems;
             }
         }
+        const bool ar_ksob_ordered =
+            (ar_rec == nullptr || r.cfg == nullptr || r.cfg->world <= 1u || ar_elems == 0u) ||
+            (r.roce_ksob.ready() && r.roce_ksob.bf16_wire_ready() &&
+             r.roce_ksob.supports_payload(ar_elems * sizeof(uint16_t)));
 
         auto patch_idx_scores_tpc = [&](::ge::TpcLaunchParams& tp, bool is_score_op) -> bool {
             if (!trimmed) return true;
@@ -9383,77 +11802,91 @@ inline bool try_step_launch_direct_decode(Rank& r, BucketPlan& bp, const Inputs&
             return true;
         };
 
-        // Phase 1: Pre-AR CSA compression + Indexer Q/K/score ops in ONE SCAL chain.
+        const uint32_t s_act_key = trimmed ? s_act : 0u;
+        const uint8_t  skip_flag = skip_idx_query ? 1u : 0u;
+        const uint8_t  pre_flags = static_cast<uint8_t>(skip_flag | (has_custom_rope_pos ? 2u : 0u));
+
+        // Phase 1: Pre-AR CSA compression + Indexer Q/K/score ops in ONE SCAL chain (O(1) direct_map hit).
         if (!pre_recs.empty()) {
-            std::vector<::ge::ChainOpSpec> chain_ops;
-            chain_ops.reserve(pre_recs.size() + 4u);
-            uint8_t last_group = 0xFFu;
-            for (const banz::OpDispatchRecord* op : pre_recs) {
-                if (op->op_name == "idx_wq_b") {
-                    uint64_t a_va = 0ULL;
-                    uint64_t c_va = 0ULL;
-                    if (!bufs.mme_addrs_cb || !bufs.mme_addrs_cb(*op, a_va, c_va, e)) return false;
-                    // Reuse SRAM-resident `qr_fp8` + `qr_s` emitted by `attn_glue_bf16` Mode 0!
-                    if (!dd_append_dense_fp8_op(r, *op, R, bs->attn_sram.qr_fp8, c_va,
-                                                bs->attn_sram.qr_fp8, bs->attn_sram.qr_s,
-                                                ::ge::MmeMemorySpace::SRAM, /*skip_input_quant=*/true,
-                                                chain_ops, last_group, e)) {
-                        return false;
+            const bool            pre_async = use_async_hooks && !dd_mme_attn_host_stage && ar_ksob_ordered;
+            const DdDirectHookKey pre_key{bufs.tpc_bind_key, bs->attn_sram.qr_fp8, R, li, s_act_key,
+                                          static_cast<uint8_t>(DdHookKind::kKvPre), pre_flags};
+            bool pre_ok = false;
+            if (!dd_try_exec_direct_hook(r, pre_key, pre_async, pre_ok, e)) {
+                std::vector<::ge::ChainOpSpec> chain_ops;
+                chain_ops.reserve(pre_recs.size() + 4u);
+                uint8_t last_group = 0xFFu;
+                for (const banz::OpDispatchRecord* op : pre_recs) {
+                    if (op->op_name == "idx_wq_b") {
+                        uint64_t a_va = 0ULL;
+                        uint64_t c_va = 0ULL;
+                        if (!bufs.mme_addrs_cb || !bufs.mme_addrs_cb(*op, a_va, c_va, e)) return false;
+                        // Reuse SRAM-resident `qr_fp8` + `qr_s` emitted by `attn_glue_bf16` Mode 0!
+                        if (!dd_append_dense_fp8_op(r, *op, R, bs->attn_sram.qr_fp8, c_va,
+                                                    bs->attn_sram.qr_fp8, bs->attn_sram.qr_s,
+                                                    ::ge::MmeMemorySpace::SRAM, /*skip_input_quant=*/true,
+                                                    chain_ops, last_group, e)) {
+                            return false;
+                        }
+                    } else if (op->op_kind == banz::StepOpKind::MME) {
+                        if (!dd_append_bf16_mme_op(r, bufs, *op, chain_ops, last_group, e)) return false;
+                    } else if (op->op_kind == banz::StepOpKind::TPC) {
+                        ::ge::TpcLaunchParams tp{};
+                        if (!dd_bind_tpc_op(bp.driver, bufs, *op, tp, e)) return false;
+                        if (has_custom_rope_pos && op->tpc_kernel_name == "rope_tail_bf16" &&
+                            tp.tensors.size() >= 2u) {
+                            dd_set_tensor_va(tp.tensors[1], ws.rope_pos_va);
+                        }
+                        if (op->op_name == "idx_score" && !patch_idx_scores_tpc(tp, /*is_score_op=*/true)) return false;
+                        dd_append_tpc_op(chain_ops, last_group, std::move(tp));
                     }
-                } else if (op->op_kind == banz::StepOpKind::MME) {
-                    if (!dd_append_bf16_mme_op(r, bufs, *op, chain_ops, last_group, e)) return false;
-                } else if (op->op_kind == banz::StepOpKind::TPC) {
-                    ::ge::TpcLaunchParams tp{};
-                    if (!dd_bind_tpc_op(bp.driver, bufs, *op, tp, e)) return false;
-                    if (op->op_name == "idx_score" && !patch_idx_scores_tpc(tp, /*is_score_op=*/true)) return false;
-                    dd_append_tpc_op(chain_ops, last_group, std::move(tp));
                 }
+                pre_ok = pre_async ? dd_exec_chain_async(r, chain_ops, e, &pre_key)
+                                   : dd_exec_chain_sync(r, chain_ops, e, &pre_key);
             }
-            if (!dd_exec_chain_sync(r,chain_ops, e)) return false;
+            if (!pre_ok) return false;
         }
 
         // Phase 2: Canonical BF16 `idx_allreduce` (never mutates `r.fast_ar_seq`!).
         if (ar_rec != nullptr) {
-            uint64_t ar_va    = scores_va;
-            size_t   ar_elems = 0u;
-            if (trimmed) {
-                ar_elems = static_cast<size_t>(s_act) * static_cast<size_t>(R);
-            } else {
-                const act::PlannedBuffer* x = dw::collective_x(plan, *ar_rec);
-                if (x == nullptr || x->dtype != ::ge::kTpcDtBf16 || (x->bytes % sizeof(uint16_t)) != 0u) {
-                    if (e != nullptr) *e = "direct_decode kv_source: invalid idx_allreduce buffer";
-                    return false;
-                }
-                ar_va    = bp.arena + x->offset;
-                ar_elems = x->bytes / sizeof(uint16_t);
-            }
             if (!dd_allreduce_bf16_safe(r, ar_va, ar_elems, e)) return false;
         }
 
         // Phase 3: Post-AR `idx_cand_select` / `idx_cand_emit` / `idx_select` / `idx_emit` in ONE SCAL chain.
         if (!post_recs.empty()) {
-            std::vector<::ge::ChainOpSpec> chain_ops;
-            chain_ops.reserve(post_recs.size());
-            uint8_t last_group = 0xFFu;
-            for (const banz::OpDispatchRecord* op : post_recs) {
-                if (op->op_kind != banz::StepOpKind::TPC) continue;
-                ::ge::TpcLaunchParams tp{};
-                if (!dd_bind_tpc_op(bp.driver, bufs, *op, tp, e)) return false;
-                if ((op->op_name == "idx_cand_select" || op->op_name == "idx_select") &&
-                    !patch_idx_scores_tpc(tp, /*is_score_op=*/false)) {
-                    return false;
+            const bool            post_async = use_async_hooks && !dd_mme_attn_host_stage;
+            const DdDirectHookKey post_key{bufs.tpc_bind_key, 0ULL, R, li, s_act_key,
+                                           static_cast<uint8_t>(DdHookKind::kKvPost), skip_flag};
+            bool post_ok = false;
+            if (!dd_try_exec_direct_hook(r, post_key, post_async, post_ok, e)) {
+                std::vector<::ge::ChainOpSpec> chain_ops;
+                chain_ops.reserve(post_recs.size());
+                uint8_t last_group = 0xFFu;
+                for (const banz::OpDispatchRecord* op : post_recs) {
+                    if (op->op_kind != banz::StepOpKind::TPC) continue;
+                    ::ge::TpcLaunchParams tp{};
+                    if (!dd_bind_tpc_op(bp.driver, bufs, *op, tp, e)) return false;
+                    if ((op->op_name == "idx_cand_select" || op->op_name == "idx_select") &&
+                        !patch_idx_scores_tpc(tp, /*is_score_op=*/false)) {
+                        return false;
+                    }
+                    dd_append_tpc_op(chain_ops, last_group, std::move(tp));
                 }
-                dd_append_tpc_op(chain_ops, last_group, std::move(tp));
+                post_ok = post_async ? dd_exec_chain_async(r, chain_ops, e, &post_key)
+                                     : dd_exec_chain_sync(r, chain_ops, e, &post_key);
             }
-            if (!dd_exec_chain_sync(r,chain_ops, e)) return false;
+            if (!post_ok) return false;
+        }
+        if (dd_mme_attn_host_stage && !dd_stage_mme_attn_key_lists(r, bp, *bs, li, dd_row_slots, e)) {
+            return false;
         }
         return true;
     };
 
     // Hook 4: Target hidden-state tap capture on L37/L38/L39 (`L36.hc`, `L37.hc`, `L38.hc`) for DSpark/MTP.
-    // Only bind when `req.has_target_taps` (rank 0 with `tap_sink`), so ranks 1..3 skip 3 unnecessary chain drains.
+    // Only bind when `req.has_target_taps` (rank 0 with `tap_sink`), so ranks 1..3 skip unnecessary work.
     if (req.has_target_taps) {
-        req.hooks.target_tap_fn = [&r, &bp, &plan, &ws, R](uint32_t li, std::string* e) -> bool {
+        req.hooks.target_tap_fn = [&r, &bp, &bufs, &plan, &ws, R, use_async_hooks](uint32_t li, std::string* e) -> bool {
             if (r.rank != 0u || !r.tap_sink || li < 37u) return true;
             const size_t tap_idx = static_cast<size_t>(li - 37u);
             const auto&  taps    = bp.driver.tap_buffers();
@@ -9466,29 +11899,43 @@ inline bool try_step_launch_direct_decode(Rank& r, BucketPlan& bp, const Inputs&
             const uint64_t hc_bytes = uint64_t(R) * uint64_t(r.direct_decode.dims().hc_mult) *
                                       uint64_t(r.direct_decode.dims().hidden_size) * sizeof(uint16_t);
             const uint64_t nbytes   = std::min<uint64_t>(pb->bytes, hc_bytes);
-            return dd_copy_hbm(r, bp.arena + pb->offset, ws.x_res_va, nbytes, e);
+            const uint64_t dst_va   = bp.arena + pb->offset;
+            const DdDirectHookKey tap_key{bufs.tpc_bind_key, dst_va, R, li, static_cast<uint32_t>(nbytes),
+                                          static_cast<uint8_t>(DdHookKind::kTargetTap), 0u};
+            return dd_copy_hbm_tpc(r, bp, dst_va, ws.x_res_va, nbytes, use_async_hooks, e, &tap_key);
         };
     }
 
     // Hook 5, ONE chain: L39 post-FFN residual update + `final_norm` (`ws.x_res_va`, `ws.pre_mix_va` ->
     // `step.final`) + vocab-sharded `lm_head_sram_shortlist` (`step.final` -> `step.logits` in `bp.arena`).
-    req.hooks.after_layers_fn = [&r, &bp, &bufs, &trace_ops, &ws, lm_hint, R, comm_rx_va](std::string* e) -> bool {
+    req.hooks.after_layers_fn = [&r, &bp, &bufs, &bidx, &ws, lm_hint, R, comm_rx_va,
+                                 use_async_hooks](std::string* e) -> bool {
+        const bool skip_lm = (lm_hint != nullptr && lm_hint->active && lm_hint->runs.empty() && skip_prefill_lm_head_on());
+        if (skip_lm) {
+            const DdDirectHookKey skip_key{bufs.tpc_bind_key, comm_rx_va, R, 0u, 0u,
+                                           static_cast<uint8_t>(DdHookKind::kAfterSkipLm), 0u};
+            bool ok = false;
+            if (dd_try_exec_direct_hook(r, skip_key, use_async_hooks, ok, e)) return ok;
+            std::vector<::ge::ChainOpSpec> ep_ops;
+            ep_ops.reserve(1u);
+            uint8_t last_group = 0xFFu;
+            if (!dd_append_mhc_post_ffn_op(r, R, comm_rx_va, ep_ops, last_group, e)) return false;
+            return use_async_hooks ? dd_exec_chain_async(r, ep_ops, e, &skip_key)
+                                   : dd_exec_chain_sync(r, ep_ops, e, &skip_key);
+        }
+        const bool may_slim = (R >= 64u && lm_hint != nullptr && lm_hint->active && skip_prefill_lm_head_on());
+        const DdDirectHookKey full_key{bufs.tpc_bind_key, comm_rx_va, R, 0u, 0u,
+                                       static_cast<uint8_t>(DdHookKind::kAfterFull), 0u};
+        if (!may_slim) {
+            bool ok = false;
+            if (dd_try_exec_direct_hook(r, full_key, use_async_hooks, ok, e)) return ok;
+        }
         std::vector<::ge::ChainOpSpec> ep_ops;
         ep_ops.reserve(5u);
         uint8_t last_group = 0xFFu;
         if (!dd_append_mhc_post_ffn_op(r, R, comm_rx_va, ep_ops, last_group, e)) return false;
-        if (lm_hint != nullptr && lm_hint->active && lm_hint->runs.empty() && skip_prefill_lm_head_on()) {
-            return dd_exec_chain_sync(r,ep_ops, e);
-        }
-        const banz::OpDispatchRecord* fn_op = nullptr;
-        const banz::OpDispatchRecord* lm_op = nullptr;
-        for (size_t i = trace_ops.size(); i-- > 0u;) {
-            const auto& op = trace_ops[i];
-            if (op.layer_idx != -2) continue;
-            if (op.op_name == "final_norm" && fn_op == nullptr) fn_op = &op;
-            else if (op.op_name == "lm_head_sram_shortlist" && lm_op == nullptr) lm_op = &op;
-            if (fn_op != nullptr && lm_op != nullptr) break;
-        }
+        const banz::OpDispatchRecord* fn_op = bidx.final_norm_op;
+        const banz::OpDispatchRecord* lm_op = bidx.lm_head_op;
         if (fn_op == nullptr || lm_op == nullptr) {
             if (e != nullptr) *e = "direct_decode after_layers: missing final_norm or lm_head_sram_shortlist";
             return false;
@@ -9515,7 +11962,7 @@ inline bool try_step_launch_direct_decode(Rank& r, BucketPlan& bp, const Inputs&
             return false;
         }
         bool used_slim = false;
-        if (lm_hint != nullptr && lm_hint->active && skip_prefill_lm_head_on()) {
+        if (may_slim) {
             const ::ge::MmeShapeKey& s = lm_op->mme_shape;
             const uint64_t row_a_bytes = uint64_t(s.k) * sizeof(uint16_t);
             const uint64_t row_c_bytes = uint64_t(s.n) * sizeof(float);
@@ -9558,13 +12005,11 @@ inline bool try_step_launch_direct_decode(Rank& r, BucketPlan& bp, const Inputs&
         if (!used_slim) {
             if (!dd_append_bf16_mme_op(r, bufs, *lm_op, ep_ops, last_group, e)) return false;
         }
-        return dd_exec_chain_sync(r,ep_ops, e);
+        const DdDirectHookKey* dkey_ptr = used_slim ? nullptr : &full_key;
+        return use_async_hooks ? dd_exec_chain_async(r, ep_ops, e, dkey_ptr)
+                               : dd_exec_chain_sync(r, ep_ops, e, dkey_ptr);
     };
 
-    // Optional 1-shot Layer-0 + Logits oracle (`BANZ_DSV41_PROF_STEP=2`): runs DirectDecode on first REAL b=6 step
-    // (`max_pos >= 0`), dumps L0 intermediate norms + compares `step.final` and logits against gold StepExecutor!
-    static std::atomic<uint32_t> oracle_hits{0u};
-    const bool do_oracle = (sl_prof_lvl >= 2 && R == 6u && max_pos >= 0 && oracle_hits.load(std::memory_order_relaxed) < 4u);
     std::vector<uint16_t> dd_l0_attn, dd_l0_ffn, dd_l0_xres_a, dd_l0_xres_f, dd_final;
     std::vector<float>    dd_logits, dd_l0_pre;
     struct DdAttnSramSnap {
@@ -9641,6 +12086,7 @@ inline bool try_step_launch_direct_decode(Rank& r, BucketPlan& bp, const Inputs&
     std::string dd_err;
     const bool ran = r.direct_decode.try_step(req, &stats, &dd_err);
     r.fast_ar_seq = r.direct_decode.fast_ar_seq();
+    async_engram_drain_all(r);
     r.deferred_l1_hook  = nullptr;
     r.deferred_l14_hook = nullptr;
     if (!ran) {
@@ -9741,6 +12187,66 @@ inline bool try_step_launch_direct_decode(Rank& r, BucketPlan& bp, const Inputs&
             }
         }
     }
+    if (stats.tp4_pp_layers > 0u && !r.direct_decode_live.tp4_pp_logged) {
+        r.direct_decode_live.tp4_pp_logged = true;
+        if (r.rank == 0u) {
+            std::fprintf(stderr, "[DIRECT] tp4_pingpong=on rows=%u active=%zu layers=%u route_reads=%u\n",
+                         R, l.at.size(), stats.tp4_pp_layers, stats.route_reads);
+        }
+    }
+    if (stats.ep4_pp_layers > 0u) {
+        if (r.direct_decode_live.ep4_pp_overflow_flag_va != 0ULL) {
+            if (use_async_hooks) {
+                std::string werr;
+                (void)r.card.dev().wait_chain(&werr, 5000.0);
+            }
+            int32_t     ep4_ovf = 0;
+            std::string ovf_err;
+            const bool  read_ok  = r.card.get(r.direct_decode_live.ep4_pp_overflow_flag_va, &ep4_ovf,
+                                              sizeof(ep4_ovf), ovf_err);
+            const bool  local_ok = read_ok && (ep4_ovf == 0);
+            if (!local_ok) {
+                std::fprintf(stderr,
+                             "[WARN] ep4_pingpong overflow on rank=%u (n_active > k_sram); failing closed to fallback\n",
+                             r.rank);
+            }
+            bool all_ok = local_ok;
+            if (auto mesh = cp4_mesh_of(r.cfg); mesh != nullptr) {
+                std::string bwhy;
+                all_ok = mesh->barrier_all_ok(r.rank, local_ok, &bwhy);
+            }
+            if (!all_ok) {
+                // Always clear sticky overflow latch so subsequent steps stay on fast primary k_sram.
+                // Only permanently promote to wider fallback k_sram when opted in (`BANZ_DSV41_DD_EP4_PP_FALLBACK_LATCH=1`).
+                const int32_t zero_ovf = 0;
+                std::string zerr;
+                (void)r.card.put(r.direct_decode_live.ep4_pp_overflow_flag_va, &zero_ovf, sizeof(zero_ovf), zerr);
+                if (dw::dd_env_flag("BANZ_DSV41_DD_EP4_PP_FALLBACK_LATCH", false) &&
+                    r.direct_decode_live.ep4_pp_fb_on && !r.direct_decode.ep4_pingpong_using_fallback(R)) {
+                    if (r.direct_decode.promote_ep4_pingpong_to_fallback(R) && r.rank == 0u) {
+                        std::fprintf(stderr,
+                                     "[INFO] ep4_pingpong promoted bucket R=%u to fallback k_sram tier after spike\n",
+                                     R);
+                    }
+                }
+                return false;
+            }
+        }
+        if (!r.direct_decode_live.ep4_pp_logged) {
+            r.direct_decode_live.ep4_pp_logged = true;
+            if (r.rank == 0u) {
+                std::fprintf(stderr, "[DIRECT] ep4_pingpong=on rows=%u active=%zu layers=%u route_reads=%u\n",
+                             R, l.at.size(), stats.ep4_pp_layers, stats.route_reads);
+            }
+        }
+    }
+    if (stats.vmoe_a2_layers > 0u && !r.direct_decode_live.vmoe_a2_logged) {
+        r.direct_decode_live.vmoe_a2_logged = true;
+        if (r.rank == 0u) {
+            std::fprintf(stderr, "[DIRECT] vmoe_a2=on rows=%u layers=%u shared_tp4=%d route_reads=%u\n",
+                         R, stats.vmoe_a2_layers, r.direct_decode_live.shared_tp4_on ? 1 : 0, stats.route_reads);
+        }
+    }
     if (stats.vmoe_layers > 0u && !r.direct_decode_live.vmoe_logged) {
         r.direct_decode_live.vmoe_logged = true;
         if (r.rank == 0u) {
@@ -9753,14 +12259,17 @@ inline bool try_step_launch_direct_decode(Rank& r, BucketPlan& bp, const Inputs&
     if (sl_prof) {
         std::fprintf(stderr,
                      "[PROF_DD] rank=%u b=%u rows=%zu tot_ms=%.3f attn_ms=%.3f moe_ms=%.3f ar_ms=%.3f hooks_ms=%.3f "
-                     "ar=%s attn_patch_us=%.1f moe_patch_us=%.1f n_used_min=%u n_used_max=%u n_used_sum=%u "
-                     "route_reads=%u vmoe_layers=%u rmw_chains=%u host_drains=%u mid_drains=%u warm_entries=%u "
+                     "ar=%s ksob_ring128=%d ksob_wrap_waits=%llu attn_patch_us=%.1f moe_patch_us=%.1f n_used_min=%u n_used_max=%u n_used_sum=%u "
+                     "route_reads=%u tp4_pp_layers=%u ep4_pp_layers=%u vmoe_layers=%u vmoe_a2_layers=%u shared_tp4=%d mme_attn_layers=%u rmw_chains=%u host_drains=%u mid_drains=%u warm_entries=%u "
                      "hook_chains_reused=%llu hook_chains_staged=%llu\n",
                      r.rank, R, l.at.size(), stats.step_us / 1000.0, stats.attn_us / 1000.0, stats.moe_us / 1000.0,
                      stats.ar_us / 1000.0, stats.hooks_us / 1000.0,
                      (stats.fast_ar_calls > 0u) ? "fast_ar" : "roce_ksob",
+                     r.roce_ksob.small_ring128_active() ? 1 : 0,
+                     static_cast<unsigned long long>(r.roce_ksob.ring_telemetry().ring_wrap_waits),
                      stats.attn_patch_us, stats.moe_patch_us, stats.n_used_min, stats.n_used_max, stats.n_used_sum,
-                     stats.route_reads, stats.vmoe_layers,
+                     stats.route_reads, stats.tp4_pp_layers, stats.ep4_pp_layers, stats.vmoe_layers, stats.vmoe_a2_layers,
+                     r.direct_decode_live.shared_tp4_on ? 1 : 0, stats.mme_attn_layers,
                      stats.rmw_moe_chains_run, stats.host_drains, stats.rmw_mid_drains, stats.warm_entry_chains,
                      static_cast<unsigned long long>(r.direct_decode_live.hook_chains.hits),
                      static_cast<unsigned long long>(r.direct_decode_live.hook_chains.misses));
@@ -9823,7 +12332,8 @@ inline bool step_launch(Rank& r, const BatchRow* rows, const Launch& l, std::vec
     const std::vector<int32_t> rope_pos = launch_rope_positions(rows, l, has_custom_rope_pos);
     std::string dd_err;
     const bool ran_direct_decode = try_step_launch_direct_decode(
-        r, *b, in, rows, l, lm_hint.active ? &lm_hint : nullptr, has_tree_meta, has_custom_rope_pos, dd_err);
+        r, *b, in, rows, l, lm_hint.active ? &lm_hint : nullptr, has_tree_meta, has_custom_rope_pos,
+        has_custom_rope_pos ? &rope_pos : nullptr, dd_err);
     if (!ran_direct_decode && !dd_err.empty()) {
         err = std::move(dd_err);
         if (r.rank == 0u && r.reduce != nullptr) SharedEngramState::for_crew(r.reduce)->join_prefetch();
@@ -9889,6 +12399,7 @@ inline std::vector<dw::Cp4LayerKvTarget> cp4_build_kv_targets(const Rank& r, con
         t.ratio              = kv.ratio;
         t.read_ratio         = kv.read_ratio;
         t.pool_rows_per_slot = r.pool.rows;
+        t.max_slots          = slots_of(r);
         t.kv_block_tokens    = ::ge::kDsv41KvBlockTokens;
         t.pool_va            = kv.pool_va;
         t.cache_va           = kv.cache_va;
@@ -9896,12 +12407,12 @@ inline std::vector<dw::Cp4LayerKvTarget> cp4_build_kv_targets(const Rank& r, con
     }
     for (const dw::IndexerVa& x : r.views.indexer) {
         if (x.layer < 0 || static_cast<uint32_t>(x.layer) >= dims.num_layers) continue;
-        if (x.key_source == x.layer) {
-            dw::Cp4LayerKvTarget& t = targets[static_cast<size_t>(x.layer)];
-            t.idx_head_dim        = x.head_dim;
-            t.idx_blocks_per_slot = x.blocks;
-            t.idx_keys_va         = x.keys_va;
-        }
+        dw::Cp4LayerKvTarget& t = targets[static_cast<size_t>(x.layer)];
+        t.idx_key_source      = x.key_source;
+        t.idx_ratio           = x.ratio;
+        t.idx_head_dim        = x.head_dim;
+        t.idx_blocks_per_slot = x.blocks;
+        t.idx_keys_va         = x.keys_va;
     }
     for (const dw::CompressorTailsVa& ct : r.views.tails) {
         if (ct.layer < 0 || static_cast<uint32_t>(ct.layer) >= dims.num_layers) continue;
@@ -10098,10 +12609,9 @@ inline dw::Cp4IndexScoreInputs cp4_index_score_inputs(const Rank& r, const Activ
                             ? ws.moe_acc_f32_bytes
                             : (uint64_t(dw::kCp4WorldSize) * ws.max_tp_per_rank *
                                r.cp4_prefill.dims().hidden_size * sizeof(float));
-    if (kv.idx_keys_va != 0ULL && kv.ratio != 0u) {
-        in.key_rows_per_slot = kv.idx_blocks_per_slot * (kv.kv_block_tokens / kv.ratio);
-    }
-    in.tpc_cores = banz::kG2DefaultTpcCores;
+    in.key_rows_per_slot = kv.index_key_rows_per_slot();
+    in.tight_512_slots   = r.cp4_prefill.config().tight_idx_slots;
+    in.tpc_cores         = banz::kG2DefaultTpcCores;
     return in;
 }
 
@@ -10709,6 +13219,18 @@ inline dw::Cp4RunStatus try_run_cp4_prefill(
     const dw::Cp4SplitPlan preview = dw::plan_cp4_prefill(
         r.cp4_prefill.config(), r.cfg->world, cp4_rows.data(), n, r.cfg->mtp, max_positions);
     if (!preview.eligible) return dw::Cp4RunStatus::kFallbackTp4;
+    // Fail-closed guard: live session CP4 wiring assumes contiguous per-rank intervals; refuse
+    // kZigZag rounds until full two-interval KV/window/index wiring is implemented.
+    for (const auto& rd : preview.rounds) {
+        if (rd.layout == dw::Cp4ShardLayout::kZigZag || rd.is_zigzag()) {
+            if (r.rank == 0u) {
+                std::fprintf(stderr,
+                             "[WARN] dsv41 cp4_prefill: refusing kZigZag layout (session wiring pending); "
+                             "falling back to TP4 prefill\n");
+            }
+            return dw::Cp4RunStatus::kFallbackTp4;
+        }
+    }
 
     const dw::Cp4ModelDims& dims = r.cp4_prefill.dims();
     const std::vector<dw::Cp4LayerKvTarget> kv_targets = cp4_build_kv_targets(r, dims);
@@ -10716,8 +13238,15 @@ inline dw::Cp4RunStatus try_run_cp4_prefill(
     // Pre-verify every round's BucketPlan + CompactMoE FP8 Tight-M availability and this rank's indexer score
     // plans unanimously across all 4 ranks.
     auto& mesh = *r.cp4_live.mesh;
-    bool prep_ok = true;
     std::string prep_err;
+    if (!mesh.sync_clear_abort(r.rank, &prep_err)) {
+        if (r.rank == 0u) {
+            std::fprintf(stderr, "[WARN] dsv41 cp4_prefill: mesh reset declined, TP4 prefill runs it (%s)\n",
+                         prep_err.c_str());
+        }
+        return dw::Cp4RunStatus::kFallbackTp4;
+    }
+    bool prep_ok = true;
     std::unordered_map<uint32_t, BucketPlan*> round_bps;
     std::unordered_map<uint32_t, dw::CompactMoePlanIndex*> round_cmps;
     for (const auto& rd : preview.rounds) {
@@ -11371,6 +13900,28 @@ inline dw::Cp4RunStatus try_run_cp4_prefill(
                         return false;
                     }
 
+                    // Opt-in exact BF16 MME DSA Indexer (`BANZ_DSV41_MME_INDEXER=1`): replaces TPC `idx_score`
+                    // with 0-ULP BF16 MME GEMM + `<16 KiB` epilogue (saves ~1.0 s on 8K cold prefill).
+                    bool ran_mme_indexer = false;
+                    if (dw::mme_indexer_on() && rctx.b_rows >= dw::mme_indexer_min_rows()) {
+                        auto* mip = r.mme_indexer.plan_for(dev, rctx.bp->driver, rctx.bp->arena, *rctx.bufs,
+                                                           r.cfg->elfs);
+                        if (mip != nullptr && mip->covers_layer(static_cast<int32_t>(li))) {
+                            if (!cp4_exec_chain_sync(dev, ic, e)) return false;
+                            std::string mi_err;
+                            if (r.mme_indexer.run_cp4_shard(dev, *mip, static_cast<int32_t>(li), score_slots[s],
+                                                            s_act, rctx.pos_beg, rd.tp_per_rank, &mi_err)) {
+                                ran_mme_indexer = true;
+                            } else if (!mi_err.empty()) {
+                                if (e != nullptr) *e = std::move(mi_err);
+                                return false;
+                            }
+                        }
+                    }
+                    if (ran_mme_indexer) {
+                        continue;
+                    }
+
                     ::ge::ChainOpSpec sc{};
                     sc.engine_group = ::ge::kScalGroupTpc;
                     sc.wait_before  = after_mme;
@@ -11796,28 +14347,36 @@ inline dw::Cp4RunStatus try_run_cp4_prefill(
     // 13. Final-token LM head on all 4 ranks (vocab-sharded) when `tail_cnt == 0` and last row wants logits.
     ops.run_final_lm_head = [&](uint32_t rank, const dw::Cp4RoundSpan& rd,
                                 uint64_t last_token_x_va, std::string* e) -> bool {
-        const uint32_t last_li = dims.num_layers - 1u;
+        const uint32_t last_li    = dims.num_layers - 1u;
+        const uint32_t last_owner = rd.last_token_owner_rank();
         const uint64_t ffn_pre_bp = rctx.layer_buf_va(last_li, "ffn_pre");
         std::array<float, 4> pre_vals = {1.0f, 0.0f, 0.0f, 0.0f};
-        if (rank == 3u && ffn_pre_bp != 0ULL) {
+        bool local_pre_ok = true;
+        if (rank == last_owner && ffn_pre_bp != 0ULL) {
             // `ffn_pre` in `bp->arena` is row-fastest {b_rows, hc}: copy c of row (tp-1) is at (tp-1) + c * b_rows.
             std::vector<float> all_pre(size_t(rctx.b_rows) * dims.hc_mult, 0.0f);
             std::string gerr;
             if (!r.card.get(ffn_pre_bp, all_pre.data(), all_pre.size() * sizeof(float), gerr)) {
+                local_pre_ok = false;
                 if (e != nullptr) *e = std::move(gerr);
-                return false;
-            }
-            for (uint32_t c = 0u; c < std::min<uint32_t>(4u, dims.hc_mult); ++c) {
-                pre_vals[c] = all_pre[size_t(c) * rctx.b_rows + (rd.tp_per_rank - 1u)];
+                mesh.abort();
+            } else {
+                for (uint32_t c = 0u; c < std::min<uint32_t>(4u, dims.hc_mult); ++c) {
+                    pre_vals[c] = all_pre[size_t(c) * rctx.b_rows + (rd.tp_per_rank - 1u)];
+                }
             }
         }
+        if (!local_pre_ok) return false;
         uint64_t w0 = 0ULL, w1 = 0ULL;
         std::memcpy(&w0, &pre_vals[0], sizeof(w0));
         std::memcpy(&w1, &pre_vals[2], sizeof(w1));
-        w0 = mesh.broadcast_u64(rank, 3u, w0);
-        w1 = mesh.broadcast_u64(rank, 3u, w1);
-        std::memcpy(&pre_vals[0], &w0, sizeof(w0));
-        std::memcpy(&pre_vals[2], &w1, sizeof(w1));
+        uint64_t bw0 = 0ULL, bw1 = 0ULL;
+        if (!mesh.broadcast_u64_checked(rank, last_owner, w0, bw0, e) ||
+            !mesh.broadcast_u64_checked(rank, last_owner, w1, bw1, e)) {
+            return false;
+        }
+        std::memcpy(&pre_vals[0], &bw0, sizeof(bw0));
+        std::memcpy(&pre_vals[2], &bw1, sizeof(bw1));
 
         // Run 1-row `final_norm` + `lm_head_sram_shortlist` on `r.driver` / `r.arena`.
         const auto& one_plan = r.driver.activation_plan();
@@ -12623,10 +15182,99 @@ inline bool mtp_batch_tables(Rank& r, MtpPlan& p, const std::vector<int32_t>& ro
     return true;
 }
 
+// Direct-SCAL unbroken-chain DSpark `MtpCommit` fast path (zero host drains on `compute0`; fail-closed to StepExecutor).
+inline bool try_direct_mtp_dspark_commit_batch(Rank& r, const std::vector<MtpCommitRow>& items, bool& used,
+                                               std::string& err) {
+    used = false;
+    if (!r.direct_mtp_live.ready || !r.direct_mtp.is_dspark() || r.mtp == nullptr || items.empty()) return false;
+    r.direct_mtp.sync_kernel_epoch(r.card.dev().kernel_epoch());
+    const uint32_t n      = static_cast<uint32_t>(items.size());
+    const uint32_t bucket = dw::direct_mtp::select_dspark_commit_bucket(
+        n, r.direct_mtp.config().dspark_max_commit_rows);
+    if (bucket == 0u || !r.direct_mtp.has_dspark_commit_bucket(bucket)) return false;
+
+    const size_t width = r.direct_mtp.dims().concat_hidden;
+    auto& live = r.direct_mtp_live;
+    const uint32_t buf_idx = live.commit_buf_idx & 1u;
+    if ((live.commit_inflight & (1u << buf_idx)) != 0u) {
+        std::string werr;
+        if (!r.card.dev().wait_chain(&werr, r.direct_mtp.config().chain_timeout_ms)) {
+            used = true;
+            err  = "direct_mtp commit drain: " + werr;
+            return false;
+        }
+        live.commit_inflight = 0u;
+    }
+
+    live.scratch_tap.assign(size_t(bucket) * width, 0u);
+    live.scratch_pos.assign(bucket, -1);
+    live.scratch_slots.assign(bucket, -1);
+    for (uint32_t j = 0u; j < n; ++j) {
+        if (items[j].tap == nullptr) {
+            used = true;
+            err  = "DSpark batch commit missing tap pointer";
+            return false;
+        }
+        std::memcpy(live.scratch_tap.data() + size_t(j) * width, items[j].tap, width * sizeof(uint16_t));
+        live.scratch_pos[j]   = items[j].position;
+        live.scratch_slots[j] = static_cast<int32_t>(items[j].slot);
+    }
+
+    const std::vector<ct::Card::PutSlice> slices = {
+        {live.commit_tap_va[buf_idx],   live.scratch_tap.data(),   live.scratch_tap.size() * sizeof(uint16_t), 0ULL},
+        {live.commit_pos_va[buf_idx],   live.scratch_pos.data(),   live.scratch_pos.size() * sizeof(int32_t),  0ULL},
+        {live.commit_slots_va[buf_idx], live.scratch_slots.data(), live.scratch_slots.size() * sizeof(int32_t), 0ULL},
+    };
+    std::string perr;
+    if (!r.card.put_batch(slices, perr)) {
+        used = true;
+        err  = "direct_mtp commit H2D: " + perr;
+        return false;
+    }
+
+    dw::direct_mtp::DirectMtpDSparkCommitRequest creq{};
+    creq.rows         = bucket;
+    creq.active_rows  = n;
+    creq.tap_src_va   = live.commit_tap_va[buf_idx];
+    creq.kv_pos_va    = live.commit_pos_va[buf_idx];
+    creq.row_slots_va = live.commit_slots_va[buf_idx];
+    creq.sync_after   = false; // FIFO ordered on compute0; zero host drains!
+    dw::direct_mtp::DirectMtpDSparkCommitResult cres{};
+    std::string derr;
+    if (!r.direct_mtp.execute_dspark_commit(creq, cres, &derr)) {
+        if (derr.empty()) return false; // Clean decline -> fall back to StepExecutor.
+        used = true;
+        err  = derr;
+        return false;
+    }
+    live.commit_inflight |= (1u << buf_idx);
+    live.commit_buf_idx = buf_idx ^ 1u;
+    used = true;
+    return true;
+}
+
+inline bool try_direct_mtp_dspark_commit_single(Rank& r, uint32_t slot, int32_t first, uint32_t n,
+                                                const uint16_t* tap, bool& used, std::string& err) {
+    used = false;
+    if (!r.direct_mtp_live.ready || !r.direct_mtp.is_dspark() || r.mtp == nullptr || n == 0u || tap == nullptr) {
+        return false;
+    }
+    const size_t width = r.direct_mtp.dims().concat_hidden;
+    std::vector<MtpCommitRow> rows;
+    rows.reserve(n);
+    for (uint32_t j = 0u; j < n; ++j) {
+        rows.push_back(MtpCommitRow{slot, first + static_cast<int32_t>(j), tap + size_t(j) * width});
+    }
+    return try_direct_mtp_dspark_commit_batch(r, rows, used, err);
+}
+
 // Batched multi-slot hidden tap commit: packs up to `kMtpCommitRows.back()` (64) mixed-slot `{slot, pos, tap}` rows
 // into one flat launch (padding rows get pos=-1, slot=-1 so kv_win_write and rope skip them safely).
 inline bool mtp_commit_batch(Rank& r, const std::vector<MtpCommitRow>& items, std::string& err) {
     if (items.empty()) return true;
+    bool direct_used = false;
+    if (try_direct_mtp_dspark_commit_batch(r, items, direct_used, err)) return true;
+    if (direct_used) return false;
     MtpPlan* p = r.mtp == nullptr ? nullptr : commit_plan(*r.mtp, uint32_t(items.size()));
     if (p == nullptr) {
         return (err = "DSpark batch commit of " + std::to_string(items.size()) + " rows has no plan", false);
@@ -12723,6 +15371,9 @@ inline bool mtp_draft_batch_inputs(const MtpPlan& d, uint32_t hc, uint32_t slots
 // `n` hidden tap rows (`tap`, {n, taps x hidden} BF16) of chat slot `slot` from position `first` committed into
 // every stage's ring: one launch of the smallest commit plan holding them (at most the largest).
 inline bool mtp_commit(Rank& r, uint32_t slot, int32_t first, uint32_t n, const uint16_t* tap, std::string& err) {
+    bool direct_used = false;
+    if (try_direct_mtp_dspark_commit_single(r, slot, first, n, tap, direct_used, err)) return true;
+    if (direct_used) return false;
     MtpPlan* p = r.mtp == nullptr ? nullptr : commit_plan(*r.mtp, n);
     if (p == nullptr) return (err = "DSpark commit of " + std::to_string(n) + " rows has no plan", false);
     Inputs         in;
@@ -12945,6 +15596,157 @@ inline bool mtp_walk_topk(const mtp::MtpConfig& cfg, const banz::spec::PairTable
     return true;
 }
 
+// Direct-SCAL 3-stage DSpark `MtpDraft` fast path (`BANZ_DSV41_DIRECT_MTP=1`):
+// builds the exact 128+5 bidirectional BF16 window mask from `meta`/`list`, launches all 3 stages
+// with `roce_ksob` `no_host_wait`, reads back only compact per-shard top-64 candidates (2.5 KiB @ R=5
+// vs 5.2 MiB full logits), and converts directly into `RankMtpTopK`. Fails closed (`used=false`) on
+// disabled/unsupported bucket/multi-slot batches so `StepExecutor` runs untouched.
+inline bool try_direct_mtp_dspark_draft_topk(Rank& r, uint32_t active_rows, const int32_t* tok_ids,
+                                             const int32_t* positions, const int32_t* row_slots,
+                                             const std::vector<int32_t>& meta, const std::vector<int32_t>& list,
+                                             uint32_t list_width, uint32_t k, const uint8_t* row_mask,
+                                             RankMtpTopK& topk_out, bool& used, std::string& err) {
+    used = false;
+    if (!r.direct_mtp_live.ready || !r.direct_mtp.is_dspark() || r.mtp == nullptr || active_rows == 0u ||
+        tok_ids == nullptr || positions == nullptr || row_slots == nullptr) {
+        return false;
+    }
+    r.direct_mtp.sync_kernel_epoch(r.card.dev().kernel_epoch());
+    const auto& cfg  = r.direct_mtp.config();
+    const auto& dims = r.direct_mtp.dims();
+    if (!cfg.dspark_use_topk64 || k == 0u || k > dw::direct_mtp::kDirectMtpDSparkTopk64) return false;
+    if (meta.size() != 4u * size_t(active_rows) || list.size() != size_t(list_width) * active_rows) return false;
+
+    const uint32_t bucket = dw::direct_mtp::select_dspark_draft_bucket(active_rows, cfg.dspark_max_draft_rows);
+    if (bucket == 0u || !r.direct_mtp.has_dspark_draft_bucket(bucket)) return false;
+
+    // Single-slot invariant: `mla_qk_w256_bf16` (`batch=1`) shares one stage KV ring base across all rows in a call.
+    const int32_t slot0 = row_slots[0];
+    if (slot0 < 0 || static_cast<uint32_t>(slot0) >= dims.kv_slots) return false;
+    for (uint32_t j = 1u; j < active_rows; ++j) {
+        if (row_slots[j] != slot0) return false;
+    }
+
+    auto& live = r.direct_mtp_live;
+    const auto& ws = r.direct_mtp.dspark_workspace();
+    const uint32_t win_cap = r.direct_mtp.dspark_draft_mla_win_width(bucket);
+    const uint32_t kv_ring = dims.kv_ring;
+
+    live.scratch_tok.assign(bucket, 0);
+    live.scratch_pos.assign(bucket, -1);
+    live.scratch_slots.assign(bucket, -1);
+    live.scratch_win_mask.assign(size_t(bucket) * win_cap, uint16_t{0xFF80u}); // BF16 -inf
+    live.scratch_pre_mix.assign(size_t(bucket) * dims.hc_mult, 0.0f);
+    for (uint32_t j = 0u; j < bucket; ++j) live.scratch_pre_mix[j] = 1.0f; // copy 0 = 1.0f (row-fastest)
+
+    for (uint32_t q = 0u; q < active_rows; ++q) {
+        live.scratch_tok[q]   = tok_ids[q];
+        live.scratch_pos[q]   = positions[q];
+        live.scratch_slots[q] = 0; // stage_win_kv_va[s] already shifted by slot0
+        const int32_t entries = std::clamp(meta[size_t(q) * 4u + 3u], 0, static_cast<int32_t>(list_width));
+        const int32_t* lrow   = list.data() + size_t(q) * list_width;
+        uint16_t*      mrow   = live.scratch_win_mask.data() + size_t(q) * win_cap;
+        for (int32_t e = 0; e < entries; ++e) {
+            const int32_t rr = lrow[e];
+            if (rr >= 0 && rr < static_cast<int32_t>(kv_ring) && rr < static_cast<int32_t>(win_cap)) {
+                mrow[rr] = 0x0000u; // BF16 +0.0 (allowed)
+            }
+        }
+    }
+
+    const std::vector<ct::Card::PutSlice> slices = {
+        {ws.token_ids_va, live.scratch_tok.data(),      live.scratch_tok.size() * sizeof(int32_t),      0ULL},
+        {ws.positions_va, live.scratch_pos.data(),      live.scratch_pos.size() * sizeof(int32_t),      0ULL},
+        {ws.row_slots_va, live.scratch_slots.data(),    live.scratch_slots.size() * sizeof(int32_t),    0ULL},
+        {ws.win_mask_va,  live.scratch_win_mask.data(), live.scratch_win_mask.size() * sizeof(uint16_t), 0ULL},
+        {ws.pre_mix_va,   live.scratch_pre_mix.data(),  live.scratch_pre_mix.size() * sizeof(float),    0ULL},
+    };
+    std::string perr;
+    if (!r.card.put_batch(slices, perr)) {
+        used = true;
+        err  = "direct_mtp draft H2D: " + perr;
+        return false;
+    }
+
+    dw::direct_mtp::DirectMtpDSparkDraftRequest dreq{};
+    dreq.rows            = bucket;
+    dreq.active_rows     = active_rows;
+    dreq.readback_topk64 = true;
+    const auto& dw_w = r.direct_mtp.dspark_weights();
+    for (uint32_t s = 0u; s < dw::direct_mtp::kDirectMtpDSparkStages; ++s) {
+        const auto& st = dw_w.stages[s];
+        const uint64_t slot_bytes = uint64_t(st.kv_slot_elem_stride) * sizeof(uint16_t);
+        dreq.stage_win_kv_va[s]   = st.win_kv_base_va + uint64_t(slot0) * slot_bytes;
+    }
+
+    dw::direct_mtp::DirectMtpDSparkDraftResult dres{};
+    std::string derr;
+    const auto t_dm0 = std::chrono::steady_clock::now();
+    if (!r.direct_mtp.execute_dspark_draft(dreq, dres, &derr)) {
+        if (derr.empty()) {
+            if (live.commit_inflight != 0u) {
+                std::string werr;
+                (void)r.card.dev().wait_chain(&werr, r.direct_mtp.config().chain_timeout_ms);
+                live.commit_inflight = 0u;
+            }
+            return false; // Clean decline -> fall back to StepExecutor.
+        }
+        used = true;
+        err  = derr;
+        return false;
+    }
+    const double dm_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_dm0).count();
+    live.commit_inflight = 0u; // Epilogue drained compute0 cleanly.
+    static const bool kDirectMtpOracle = []() noexcept {
+        const char* v = std::getenv("BANZ_DSV41_DIRECT_MTP_ORACLE");
+        return v != nullptr && v[0] == '1';
+    }();
+    if (kDirectMtpOracle && r.rank == 0u) {
+        static std::atomic<uint32_t> s_oracle_logs{0u};
+        const uint32_t nlog = s_oracle_logs.fetch_add(1u, std::memory_order_relaxed);
+        if (nlog < 4u) {
+            std::fprintf(stderr,
+                         "[DIRECT_MTP_ORACLE] call=%u b=%u act=%u win_w=%u f32_topk=%d f32_qk=%d "
+                         "drains=%u routed=%u ms=%.3f",
+                         nlog, bucket, active_rows, win_cap, dres.topk64_is_f32 ? 1 : 0,
+                         dres.mla_s_is_f32 ? 1 : 0, dres.host_drains, dres.routed_experts_total, dm_ms);
+            for (uint32_t q = 0u; q < std::min<uint32_t>(active_rows, 5u); ++q) {
+                const auto& c0 = dres.topk64_pairs[size_t(q) * dw::direct_mtp::kDirectMtpDSparkTopk64];
+                std::fprintf(stderr, " r%u=(%d:%.2f)", q, c0.id, c0.logit);
+            }
+            std::fprintf(stderr, "\n");
+        }
+    }
+
+    const uint32_t shard_elems = dims.vocab_local();
+    const int32_t  vocab_base  = static_cast<int32_t>(r.rank * shard_elems);
+    const size_t   expected_pairs = size_t(active_rows) * dw::direct_mtp::kDirectMtpDSparkTopk64;
+    if (dres.topk64_pairs.size() < expected_pairs) {
+        used = true;
+        err  = "direct_mtp draft returned short topk64_pairs";
+        return false;
+    }
+
+    topk_out.shard_elems = shard_elems;
+    topk_out.k           = k;
+    topk_out.num_rows    = active_rows;
+    topk_out.rows.assign(size_t(active_rows) * k, MtpCand{});
+    for (uint32_t row = 0u; row < active_rows; ++row) {
+        if (row_mask != nullptr && row_mask[row] == 0u) continue;
+        const auto* src = dres.topk64_pairs.data() + size_t(row) * dw::direct_mtp::kDirectMtpDSparkTopk64;
+        auto*       dst = topk_out.rows.data() + size_t(row) * k;
+        for (uint32_t j = 0u; j < k; ++j) {
+            const int32_t gid = src[j].id;
+            const float   val = src[j].logit;
+            if (gid >= vocab_base && gid < vocab_base + static_cast<int32_t>(shard_elems) && std::isfinite(val)) {
+                dst[j] = MtpCand{val, gid - vocab_base};
+            }
+        }
+    }
+    used = true;
+    return true;
+}
+
 // Batched multi-slot DSpark draft block: runs K slots (5*K active rows) in a single batched draft launch
 // (20 or 40 rows), D2Hs only the 5*K active logit rows into scratch_host_ptr(), and extracts per-rank top-k.
 inline bool mtp_draft_batch_topk(Rank& r, const std::vector<MtpDraftItem>& items, const std::vector<int32_t>& meta,
@@ -12959,6 +15761,40 @@ inline bool mtp_draft_batch_topk(Rank& r, const std::vector<MtpDraftItem>& items
     const dw::DenseKvVa& kv = d->views.kv.front();
     if (meta.size() != 4u * size_t(active_rows) || list.size() != size_t(kv.list_width) * active_rows) {
         return (err = "DSpark batch draft: seq_meta or list off " + std::to_string(active_rows) + " rows", false);
+    }
+    bool oracle_cmp = false;
+    RankMtpTopK direct_saved{};
+    if (r.direct_mtp_live.ready && r.direct_mtp.is_dspark()) {
+        std::vector<int32_t> tok_v(active_rows, 0), pos_v(active_rows, 0), sl_v(active_rows, -1);
+        std::vector<uint8_t> mask_v(active_rows, 0u);
+        for (size_t idx = 0u; idx < items.size(); ++idx) {
+            const uint32_t keep = std::min(items[idx].depth, kMtpDraftRows);
+            for (uint32_t j = 0u; j < kMtpDraftRows; ++j) {
+                const size_t row = idx * kMtpDraftRows + j;
+                tok_v[row]  = (j == 0u) ? items[idx].anchor : mtp::kDefaultNoiseId;
+                pos_v[row]  = items[idx].position + static_cast<int32_t>(j);
+                sl_v[row]   = static_cast<int32_t>(items[idx].slot);
+                mask_v[row] = (j < keep) ? 1u : 0u;
+            }
+        }
+        bool direct_used = false;
+        if (try_direct_mtp_dspark_draft_topk(r, active_rows, tok_v.data(), pos_v.data(), sl_v.data(), meta, list,
+                                             kv.list_width, k, mask_v.data(), topk_out, direct_used, err)) {
+            static const bool kOracleDiff = []() noexcept {
+                const char* v = std::getenv("BANZ_DSV41_DIRECT_MTP_ORACLE");
+                return v != nullptr && v[0] == '1';
+            }();
+            if (kOracleDiff && items.size() == 1u) {
+                static thread_local uint32_t s_cmp_calls = 0u;
+                if (s_cmp_calls < 2u) {
+                    ++s_cmp_calls;
+                    oracle_cmp   = true;
+                    direct_saved = topk_out;
+                }
+            }
+            if (!oracle_cmp) return true;
+        }
+        if (!oracle_cmp && direct_used) return false;
     }
     auto& row_slots = d->scratch_slots;
     row_slots.assign(d->rows, -1);
@@ -13007,8 +15843,21 @@ inline bool mtp_draft_batch_topk(Rank& r, const std::vector<MtpDraftItem>& items
         const uint32_t keep = std::min(items[idx].depth, kMtpDraftRows);
         for (uint32_t j = 0u; j < keep; ++j) row_mask[idx * kMtpDraftRows + j] = 1u;
     }
-    return dw::fast_logits::fast_read_mtp_topk_rows(
+    const bool stepex_ok = dw::fast_logits::fast_read_mtp_topk_rows(
         r, d->arena + buf->offset, active_rows, shard_elems, k, topk_out, row_mask.data(), err);
+    if (oracle_cmp && stepex_ok) {
+        if (r.rank == 0u) {
+            std::fprintf(stderr, "[DIRECT_MTP_VS_STEPEX] rank=0 rows=%u", active_rows);
+            for (uint32_t q = 0u; q < std::min<uint32_t>(active_rows, 5u); ++q) {
+                const auto& dc = direct_saved.rows[size_t(q) * k];
+                const auto& sc = topk_out.rows[size_t(q) * k];
+                std::fprintf(stderr, " r%u:D(%d:%.2f)vsS(%d:%.2f)", q, dc.id, dc.val, sc.id, sc.val);
+            }
+            std::fprintf(stderr, "\n");
+        }
+        topk_out = std::move(direct_saved);
+    }
+    return stepex_ok;
 }
 
 // Variable-depth packed multi-slot DSpark draft block: packs each slot i with clamp(items[i].depth, 1, 5)
@@ -13028,6 +15877,39 @@ inline bool mtp_draft_batch_topk_packed(Rank& r, const std::vector<MtpDraftItem>
     const dw::DenseKvVa& kv = d->views.kv.front();
     if (meta.size() != 4u * size_t(active_rows) || list.size() != size_t(kv.list_width) * active_rows) {
         return (err = "DSpark packed batch draft: seq_meta or list off " + std::to_string(active_rows) + " rows", false);
+    }
+    bool oracle_cmp_p = false;
+    RankMtpTopK direct_saved_p{};
+    if (r.direct_mtp_live.ready && r.direct_mtp.is_dspark()) {
+        std::vector<int32_t> tok_v(active_rows, 0), pos_v(active_rows, 0), sl_v(active_rows, -1);
+        size_t off_d = 0u;
+        for (const MtpDraftItem& it : items) {
+            const uint32_t dep = std::clamp(it.depth, 1u, kMtpDraftRows);
+            for (uint32_t j = 0u; j < dep; ++j) {
+                tok_v[off_d + j] = (j == 0u) ? it.anchor : mtp::kDefaultNoiseId;
+                pos_v[off_d + j] = it.position + static_cast<int32_t>(j);
+                sl_v[off_d + j]  = static_cast<int32_t>(it.slot);
+            }
+            off_d += dep;
+        }
+        bool direct_used = false;
+        if (try_direct_mtp_dspark_draft_topk(r, active_rows, tok_v.data(), pos_v.data(), sl_v.data(), meta, list,
+                                             kv.list_width, k, nullptr, topk_out, direct_used, err)) {
+            static const bool kOracleDiffP = []() noexcept {
+                const char* v = std::getenv("BANZ_DSV41_DIRECT_MTP_ORACLE");
+                return v != nullptr && v[0] == '1';
+            }();
+            if (kOracleDiffP && items.size() == 1u) {
+                static thread_local uint32_t s_cmp_p = 0u;
+                if (s_cmp_p < 3u) {
+                    ++s_cmp_p;
+                    oracle_cmp_p   = true;
+                    direct_saved_p = topk_out;
+                }
+            }
+            if (!oracle_cmp_p) return true;
+        }
+        if (!oracle_cmp_p && direct_used) return false;
     }
     auto& row_slots = d->scratch_slots;
     row_slots.assign(d->rows, -1);
@@ -13100,7 +15982,9 @@ inline bool mtp_draft_batch_topk_packed(Rank& r, const std::vector<MtpDraftItem>
             in[pb.name] = Bytes(pb.bytes, 0u);
         }
     }
+    const auto t_sx0 = std::chrono::steady_clock::now();
     if (!execute_on(r, d->driver, d->arena, in, collective_on(r, d->driver, d->arena), err)) return false;
+    const double sx_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t_sx0).count();
     const act::PlannedBuffer* buf = d->driver.activation_plan().find("step.logits");
     uint64_t off = 0u, len = 0u;
     if (buf == nullptr || !logit_row(buf->bytes, d->rows, 0u, off, len)) {
@@ -13110,8 +15994,21 @@ inline bool mtp_draft_batch_topk_packed(Rank& r, const std::vector<MtpDraftItem>
     const size_t shard_elems = size_t(len / 4u);
     auto&        row_mask    = d->scratch_mask;
     row_mask.assign(active_rows, 1u);
-    return dw::fast_logits::fast_read_mtp_topk_rows(
+    const bool sx_ok = dw::fast_logits::fast_read_mtp_topk_rows(
         r, d->arena + buf->offset, active_rows, shard_elems, k, topk_out, row_mask.data(), err);
+    if (oracle_cmp_p && sx_ok) {
+        if (r.rank == 0u) {
+            std::fprintf(stderr, "[DIRECT_MTP_VS_STEPEX] rank=0 rows=%u sx_ms=%.2f", active_rows, sx_ms);
+            for (uint32_t q = 0u; q < std::min<uint32_t>(active_rows, 5u); ++q) {
+                const auto& dc = direct_saved_p.rows[size_t(q) * k];
+                const auto& sc = topk_out.rows[size_t(q) * k];
+                std::fprintf(stderr, " r%u:D(%d:%.2f)vsS(%d:%.2f)", q, dc.id, dc.val, sc.id, sc.val);
+            }
+            std::fprintf(stderr, "\n");
+        }
+        topk_out = std::move(direct_saved_p);
+    }
+    return sx_ok;
 }
 
 // Compact winning non-contiguous speculative tree branch (Branch B) KV ring rows into contiguous positions
@@ -13152,6 +16049,18 @@ inline bool mtp_draft_topk(Rank& r, uint32_t slot, int32_t p, int32_t anchor, co
     const dw::DenseKvVa& kv = d->views.kv.front();
     if (meta.size() != 4u * size_t(d->rows) || list.size() != size_t(kv.list_width) * d->rows) {
         return (err = "DSpark draft: seq_meta or list off " + std::to_string(d->rows) + " rows", false);
+    }
+    if (r.direct_mtp_live.ready && r.direct_mtp.is_dspark()) {
+        std::vector<int32_t> tok_v;
+        mtp::build_draft_input_tokens(anchor, kMtpDraftRows, tok_v);
+        std::vector<int32_t> pos_v(kMtpDraftRows, 0), sl_v(kMtpDraftRows, static_cast<int32_t>(slot));
+        for (uint32_t j = 0u; j < kMtpDraftRows; ++j) pos_v[j] = p + static_cast<int32_t>(j);
+        bool direct_used = false;
+        if (try_direct_mtp_dspark_draft_topk(r, kMtpDraftRows, tok_v.data(), pos_v.data(), sl_v.data(), meta, list,
+                                             kv.list_width, k, nullptr, topk_out, direct_used, err)) {
+            return true;
+        }
+        if (direct_used) return false;
     }
     Inputs in;
     const std::vector<ct::Card::PutSlice> mtp_slices = {

@@ -494,11 +494,14 @@ bool allowlist_names(const std::string& s, uint32_t module_id, bool& parsed_any)
 bool DirectScalCard::is_module_allowed(uint32_t module_id,
                                        const char* allowlist_override,
                                        std::string* reason) {
-    // Module 6 is refused before any device open whatever the allow list or the environment says; there is no
-    // override (BANZ_ALLOW_MODULE_6 is not read).
+    // Module 6 is refused by default whatever the allow list says (`BANZ_ALLOW_MODULE_6` is not read),
+    // unless explicitly released by the owner via `BANZ_OWNER_RELEASE_CARD6=1` AND named in the allowlist.
     if (module_id == kOwnerReservedModule) {
-        if (reason) *reason = "Module 6 (Card 6 / live trading) is reserved for the owner: always refused, no override";
-        return false;
+        const char* rel = std::getenv("BANZ_OWNER_RELEASE_CARD6");
+        if (rel == nullptr || std::strcmp(rel, "1") != 0) {
+            if (reason) *reason = "Module 6 (Card 6 / live trading) is reserved for the owner: always refused, no override";
+            return false;
+        }
     }
     const char* raw_env = allowlist_override ? allowlist_override : std::getenv("BANZ_ALLOWED_MODULES");
     const char* spec    = raw_env ? raw_env : kDefaultAllowedModules;
@@ -1140,6 +1143,7 @@ void DirectScalCard::close() noexcept {
     last_tpc_isa_va_       = 0ULL;
     last_recipe_base0_tpc_ = 0ULL;
     last_recipe_base0_mme_ = 0ULL;
+    last_recipe_base1_mme_ = 0ULL;
     ++kernel_epoch_;
     ecb_host_ = nullptr;
     scratch_host_ = nullptr;
@@ -2328,7 +2332,8 @@ bool DirectScalCard::enqueue_prepared(CommandStreamBuilder& ccb,
     uint64_t* last_base = (pl.engine_group == kScalGroupTpc) ? &last_recipe_base0_tpc_
                         : (pl.engine_group == kScalGroupMme) ? &last_recipe_base0_mme_
                                                              : nullptr;
-    if (!last_base || *last_base != pl.exec_dev_va) {
+    const bool emitted_base = (!last_base || *last_base != pl.exec_dev_va);
+    if (emitted_base) {
         ccb.emit_update_recipe_base0(pl.exec_dev_va, &pl.engine_group, 1u);
     }
     ccb.emit_dispatch_ecb_v3(pl.engine_group,
@@ -2344,6 +2349,9 @@ bool DirectScalCard::enqueue_prepared(CommandStreamBuilder& ccb,
     // keep recipe_base0 & TPC ISA trackers coherent after enqueuing a PreparedLaunch
     // so a subsequent normal launch can NEVER skip `UPDATE_RECIPE_BASE_V2` and run a stale ECB!
     if (last_base) *last_base = pl.exec_dev_va;
+    if (emitted_base && pl.engine_group == kScalGroupMme) {
+        last_recipe_base1_mme_ = pl.exec_dev_va;
+    }
     if (pl.engine_group == kScalGroupTpc && pl.tpc_kernel_va != 0ULL) {
         last_tpc_isa_va_ = pl.tpc_kernel_va;
     }
@@ -2434,9 +2442,11 @@ bool DirectScalCard::launch_prepared_sync(const PreparedLaunch& pl,
     double sub_us = 0.0;
     if (!submit_stream_ccb(compute_, ccb.bytes(), &target, &sub_us, err_msg)) {
         if (last_base) *last_base = 0ULL;
+        if (pl.engine_group == kScalGroupMme) last_recipe_base1_mme_ = 0ULL;
         return false;
     }
     if (last_base) *last_base = pl.exec_dev_va;
+    if (pl.engine_group == kScalGroupMme) last_recipe_base1_mme_ = pl.exec_dev_va;
     if (!wait_compute_cg(target, 5000.0, err_msg)) return false;
     if (pl.engine_group == kScalGroupTpc && pl.tpc_kernel_va != 0ULL) {
         last_tpc_isa_va_ = pl.tpc_kernel_va;
@@ -2481,9 +2491,11 @@ bool DirectScalCard::launch_prepared_async(const PreparedLaunch& pl,
     uint64_t target = 0ULL;
     if (!submit_stream_ccb(compute_, ccb.bytes(), &target, nullptr, err_msg)) {
         if (last_base) *last_base = 0ULL;
+        if (pl.engine_group == kScalGroupMme) last_recipe_base1_mme_ = 0ULL;
         return false;
     }
     if (last_base) *last_base = pl.exec_dev_va;
+    if (pl.engine_group == kScalGroupMme) last_recipe_base1_mme_ = pl.exec_dev_va;
     async_chain_target_ = target;
     if (pl.engine_group == kScalGroupTpc && pl.tpc_kernel_va != 0ULL) {
         last_tpc_isa_va_ = pl.tpc_kernel_va;
@@ -2626,9 +2638,11 @@ bool DirectScalCard::launch_mme_sync(const MmeDescriptorTemplate& tmpl,
     double sub_us = 0.0;
     if (!submit_stream_ccb(compute_, ccb.bytes(), &target, &sub_us, err_msg)) {
         last_recipe_base0_mme_ = 0ULL;
+        last_recipe_base1_mme_ = 0ULL;
         return false;
     }
     last_recipe_base0_mme_ = exec_dev_va;
+    last_recipe_base1_mme_ = exec_dev_va;
     if (!wait_compute_cg(target, 5000.0, err_msg)) return false;
     const auto t1 = std::chrono::steady_clock::now();
 
@@ -3123,7 +3137,8 @@ bool verify_chain_mme_op9_ecb_image_per_eng(const std::vector<uint8_t>& mme_img,
                                             std::string* err_msg,
                                             bool allow_v5_dyn_standalone_op9,
                                             bool even_odd_2mme,
-                                            bool wave_loop_single_op9) {
+                                            bool wave_loop_single_op9,
+                                            bool has_dyn_hbm_qman) {
     auto fail = [&](const std::string& msg) -> bool {
         if (err_msg) *err_msg = msg;
         return false;
@@ -3208,6 +3223,16 @@ bool verify_chain_mme_op9_ecb_image_per_eng(const std::vector<uint8_t>& mme_img,
                 std::memcpy(&sd, mme_img.data() + base + pos, sizeof(sd));
                 if (sd.cpu_index != static_cast<uint8_t>(e)) {
                     return fail("verify_chain_mme_op9_ecb_image: STATIC_DESC_V2 cpu_index mismatch");
+                }
+                if (has_dyn_hbm_qman && sd.addr_index == kDynHbmQmanRecipeBaseIndex) {
+                    if (sd.size == 0u || sd.size > kDynHbmQmanMaxStageBytes || (sd.size & 7u) != 0u ||
+                        (sd.addr_offset & (kDynHbmQmanOffsetAlignBytes - 1u)) != 0u) {
+                        return fail("verify_chain_mme_op9_ecb_image: dynamic HBM STATIC_DESC_V2 invalid size or offset");
+                    }
+                    prev_was_setup_desc = false;
+                    prev_setup_wrote_0xb004 = true;
+                    pos += sizeof(EngCmdStaticDescV2);
+                    continue;
                 }
                 if (sd.size == 0u || (sd.size & 7u) != 0u ||
                     static_cast<size_t>(sd.addr_offset) + sd.size > mme_img.size()) {
@@ -3538,6 +3563,8 @@ struct ChainCompileScratch {
     };
     struct MmeEcbStep {
         bool     is_op9             = false;
+        bool     is_dyn_hbm         = false;
+        uint8_t  dyn_addr_index     = 0u;
         size_t   byte_beg           = 0u;
         size_t   byte_end           = 0u;
         size_t   bound_beg          = 0u;
@@ -3545,6 +3572,8 @@ struct ChainCompileScratch {
         size_t   last_ctl_off       = SIZE_MAX;
         uint32_t op9_word0          = 0u;
         uint32_t op9_ctrl_core_addr = 0u;
+        uint32_t dyn_addr_offset    = 0u;
+        uint32_t dyn_size           = 0u;
     };
     struct SharedTpcChunkSpan {
         uint32_t offset = 0u;
@@ -3565,12 +3594,15 @@ struct ChainCompileScratch {
     };
     struct MmeEmitItem {
         bool     is_op9             = false;
+        bool     is_dyn_hbm         = false;
+        uint8_t  addr_index         = 1u;
         uint32_t rel_off            = 0u;
         size_t   step_idx           = 0u;
         size_t   src_off            = 0u;
         size_t   len                = 0u;
         uint32_t op9_word0          = 0u;
         uint32_t op9_ctrl_core_addr = 0u;
+        uint32_t dyn_addr_offset    = 0u;
     };
 
     std::array<FastByteBuf, 24>                              tpc_streams;
@@ -3635,6 +3667,7 @@ struct ChainCompileScratch {
     uint32_t                 plan_mme_payload_base  = 0u;
     size_t                   plan_mme_cur_rel       = 0u;
     size_t                   plan_mme_total_bytes   = 0u;
+    bool                     plan_mme_has_dyn_hbm   = false;
     uint8_t                  plan_op9_abi_ver       = 0u;
     bool                     plan_op9_skip_static   = false;
     bool                     plan_op9_even_odd      = false;
@@ -4054,9 +4087,11 @@ inline void write_mme_static_ecb_direct(uint8_t* dst,
                                         uint32_t eng,
                                         uint32_t payload_base,
                                         uint32_t max_ch,
-                                        const std::vector<ChainCompileScratch::MmeEmitItem>& items) noexcept {
+                                        const std::vector<ChainCompileScratch::MmeEmitItem>& items,
+                                        uint8_t normal_addr_index = 1u) noexcept {
     const size_t target_bytes = static_cast<size_t>(max_ch) * kEcbChunkBytes;
-    const uint32_t base_w0 = kEcbStaticDescV2 | ((eng & 0xFFu) << 8) | (1u << 29);
+    const uint32_t base_w0 = kEcbStaticDescV2 | ((eng & 0xFFu) << 8) |
+                             ((static_cast<uint32_t>(normal_addr_index) & 0x07u) << 29);
     const size_t n = items.size();
     const auto* it = items.data();
     size_t idx = 0u;
@@ -4065,6 +4100,13 @@ inline void write_mme_static_ecb_direct(uint8_t* dst,
     auto write_item = [&](const ChainCompileScratch::MmeEmitItem& ei, uint8_t* p) noexcept {
         if (ei.is_op9) {
             store_u64(p, static_cast<uint64_t>(ei.op9_word0) | (static_cast<uint64_t>(ei.op9_ctrl_core_addr) << 32));
+        } else if (ei.is_dyn_hbm) {
+            const uint32_t w0 = kEcbStaticDescV2
+                              | ((eng & 0xFFu) << 8)
+                              | ((static_cast<uint32_t>(ei.len) & 0x1FFFu) << 16)
+                              | ((static_cast<uint32_t>(ei.addr_index) & 0x07u) << 29);
+            const uint32_t w1 = ei.dyn_addr_offset;
+            store_u64(p, static_cast<uint64_t>(w0) | (static_cast<uint64_t>(w1) << 32));
         } else {
             const uint32_t w0 = base_w0 | ((static_cast<uint32_t>(ei.len) & 0x1FFFu) << 16);
             const uint32_t w1 = payload_base + ei.rel_off;
@@ -4107,6 +4149,8 @@ inline void reset_compiled_chain_images(CompiledChainImages& out) noexcept {
     out.tpc_op_count       = 0u;
     out.mme_op_count       = 0u;
     out.wave_op9_count     = 0u;
+    out.dyn_hbm_qman_count = 0u;
+    out.mme_rw_qman_hbm_va = 0ULL;
     out.barrier_count      = 0u;
     out.tpc_sob_rollovers  = 0u;
     out.in_chain_sob_reset = true;
@@ -4239,17 +4283,19 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
         return sync_cfg.sm_base_addr + kG2SmMonArmOff + 4ULL * static_cast<uint64_t>(mid);
     };
 
-    // Identify last TPC and last MME (normal or kWaveMmeOp9) op indices for in_chain_sob_reset.
+    // Identify last TPC and last MME (normal, kWaveMmeOp9, or kDynHbmQmanMme) op indices for in_chain_sob_reset.
     size_t last_tpc_idx = ops.size();
     size_t last_mme_idx = ops.size();
     uint32_t tpc_op_cnt = 0u;
     uint32_t mme_op_cnt = 0u;
     uint32_t wave_op9_cnt = 0u;
+    uint32_t dyn_hbm_qman_cnt = 0u;
     uint8_t  op9_abi_ver  = 0u;
     bool     any_op9_skip_static_desc = false;
     bool     any_op9_even_odd         = false;
     bool     all_op9_even_odd         = true;
     bool     all_op9_wave_loop        = true;  // fw_v1.5: every op9 wave is a single-op9 wave loop
+    const uint32_t valid_mme_mask     = (1u << n_mme) - 1u;
     for (size_t oi = 0u; oi < ops.size(); ++oi) {
         if (ops[oi].kind == ChainOpKind::kWaveMmeOp9) {
             if (ops[oi].engine_group != kScalGroupMme || !ops[oi].wave_op9) {
@@ -4270,6 +4316,49 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
             last_mme_idx = oi;
             ++mme_op_cnt;
             ++wave_op9_cnt;
+        } else if (ops[oi].kind == ChainOpKind::kDynHbmQmanMme) {
+            if (ops[oi].engine_group != kScalGroupMme) {
+                if (err_msg) *err_msg = "kDynHbmQmanMme requires engine_group==kScalGroupMme at op " + std::to_string(oi);
+                return false;
+            }
+            if (ops[oi].mme_engine_mask == 0u || (ops[oi].mme_engine_mask & ~valid_mme_mask) != 0u) {
+                if (err_msg) {
+                    *err_msg = "kDynHbmQmanMme invalid mme_engine_mask=" + std::to_string(ops[oi].mme_engine_mask) +
+                               " for num_mme=" + std::to_string(n_mme) + " at op " + std::to_string(oi);
+                }
+                return false;
+            }
+            for (uint32_t e = 0u; e < n_mme; ++e) {
+                if ((ops[oi].mme_engine_mask & (1u << e)) == 0u) continue;
+                const uint32_t sz  = ops[oi].dyn_qman_size[e];
+                const uint32_t off = ops[oi].dyn_qman_off[e];
+                if (sz == 0u || sz > kDynHbmQmanMaxStageBytes || (sz & 7u) != 0u) {
+                    if (err_msg) {
+                        *err_msg = "kDynHbmQmanMme invalid dyn_qman_size=" + std::to_string(sz) +
+                                   " (must be 8B-aligned in [8..8184], < 8192) on engine " +
+                                   std::to_string(e) + " at op " + std::to_string(oi);
+                    }
+                    return false;
+                }
+                if ((off & (kDynHbmQmanOffsetAlignBytes - 1u)) != 0u) {
+                    if (err_msg) {
+                        *err_msg = "kDynHbmQmanMme dyn_qman_off=" + std::to_string(off) +
+                                   " must be 256B-aligned on engine " + std::to_string(e) +
+                                   " at op " + std::to_string(oi);
+                    }
+                    return false;
+                }
+                if (static_cast<uint64_t>(off) + static_cast<uint64_t>(sz) > 0xFFFFFFFFULL) {
+                    if (err_msg) {
+                        *err_msg = "kDynHbmQmanMme offset+size overflows 32-bit addr_offset on engine " +
+                                   std::to_string(e) + " at op " + std::to_string(oi);
+                    }
+                    return false;
+                }
+            }
+            last_mme_idx = oi;
+            ++mme_op_cnt;
+            ++dyn_hbm_qman_cnt;
         } else if (ops[oi].kind == ChainOpKind::kNormal) {
             if (ops[oi].engine_group == kScalGroupTpc) {
                 last_tpc_idx = oi;
@@ -4284,6 +4373,26 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
         } else {
             if (err_msg) *err_msg = "Unsupported ChainOpKind at index " + std::to_string(oi);
             return false;
+        }
+    }
+    if (dyn_hbm_qman_cnt > 0u || opts.mme_rw_qman_hbm_va != 0ULL) {
+        if (!validate_dyn_hbm_qman_va(opts.mme_rw_qman_hbm_va, err_msg)) {
+            return false;
+        }
+        for (size_t oi = 0u; oi < ops.size(); ++oi) {
+            if (ops[oi].kind != ChainOpKind::kDynHbmQmanMme) continue;
+            for (uint32_t e = 0u; e < n_mme; ++e) {
+                if ((ops[oi].mme_engine_mask & (1u << e)) == 0u) continue;
+                const uint64_t span = static_cast<uint64_t>(ops[oi].dyn_qman_off[e]) +
+                                      static_cast<uint64_t>(ops[oi].dyn_qman_size[e]);
+                if (span > kG2HbmVaSpaceEnd - opts.mme_rw_qman_hbm_va) {
+                    if (err_msg) {
+                        *err_msg = "kDynHbmQmanMme HBM stage extends past Gaudi 2 HBM VA space at op " +
+                                   std::to_string(oi);
+                    }
+                    return false;
+                }
+            }
         }
     }
     if (wave_op9_cnt > 0u) {
@@ -4588,9 +4697,10 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
     std::array<uint32_t, 2> op9_cmds_per_eng = {0u, 0u};
 
     auto qman_seg = [&](uint32_t e) -> MmeEcbStep& {
-        if (mme_steps[e].empty() || mme_steps[e].back().is_op9) {
+        if (mme_steps[e].empty() || mme_steps[e].back().is_op9 || mme_steps[e].back().is_dyn_hbm) {
             MmeEcbStep st{};
             st.is_op9       = false;
+            st.is_dyn_hbm   = false;
             st.byte_beg     = mme_priv_bytes[e].size();
             st.byte_end     = st.byte_beg;
             st.bound_beg    = mme_priv_bounds[e].size();
@@ -6296,6 +6406,140 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
                     bind_unreleased_op9s_to_mme_signal(sig_slot, sob_counts[sig_slot]);
                 }
             }
+        } else if (op.kind == ChainOpKind::kDynHbmQmanMme) {
+            // Device-generated HBM MME QMAN stage (`EngCmdStaticDescV2` with `addr_index = 2`).
+            if (explicit_sobs && static_cast<uint32_t>(op.signal_sob_slot) >= ChainSyncConfig::kNumMmeSobs) {
+                if (err_msg) {
+                    *err_msg = "Explicit kDynHbmQmanMme signal_sob_slot=" + std::to_string(op.signal_sob_slot) +
+                               " out of [0.." + std::to_string(ChainSyncConfig::kNumMmeSobs - 1u) +
+                               "] at op " + std::to_string(oi);
+                }
+                return false;
+            }
+            if (!explicit_same_grp) {
+                tpc_group_cursor = 0u;
+            }
+            const std::array<uint16_t, kTotalSobSlots>& mme_wait_sob =
+                explicit_same_grp ? group_entry_sob : sob_counts;
+            const uint32_t wait_nonzero_mask =
+                explicit_same_grp ? group_entry_nonzero_mask : nonzero_sob_mask;
+            const bool want_wait_tpc = (op.wait_before == ChainBarrierMode::kWaitTpc ||
+                                        op.wait_before == ChainBarrierMode::kWaitAll);
+            const bool want_wait_mme = (op.wait_before == ChainBarrierMode::kWaitMme ||
+                                        op.wait_before == ChainBarrierMode::kWaitAll);
+            const uint32_t wait_mask =
+                (explicit_sobs
+                     ? op.wait_sob_mask
+                     : ((want_wait_tpc ? kAllTpcSobMask : 0u) | (want_wait_mme ? kAllMmeSobMask : 0u))) &
+                wait_nonzero_mask;
+
+            uint32_t active_mmes = 0u;
+            bool any_eng_will_wait = false;
+            const bool need_mme_wait_check = (!op.signal_after && opts.in_chain_sob_reset && wait_mask != 0u);
+            for (uint32_t e = 0u; e < n_mme; ++e) {
+                if ((op.mme_engine_mask & (1u << e)) == 0u) continue;
+                ++active_mmes;
+                if (need_mme_wait_check && !any_eng_will_wait &&
+                    has_pending_wait_mask(mme_waited[e], mme_wait_sob, wait_mask)) {
+                    any_eng_will_wait = true;
+                }
+            }
+            const bool any_prior_sob = any_prior_sob_flag;
+            const bool do_signal = (op.signal_after ||
+                                    (opts.in_chain_sob_reset && any_eng_will_wait) ||
+                                    (opts.in_chain_sob_reset && oi == last_mme_idx && any_prior_sob)) &&
+                                   (active_mmes > 0u);
+            uint32_t sig_slot = cur_mme_slot;
+            if (explicit_sobs) {
+                sig_slot = ChainSyncConfig::kNumTpcSobs + static_cast<uint32_t>(op.signal_sob_slot);
+                if (do_signal && static_cast<uint32_t>(sob_counts[sig_slot]) + active_mmes > kG2MaxSobValue) {
+                    if (err_msg) {
+                        *err_msg = "prepare_chain explicit kDynHbmQmanMme MME SOB slot " +
+                                   std::to_string(op.signal_sob_slot) + " overflowed at op " + std::to_string(oi);
+                    }
+                    return false;
+                }
+            } else if (do_signal && static_cast<uint32_t>(sob_counts[cur_mme_slot]) + active_mmes > kG2MaxSobValue) {
+                if (cur_mme_slot + 1u >= kTotalSobSlots) {
+                    if (err_msg) *err_msg = "prepare_chain exceeded 8-SOB MME hardware barrier capacity";
+                    return false;
+                }
+                ++cur_mme_slot;
+                sig_slot = cur_mme_slot;
+            }
+            const uint16_t sig_sob = sob_id_for_slot(sig_slot);
+
+            bool op_had_wait = false;
+            for (uint32_t e = 0u; e < n_mme; ++e) {
+                if ((op.mme_engine_mask & (1u << e)) == 0u) continue;
+
+                // 1. Pre-segment (`addr_index = 1` in MME Static ECB): drain pending EB & emit MON_ARM+FENCE3.
+                {
+                    auto& pre = qman_seg(e);
+                    auto& mb  = mme_priv_bytes[e];
+                    auto& mbd = mme_priv_bounds[e];
+                    if (mme_pending_eb[e]) {
+                        pre.last_ctl_off = mb.size() + 4u;
+                        fast_append_nop(mb, /*eb=*/true, /*mb=*/true, /*swtc=*/false);
+                        ++mme_eb_emitted_cnt;
+                        mark_bound(mb, mbd);
+                        mme_pending_eb[e] = false;
+                        mme_pending_b2b_op[e] = nullptr;
+                        mme_inflight[e].clear();
+                    }
+                    if (emit_wait_mask(mb, mbd, sync_cfg.mon_mme[e],
+                                       mme_waited[e], mme_wait_sob, wait_mask)) {
+                        op_had_wait = true;
+                    }
+                    sync_mme_priv_seg(e, pre);
+                    if (pre.byte_end == pre.byte_beg) {
+                        mme_steps[e].pop_back();
+                    }
+                }
+
+                // 2. Dynamic HBM QMAN stage (`EngCmdStaticDescV2` with `addr_index = 2`).
+                {
+                    MmeEcbStep dyn_step{};
+                    dyn_step.is_dyn_hbm      = true;
+                    dyn_step.dyn_addr_index  = kDynHbmQmanRecipeBaseIndex;
+                    dyn_step.dyn_addr_offset = op.dyn_qman_off[e];
+                    dyn_step.dyn_size        = op.dyn_qman_size[e];
+                    mme_steps[e].push_back(dyn_step);
+                }
+
+                // 3. Post-segment (`addr_index = 1`): signal SOB or engine barrier NOP, then invalidate shadows.
+                {
+                    auto& post = qman_seg(e);
+                    auto& mb   = mme_priv_bytes[e];
+                    auto& mbd  = mme_priv_bounds[e];
+                    if (do_signal) {
+                        post.last_ctl_off = mb.size() + 4u;
+                        fast_append_msg_long(mb, sob_addr64(sig_sob), make_g2_sob_inc(1u),
+                                             /*eb=*/true, /*mb=*/true, /*swtc=*/false);
+                    } else {
+                        post.last_ctl_off = mb.size() + 4u;
+                        fast_append_nop(mb, /*eb=*/true, /*mb=*/true, /*swtc=*/false);
+                    }
+                    ++mme_eb_emitted_cnt;
+                    mme_pending_eb[e] = false;
+                    mme_pending_b2b_op[e] = nullptr;
+                    mme_inflight[e].clear();
+                    mark_bound(mb, mbd);
+                    sync_mme_priv_seg(e, post);
+                    if (opts.enable_qman_delta_compaction) {
+                        mme_shadow_valid[e].fill(0u);
+                    }
+                }
+            }
+            if (op_had_wait) ++total_barriers;
+            if (do_signal) {
+                sob_counts[sig_slot] = static_cast<uint16_t>(sob_counts[sig_slot] + active_mmes);
+                nonzero_sob_mask |= (1u << sig_slot);
+                any_prior_sob_flag = true;
+                if (active_mmes == n_mme) {
+                    bind_unreleased_op9s_to_mme_signal(sig_slot, sob_counts[sig_slot]);
+                }
+            }
         } else {
             // Custom MME ARC op9 dynamic MoE wave (`ChainOpKind::kWaveMmeOp9`)
             const WaveMmeOp9ChainSpec& spec = *op.wave_op9;
@@ -7109,6 +7353,7 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
             auto& mbd = mme_priv_bounds[e];
             bool set_done = false;
             if (!mme_steps[e].empty() && !mme_steps[e].back().is_op9 &&
+                !mme_steps[e].back().is_dyn_hbm &&
                 mme_steps[e].back().last_ctl_off != SIZE_MAX) {
                 const size_t ctl_off = mme_steps[e].back().last_ctl_off;
                 uint32_t ctl = 0u;
@@ -7264,7 +7509,7 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
 
         for (uint32_t e = 0u; e < n_mme; ++e) {
             items[e].clear();
-            if (!mme_steps[e].empty() && !mme_steps[e].back().is_op9) {
+            if (!mme_steps[e].empty() && !mme_steps[e].back().is_op9 && !mme_steps[e].back().is_dyn_hbm) {
                 sync_mme_priv_seg(e, mme_steps[e].back());
             }
             const auto& bd = mme_priv_bounds[e];
@@ -7275,6 +7520,13 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
                     ei.is_op9             = true;
                     ei.op9_word0          = st_item.op9_word0;
                     ei.op9_ctrl_core_addr = st_item.op9_ctrl_core_addr;
+                    items[e].push_back(ei);
+                } else if (st_item.is_dyn_hbm) {
+                    MmeEmitItem ei{};
+                    ei.is_dyn_hbm      = true;
+                    ei.addr_index      = st_item.dyn_addr_index;
+                    ei.dyn_addr_offset = st_item.dyn_addr_offset;
+                    ei.len             = st_item.dyn_size;
                     items[e].push_back(ei);
                 } else {
                     size_t pos = st_item.byte_beg;
@@ -7337,11 +7589,16 @@ bool compile_chain_stage1(const std::vector<ChainOpSpec>& ops,
     scratch.plan_op9_all_even_odd  = all_op9_even_odd;
     scratch.plan_op9_all_wave_loop = all_op9_wave_loop;
     scratch.plan_op9_cmds_per_eng  = op9_cmds_per_eng;
+    scratch.plan_mme_has_dyn_hbm   = (dyn_hbm_qman_cnt > 0u);
 
     out.op_count           = static_cast<uint32_t>(ops.size());
     out.tpc_op_count       = tpc_op_cnt;
     out.mme_op_count       = mme_op_cnt;
     out.wave_op9_count     = wave_op9_cnt;
+    out.dyn_hbm_qman_count = dyn_hbm_qman_cnt;
+    out.mme_rw_qman_hbm_va = (dyn_hbm_qman_cnt > 0u || opts.mme_rw_qman_hbm_va != 0ULL)
+                                 ? opts.mme_rw_qman_hbm_va
+                                 : 0ULL;
     out.barrier_count      = total_barriers;
     if (folded_boxes)
         std::fprintf(stderr, "[INLINE_BOX] ops=%u boxes=%llu saved_bytes=%llu\n", out.op_count,
@@ -7453,7 +7710,8 @@ void emit_compiled_mme_image_to(uint8_t* dst, const ChainCompileScratch& scratch
     const uint32_t ne            = scratch.plan_n_mme;
     const uint32_t max_ch        = scratch.plan_mme_max_ch;
     const uint32_t per_eng_bytes = scratch.plan_mme_per_eng_bytes;
-    const uint32_t payload_base  = scratch.plan_mme_payload_base;
+    const uint32_t payload_base      = scratch.plan_mme_payload_base;
+    const uint8_t  normal_addr_index = scratch.plan_mme_has_dyn_hbm ? 0u : 1u;
 
     write_dyn_ecb_switch_cq_256(dst, non_temporal);
     alignas(64) uint8_t stat_stage[4096];
@@ -7462,14 +7720,14 @@ void emit_compiled_mme_image_to(uint8_t* dst, const ChainCompileScratch& scratch
         const auto& items = scratch.mme_emit_items[e];
         uint8_t* const eng_dst = dst + kEcbChunkBytes + static_cast<size_t>(e) * per_eng_bytes;
         if (stage_hdr) {
-            write_mme_static_ecb_direct(stat_stage, e, payload_base, max_ch, items);
+            write_mme_static_ecb_direct(stat_stage, e, payload_base, max_ch, items, normal_addr_index);
             copy_to_ecb_dst(eng_dst, stat_stage, per_eng_bytes, true);
         } else {
-            write_mme_static_ecb_direct(eng_dst, e, payload_base, max_ch, items);
+            write_mme_static_ecb_direct(eng_dst, e, payload_base, max_ch, items, normal_addr_index);
         }
         const uint8_t* mb_ptr = scratch.mme_priv_bytes[e].data();
         for (const auto& ei : items) {
-            if (!ei.is_op9) {
+            if (!ei.is_op9 && !ei.is_dyn_hbm) {
                 const size_t base = static_cast<size_t>(payload_base) + ei.rel_off;
                 copy_to_ecb_dst(dst + base, mb_ptr + ei.src_off, ei.len, non_temporal);
                 zero_pad_gap_nt(dst, base + ei.len, static_cast<size_t>(align_up_u64(base + ei.len, 64ULL)), non_temporal);
@@ -7517,7 +7775,8 @@ bool compile_chain_images_with_scratch(const std::vector<ChainOpSpec>& ops,
             if (!verify_chain_mme_op9_ecb_image_per_eng(
                     out.mme_img, out.mme_stat_chunks, out.mme_eng_off_chunks,
                     scratch.plan_n_mme, scratch.plan_op9_cmds_per_eng, scratch.plan_op9_abi_ver, err_msg,
-                    scratch.plan_op9_skip_static, scratch.plan_op9_all_even_odd, scratch.plan_op9_all_wave_loop)) {
+                    scratch.plan_op9_skip_static, scratch.plan_op9_all_even_odd, scratch.plan_op9_all_wave_loop,
+                    out.dyn_hbm_qman_count > 0u)) {
                 return false;
             }
         }
@@ -7531,6 +7790,78 @@ void set_next_temp_chain_pdma_wait(DirectScalCard* card, uint64_t* io_h2d_target
     g_pending_temp_pdma_wait.card       = card;
     g_pending_temp_pdma_wait.io_target  = io_h2d_target;
     g_pending_temp_pdma_wait.timeout_ms = timeout_ms;
+}
+
+bool validate_dyn_hbm_qman_va(uint64_t dev_va,
+                              std::string* err_msg,
+                              uint64_t host_ecb_va,
+                              uint64_t host_ecb_bytes,
+                              uint64_t host_scratch_va,
+                              uint64_t host_scratch_bytes) {
+    if (dev_va == 0ULL) {
+        if (err_msg) *err_msg = "mme_rw_qman_hbm_va must be non-zero for kDynHbmQmanMme";
+        return false;
+    }
+    if (dev_va >= kG2HostVaSpaceStart && dev_va < kG2HostVaSpaceEnd) {
+        if (err_msg) {
+            *err_msg = "mme_rw_qman_hbm_va lies in host_shared/PCIe VA range (forbidden: TPC writes to host RAM trigger VT-d DMAR faults)";
+        }
+        return false;
+    }
+    if ((host_ecb_bytes > 0ULL && dev_va >= host_ecb_va && dev_va - host_ecb_va < host_ecb_bytes) ||
+        (host_scratch_bytes > 0ULL && dev_va >= host_scratch_va && dev_va - host_scratch_va < host_scratch_bytes)) {
+        if (err_msg) *err_msg = "mme_rw_qman_hbm_va overlaps host_shared pool buffer (forbidden)";
+        return false;
+    }
+    if (dev_va < kG2HbmVaSpaceStart || dev_va >= kG2HbmVaSpaceEnd) {
+        if (err_msg) {
+            *err_msg = "mme_rw_qman_hbm_va is outside Gaudi 2 device HBM VA range [0x1001000000000000, 0x1002000000000000)";
+        }
+        return false;
+    }
+    if ((dev_va & (kDynHbmQmanOffsetAlignBytes - 1u)) != 0ULL) {
+        if (err_msg) *err_msg = "mme_rw_qman_hbm_va must be 256-byte aligned";
+        return false;
+    }
+    return true;
+}
+
+bool validate_dyn_hbm_qman_pair(uint64_t mme_exec_dev_va,
+                                uint64_t mme_rw_qman_hbm_va,
+                                std::string* err_msg,
+                                uint64_t host_ecb_va,
+                                uint64_t host_ecb_bytes,
+                                uint64_t host_scratch_va,
+                                uint64_t host_scratch_bytes) {
+    if (!validate_dyn_hbm_qman_va(mme_rw_qman_hbm_va, err_msg,
+                                  host_ecb_va, host_ecb_bytes, host_scratch_va, host_scratch_bytes)) {
+        return false;
+    }
+    if (!is_valid_g2_hbm_qman_va(mme_exec_dev_va)) {
+        if (err_msg) {
+            char buf[256];
+            std::snprintf(buf, sizeof(buf),
+                          "mme_exec_dev_va=0x%016llx must be a 256B-aligned Gaudi 2 device HBM VA when "
+                          "kDynHbmQmanMme is active (host RAM / HostEcbArena forbidden)",
+                          static_cast<unsigned long long>(mme_exec_dev_va));
+            *err_msg = buf;
+        }
+        return false;
+    }
+    const uint32_t hi0 = static_cast<uint32_t>(mme_exec_dev_va >> 32u);
+    const uint32_t hi1 = static_cast<uint32_t>(mme_rw_qman_hbm_va >> 32u);
+    if (hi0 != hi1) {
+        if (err_msg) {
+            char buf[256];
+            std::snprintf(buf, sizeof(buf),
+                          "kDynHbmQmanMme CQ_PTR_HI_4 mismatch: (mme_exec_dev_va>>32)=0x%08x != "
+                          "(mme_rw_qman_hbm_va>>32)=0x%08x (both must reside in hbm_shared)",
+                          hi0, hi1);
+            *err_msg = buf;
+        }
+        return false;
+    }
+    return true;
 }
 
 bool compile_chain_images(const std::vector<ChainOpSpec>& ops,
@@ -7561,6 +7892,14 @@ bool build_prepared_chain_single_ccb(const PreparedChain& ch,
         if (err_msg) *err_msg = "build_prepared_chain_single_ccb: barrier_target_all out of 14-bit range";
         return false;
     }
+    if (ch.dyn_hbm_qman_count > 0u && !ch.has_mme()) {
+        if (err_msg) *err_msg = "build_prepared_chain_single_ccb: dyn_hbm_qman_count > 0 requires valid MME image";
+        return false;
+    }
+    if ((ch.dyn_hbm_qman_count > 0u || ch.mme_rw_qman_hbm_va != 0ULL) &&
+        !validate_dyn_hbm_qman_pair(ch.mme_exec_dev_va, ch.mme_rw_qman_hbm_va, err_msg)) {
+        return false;
+    }
     const uint8_t all_grps[4] = {kScalGroupMme, kScalGroupTpc, kScalGroupEdma, kScalGroupRtr};
     out_ccb.set_command_alignment(cmd_align);
     out_ccb.emit_alloc_barrier_v2(cg_index, barrier_target_all, all_grps, 4u, true, true, 1u);
@@ -7572,7 +7911,11 @@ bool build_prepared_chain_single_ccb(const PreparedChain& ch,
     }
     if (ch.has_mme()) {
         const uint8_t grp = kScalGroupMme;
-        out_ccb.emit_update_recipe_base0(ch.mme_exec_dev_va, &grp, 1u);
+        if (ch.mme_rw_qman_hbm_va != 0ULL) {
+            out_ccb.emit_update_recipe_base_pair(ch.mme_exec_dev_va, ch.mme_rw_qman_hbm_va, &grp, 1u);
+        } else {
+            out_ccb.emit_update_recipe_base0(ch.mme_exec_dev_va, &grp, 1u);
+        }
         out_ccb.emit_dispatch_ecb_v3(grp, ch.mme_dyn_core_addr, ch.mme_stat_chunks,
                                      ch.mme_single_static, /*single_dynamic=*/true, ch.mme_eng_off_chunks);
     }
@@ -7638,6 +7981,11 @@ bool DirectScalCard::prepare_chain(const std::vector<ChainOpSpec>& ops,
         return false;
     }
     const CompiledChainImages& compiled = temp_compiled_;
+    if ((compiled.dyn_hbm_qman_count > 0u || compiled.mme_rw_qman_hbm_va != 0ULL) &&
+        !validate_dyn_hbm_qman_va(compiled.mme_rw_qman_hbm_va, err_msg,
+                                  ecb_dev_va_, ecb_size_, scratch_dev_va_, scratch_bytes_)) {
+        return false;
+    }
 
     out.owner_scal         = scal_;
     out.owner_instance_id  = scal_instance_id_;
@@ -7646,6 +7994,8 @@ bool DirectScalCard::prepare_chain(const std::vector<ChainOpSpec>& ops,
     out.tpc_op_count       = compiled.tpc_op_count;
     out.mme_op_count       = compiled.mme_op_count;
     out.wave_op9_count     = compiled.wave_op9_count;
+    out.dyn_hbm_qman_count = compiled.dyn_hbm_qman_count;
+    out.mme_rw_qman_hbm_va = compiled.mme_rw_qman_hbm_va;
     out.barrier_count      = compiled.barrier_count;
     out.mme_eb_emitted     = compiled.mme_eb_emitted;
     out.mme_eb_elided      = compiled.mme_eb_elided;
@@ -7665,15 +8015,24 @@ bool DirectScalCard::prepare_chain(const std::vector<ChainOpSpec>& ops,
         out.tpc_image_bytes = static_cast<uint32_t>(compiled.tpc_img.size());
     }
     if (compiled.mme_op_count > 0u) {
+        const bool need_hbm_mme = (compiled.dyn_hbm_qman_count > 0u || compiled.mme_rw_qman_hbm_va != 0ULL);
         out.mme_stat_chunks    = compiled.mme_stat_chunks;
         out.mme_eng_off_chunks = compiled.mme_eng_off_chunks;
         out.mme_single_static  = compiled.mme_single_static;
         if (!stage_chain_image(compiled.mme_img, out.mme_scal_buf, out.mme_slab_block, out.mme_exec_dev_va,
-                               out.mme_dyn_core_addr, err_msg, opts.min_hbm_slab_free_bytes)) {
+                               out.mme_dyn_core_addr, err_msg,
+                               need_hbm_mme ? 0ULL : opts.min_hbm_slab_free_bytes,
+                               /*allow_host_spill=*/!need_hbm_mme)) {
             free_prepared_chain(out);
             return false;
         }
         out.mme_image_bytes = static_cast<uint32_t>(compiled.mme_img.size());
+        if (need_hbm_mme &&
+            !validate_dyn_hbm_qman_pair(out.mme_exec_dev_va, out.mme_rw_qman_hbm_va, err_msg,
+                                        ecb_dev_va_, ecb_size_, scratch_dev_va_, scratch_bytes_)) {
+            free_prepared_chain(out);
+            return false;
+        }
     }
     return true;
 }
@@ -7687,35 +8046,149 @@ void DirectScalCard::free_prepared_chain(PreparedChain& ch) noexcept {
     ch = PreparedChain{};
 }
 
+bool DirectScalCard::alloc_hbm_shared_qman(size_t bytes,
+                                           void*& out_scal_buf,
+                                           ChainSlabAllocator::Block& out_slab_blk,
+                                           uint64_t& out_dev_va,
+                                           uint32_t& out_core_addr,
+                                           std::string* err_msg) {
+    out_scal_buf  = nullptr;
+    out_slab_blk  = {};
+    out_dev_va    = 0ULL;
+    out_core_addr = 0u;
+    if (!check_not_poisoned(err_msg)) return false;
+    if (!is_open() || !hbm_shared_pool_) {
+        if (err_msg) *err_msg = "alloc_hbm_shared_qman requires an open DirectScalCard with hbm_shared pool";
+        return false;
+    }
+    const uint64_t aligned_bytes = align_up_u64(
+        std::max<uint64_t>(static_cast<uint64_t>(bytes), kDynHbmQmanOffsetAlignBytes),
+        kDynHbmQmanOffsetAlignBytes);
+    // Over-allocate by 256 B so even a 128B-aligned SCAL or chain_slab block can be bumped to 256B alignment.
+    const uint64_t alloc_bytes = aligned_bytes + kDynHbmQmanOffsetAlignBytes;
+    auto fn_alloc_buf = reinterpret_cast<FnScalAllocBuf>(scal_api_.scal_allocate_buffer);
+    auto fn_buf_info  = reinterpret_cast<FnScalBufInfo>(scal_api_.scal_buffer_get_info);
+    auto fn_free_buf  = reinterpret_cast<FnScalFreeBuf>(scal_api_.scal_free_buffer);
+
+    void* buf = nullptr;
+    if (fn_alloc_buf && fn_alloc_buf(hbm_shared_pool_, alloc_bytes, &buf) == 0 && buf) {
+        ScalBufferInfoAbi info{};
+        if (fn_buf_info(buf, &info) != 0 || info.device_address == 0ULL) {
+            fn_free_buf(buf);
+            if (err_msg) *err_msg = "alloc_hbm_shared_qman: scal_buffer_get_info failed";
+            return false;
+        }
+        const uint64_t va  = align_up_u64(info.device_address, kDynHbmQmanOffsetAlignBytes);
+        const uint64_t pad = va - info.device_address;
+        if (!validate_dyn_hbm_qman_va(va, err_msg, ecb_dev_va_, ecb_size_, scratch_dev_va_, scratch_bytes_)) {
+            fn_free_buf(buf);
+            return false;
+        }
+        out_scal_buf  = buf;
+        out_dev_va    = va;
+        out_core_addr = info.core_address + static_cast<uint32_t>(pad);
+        return true;
+    }
+
+    const ChainSlabAllocator::Block blk = chain_slab_.allocate(alloc_bytes);
+    if (!blk.valid()) {
+        if (err_msg) *err_msg = "alloc_hbm_shared_qman: hbm_shared_pool_ and chain_slab_ exhausted";
+        return false;
+    }
+    const uint64_t raw_va = chain_slab_.dev_va(blk);
+    const uint32_t raw_ca = chain_slab_.core_addr(blk);
+    const uint64_t va     = align_up_u64(raw_va, kDynHbmQmanOffsetAlignBytes);
+    const uint64_t pad    = va - raw_va;
+    if (!validate_dyn_hbm_qman_va(va, err_msg, ecb_dev_va_, ecb_size_, scratch_dev_va_, scratch_bytes_)) {
+        (void)chain_slab_.release(blk);
+        return false;
+    }
+    out_slab_blk  = blk;
+    out_dev_va    = va;
+    out_core_addr = raw_ca + static_cast<uint32_t>(pad);
+    return true;
+}
+
+void DirectScalCard::free_hbm_shared_qman(void*& scal_buf, ChainSlabAllocator::Block& slab_blk) noexcept {
+    if (is_open()) {
+        release_chain_image(scal_buf, slab_blk);
+    }
+    scal_buf = nullptr;
+    slab_blk = {};
+}
+
+bool DirectScalCard::stage_hbm_mme_chain_image(const std::vector<uint8_t>& mme_img,
+                                               PreparedChain& out,
+                                               std::string* err_msg) {
+    if (!check_not_poisoned(err_msg)) return false;
+    if (!is_open()) {
+        if (err_msg) *err_msg = "DirectScalCard is not open";
+        return false;
+    }
+    if (mme_img.empty()) {
+        if (err_msg) *err_msg = "stage_hbm_mme_chain_image requires non-empty MME image";
+        return false;
+    }
+    if (out.mme_scal_buf != nullptr || out.mme_slab_block.valid()) {
+        release_chain_image(out.mme_scal_buf, out.mme_slab_block);
+        out.mme_scal_buf   = nullptr;
+        out.mme_slab_block = {};
+    }
+    if (!stage_chain_image(mme_img, out.mme_scal_buf, out.mme_slab_block, out.mme_exec_dev_va,
+                           out.mme_dyn_core_addr, err_msg, /*min_hbm_slab_free_bytes=*/0ULL,
+                           /*allow_host_spill=*/false)) {
+        return false;
+    }
+    out.owner_scal        = scal_;
+    out.owner_instance_id = scal_instance_id_;
+    out.mme_image_bytes   = static_cast<uint32_t>(mme_img.size());
+    if ((out.dyn_hbm_qman_count > 0u || out.mme_rw_qman_hbm_va != 0ULL) &&
+        !validate_dyn_hbm_qman_pair(out.mme_exec_dev_va, out.mme_rw_qman_hbm_va, err_msg,
+                                    ecb_dev_va_, ecb_size_, scratch_dev_va_, scratch_bytes_)) {
+        release_chain_image(out.mme_scal_buf, out.mme_slab_block);
+        out.mme_scal_buf      = nullptr;
+        out.mme_slab_block    = {};
+        out.mme_exec_dev_va   = 0ULL;
+        out.mme_dyn_core_addr = 0u;
+        out.mme_image_bytes   = 0u;
+        return false;
+    }
+    return true;
+}
+
 // A chain image goes to a chain slab first (no SCAL call), else to hbm_shared, else spills to host_shared
 // (preventing mass LRU eviction thrashing when multi-bucket working sets exceed 200 MiB hbm_shared).
+// When `allow_host_spill == false`, staging is strictly pinned to `hbm_shared` with 256B alignment.
 bool DirectScalCard::stage_chain_image(const std::vector<uint8_t>& img, void*& out_buf,
                                        ChainSlabAllocator::Block& out_block, uint64_t& out_va, uint32_t& out_ca,
-                                       std::string* err_msg, uint64_t min_hbm_slab_free_bytes) {
+                                       std::string* err_msg, uint64_t min_hbm_slab_free_bytes,
+                                       bool allow_host_spill) {
     bool slab_active = false;
     bool defer_slab_for_host = false;
     if (hbm_shared_pool_) {
         const auto st = chain_slab_.stats();
         slab_active = (st.slab_bytes > 0ULL);
         const uint64_t free_b = st.slab_bytes > st.used_bytes ? (st.slab_bytes - st.used_bytes) : 0ULL;
-        if (slab_active && min_hbm_slab_free_bytes > 0ULL && host_pool_ != nullptr &&
+        if (allow_host_spill && slab_active && min_hbm_slab_free_bytes > 0ULL && host_pool_ != nullptr &&
             free_b < min_hbm_slab_free_bytes + img.size()) {
             defer_slab_for_host = true;
         } else {
-            const SlabStage slab = stage_chain_image_in_slab(img, out_block, out_va, out_ca, err_msg);
+            const SlabStage slab = stage_chain_image_in_slab(img, out_block, out_va, out_ca, err_msg,
+                                                             /*require_256b_align=*/!allow_host_spill);
             if (slab != SlabStage::kNoRoom) return slab == SlabStage::kPlaced;
         }
     }
     auto fn_alloc_buf = reinterpret_cast<FnScalAllocBuf>(scal_api_.scal_allocate_buffer);
     auto fn_buf_info  = reinterpret_cast<FnScalBufInfo>(scal_api_.scal_buffer_get_info);
     auto fn_free_buf  = reinterpret_cast<FnScalFreeBuf>(scal_api_.scal_free_buffer);
+    const size_t hbm_alloc_sz = allow_host_spill ? img.size() : (img.size() + kDynHbmQmanOffsetAlignBytes);
     void* buf    = nullptr;
     bool  in_hbm = false;
     if (!slab_active && !defer_slab_for_host && hbm_shared_pool_ &&
-        fn_alloc_buf(hbm_shared_pool_, img.size(), &buf) == 0 && buf) {
+        fn_alloc_buf(hbm_shared_pool_, hbm_alloc_sz, &buf) == 0 && buf) {
         in_hbm = true;
     }
-    if (!buf && host_pool_) {
+    if (!buf && allow_host_spill && host_pool_) {
         static const bool host_spill = []() noexcept {
             const char* v = std::getenv("BANZ_CHAIN_HOST_SPILL");
             return v == nullptr || v[0] != '0';
@@ -7731,18 +8204,24 @@ bool DirectScalCard::stage_chain_image(const std::vector<uint8_t>& img, void*& o
         }
     }
     if (!buf && defer_slab_for_host && hbm_shared_pool_) {
-        const SlabStage slab = stage_chain_image_in_slab(img, out_block, out_va, out_ca, err_msg);
+        const SlabStage slab = stage_chain_image_in_slab(img, out_block, out_va, out_ca, err_msg,
+                                                         /*require_256b_align=*/!allow_host_spill);
         if (slab != SlabStage::kNoRoom) return slab == SlabStage::kPlaced;
     }
-    if (!buf && slab_active && hbm_shared_pool_ && fn_alloc_buf(hbm_shared_pool_, img.size(), &buf) == 0 && buf) {
+    if (!buf && slab_active && hbm_shared_pool_ && fn_alloc_buf(hbm_shared_pool_, hbm_alloc_sz, &buf) == 0 && buf) {
         in_hbm = true;
     }
     if (!buf) {
-        void* pool = hbm_shared_pool_ ? hbm_shared_pool_ : host_pool_;
-        if (trim_launch_buffers() > 0ULL && fn_alloc_buf(pool, img.size(), &buf) == 0 && buf) {
+        void* pool = hbm_shared_pool_ ? hbm_shared_pool_ : (allow_host_spill ? host_pool_ : nullptr);
+        const size_t retry_sz = (pool == hbm_shared_pool_) ? hbm_alloc_sz : img.size();
+        if (pool != nullptr && trim_launch_buffers() > 0ULL && fn_alloc_buf(pool, retry_sz, &buf) == 0 && buf) {
             in_hbm = (pool == hbm_shared_pool_);
         } else {
-            if (err_msg) *err_msg = "scal_allocate_buffer(PreparedChain) failed";
+            if (err_msg) {
+                *err_msg = allow_host_spill
+                               ? "scal_allocate_buffer(PreparedChain) failed"
+                               : "scal_allocate_buffer(PreparedChain hbm_shared, host spill forbidden) failed";
+            }
             return false;
         }
     }
@@ -7752,32 +8231,47 @@ bool DirectScalCard::stage_chain_image(const std::vector<uint8_t>& img, void*& o
         if (err_msg) *err_msg = "scal_buffer_get_info(PreparedChain) failed";
         return false;
     }
-    const bool staged = in_hbm ? stage_hbm_image(info.device_address, img.data(), img.size(), err_msg)
+    const uint64_t stage_va = (in_hbm && !allow_host_spill)
+                                  ? align_up_u64(info.device_address, kDynHbmQmanOffsetAlignBytes)
+                                  : info.device_address;
+    const uint64_t stage_pad = stage_va - info.device_address;
+    if (!allow_host_spill && (!in_hbm || !is_valid_g2_hbm_qman_va(stage_va))) {
+        fn_free_buf(buf);
+        if (err_msg) *err_msg = "stage_chain_image: hbm_shared staging produced non-HBM or unaligned VA";
+        return false;
+    }
+    const bool staged = in_hbm ? stage_hbm_image(stage_va, img.data(), img.size(), err_msg)
                                : copy_to_host_chain_buffer(info.host_address, img, err_msg);
     if (!staged) {
         fn_free_buf(buf);
         return false;
     }
     out_buf = buf;
-    out_va  = info.device_address;
-    out_ca  = info.core_address;
+    out_va  = stage_va;
+    out_ca  = info.core_address + static_cast<uint32_t>(stage_pad);
     return true;
 }
 
 DirectScalCard::SlabStage DirectScalCard::stage_chain_image_in_slab(const std::vector<uint8_t>& img,
                                                                     ChainSlabAllocator::Block& out_block,
                                                                     uint64_t& out_va, uint32_t& out_ca,
-                                                                    std::string* err_msg) {
-    const ChainSlabAllocator::Block block = chain_slab_.allocate(img.size());
+                                                                    std::string* err_msg,
+                                                                    bool require_256b_align) {
+    const uint64_t req_bytes = require_256b_align
+                                   ? (static_cast<uint64_t>(img.size()) + kDynHbmQmanOffsetAlignBytes)
+                                   : static_cast<uint64_t>(img.size());
+    const ChainSlabAllocator::Block block = chain_slab_.allocate(req_bytes);
     if (!block.valid()) return SlabStage::kNoRoom;
-    const uint64_t va = chain_slab_.dev_va(block);
+    const uint64_t raw_va = chain_slab_.dev_va(block);
+    const uint64_t va     = require_256b_align ? align_up_u64(raw_va, kDynHbmQmanOffsetAlignBytes) : raw_va;
+    const uint64_t pad    = va - raw_va;
     if (!stage_hbm_image(va, img.data(), img.size(), err_msg)) {
         (void)chain_slab_.release(block);
         return SlabStage::kFailed;
     }
     out_block = block;
     out_va    = va;
-    out_ca    = chain_slab_.core_addr(block);
+    out_ca    = chain_slab_.core_addr(block) + static_cast<uint32_t>(pad);
     return SlabStage::kPlaced;
 }
 
@@ -7888,6 +8382,15 @@ bool DirectScalCard::enqueue_chain_impl(CommandStreamBuilder& ccb,
         if (err_msg) *err_msg = "Stale PreparedChain kernel_epoch mismatch (re-prepare after hot-swap)";
         return false;
     }
+    if (ch.dyn_hbm_qman_count > 0u && !ch.has_mme()) {
+        if (err_msg) *err_msg = "enqueue_chain: dyn_hbm_qman_count > 0 requires valid MME image";
+        return false;
+    }
+    if ((ch.dyn_hbm_qman_count > 0u || ch.mme_rw_qman_hbm_va != 0ULL) &&
+        !validate_dyn_hbm_qman_pair(ch.mme_exec_dev_va, ch.mme_rw_qman_hbm_va, err_msg,
+                                    ecb_dev_va_, ecb_size_, scratch_dev_va_, scratch_bytes_)) {
+        return false;
+    }
     if (!ch.in_chain_sob_reset) {
         const uint32_t sm_lo = static_cast<uint32_t>(chain_sync_.sm_base_addr & 0xFFFFFFFFULL);
         for (uint16_t sid : ch.used_sobs) {
@@ -7902,10 +8405,13 @@ bool DirectScalCard::enqueue_chain_impl(CommandStreamBuilder& ccb,
         ccb.emit_dispatch_ecb_v3(grp, ch.tpc_dyn_core_addr, ch.tpc_stat_chunks,
                                  ch.tpc_single_static, /*single_dynamic=*/true, ch.tpc_eng_off_chunks);
     }
+    const uint64_t desired_mme_base1 =
+        (ch.mme_rw_qman_hbm_va != 0ULL) ? ch.mme_rw_qman_hbm_va : ch.mme_exec_dev_va;
     if (ch.has_mme()) {
         const uint8_t grp = kScalGroupMme;
-        if (last_recipe_base0_mme_ != ch.mme_exec_dev_va) {
-            ccb.emit_update_recipe_base0(ch.mme_exec_dev_va, &grp, 1u);
+        if (last_recipe_base0_mme_ != ch.mme_exec_dev_va ||
+            last_recipe_base1_mme_ != desired_mme_base1) {
+            ccb.emit_update_recipe_base_pair(ch.mme_exec_dev_va, desired_mme_base1, &grp, 1u);
         }
         ccb.emit_dispatch_ecb_v3(grp, ch.mme_dyn_core_addr, ch.mme_stat_chunks,
                                  ch.mme_single_static, /*single_dynamic=*/true, ch.mme_eng_off_chunks);
@@ -7920,6 +8426,7 @@ bool DirectScalCard::enqueue_chain_impl(CommandStreamBuilder& ccb,
     }
     if (ch.has_mme()) {
         last_recipe_base0_mme_ = ch.mme_exec_dev_va;
+        last_recipe_base1_mme_ = desired_mme_base1;
     }
     return true;
 }
@@ -8189,7 +8696,8 @@ bool DirectScalCard::launch_temp_chain_sync(const std::vector<ChainOpSpec>& ops,
                     temp_compiled_.mme_img, compiled.mme_stat_chunks, compiled.mme_eng_off_chunks,
                     compile_scratch_->plan_n_mme, compile_scratch_->plan_op9_cmds_per_eng,
                     compile_scratch_->plan_op9_abi_ver, err_msg, compile_scratch_->plan_op9_skip_static,
-                    compile_scratch_->plan_op9_all_even_odd, compile_scratch_->plan_op9_all_wave_loop)) {
+                    compile_scratch_->plan_op9_all_even_odd, compile_scratch_->plan_op9_all_wave_loop,
+                    compiled.dyn_hbm_qman_count > 0u)) {
                 return false;
             }
             copy_to_ecb_dst(ecb_host_ + tpc_aligned, temp_compiled_.mme_img.data(), mme_sz, /*non_temporal=*/true);
@@ -8212,6 +8720,8 @@ bool DirectScalCard::launch_temp_chain_sync(const std::vector<ChainOpSpec>& ops,
     }();
     const bool use_host_direct =
         temp_ecb_host_direct &&
+        compiled.dyn_hbm_qman_count == 0u &&
+        compiled.mme_rw_qman_hbm_va == 0ULL &&
         ecb_dev_va_ != 0ULL &&
         ecb_core_addr_ != 0u &&
         (static_cast<uint64_t>(ecb_core_addr_) + total_bytes) <= 0xFFFFFFFFULL;
@@ -8232,6 +8742,8 @@ bool DirectScalCard::launch_temp_chain_sync(const std::vector<ChainOpSpec>& ops,
     tmp.tpc_op_count       = compiled.tpc_op_count;
     tmp.mme_op_count       = compiled.mme_op_count;
     tmp.wave_op9_count     = compiled.wave_op9_count;
+    tmp.dyn_hbm_qman_count = compiled.dyn_hbm_qman_count;
+    tmp.mme_rw_qman_hbm_va = compiled.mme_rw_qman_hbm_va;
     tmp.barrier_count      = compiled.barrier_count;
     tmp.mme_eb_emitted     = compiled.mme_eb_emitted;
     tmp.mme_eb_elided      = compiled.mme_eb_elided;
@@ -8390,7 +8902,8 @@ bool DirectScalCard::launch_temp_chain_async(const std::vector<ChainOpSpec>& ops
                     temp_compiled_.mme_img, compiled.mme_stat_chunks, compiled.mme_eng_off_chunks,
                     compile_scratch_->plan_n_mme, compile_scratch_->plan_op9_cmds_per_eng,
                     compile_scratch_->plan_op9_abi_ver, err_msg, compile_scratch_->plan_op9_skip_static,
-                    compile_scratch_->plan_op9_all_even_odd, compile_scratch_->plan_op9_all_wave_loop)) {
+                    compile_scratch_->plan_op9_all_even_odd, compile_scratch_->plan_op9_all_wave_loop,
+                    compiled.dyn_hbm_qman_count > 0u)) {
                 return false;
             }
             copy_to_ecb_dst(ecb_host_ + slot_off + tpc_aligned, temp_compiled_.mme_img.data(), mme_sz, /*non_temporal=*/true);
@@ -8426,6 +8939,8 @@ bool DirectScalCard::launch_temp_chain_async(const std::vector<ChainOpSpec>& ops
     tmp.tpc_op_count       = compiled.tpc_op_count;
     tmp.mme_op_count       = compiled.mme_op_count;
     tmp.wave_op9_count     = compiled.wave_op9_count;
+    tmp.dyn_hbm_qman_count = compiled.dyn_hbm_qman_count;
+    tmp.mme_rw_qman_hbm_va = compiled.mme_rw_qman_hbm_va;
     tmp.barrier_count      = compiled.barrier_count;
     tmp.mme_eb_emitted     = compiled.mme_eb_emitted;
     tmp.mme_eb_elided      = compiled.mme_eb_elided;

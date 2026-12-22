@@ -103,11 +103,51 @@ inline constexpr uint8_t kChainOpSameGroupAsPrev  = 1u << 1; // Explicit indepen
 inline constexpr uint8_t kChainOpExplicitSobSlots = 1u << 2; // Wave 23 v2: use explicit 24-SOB `signal_sob_slot` + `wait_sob_mask` (eliminates shared-SOB spoofing)
 inline constexpr uint8_t kChainOpSameTpcPartition = 1u << 3; // Wave 23 v2: optional hint that consecutive 24-TPC op shares exact per-TPC partition
 
-// Distinguishes standard TPC/MME ops from Custom MME ARC `op9` dynamic MoE waves inside `PreparedChain`.
+// Distinguishes standard TPC/MME ops, Custom MME ARC `op9` waves, and device-generated HBM QMAN
+// MME stages inside `PreparedChain`.
 enum class ChainOpKind : uint8_t {
-    kNormal     = 0u, // Standard TPC or MME op selected by `engine_group`
-    kWaveMmeOp9 = 1u, // Dynamic MoE MME wave via Custom ARC `ECB_CMD_BANZ_MOE_EXEC` (op9)
+    kNormal        = 0u, // Standard TPC or MME op selected by `engine_group`
+    kWaveMmeOp9    = 1u, // Dynamic MoE MME wave via Custom ARC `ECB_CMD_BANZ_MOE_EXEC` (op9)
+    kDynHbmQmanMme = 2u, // Device-generated MME QMAN stage in device HBM via `recipe_base[1]` (`addr_index=1`)
 };
+
+// Gaudi 2 virtual address space bounds (habanalabs gaudi2.h / gaudi2P.h):
+//   - Device HBM (physical DRAM + DMMU + ARC-on-HBM window): [0x1001000000000000, 0x1002000000000000)
+//   - Host PCIe / PMMU (`host_shared`, HostEcbArena, map_host): [0xFFF0000000000000, 0xFFF1000000000000)
+inline constexpr uint64_t kG2HbmVaSpaceStart          = 0x1001000000000000ULL;
+inline constexpr uint64_t kG2HbmVaSpaceEnd            = 0x1002000000000000ULL;
+inline constexpr uint64_t kG2HostVaSpaceStart         = 0xFFF0000000000000ULL;
+inline constexpr uint64_t kG2HostVaSpaceEnd           = 0xFFF1000000000000ULL;
+inline constexpr uint8_t  kDynHbmQmanRecipeBaseIndex  = 1u;
+inline constexpr uint32_t kDynHbmQmanOffsetAlignBytes = kCcbAlignBytes;         // 256 B
+inline constexpr uint32_t kDynHbmQmanMaxStageBytes    = kMaxEngStaticDescBytes; // 8191 B (< 8192)
+
+// Strict fail-closed HBM VA predicate for TPC-writable dynamic QMAN buffers (`recipe_base[1]`).
+// Rejects 0, host_shared/PCIe VAs, SRAM/LBW VAs, low host-pool VAs, and unaligned (< 256B) bases.
+inline constexpr bool is_valid_g2_hbm_qman_va(uint64_t dev_va) noexcept {
+    return dev_va >= kG2HbmVaSpaceStart &&
+           dev_va < kG2HbmVaSpaceEnd &&
+           (dev_va & (kDynHbmQmanOffsetAlignBytes - 1u)) == 0ULL;
+}
+
+// Runtime validator for `mme_rw_qman_hbm_va` with optional host-pool overlap guard.
+bool validate_dyn_hbm_qman_va(uint64_t dev_va,
+                              std::string* err_msg = nullptr,
+                              uint64_t host_ecb_va = 0ULL,
+                              uint64_t host_ecb_bytes = 0ULL,
+                              uint64_t host_scratch_va = 0ULL,
+                              uint64_t host_scratch_bytes = 0ULL);
+
+// Runtime validator for the `(mme_exec_dev_va, mme_rw_qman_hbm_va)` recipe_base[0]/[1] pair.
+// Gaudi 2 MME Engine ARC firmware maintains one CQ_PTR_HI_4 shadow updated only from recipe_base[0],
+// so both bases must reside in device HBM and share the exact same upper 32 bits.
+bool validate_dyn_hbm_qman_pair(uint64_t mme_exec_dev_va,
+                                uint64_t mme_rw_qman_hbm_va,
+                                std::string* err_msg = nullptr,
+                                uint64_t host_ecb_va = 0ULL,
+                                uint64_t host_ecb_bytes = 0ULL,
+                                uint64_t host_scratch_va = 0ULL,
+                                uint64_t host_scratch_bytes = 0ULL);
 
 // Gaudi 2 Custom MME ARC `op9` Static ECB constants (ABI v2 `fw_v1` silicon-verified; ABI v3 `fw_v1.1` extended bounds).
 inline constexpr uint32_t kEcbCmdBanzMoeExec          = 9u;
@@ -527,6 +567,13 @@ struct ChainOpSpec {
     uint8_t mme_b2b_write_count = 0u;
     bool    mme_b2b_footprint_valid = false;
     TpcRowBalance row_balance{};
+
+    // Dynamic HBM QMAN MME stage fields (used when kind == ChainOpKind::kDynHbmQmanMme):
+    // Dispatches pre-allocated HBM QMAN stages via `EngCmdStaticDescV2(addr_index = 1)` relative
+    // to `recipe_base[1] = mme_rw_qman_hbm_va`. Bits [0..1] select logical MME engines 0..1.
+    uint32_t                mme_engine_mask = 0x3u;
+    std::array<uint32_t, 2> dyn_qman_off    = {0u, 0u}; // 256B-aligned byte offset from recipe_base[1]
+    std::array<uint32_t, 2> dyn_qman_size   = {0u, 0u}; // Stage byte size in [1..8191], 8B-aligned
 };
 
 namespace detail {
@@ -552,6 +599,10 @@ struct ChainOpSpecLayoutProbe {
     uint8_t                      mme_b2b_read_count;
     uint8_t                      mme_b2b_write_count;
     bool                         mme_b2b_footprint_valid;
+    TpcRowBalance                row_balance;
+    uint32_t                     mme_engine_mask;
+    std::array<uint32_t, 2>      dyn_qman_off;
+    std::array<uint32_t, 2>      dyn_qman_size;
 };
 static_assert(sizeof(ChainOpSpec) == sizeof(ChainOpSpecLayoutProbe),
               "ChainOpSpec layout must match ChainOpSpecLayoutProbe (signal_sob_slot in padding; wait_sob_mask appended)");
@@ -660,6 +711,9 @@ struct ChainBuildOptions {
     bool enable_tpc_icache_prefetch    = false; // Program unsecured ICACHE_BASE_ADDERESS + TPC_CMD prefetch bit on cold switch
     // Minimum free bytes to preserve in the HBM chain slab when staging this chain (0 = always try HBM slab first).
     uint64_t min_hbm_slab_free_bytes   = 0ULL;
+    // Device HBM base VA bound to MME `recipe_base[1]` whenever `ChainOpKind::kDynHbmQmanMme` is present.
+    // MUST reside in `hbm_shared` sharing exact hi32 with `mme_exec_dev_va` (never host_shared / HostEcbArena).
+    uint64_t mme_rw_qman_hbm_va        = 0ULL;
 };
 
 // Deterministic TPC engine assignment result for a single `ChainOpSpec` (Fable Wave 2 #12).
@@ -704,6 +758,7 @@ struct PreparedChain {
     bool     tpc_single_static  = true;
 
     uint64_t mme_exec_dev_va    = 0ULL;
+    uint64_t mme_rw_qman_hbm_va = 0ULL; // HBM-only base VA bound to MME recipe_base[1] (0 = unused)
     uint32_t mme_dyn_core_addr  = 0u;
     uint16_t mme_stat_chunks    = 0u;
     uint16_t mme_eng_off_chunks = 0u;
@@ -714,6 +769,7 @@ struct PreparedChain {
     uint32_t tpc_op_count       = 0u;
     uint32_t mme_op_count       = 0u;
     uint32_t wave_op9_count     = 0u; // Number of ChainOpKind::kWaveMmeOp9 ops compiled into MME Static ECB
+    uint32_t dyn_hbm_qman_count = 0u; // Number of ChainOpKind::kDynHbmQmanMme ops compiled into MME Static ECB
     uint32_t barrier_count      = 0u; // Direct QMAN SOB+MON+FENCE waits + op9 hardware SOB waits inside chain
     bool     in_chain_sob_reset = true;
     std::vector<uint16_t> used_sobs;
@@ -787,6 +843,8 @@ struct CompiledChainImages {
     uint32_t tpc_op_count       = 0u;
     uint32_t mme_op_count       = 0u;
     uint32_t wave_op9_count     = 0u;
+    uint32_t dyn_hbm_qman_count = 0u;
+    uint64_t mme_rw_qman_hbm_va = 0ULL;
     uint32_t barrier_count      = 0u;
     uint32_t tpc_sob_rollovers  = 0u;
     bool     in_chain_sob_reset = true;
@@ -830,7 +888,8 @@ bool verify_chain_mme_op9_ecb_image_per_eng(const std::vector<uint8_t>& mme_img,
                                             std::string* err_msg = nullptr,
                                             bool allow_v5_dyn_standalone_op9 = false,
                                             bool even_odd_2mme = false,
-                                            bool wave_loop_single_op9 = false);
+                                            bool wave_loop_single_op9 = false,
+                                            bool has_dyn_hbm_qman = false);
 
 // fw_v1.5 wave-loop spec gate shared by `compile_chain_images` and `encode_wave_op9_ctrl_block`.
 // `ctrl_flags` is the merged ABI v5 ctrl flag word that will be written to the control block.
@@ -907,6 +966,8 @@ public:
     uint64_t last_tpc_isa_va() const noexcept { return last_tpc_isa_va_; }
     uint64_t last_recipe_base0_tpc() const noexcept { return last_recipe_base0_tpc_; }
     uint64_t last_recipe_base0_mme() const noexcept { return last_recipe_base0_mme_; }
+    uint64_t last_recipe_base1_mme() const noexcept { return last_recipe_base1_mme_; }
+    uint64_t last_recipe_base2_mme() const noexcept { return last_recipe_base1_mme_; }
     // Kept intact for ABI/caller compatibility and intra-CCB `enqueue_prepared` / `enqueue_chain`
     // batching. Standalone sync launches (`launch_tpc_sync`, `launch_mme_sync`,
     // `launch_prepared_sync`, `launch_chain_sync`) emit `UPDATE_RECIPE_BASE_V2` unconditionally
@@ -914,6 +975,7 @@ public:
     void reset_recipe_base_trackers() noexcept {
         last_recipe_base0_tpc_ = 0ULL;
         last_recipe_base0_mme_ = 0ULL;
+        last_recipe_base1_mme_ = 0ULL;
     }
 
     uint32_t module_id() const noexcept { return module_id_; }
@@ -1039,6 +1101,20 @@ public:
                        const ChainBuildOptions& opts = {},
                        std::string* err_msg = nullptr);
     void free_prepared_chain(PreparedChain& ch) noexcept;
+    // Allocates a 256B-aligned dynamic HBM QMAN buffer in `hbm_shared` (tries `hbm_shared_pool_`
+    // first, falling back to `chain_slab_` so it always shares exact hi32 with `mme_exec_dev_va`).
+    bool alloc_hbm_shared_qman(size_t bytes,
+                               void*& out_scal_buf,
+                               ChainSlabAllocator::Block& out_slab_blk,
+                               uint64_t& out_dev_va,
+                               uint32_t& out_core_addr,
+                               std::string* err_msg = nullptr);
+    void free_hbm_shared_qman(void*& scal_buf, ChainSlabAllocator::Block& slab_blk) noexcept;
+    // Stages an MME chain image strictly in `hbm_shared` (host spill forbidden) so `mme_exec_dev_va`
+    // shares exact hi32 with `mme_rw_qman_hbm_va` for `kDynHbmQmanMme` chains.
+    bool stage_hbm_mme_chain_image(const std::vector<uint8_t>& mme_img,
+                                   PreparedChain& out,
+                                   std::string* err_msg = nullptr);
     // Emits UPDATE_RECIPE_BASE_V2 + DISPATCH_COMPUTE_ECB_LIST_V3 (TPC and/or MME) into `ccb`.
     // Requires `ch.in_chain_sob_reset == true` (rejects `false` fail-closed to prevent host LBW SOB
     // zeroing from racing with prior in-flight chains; use `launch_chain_sync` for `in_chain_sob_reset=false`).
@@ -1226,9 +1302,11 @@ private:
     enum class SlabStage { kPlaced, kNoRoom, kFailed };
     bool      stage_chain_image(const std::vector<uint8_t>& img, void*& out_buf, ChainSlabAllocator::Block& out_block,
                                 uint64_t& out_va, uint32_t& out_ca, std::string* err_msg,
-                                uint64_t min_hbm_slab_free_bytes = 0ULL);
+                                uint64_t min_hbm_slab_free_bytes = 0ULL,
+                                bool allow_host_spill = true);
     SlabStage stage_chain_image_in_slab(const std::vector<uint8_t>& img, ChainSlabAllocator::Block& out_block,
-                                        uint64_t& out_va, uint32_t& out_ca, std::string* err_msg);
+                                        uint64_t& out_va, uint32_t& out_ca, std::string* err_msg,
+                                        bool require_256b_align = false);
     void      release_chain_image(void* buf, const ChainSlabAllocator::Block& block) noexcept;
     void      drop_chain_slabs() noexcept;
 
@@ -1266,6 +1344,7 @@ private:
     uint64_t            last_tpc_isa_va_         = 0ULL;
     uint64_t            last_recipe_base0_tpc_   = 0ULL;
     uint64_t            last_recipe_base0_mme_   = 0ULL;
+    uint64_t            last_recipe_base1_mme_   = 0ULL;
 
     void*    host_pool_       = nullptr;
     void*    hbm_pool_        = nullptr;

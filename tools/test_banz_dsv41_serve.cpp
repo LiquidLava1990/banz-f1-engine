@@ -566,8 +566,8 @@ void test_serve_tree_branch_a_and_b_and_conf_gate() {
         check(stepper.last_bucket == 8u, "tree A: bucket promoted to b=8");
         if (stepper.last_rows.size() == 8u) {
             check(stepper.last_rows[5].position == 7 && stepper.last_rows[5].rope_position == 3 &&
-                      stepper.last_rows[5].tree_meta == ((5u << 8u) | 0x21u),
-                  "tree A: node 5 carries physical pos P+5, logical rope_position P+1, and tree_meta (5<<8)|0x21");
+                      stepper.last_rows[5].tree_meta == banz::dsv41::mtp::pack_tree_meta(5u, 0x21u),
+                  "tree A: node 5 carries physical pos P+5, logical rope_position P+1, and tree_meta (5<<16)|0x21");
         }
         check(stepper.compacts.empty(), "tree A: ZERO compact_tree_kv calls when Branch A wins");
         check(spec.stats().tree_verifies == 1u && spec.stats().tree_branch_b_wins == 0u,

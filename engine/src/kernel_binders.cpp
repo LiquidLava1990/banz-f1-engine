@@ -284,6 +284,15 @@ bool preprocess(Preproc& pp, std::string_view text, const std::string& file, int
     uint32_t no = 0u;
     while (std::getline(in, line)) {
         ++no;
+        while (!line.empty()) {
+            if (line.back() == '\r') line.pop_back();
+            if (line.empty() || line.back() != '\\') break;
+            line.pop_back();
+            std::string next_line;
+            if (!std::getline(in, next_line)) break;
+            ++no;
+            line += next_line;
+        }
         const std::string t = trim(line);
         if (!t.empty() && t[0] == '#') {
             if (!handle_directive(pp, t, file, depth)) return false;

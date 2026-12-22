@@ -90,7 +90,7 @@ void CommandStreamBuilder::emit_nop_padding_bytes(size_t pad_bytes) {
 
 void CommandStreamBuilder::append_raw(const void* data, size_t len) {
     if (len == 0u) return;
-    // Enforce SCAL `command_alignment` rule (Opus A P1-1): no scheduler command may
+    // Enforce SCAL `command_alignment` rule (P1-1): no scheduler command may
     // straddle a `cmd_align_` FW buffer boundary. Pad with SCHED NOP first if needed.
     if (cmd_align_ >= sizeof(SchedCmdNop) && len <= cmd_align_) {
         const size_t rem = buf_.size() % cmd_align_;
@@ -105,6 +105,13 @@ void CommandStreamBuilder::append_raw(const void* data, size_t len) {
 void CommandStreamBuilder::emit_update_recipe_base0(uint64_t base_addr,
                                                     const uint8_t* eng_groups,
                                                     uint8_t num_groups) {
+    emit_update_recipe_base_pair(base_addr, base_addr, eng_groups, num_groups);
+}
+
+void CommandStreamBuilder::emit_update_recipe_base_pair(uint64_t base0,
+                                                        uint64_t base1,
+                                                        const uint8_t* eng_groups,
+                                                        uint8_t num_groups) {
     if (!eng_groups || num_groups == 0u || num_groups > 4u) {
         error_ = true;
         return;
@@ -120,11 +127,13 @@ void CommandStreamBuilder::emit_update_recipe_base0(uint64_t base_addr,
         hdr.engine_group_type[i] = eng_groups[i];
     }
     // Assemble entire 32B command contiguously so `append_raw` enforces cmd_align atomically.
+    // Slot 0 and slot 2 carry `base0` (static ECB + QMAN payload), slot 1 carries `base1` (dynamic HBM QMAN).
+    // When base1 == base0, emit_update_recipe_base0 stays bit-identical [base0, base0, base0].
     uint8_t raw[sizeof(hdr) + 3u * sizeof(uint64_t)];
     std::memcpy(raw, &hdr, sizeof(hdr));
-    std::memcpy(raw + sizeof(hdr) + 0u * sizeof(uint64_t), &base_addr, sizeof(base_addr));
-    std::memcpy(raw + sizeof(hdr) + 1u * sizeof(uint64_t), &base_addr, sizeof(base_addr));
-    std::memcpy(raw + sizeof(hdr) + 2u * sizeof(uint64_t), &base_addr, sizeof(base_addr));
+    std::memcpy(raw + sizeof(hdr) + 0u * sizeof(uint64_t), &base0, sizeof(base0));
+    std::memcpy(raw + sizeof(hdr) + 1u * sizeof(uint64_t), &base1, sizeof(base1));
+    std::memcpy(raw + sizeof(hdr) + 2u * sizeof(uint64_t), &base0, sizeof(base0));
     append_raw(raw, sizeof(raw));
 }
 

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// Batched MME paged attention for DeepSeek V4.1 1214 Direct Decode, rows >= 24
+// Batched MME paged attention for DeepSeek V4.1 1214 Direct Decode, rows in {6, 8, 24, 48, 64, 72, 96}
 // (`tools/banz_dsv41_dd_mme_attn.hpp`, `DdBatchedMmeAttn`).
 //
 // The engine's live chain (`detail_dag::build_paged_attn_chain_ops`, Op 6) runs QK, softmax, sink and PV of every
@@ -38,13 +38,16 @@
 namespace banz::dsv41 {
 
 inline constexpr const char* kEnvDdMmeAttn         = "BANZ_DSV41_DD_MME_ATTN";
+inline constexpr const char* kDdMmeAttnKeylistElf  = "banz_dsv4_dd_kv_keylist.o";
 inline constexpr const char* kDdMmeAttnGatherElf   = "banz_dsv4_kv_gather_bf16.o";
 inline constexpr const char* kDdMmeAttnSoftmaxElf  = "banz_mme_dsa_softmax_bf16.o";
 inline constexpr const char* kDdMmeAttnMergeElf    = "banz_mme_prefill_flash_sink_bf16.o";
-inline constexpr uint32_t    kDdMmeAttnMinRows     = kDirectDecodeTwoTierMinRows;
+inline constexpr uint32_t    kDdMmeAttnMinRows     = 6u;    // down to R=6 (1-user spec verify)
 inline constexpr uint32_t    kDdMmeAttnDim         = 512u;
 inline constexpr uint32_t    kDdMmeAttnHeads       = 16u;
 inline constexpr uint32_t    kDdMmeAttnKeyStep     = 128u;  // softmax `tile_len` granularity
+inline constexpr uint32_t    kDdMmeAttnShortKeys   = 256u;  // specialized short-context MME key bucket
+inline constexpr uint32_t    kDdMmeAttnLongKeys    = 640u;  // specialized sparse-context MME key bucket
 inline constexpr uint32_t    kDdMmeAttnMaxKeys     = 8192u; // softmax lane-mask cache (`g_keep[128]`)
 inline constexpr uint32_t    kDdMmeAttnDefaultMaxGroups = 8u; // 40 launches a layer; more rarely beats one TPC launch
 inline constexpr uint32_t    kDdMmeAttnMergeMode   = 3u;
@@ -52,9 +55,22 @@ inline constexpr uint32_t    kDdMmeAttnFlagReset   = 1u << 10; // PF_FLAG_RESET_
 inline constexpr uint32_t    kDdMmeAttnFlagFinal   = 1u << 11; // PF_FLAG_FINALIZE
 inline constexpr uint32_t    kDdMmeAttnFlagSink    = 1u << 16; // PF_FLAG_SINK
 inline constexpr float       kDdMmeAttnLog2e       = 1.4426950408889634f;
-inline constexpr std::array<uint32_t, 5> kDdMmeAttnBuckets = {24u, 48u, 64u, 72u, 96u};
+inline constexpr uint32_t    kDdKvKeylistModeDense  = 0u;
+inline constexpr uint32_t    kDdKvKeylistModeSparse = 1u;
+inline constexpr int32_t     kDdKvKeylistSobSlot    = 15; // dedicated TPC SOB slot inside paged attention pool
+inline constexpr std::array<uint32_t, 2> kDdMmeAttnKeyBuckets = {kDdMmeAttnShortKeys, kDdMmeAttnLongKeys};
+inline constexpr std::array<uint32_t, 6> kDdMmeAttnBuckets    = {6u, 24u, 48u, 64u, 72u, 96u};
+inline constexpr std::array<uint32_t, 7> kDdMmeAttnAllBuckets = {6u, 8u, 24u, 48u, 64u, 72u, 96u};
 
-// Opt-in ("0" default): rows >= 24 run their paged attention through the MME.
+// Pads a TPC launch grid up to an exact 24-core multiple when `grid0` leaves trailing cores without a box
+// (e.g. R=8 -> q=128 -> box=6 -> 22 boxes; padded to 144 -> 24 x 6 boxes). Gather, softmax and merge all clamp
+// `end[0]` to their tensor dim and exit cleanly on out-of-range boxes while completing the 24-TPC SOB signal.
+inline constexpr uint32_t dd_tpc_padded_grid_for_24_cores(uint32_t grid0) noexcept {
+    const uint32_t box = dd_ceil_div(grid0, kDirectDecodeDefaultTpcCores);
+    return (grid0 == 0u || dd_tpc_grid_covers_all_cores(grid0)) ? grid0 : (box * kDirectDecodeDefaultTpcCores);
+}
+
+// Opt-in ("0" default): supported Direct Decode row buckets run their paged attention through the MME.
 inline bool dd_mme_attn_on() noexcept {
     return dd_env_flag(kEnvDdMmeAttn, false);
 }
@@ -75,10 +91,26 @@ struct DdMmeAttnShape {
     static constexpr bool group_covers_all_cores(uint32_t g, uint32_t keys) noexcept {
         return dd_tpc_grid_covers_all_cores(g * kDdMmeAttnHeads) && dd_tpc_grid_covers_all_cores(g * keys);
     }
+    // Single-group R=8 (q=128) pads softmax/merge grid0 to 144 (24 x 6) so all 24 TPC cores execute and signal
+    // SOB cleanly; all multi-group splits require native 24-core coverage on both query rows and keys.
+    static constexpr bool group_launch_covers_all_cores(uint32_t rows_in, uint32_t g, uint32_t keys) noexcept {
+        if (group_covers_all_cores(g, keys)) return true;
+        return rows_in == 8u && g == 8u && dd_tpc_grid_covers_all_cores(g * keys);
+    }
+    static constexpr bool is_specialized_keys(uint32_t keys) noexcept {
+        return keys == kDdMmeAttnShortKeys || keys == kDdMmeAttnLongKeys;
+    }
+    // Picks the smallest specialized key bucket (256 or 640) covering `needed_keys`, else rounds up to n x 128.
+    static constexpr uint32_t select_key_bucket(uint32_t needed_keys) noexcept {
+        if (needed_keys <= kDdMmeAttnShortKeys) return kDdMmeAttnShortKeys;
+        if (needed_keys <= kDdMmeAttnLongKeys) return kDdMmeAttnLongKeys;
+        const uint32_t aligned = dd_align_up(needed_keys, kDdMmeAttnKeyStep);
+        return aligned <= kDdMmeAttnMaxKeys ? aligned : 0u;
+    }
     constexpr bool valid() const noexcept {
         return rows > 0u && group_rows >= 2u && (rows % group_rows) == 0u && keys_per_row >= kDdMmeAttnKeyStep &&
                (keys_per_row % kDdMmeAttnKeyStep) == 0u && keys_per_row <= kDdMmeAttnMaxKeys &&
-               banks == (groups() > 1u ? 2u : 1u) && group_covers_all_cores(group_rows, keys_per_row);
+               banks == (groups() > 1u ? 2u : 1u) && group_launch_covers_all_cores(rows, group_rows, keys_per_row);
     }
 
     // QK^T: A `[batch][16][512]` BF16, B `[batch][keys][512]` (trans_b), C `[batch][16][keys]` FP32.
@@ -103,7 +135,7 @@ struct DdMmeAttnShape {
     }
 
     static constexpr bool is_bucket(uint32_t rows) noexcept {
-        for (uint32_t b : kDdMmeAttnBuckets) {
+        for (uint32_t b : kDdMmeAttnAllBuckets) {
             if (b == rows) return true;
         }
         return false;
@@ -116,13 +148,15 @@ struct DdMmeAttnShape {
         const bool keys_ok = keys_per_row >= kDdMmeAttnKeyStep && (keys_per_row % kDdMmeAttnKeyStep) == 0u &&
                              keys_per_row <= kDdMmeAttnMaxKeys;
         if (!is_bucket(rows) || !keys_ok) {
-            if (err != nullptr) *err = "DdMmeAttnShape: rows must be 24, 48, 64, 72 or 96 and keys n x 128 up to 8192";
+            if (err != nullptr) {
+                *err = "DdMmeAttnShape: rows must be 6, 8, 24, 48, 64, 72 or 96 and keys n x 128 up to 8192";
+            }
             return false;
         }
         for (uint32_t n = 1u; n <= max_groups && n * 2u <= rows; ++n) {
             const uint32_t g     = rows / n;
             const uint32_t banks = (n > 1u) ? 2u : 1u;
-            if ((rows % n) != 0u || !group_covers_all_cores(g, keys_per_row)) continue;
+            if ((rows % n) != 0u || !group_launch_covers_all_cores(rows, g, keys_per_row)) continue;
             if (banks * bank_bytes(g, keys_per_row) > free_bytes) continue;
             out = DdMmeAttnShape{rows, keys_per_row, g, banks};
             return true;
@@ -249,20 +283,146 @@ struct DdMmeAttnBindings {
 // wait on a split layer, whose post chain starts here), the block ends on TPC slot 3 as the TPC attention launch
 // does, and it keeps to TPC slots 10..15 and MME slots 3, 4 and 7, which that chain leaves unused.
 struct DdMmeAttnChainSlots {
-    uint32_t             entry_wait_mask  = 0u;
-    int32_t              exit_signal_slot = -1;
+    uint32_t             entry_wait_mask        = 0u; // QK waits on q ready (e.g. TPC slot 2)
+    uint32_t             gather_entry_wait_mask = 0u; // G0 waits on on-device kv_keylist (0 when host-staged)
+    int32_t              exit_signal_slot       = -1;
     std::vector<uint8_t> tpc_slots;
     std::vector<uint8_t> mme_slots;
 
     static DdMmeAttnChainSlots paged(bool split_for_idx) {
         DdMmeAttnChainSlots s{};
-        s.entry_wait_mask  = split_for_idx ? 0u : detail_dag::tpc_sob_bit(2u);
-        s.exit_signal_slot = 3;
-        s.tpc_slots        = DdSobWaitPlanner::slot_range(10u, 6u);
-        s.mme_slots        = {3u, 4u, 7u};
+        s.entry_wait_mask        = split_for_idx ? 0u : detail_dag::tpc_sob_bit(2u);
+        s.gather_entry_wait_mask = 0u;
+        s.exit_signal_slot       = 3;
+        s.tpc_slots              = DdSobWaitPlanner::slot_range(10u, 6u);
+        s.mme_slots              = {3u, 4u, 7u};
+        return s;
+    }
+
+    // Slot plan for an unbroken on-device `kv_keylist -> gather -> QK -> softmax -> PV -> merge` block:
+    // `kv_keylist` signals TPC slot `kDdKvKeylistSobSlot` (15), `G0` waits on it, and the MME attention
+    // stages stay strictly inside TPC slots 10..14 and MME slots 3, 4, 7.
+    static DdMmeAttnChainSlots paged_with_keylist(bool split_for_idx) {
+        DdMmeAttnChainSlots s{};
+        s.entry_wait_mask        = split_for_idx ? 0u : detail_dag::tpc_sob_bit(2u);
+        s.gather_entry_wait_mask = detail_dag::tpc_sob_bit(static_cast<uint32_t>(kDdKvKeylistSobSlot));
+        s.exit_signal_slot       = 3;
+        s.tpc_slots              = DdSobWaitPlanner::slot_range(10u, 5u);
+        s.mme_slots              = {3u, 4u, 7u};
         return s;
     }
 };
+
+// Launch parameters for the on-device TPC key-list builder (`banz_dsv4_dd_kv_keylist.o`), which
+// materializes `out_pb [K, R]`, `out_sl [K, R]`, and `out_mask [K / 32, R]` directly on-device
+// from `row_slots`, `seq_meta`, `sparse_list`, and `block_table` (zero host drains, D2H, or H2D).
+struct DdKvKeylistParams {
+    DirectDecodeKernelEntry kernel{};                // banz_dsv4_dd_kv_keylist.o (7T, 8 SRF)
+    ::ge::BlockTpcTensor    row_slots{};             // I32 [R]
+    ::ge::BlockTpcTensor    seq_meta{};              // I32 [4, R]
+    ::ge::BlockTpcTensor    sparse_list{};           // I32 [list_width, R] (unread in dense mode 0)
+    ::ge::BlockTpcTensor    block_table{};           // I32 [max_blocks, R]
+    uint64_t                out_pb_va        = 0ULL; // I32 [K_keys, R]
+    uint64_t                out_sl_va        = 0ULL; // I32 [K_keys, R]
+    uint64_t                out_mask_va      = 0ULL; // U32 [K_keys / 32, R]
+    uint32_t                rows             = 0u;
+    uint32_t                keys_per_row     = 0u;   // multiple of 128 (e.g. 256 or 640)
+    uint32_t                mode             = kDdKvKeylistModeSparse;
+    uint32_t                win_size         = 0u;   // sliding window W (0 = pure paged)
+    uint32_t                ring_rows        = 0u;   // win_cache.dim_1_size
+    uint32_t                ring_slots       = 0u;   // win_cache.dim_3_size
+    uint32_t                block_tokens     = 0u;   // k_cache.dim_1_size (0 = window-only layer)
+    uint32_t                num_cache_blocks = 0u;   // k_cache.dim_3_size
+    uint32_t                wait_mask        = 0u;
+    int32_t                 signal_slot      = kDdKvKeylistSobSlot;
+
+    bool ready() const noexcept {
+        return kernel.valid() && rows > 0u &&
+               keys_per_row >= kDdMmeAttnKeyStep && (keys_per_row % kDdMmeAttnKeyStep) == 0u &&
+               keys_per_row <= kDdMmeAttnMaxKeys &&
+               (mode == kDdKvKeylistModeDense || mode == kDdKvKeylistModeSparse) &&
+               dd_tensor_va(row_slots) != 0ULL && dd_tensor_va(seq_meta) != 0ULL &&
+               dd_tensor_va(sparse_list) != 0ULL && dd_tensor_va(block_table) != 0ULL &&
+               out_pb_va != 0ULL && out_sl_va != 0ULL && out_mask_va != 0ULL;
+    }
+
+    // Extracts on-device metadata tensors and KV pool dimensions directly from the bound
+    // `mla_dsa_attn_decode_sink_bf16` launch (tensors 1=k_cache, 3=block_tables, 4=seq_meta,
+    // 5=indices, 9=win_cache, 10=row_slots; srfs[2]=sliding_window).
+    static bool from_paged_attn(const ::ge::TpcLaunchParams& mla_attn,
+                                const DirectDecodeKernelEntry& keylist_kernel,
+                                uint32_t rows_in, uint32_t keys_in, uint32_t mode_in,
+                                uint64_t out_pb, uint64_t out_sl, uint64_t out_mask,
+                                uint32_t wait_m, int32_t sig_slot,
+                                DdKvKeylistParams& out, std::string* err = nullptr) {
+        if (mla_attn.tensors.size() < 11u || mla_attn.srfs.size() < 8u || mla_attn.srfs[1] != 3u) {
+            if (err != nullptr) {
+                *err = "DdKvKeylistParams: bound launch is not 11-tensor sparse mla_dsa_attn_decode_sink_bf16";
+            }
+            return false;
+        }
+        DdKvKeylistParams p{};
+        p.kernel           = keylist_kernel;
+        p.row_slots        = mla_attn.tensors[10];
+        p.seq_meta         = mla_attn.tensors[4];
+        p.sparse_list      = mla_attn.tensors[5];
+        p.block_table      = mla_attn.tensors[3];
+        p.out_pb_va        = out_pb;
+        p.out_sl_va        = out_sl;
+        p.out_mask_va      = out_mask;
+        p.rows             = rows_in;
+        p.keys_per_row     = keys_in;
+        p.mode             = mode_in;
+        p.win_size         = mla_attn.srfs[2];
+        p.ring_rows        = mla_attn.tensors[9].dim_1_size;
+        p.ring_slots       = mla_attn.tensors[9].dim_3_size;
+        p.block_tokens     = mla_attn.tensors[1].dim_1_size;
+        p.num_cache_blocks = mla_attn.tensors[1].dim_3_size;
+        p.wait_mask        = wait_m;
+        p.signal_slot      = sig_slot;
+        if (!p.ready()) {
+            if (err != nullptr) {
+                *err = "DdKvKeylistParams: invalid kernel, shape, mode, or workspace output VAs";
+            }
+            return false;
+        }
+        out = std::move(p);
+        return true;
+    }
+};
+
+// Produces the `ge::ChainOpSpec` for `banz_dsv4_dd_kv_keylist` (grid `{R, 1, 1}`, 1 TPC per row up to 24),
+// enabling `kv_keylist -> gather_kv -> MME_QK -> softmax -> MME_PV -> merge` in one unbroken on-device chain.
+inline bool build_dd_kv_keylist_tpc_op(const DdKvKeylistParams& p, ::ge::ChainOpSpec& out,
+                                       std::string* err = nullptr) {
+    if (!p.ready()) {
+        if (err != nullptr) *err = "build_dd_kv_keylist_tpc_op: invalid kernel, shape, mode, or tensor VAs";
+        return false;
+    }
+    const uint32_t mask_words = p.keys_per_row / 32u;
+    std::vector<::ge::BlockTpcTensor> tensors = {
+        p.row_slots,
+        p.seq_meta,
+        p.sparse_list,
+        p.block_table,
+        dd_make_tpc_tensor_2d(p.out_pb_va,   ::ge::kTpcDtInt32,  p.keys_per_row, p.rows),
+        dd_make_tpc_tensor_2d(p.out_sl_va,   ::ge::kTpcDtInt32,  p.keys_per_row, p.rows),
+        dd_make_tpc_tensor_2d(p.out_mask_va, ::ge::kTpcDtUint32, mask_words,     p.rows),
+    };
+    std::vector<uint32_t> srfs = {
+        p.rows,
+        p.keys_per_row,
+        p.mode,
+        p.win_size,
+        p.ring_rows,
+        p.ring_slots,
+        p.block_tokens,
+        p.num_cache_blocks,
+    };
+    out = detail_dag::make_tpc_op(p.kernel, std::move(tensors), std::move(srfs),
+                                  p.rows, dd_active_tpcs(p.rows), p.wait_mask, p.signal_slot);
+    return true;
+}
 
 enum class DdMmeAttnStepKind : uint8_t { kGather = 0u, kMmeQk = 1u, kSoftmax = 2u, kMmePv = 3u, kMerge = 4u };
 
@@ -377,6 +537,9 @@ inline bool assign_sob_waits(std::vector<DdMmeAttnStep>& steps, uint32_t banks, 
         DdSobWaitPlanner::Launch use  = step_buffers(steps[i], banks > 1u ? (steps[i].group & 1u) : 0u);
         DdSobWaitPlanner::Slots  got{};
         std::string              why;
+        if (steps[i].kind == DdMmeAttnStepKind::kGather && steps[i].group == 0u) {
+            use.extra_wait_mask = slots.gather_entry_wait_mask;
+        }
         if (steps[i].kind == DdMmeAttnStepKind::kMmeQk) use.extra_wait_mask = slots.entry_wait_mask;
         if (last) use.forced_signal_slot = slots.exit_signal_slot;
         if (!planner.add(use, !last, got, &why)) {
@@ -436,7 +599,8 @@ inline ::ge::ChainOpSpec make_softmax_op(const BuildCtx& c, const DdMmeAttnStep&
     return detail_dag::make_tpc_op(c.kernels.softmax, std::move(t),
                                    {keys, 0u, 0u, c.shape.group_rows, keys, 0u, kDdMmeAttnHeads, 0u,
                                     c.bind.scale_log2e_bits},
-                                   q, kDirectDecodeDefaultTpcCores, st.wait_mask, st.signal_slot);
+                                   dd_tpc_padded_grid_for_24_cores(q), kDirectDecodeDefaultTpcCores,
+                                   st.wait_mask, st.signal_slot);
 }
 
 inline ::ge::ChainOpSpec make_merge_op(const BuildCtx& c, const DdMmeAttnStep& st) {
@@ -456,7 +620,8 @@ inline ::ge::ChainOpSpec make_merge_op(const BuildCtx& c, const DdMmeAttnStep& s
     return detail_dag::make_tpc_op(c.kernels.merge, std::move(t),
                                    {kDdMmeAttnMergeMode, flags, 0u, 0u, kDdMmeAttnHeads, c.first_row(st.group), 0u,
                                     c.shape.rows, 0u, 0u, 0u, 0u, 0u},
-                                   q, kDirectDecodeDefaultTpcCores, st.wait_mask, st.signal_slot);
+                                   dd_tpc_padded_grid_for_24_cores(q), kDirectDecodeDefaultTpcCores,
+                                   st.wait_mask, st.signal_slot);
 }
 
 inline ::ge::ChainOpSpec make_step_op(const BuildCtx& c, const DdMmeAttnStep& st,
@@ -475,9 +640,13 @@ inline ::ge::ChainOpSpec make_step_op(const BuildCtx& c, const DdMmeAttnStep& st
     return detail_dag::make_mme_op(pv, c.S.p_tile[b], c.S.k_tile[b], c.S.o_tile[b], st.wait_mask, st.signal_slot);
 }
 
-// The engine's tag of a KV base that still holds its Host-ECB sentinel, else kNone.
+// The engine's tag of a base VA that still holds its Host-ECB sentinel, else kNone.
+inline EcbPatchTag sentinel_va_tag(uint64_t va, EcbPatchTag tag) noexcept {
+    return va == make_ecb_sentinel_va(tag) ? tag : EcbPatchTag::kNone;
+}
+
 inline EcbPatchTag sentinel_tag(const ::ge::BlockTpcTensor& t, EcbPatchTag tag) noexcept {
-    return dd_tensor_va(t) == make_ecb_sentinel_va(tag) ? tag : EcbPatchTag::kNone;
+    return sentinel_va_tag(dd_tensor_va(t), tag);
 }
 
 inline void record_patch_sites(const BuildCtx& c, const DdMmeAttnStep& st, uint32_t op,
@@ -490,11 +659,16 @@ inline void record_patch_sites(const BuildCtx& c, const DdMmeAttnStep& st, uint3
         case DdMmeAttnStepKind::kGather:
             add(0u, R::kKCache, 0ULL, sentinel_tag(c.bind.k_cache, EcbPatchTag::kCompKvAddr));
             add(1u, R::kWinCache, 0ULL, sentinel_tag(c.bind.win_cache, EcbPatchTag::kWinKvAddr));
-            add(2u, R::kGatherPb, c.list_offset(st.group));
-            add(3u, R::kGatherSl, c.list_offset(st.group));
+            add(2u, R::kGatherPb, c.list_offset(st.group),
+                sentinel_va_tag(c.bind.gather_pb_va, EcbPatchTag::kDdAttnGatherPbAddr));
+            add(3u, R::kGatherSl, c.list_offset(st.group),
+                sentinel_va_tag(c.bind.gather_sl_va, EcbPatchTag::kDdAttnGatherSlAddr));
             break;
         case DdMmeAttnStepKind::kMmeQk:   add(0u, R::kQuery, c.query_offset(st.group)); break;
-        case DdMmeAttnStepKind::kSoftmax: add(1u, R::kMask, c.mask_offset(st.group)); break;
+        case DdMmeAttnStepKind::kSoftmax:
+            add(1u, R::kMask, c.mask_offset(st.group),
+                sentinel_va_tag(c.bind.mask_va, EcbPatchTag::kDdAttnMaskAddr));
+            break;
         case DdMmeAttnStepKind::kMerge:
             add(4u, R::kOut); // the whole output tensor; the launch's first query row is its SRF 5
             add(6u, R::kSink);
@@ -518,7 +692,7 @@ public:
                                const ::ge::MmeDescriptorTemplate* pv_tmpl, const DdMmeAttnBindings& bind,
                                const DdMmeAttnChainSlots& slots) noexcept {
         if (!shape.valid() || !DdMmeAttnShape::is_bucket(shape.rows)) return "row bucket or key count is not supported";
-        if (shape.rows < kDdMmeAttnMinRows) return "rows below 24 keep the TPC attention launch";
+        if (shape.rows < kDdMmeAttnMinRows) return "rows below 6 keep the TPC attention launch";
         if (!S.ready() || (shape.banks > 1u && S.k_tile[1] == 0ULL)) return "SRAM tiles are not laid out";
         if (S.combined_bytes() > kDirectDecodeMaxSramBytes) return "attention scratch plus tiles exceed 47 MiB";
         if (!kernels.loaded()) {

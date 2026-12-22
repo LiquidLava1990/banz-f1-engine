@@ -1499,20 +1499,32 @@ public:
     Cp4HostEcbSlice alloc(size_t bytes) noexcept {
         if (bytes == 0u || slabs_.empty()) return {};
         const size_t aligned = static_cast<size_t>(cp4c_align_up(bytes, ::ge::kEcbChunkBytes));
-        if (slabs_.back().cursor + aligned > slabs_.back().cap) {
+        Slab* target = nullptr;
+        for (auto& sl : slabs_) {
+            if (sl.cursor + aligned <= sl.cap) {
+                target = &sl;
+                break;
+            }
+        }
+        if (target == nullptr) {
             const size_t next_sz = std::max<size_t>(slab_bytes_, static_cast<size_t>(cp4c_align_up(aligned, 4096ULL)));
             if (!add_slab(next_sz, nullptr)) return {};
+            target = &slabs_.back();
         }
-        Slab& cur = slabs_.back();
-        if (cur.cursor + aligned > cur.cap) return {};
+        if (target->cursor + aligned > target->cap) return {};
         Cp4HostEcbSlice s{};
-        s.host_ptr  = cur.host_base + cur.cursor;
-        s.dev_va    = cur.dev_base + cur.cursor;
-        s.core_addr = cur.core_base + static_cast<uint32_t>(cur.cursor);
+        s.host_ptr  = target->host_base + target->cursor;
+        s.dev_va    = target->dev_base + target->cursor;
+        s.core_addr = target->core_base + static_cast<uint32_t>(target->cursor);
         s.bytes     = static_cast<uint32_t>(aligned);
-        cur.cursor += aligned;
+        target->cursor += aligned;
         total_used_ += aligned;
         return s;
+    }
+
+    void rewind_slabs() noexcept {
+        for (auto& sl : slabs_) sl.cursor = 0u;
+        total_used_ = 0u;
     }
 
     void reset() noexcept {
@@ -3186,17 +3198,26 @@ public:
 
         // 1 unbroken Direct-SCAL Attention chain per slice (0 legacy mme_attn, 0 StepExecutor, strict BF16 MME!).
         ops.run_attn_64h_local = [this, layer_hint](
-                                     uint32_t rank, uint32_t li, uint32_t /*slot_id*/, const Cp4RoundSpan& round,
+                                     uint32_t rank, uint32_t li, uint32_t slot_id, const Cp4RoundSpan& round,
                                      const Cp4LayerWeightView& /*weights*/, const Cp4LayerKvTarget& kv_target,
                                      uint64_t win_recv_all_va, uint64_t x_res_va, std::string* err) -> bool {
             if (!initialized_ || rank != rank_ || li >= layers_.size()) {
                 if (err != nullptr) *err = "Cp4DirectChainExecutor::run_attn_64h_local: invalid state";
                 return false;
             }
+            if (!kv_target.slot_valid(slot_id)) {
+                if (err != nullptr) *err = "Cp4DirectChainExecutor::run_attn_64h_local: slot_id out of bounds";
+                return false;
+            }
             if (layer_hint != nullptr) layer_hint->store(li, std::memory_order_relaxed);
             const uint32_t rank_pos0  = round.rank_start_pos(rank);
             const uint64_t row_bytes  = static_cast<uint64_t>(dims_.hc_mult) * dims_.hidden_size * 2ULL;
-            const uint64_t kv_pool    = (kv_target.pool_va != 0ULL) ? kv_target.pool_va : kv_target.cache_va;
+            const uint64_t kv_pool    = (kv_target.pool_va != 0ULL) ? kv_target.slot_pool_base_va(slot_id)
+                                                                    : kv_target.cache_va;
+            if (kv_pool == 0ULL) {
+                if (err != nullptr) *err = "Cp4DirectChainExecutor::run_attn_64h_local: invalid slot KV pool VA";
+                return false;
+            }
 
             for (const Cp4SliceSpan& sl : round.slices) {
                 const uint64_t x_slice_va    = x_res_va + static_cast<uint64_t>(sl.local_offset) * row_bytes;

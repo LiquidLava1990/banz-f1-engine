@@ -288,10 +288,10 @@ void test_env_and_bucket_controls() {
     set_test_env("BANZ_DSV41_DIRECT_DECODE_MAX_ROWS", "bad");
     CHECK(direct_decode_max_rows() == 96u, "invalid max_rows must default to 96");
 
-    for (uint32_t b : {6u, 8u, 24u, 48u, 64u, 72u, 96u}) {
+    for (uint32_t b : {6u, 8u, 12u, 16u, 24u, 48u, 64u, 72u, 96u}) {
         CHECK(is_direct_decode_bucket(b, 96u), "supported bucket rejected");
     }
-    for (uint32_t b : {0u, 1u, 2u, 4u, 12u, 16u, 32u, 128u}) {
+    for (uint32_t b : {0u, 1u, 2u, 4u, 32u, 128u}) {
         CHECK(!is_direct_decode_bucket(b, 96u), "unsupported bucket accepted");
     }
     CHECK(!is_direct_decode_bucket(64u, 48u), "bucket > max_rows must be rejected");
@@ -743,6 +743,7 @@ void test_b6_and_b96_chain_topology_and_execution() {
     const DirectDecodeDims dims{};
     DirectDecodeConfig     cfg{};
     cfg.enabled           = true;
+    cfg.use_pcie_tpc_io   = true; // CPU mock explicitly tests legacy DirectPcieFastArArena path
     cfg.max_rows          = 96u;
     cfg.dual_tile_comp_kv = false; // Standard unified tile (<= 16 ops/attn on every layer)
     cfg.use_3op_rmw_moe   = true;
@@ -1066,8 +1067,9 @@ void test_fail_closed_fallbacks() {
     // 6C: Active engine cleanly declines unsupported buckets, MTP, tree_meta, custom_rope, world != 4.
     {
         DirectDecodeConfig on_cfg{};
-        on_cfg.enabled  = true;
-        on_cfg.max_rows = 48u;
+        on_cfg.enabled         = true;
+        on_cfg.use_pcie_tpc_io = true; // CPU mock passes legacy far without roce_cb
+        on_cfg.max_rows        = 48u;
         DirectDecodeEngine eng;
         std::string err;
         CHECK(eng.init(on_cfg, dims, backend, kb, mb, layers, ws, far, {}, {6u}, &err), err.c_str());
@@ -1087,9 +1089,19 @@ void test_fail_closed_fallbacks() {
         auto r3 = base; r3.bucket_rows = 64u; r3.active_rows = 64u;
         check_declines(r3, "rows=64 (> max_rows=48) must decline");
         auto r4 = base; r4.has_tree_meta = true;
-        check_declines(r4, "tree_meta step must decline");
+        check_declines(r4, "tree_meta step without paged_attn must decline");
         auto r5 = base; r5.has_custom_rope_pos = true;
-        check_declines(r5, "custom_rope_pos step must decline");
+        CHECK(eng.can_handle_request(r5), "custom_rope_pos step with distinct kv_pos_va must be accepted");
+        {
+            auto ws_aliased = ws;
+            ws_aliased.kv_pos_va = ws_aliased.rope_pos_va;
+            DirectDecodeEngine eng_aliased;
+            std::string aerr;
+            CHECK(eng_aliased.init(on_cfg, dims, backend, kb, mb, layers, ws_aliased, far, {}, {6u}, &aerr),
+                  aerr.c_str());
+            CHECK(!eng_aliased.can_handle_request(r5),
+                  "custom_rope_pos step with aliased kv_pos_va must fail closed");
+        }
         auto r6 = base; r6.is_mtp_graph = true;
         check_declines(r6, "MTP graph step must decline");
         auto r7 = base; r7.world_size = 2u;
@@ -1361,8 +1373,9 @@ void check_b96_ring_layout(const DirectDecodeBucketState& bs, const DirectDecode
 void test_rmw_chunk_ring_and_warm_entries() {
     EngineFixture      fx;
     DirectDecodeConfig cfg{};
-    cfg.enabled  = true;
-    cfg.max_rows = 96u;
+    cfg.enabled         = true;
+    cfg.use_pcie_tpc_io = true; // CPU mock writes legacy PCIe mailbox words directly
+    cfg.max_rows        = 96u;
     const auto mb96 = make_synthetic_mme_bank(96u);
 
     PendingImageLog log;

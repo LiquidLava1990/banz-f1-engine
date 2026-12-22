@@ -98,11 +98,11 @@ MME_BATCH_ROWS_P7: Tuple[int, ...] = (
 )
 SHORTLIST_VOCAB_SIZE: int = 32768
 CANONICAL_KV_BLOCK_TOKENS: int = 128
-# 145 mapped kernels on disk, 4 diagnostic companions and 31 runner variants in kernels/src, plus 7 standalone kernels.
-ELF_CATALOG_TOTAL: int = 180
+# 164 mapped kernels on disk, 4 diagnostic companions and 31 runner variants in kernels/src, plus 7 standalone kernels.
+ELF_CATALOG_TOTAL: int = 199
 ELF_CATALOG_TOTAL_W16: int = 85
 ELF_CATALOG_TOTAL_W20: int = 98
-ELF_CATALOG_TOTAL_W23: int = 187
+ELF_CATALOG_TOTAL_W23: int = 206
 DEFAULT_TPC_KERNELS_DIR = REPO_ROOT / "tpc_kernels"
 
 # Standalone Direct-SCAL TPC-C kernels in tpc_kernels/.
@@ -305,6 +305,44 @@ OP_TO_KERNEL: Dict[str, Tuple[str, str]] = {
                           "Indexer FP8_143 MME prep kernel: Mode 0 Q quant + w_eff and Mode 1 paged K gather/quant"),
     "dsv41_idx_mme_reduce": ("banz_dsv41_idx_mme_reduce_f32.c",
                              "Indexer FP8_143 MME epilogue: ReLU * k_scale * w_eff head reduction + causal mask"),
+    "dsv41_idx_k_gather_bf16": ("banz_dsv41_idx_k_gather_bf16.c",
+                                "Indexer exact BF16 MME paged K gather and prefix-uniform candidate check"),
+    "dsv41_idx_mme_reduce_bf16": ("banz_dsv41_idx_mme_reduce_bf16.c",
+                                  "Indexer exact BF16 MME epilogue: ReLU * w_eff head reduction + causal mask"),
+    "dsv4_compact_b8_route": ("banz_dsv4_compact_b8_route_i32.c",
+                              "On-device CompactMoE route bucketing and slot_row mapping"),
+    "dsv4_compact_b8_moe_f8": ("banz_dsv4_compact_b8_moe_f8.c",
+                               "On-device CompactMoE 4D-strided FP4 unpack, 24-TPC SwiGLU, and direct scatter"),
+    "dsv4_mxfp4_repack_a2": ("banz_dsv4_mxfp4_repack_a2.c",
+                             "24-TPC in-place MXFP4 A2 weight repacker"),
+    "dsv4_mxfp4_unpack_sram_f8_a2": ("banz_dsv4_mxfp4_unpack_sram_f8_a2.c",
+                                     "A2-layout MXFP4 to per-channel FP8_143 SRAM unpacker"),
+    "dsv4_mxfp4_vmoe_a2_m0": ("banz_dsv4_mxfp4_vmoe_a2_m0.c",
+                              "Split A2 VMoE Mode 0 (gate+up+SwiGLU)"),
+    "dsv4_mxfp4_vmoe_a2_m1": ("banz_dsv4_mxfp4_vmoe_a2_m1.c",
+                              "Split A2 VMoE Mode 1 (down+weighted accumulate)"),
+    "dsv4_slice_shared_tp4": ("banz_dsv4_slice_shared_tp4.c",
+                              "TP4-sharded shared expert activation slicer"),
+    "qwen4_df2_conv_res_norm_f8": ("banz_qwen4_df2_conv_res_norm_f8_bf16.c",
+                                   "DFlash2 fused residual RMSNorm and FP8 quantization"),
+    "qwen4_df2_split_topk": ("banz_qwen4_df2_split_topk_bf16.c",
+                             "DFlash2 2D-grid fused split top-k draft kernel"),
+    "qwen4_embed_rep4_norm": ("banz_qwen4_embed_rep4_norm_bf16.c",
+                              "Qwen4 fused embedding replicate-4 and RMSNorm"),
+    "qwen4_gdn_tile4_cow_w2": ("banz_qwen4_gdn_tile4_cow_w2.c",
+                               "Qwen4 hoisted Tile4 CoW GDN recurrent state update"),
+    "qwen4_hc_gmean_f8sc": ("banz_qwen4_hc_gmean_f8sc_bf16.c",
+                            "Qwen4 fused hyper-connection group mean and FP8 scale"),
+    "qwen4_hc_mean_tap": ("banz_qwen4_hc_mean_tap_bf16.c",
+                          "Qwen4 fused hyper-connection mean with DFlash2 tap copy"),
+    "qwen4_moe_prep": ("banz_qwen4_moe_prep_bf16.c",
+                       "Qwen4 fused MoE route prep and dedup"),
+    "qwen4_ple_fuse": ("banz_qwen4_ple_fuse_bf16.c",
+                       "Qwen4 fused per-layer embedding helper"),
+    "qwen4_qsa_prep_kv": ("banz_qwen4_qsa_prep_kv_bf16.c",
+                          "Qwen4 fused QSA Q/K/V RoPE and INT4 KV prep"),
+    "qwen4_splitkv_int4_gated": ("banz_qwen4_splitkv_int4_gated_bf16.c",
+                                 "Qwen4 fused 1-pass gated INT4 split-KV attention"),
     "dsv4_moe_active_plan": ("banz_dsv4_moe_active_plan_i32.c",
                              "On-device zero-host-sync MoE active-expert compactor for decode batches"),
     "dsv4_mxfp4_vmoe": ("banz_dsv4_mxfp4_vmoe_bf16.c",

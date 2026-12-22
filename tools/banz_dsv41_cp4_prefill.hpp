@@ -155,21 +155,68 @@ inline uint32_t cp4_slice_rows() noexcept {
     return kCp4DefaultSliceRows;
 }
 
+// Per-rank maximum macro-chunk height Tp (`BANZ_DSV41_CP4_MAX_TP`, default 2048 -> 4 x 2048 = 8192 tokens/round).
+inline uint32_t cp4_max_tp_per_rank() noexcept {
+    const char* v = std::getenv("BANZ_DSV41_CP4_MAX_TP");
+    if (v == nullptr || v[0] == '\0' || v[0] < '0' || v[0] > '9') return kCp4DefaultMaxTp;
+    char* endp = nullptr;
+    const unsigned long parsed = std::strtoul(v, &endp, 10);
+    if (endp == v || *endp != '\0') return kCp4DefaultMaxTp;
+    const uint32_t clamped = static_cast<uint32_t>(std::clamp<unsigned long>(
+        parsed, kCp4ShardAlignTokens, kCp4MaxTpPerRank));
+    return (clamped / kCp4ShardAlignTokens) * kCp4ShardAlignTokens;
+}
+
+// Load-balanced zig-zag causal interval assignment (`BANZ_DSV41_CP4_ZIGZAG`, default 0; "1" assigns rank r
+// to balanced early/late halves {chunk r, chunk (7 - r)} so all 4 ranks share identical average causal depth).
+inline bool cp4_zigzag_on() noexcept {
+    const char* v = std::getenv("BANZ_DSV41_CP4_ZIGZAG");
+    return v != nullptr && std::strcmp(v, "1") == 0;
+}
+
+// Tight 512-slot indexer rounding above 2048 slots (`BANZ_DSV41_CP4_TIGHT_IDX_SLOTS`, default 0; "1" avoids
+// power-of-2 blowup on rank 2 at 3072 -> 4096 and 6144 -> 8192 while staying on the 128-slot kernel grid).
+inline bool cp4_tight_idx_slots_on() noexcept {
+    const char* v = std::getenv("BANZ_DSV41_CP4_TIGHT_IDX_SLOTS");
+    return v != nullptr && std::strcmp(v, "1") == 0;
+}
+
+// Computes the largest safe per-rank Tp (multiple of 64) that fits the requested cap, largest row bucket,
+// and window-ring headroom without wrapping the trailing `sliding_window` causal prefix.
+// With `max_bucket >= 2048` and `window_ring_rows >= 2176`, returns full `2048` (4 x 2048 = 8192 macro-chunk).
+inline constexpr uint32_t resolve_cp4_max_tp_per_rank(uint32_t requested_max_tp,
+                                                      uint32_t max_bucket,
+                                                      uint32_t window_ring_rows,
+                                                      uint32_t sliding_window = 128u) noexcept {
+    if (window_ring_rows <= sliding_window) return 0u;
+    const uint32_t ring_room = window_ring_rows - sliding_window;
+    const uint32_t cap = std::min<uint32_t>(
+        std::min<uint32_t>(requested_max_tp, kCp4MaxTpPerRank),
+        std::min<uint32_t>(max_bucket, ring_room));
+    const uint32_t aligned = (cap / kCp4ShardAlignTokens) * kCp4ShardAlignTokens;
+    return (aligned >= kCp4ShardAlignTokens) ? aligned : 0u;
+}
+
 struct Cp4Config {
-    bool     enabled                  = false;
-    uint32_t min_tokens               = kCp4DefaultMinTokens;
-    uint32_t slice_rows               = kCp4DefaultSliceRows;
-    uint32_t max_tp_per_rank          = kCp4DefaultMaxTp;
-    uint32_t win_tail_rows            = kCp4DefaultWinTailRows;
-    uint64_t hbm_safety_margin_bytes  = kCp4DefaultHbmSafetyB;
+    bool     enabled                   = false;
+    uint32_t min_tokens                = kCp4DefaultMinTokens;
+    uint32_t slice_rows                = kCp4DefaultSliceRows;
+    uint32_t max_tp_per_rank           = kCp4DefaultMaxTp;
+    uint32_t win_tail_rows             = kCp4DefaultWinTailRows;
+    uint64_t hbm_safety_margin_bytes   = kCp4DefaultHbmSafetyB;
     bool     shared_weights_replicated = true; // True in banz-f1 TP4 packs (0 B extra shared-expert gather)
-    bool     attn_oa_fp8              = true;  // Gather attn_o_a_proj in FP8_143 (keeps Cp4WeightBank <= 3.32 GiB)
+    bool     attn_oa_fp8               = true; // Gather attn_o_a_proj in FP8_143 (keeps Cp4WeightBank <= 3.32 GiB)
+    bool     zigzag_causal             = false; // Balanced {chunk r, chunk 7-r} causal assignment
+    bool     tight_idx_slots           = false; // 512-slot rounding above 2048 in plan_cp4_index_scores
 
     static Cp4Config from_env() noexcept {
         Cp4Config c{};
-        c.enabled    = cp4_prefill_on();
-        c.min_tokens = cp4_min_tokens();
-        c.slice_rows = cp4_slice_rows();
+        c.enabled         = cp4_prefill_on();
+        c.min_tokens      = cp4_min_tokens();
+        c.slice_rows      = cp4_slice_rows();
+        c.max_tp_per_rank = cp4_max_tp_per_rank();
+        c.zigzag_causal   = cp4_zigzag_on();
+        c.tight_idx_slots = cp4_tight_idx_slots_on();
         return c;
     }
 };
@@ -399,6 +446,18 @@ struct Cp4SliceSpan {
     uint32_t padded_rows  = 0u; // MME-aligned slice height (multiple of 64/128)
 };
 
+enum class Cp4ShardLayout : uint8_t {
+    kContiguous = 0u, // Rank r owns one contiguous span [r * Tp .. (r + 1) * Tp)
+    kZigZag     = 1u, // Rank r owns two balanced halves {chunk r, chunk (7 - r)} of size Tp / 2
+};
+
+struct Cp4TokenInterval {
+    uint32_t batch_offset = 0u; // Offset in input BatchRow array
+    uint32_t start_pos    = 0u; // Global sequence start position (always even)
+    uint32_t count        = 0u; // Token count (exact multiple of 64)
+    uint32_t chunk_id     = 0u; // Contiguous: r in [0..3]; ZigZag: c in [0..7]
+};
+
 struct Cp4RoundSpan {
     uint32_t                  batch_start_idx        = 0u; // Index in input BatchRow array
     uint32_t                  start_pos              = 0u; // Always even (ratio-2 compressor alignment)
@@ -406,15 +465,90 @@ struct Cp4RoundSpan {
     uint32_t                  tp_per_rank            = 0u; // Exact multiple of 64, <= max_tp_per_rank
     uint32_t                  tp_padded              = 0u; // Padded to multiple of 128 for MME alignment
     uint32_t                  slice_rows             = kCp4DefaultSliceRows;
+    Cp4ShardLayout            layout                 = Cp4ShardLayout::kContiguous;
     bool                      compute_logits_on_last = false;
     bool                      capture_mtp_taps       = false;
     std::vector<Cp4SliceSpan> slices;
 
+    bool is_zigzag() const noexcept {
+        return layout == Cp4ShardLayout::kZigZag && tp_per_rank >= 2u * kCp4ShardAlignTokens &&
+               (tp_per_rank % (2u * kCp4ShardAlignTokens)) == 0u;
+    }
+    uint32_t interval_count() const noexcept {
+        return is_zigzag() ? 2u : 1u;
+    }
+    Cp4TokenInterval rank_interval(uint32_t rank, uint32_t half_idx = 0u) const noexcept {
+        if (!is_zigzag()) {
+            return Cp4TokenInterval{
+                batch_start_idx + rank * tp_per_rank,
+                start_pos + rank * tp_per_rank,
+                tp_per_rank,
+                rank,
+            };
+        }
+        const uint32_t half_tp  = tp_per_rank / 2u;
+        const uint32_t chunk_id = (half_idx == 0u) ? rank : ((2u * kCp4WorldSize - 1u) - rank);
+        return Cp4TokenInterval{
+            batch_start_idx + chunk_id * half_tp,
+            start_pos + chunk_id * half_tp,
+            half_tp,
+            chunk_id,
+        };
+    }
     uint32_t rank_start_pos(uint32_t rank) const noexcept {
-        return start_pos + rank * tp_per_rank;
+        return rank_interval(rank, 0u).start_pos;
     }
     uint32_t rank_batch_offset(uint32_t rank) const noexcept {
-        return batch_start_idx + rank * tp_per_rank;
+        return rank_interval(rank, 0u).batch_offset;
+    }
+    // Exclusive upper bound on global sequence positions owned by `rank`.
+    uint32_t rank_max_pos_excl(uint32_t rank) const noexcept {
+        const Cp4TokenInterval last_iv = rank_interval(rank, interval_count() - 1u);
+        return last_iv.start_pos + last_iv.count;
+    }
+    // Maps a rank-local token index `j in [0 .. tp_per_rank)` to its exact global sequence position.
+    uint32_t local_to_global_pos(uint32_t rank, uint32_t local_idx) const noexcept {
+        if (!is_zigzag()) return start_pos + rank * tp_per_rank + local_idx;
+        const uint32_t half_tp = tp_per_rank / 2u;
+        const uint32_t half_i  = (local_idx < half_tp) ? 0u : 1u;
+        const uint32_t off     = (half_i == 0u) ? local_idx : (local_idx - half_tp);
+        return rank_interval(rank, half_i).start_pos + off;
+    }
+    // Maps a rank-local token index `j in [0 .. tp_per_rank)` to its exact input `BatchRow` index.
+    uint32_t local_to_batch_idx(uint32_t rank, uint32_t local_idx) const noexcept {
+        if (!is_zigzag()) return batch_start_idx + rank * tp_per_rank + local_idx;
+        const uint32_t half_tp = tp_per_rank / 2u;
+        const uint32_t half_i  = (local_idx < half_tp) ? 0u : 1u;
+        const uint32_t off     = (half_i == 0u) ? local_idx : (local_idx - half_tp);
+        return rank_interval(rank, half_i).batch_offset + off;
+    }
+    // Rank owning the chronologically final token of the round (and final window ring / ratio-2 tail state).
+    uint32_t last_token_owner_rank() const noexcept {
+        return is_zigzag() ? 0u : (kCp4WorldSize - 1u);
+    }
+    uint32_t tail_owner_rank() const noexcept {
+        return last_token_owner_rank();
+    }
+    // Rank owning chronological chunk `chunk_id` (0..3 contiguous, 0..7 zig-zag) and which half (0 or 1) it sits in.
+    uint32_t chunk_owner_rank(uint32_t chunk_id) const noexcept {
+        if (!is_zigzag()) return chunk_id;
+        return (chunk_id < kCp4WorldSize) ? chunk_id : ((2u * kCp4WorldSize - 1u) - chunk_id);
+    }
+    uint32_t chunk_local_half(uint32_t chunk_id) const noexcept {
+        return (is_zigzag() && chunk_id >= kCp4WorldSize) ? 1u : 0u;
+    }
+    // Exact average causal key length `(pos + 1)` across all tokens owned by `rank` (1.00x balanced under ZigZag).
+    double rank_avg_causal_len(uint32_t rank) const noexcept {
+        if (tp_per_rank == 0u) return 0.0;
+        double sum = 0.0;
+        const uint32_t n_iv = interval_count();
+        for (uint32_t h = 0u; h < n_iv; ++h) {
+            const Cp4TokenInterval iv = rank_interval(rank, h);
+            const double first_len = static_cast<double>(iv.start_pos) + 1.0;
+            const double last_len  = static_cast<double>(iv.start_pos + iv.count);
+            sum += 0.5 * (first_len + last_len) * static_cast<double>(iv.count);
+        }
+        return sum / static_cast<double>(tp_per_rank);
     }
 };
 
@@ -544,6 +678,10 @@ inline Cp4SplitPlan plan_cp4_prefill(const Cp4Config& cfg,
         rs.tp_per_rank            = tp;
         rs.tp_padded              = tp_pad;
         rs.slice_rows             = slice_r;
+        rs.layout                 = (cfg.zigzag_causal && tp >= 2u * std::max<uint32_t>(kCp4ShardAlignTokens, 128u) &&
+                                     (tp % (2u * kCp4ShardAlignTokens)) == 0u)
+                                        ? Cp4ShardLayout::kZigZag
+                                        : Cp4ShardLayout::kContiguous;
         rs.compute_logits_on_last = is_last_round && (tail_cnt == 0u) && final_wants_logits;
         rs.capture_mtp_taps       = is_last_round && mtp_enabled && (tail_cnt < cfg.win_tail_rows);
 
@@ -623,13 +761,30 @@ struct Cp4LayerWeightView {
 // Reusable 4-rank host thread synchronization & unanimous consensus mesh (keyed by session Config*).
 class Cp4MeshSync {
 public:
-    explicit Cp4MeshSync(uint32_t world = kCp4WorldSize) noexcept : world_(world) {}
+    explicit Cp4MeshSync(uint32_t world = kCp4WorldSize, uint64_t timeout_ms = 20000ULL) noexcept
+        : world_(world), timeout_ms_(timeout_ms) {}
 
     uint32_t world_size() const noexcept { return world_; }
 
+    void set_timeout_ms(uint64_t timeout_ms) noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        timeout_ms_ = (timeout_ms > 0ULL) ? timeout_ms : 1ULL;
+    }
+
+    bool is_aborted() const noexcept {
+        std::lock_guard<std::mutex> lk(mu_);
+        return aborted_;
+    }
+
     // Unanimous 4-rank barrier: returns true iff every rank passed `local_ok == true`.
-    bool barrier_all_ok(uint32_t /*rank*/, bool local_ok, std::string* err = nullptr) {
+    bool barrier_all_ok(uint32_t rank, bool local_ok, std::string* err = nullptr) {
         std::unique_lock<std::mutex> lk(mu_);
+        if (rank >= world_) {
+            aborted_ = true;
+            cv_.notify_all();
+            if (err != nullptr && err->empty()) *err = "Cp4MeshSync: invalid rank";
+            return false;
+        }
         if (aborted_) {
             if (err != nullptr && err->empty()) *err = "Cp4MeshSync: aborted by peer rank";
             return false;
@@ -643,10 +798,13 @@ public:
             ++gen_;
             cv_.notify_all();
         } else {
-            if (!cv_.wait_for(lk, std::chrono::seconds(20), [&]() { return gen_ != gen || aborted_; })) {
+            const auto dur = std::chrono::milliseconds(timeout_ms_);
+            if (!cv_.wait_for(lk, dur, [&]() { return gen_ != gen || aborted_; })) {
                 aborted_ = true;
                 cv_.notify_all();
-                if (err != nullptr && err->empty()) *err = "Cp4MeshSync: barrier_all_ok timeout (20s)";
+                if (err != nullptr && err->empty()) {
+                    *err = "Cp4MeshSync: barrier_all_ok timeout (" + std::to_string(timeout_ms_) + " ms)";
+                }
                 return false;
             }
             if (aborted_ && gen_ == gen) {
@@ -660,27 +818,58 @@ public:
         return last_ok_;
     }
 
-    // Exchanges one 64-bit value (e.g. device VA) across all `world_` ranks synchronously.
-    std::array<uint64_t, kCp4WorldSize> exchange_u64(uint32_t rank, uint64_t val) {
+    // Checked 64-bit value exchange across all `world_` ranks: returns false on abort or timeout so callers
+    // never dereference zeroed peer VAs into a local copy or RDMA write.
+    bool exchange_u64_checked(uint32_t rank,
+                              uint64_t val,
+                              std::array<uint64_t, kCp4WorldSize>& out,
+                              std::string* err = nullptr) {
+        out.fill(0ULL);
         std::unique_lock<std::mutex> lk(mu_);
-        if (aborted_) return ex_snapshot_;
+        if (rank >= world_ || rank >= kCp4WorldSize) {
+            aborted_ = true;
+            cv_.notify_all();
+            if (err != nullptr && err->empty()) *err = "Cp4MeshSync::exchange_u64_checked: invalid rank";
+            return false;
+        }
+        if (aborted_) {
+            if (err != nullptr && err->empty()) *err = "Cp4MeshSync::exchange_u64_checked: aborted by peer rank";
+            return false;
+        }
         const uint64_t gen = ex_gen_;
-        if (rank < kCp4WorldSize) ex_vals_[rank] = val;
+        ex_vals_[rank] = val;
         if (++ex_arrived_ == world_) {
             ex_snapshot_ = ex_vals_;
             ex_arrived_  = 0u;
             ++ex_gen_;
             cv_.notify_all();
         } else {
-            if (!cv_.wait_for(lk, std::chrono::seconds(20), [&]() { return ex_gen_ != gen || aborted_; })) {
+            const auto dur = std::chrono::milliseconds(timeout_ms_);
+            if (!cv_.wait_for(lk, dur, [&]() { return ex_gen_ != gen || aborted_; })) {
                 aborted_ = true;
                 cv_.notify_all();
-                std::fprintf(stderr, "[CP4_ERR] rank=%u Cp4MeshSync::exchange_u64 timeout (20s)\n", rank);
+                std::fprintf(stderr, "[CP4_ERR] rank=%u Cp4MeshSync::exchange_u64 timeout (%llu ms)\n",
+                             rank, static_cast<unsigned long long>(timeout_ms_));
                 std::fflush(stderr);
-                return std::array<uint64_t, kCp4WorldSize>{};
+                if (err != nullptr && err->empty()) {
+                    *err = "Cp4MeshSync::exchange_u64 timeout (" + std::to_string(timeout_ms_) + " ms)";
+                }
+                return false;
+            }
+            if (aborted_ && ex_gen_ == gen) {
+                if (err != nullptr && err->empty()) *err = "Cp4MeshSync::exchange_u64 aborted while waiting";
+                return false;
             }
         }
-        return ex_snapshot_;
+        out = ex_snapshot_;
+        return true;
+    }
+
+    // Exchanges one 64-bit value (e.g. device VA) across all `world_` ranks synchronously.
+    std::array<uint64_t, kCp4WorldSize> exchange_u64(uint32_t rank, uint64_t val) {
+        std::array<uint64_t, kCp4WorldSize> snap{};
+        (void)exchange_u64_checked(rank, val, snap, nullptr);
+        return snap;
     }
 
     void abort() noexcept {
@@ -695,25 +884,80 @@ public:
         arrived_    = 0u;
         ex_arrived_ = 0u;
         phase_ok_   = true;
+        last_ok_    = true;
+        ex_vals_.fill(0ULL);
+        ex_snapshot_.fill(0ULL);
+    }
+
+    // 4-rank coordinated rendezvous that clears any prior aborted state before a new CP4 prefill call.
+    bool sync_clear_abort(uint32_t rank, std::string* err = nullptr) {
+        std::unique_lock<std::mutex> lk(mu_);
+        if (rank >= world_) {
+            if (err != nullptr && err->empty()) *err = "Cp4MeshSync::sync_clear_abort: invalid rank";
+            return false;
+        }
+        const uint64_t cgen = clear_gen_;
+        if (++clear_arrived_ == world_) {
+            aborted_       = false;
+            arrived_       = 0u;
+            ex_arrived_    = 0u;
+            phase_ok_      = true;
+            last_ok_       = true;
+            ex_vals_.fill(0ULL);
+            ex_snapshot_.fill(0ULL);
+            clear_arrived_ = 0u;
+            ++clear_gen_;
+            cv_.notify_all();
+            return true;
+        }
+        const auto dur = std::chrono::milliseconds(timeout_ms_);
+        if (!cv_.wait_for(lk, dur, [&]() { return clear_gen_ != cgen; })) {
+            clear_arrived_ = 0u;
+            ++clear_gen_;
+            aborted_ = true;
+            cv_.notify_all();
+            if (err != nullptr && err->empty()) {
+                *err = "Cp4MeshSync::sync_clear_abort timeout (" + std::to_string(timeout_ms_) + " ms)";
+            }
+            return false;
+        }
+        return !aborted_;
+    }
+
+    // Checked broadcast of one 64-bit value from `root` to all ranks synchronously.
+    bool broadcast_u64_checked(uint32_t rank, uint32_t root, uint64_t val, uint64_t& out, std::string* err = nullptr) {
+        out = 0ULL;
+        std::array<uint64_t, kCp4WorldSize> all{};
+        if (!exchange_u64_checked(rank, val, all, err)) return false;
+        if (root >= world_ || root >= kCp4WorldSize) {
+            if (err != nullptr && err->empty()) *err = "Cp4MeshSync::broadcast_u64_checked: invalid root";
+            return false;
+        }
+        out = all[root];
+        return true;
     }
 
     // Broadcasts one 64-bit value from `root` to all ranks synchronously.
     uint64_t broadcast_u64(uint32_t rank, uint32_t root, uint64_t val) {
-        const auto all = exchange_u64(rank, val);
-        return (root < kCp4WorldSize) ? all[root] : 0ULL;
+        uint64_t out = 0ULL;
+        (void)broadcast_u64_checked(rank, root, val, out, nullptr);
+        return out;
     }
 
 private:
-    uint32_t                            world_ = kCp4WorldSize;
-    std::mutex                          mu_;
+    uint32_t                            world_      = kCp4WorldSize;
+    uint64_t                            timeout_ms_ = 20000ULL;
+    mutable std::mutex                  mu_;
     std::condition_variable             cv_;
     uint32_t                            arrived_    = 0u;
     uint64_t                            gen_        = 0ULL;
     bool                                phase_ok_   = true;
     bool                                last_ok_    = true;
-    uint32_t                            ex_arrived_ = 0u;
-    uint64_t                            ex_gen_     = 0ULL;
-    bool                                aborted_    = false;
+    uint32_t                            ex_arrived_    = 0u;
+    uint64_t                            ex_gen_        = 0ULL;
+    uint32_t                            clear_arrived_ = 0u;
+    uint64_t                            clear_gen_     = 0ULL;
+    bool                                aborted_       = false;
     std::array<uint64_t, kCp4WorldSize> ex_vals_{};
     std::array<uint64_t, kCp4WorldSize> ex_snapshot_{};
 };
@@ -1069,29 +1313,65 @@ struct Cp4WeightBank {
 
 // Exact descriptor of one layer's TP4 KV & Indexer views (populated directly from `r.views` and `r.pool`).
 struct Cp4LayerKvTarget {
-    int32_t              layer              = -1;
-    int32_t              kv_source          = -1;
-    uint32_t             kv_row             = 512u;
-    uint32_t             window             = 128u;
-    uint32_t             ring               = 128u;
-    uint32_t             ratio              = 0u;   // >0 only on KV-source layers (L2/L8/L14=2, L20=1)
-    uint32_t             read_ratio         = 0u;
-    uint32_t             pool_rows_per_slot = 0u;   // r.pool.rows
-    uint32_t             kv_block_tokens    = 128u; // ge::kDsv41KvBlockTokens
-    uint64_t             pool_va            = 0ULL; // r.views.kv[i].pool_va
-    uint64_t             cache_va           = 0ULL; // r.views.kv[i].cache_va (slot 0 window ring)
-    std::vector<int32_t> write_block_table;         // r.pool.write[i] (slot 0 physical block IDs)
-    // Indexer key pool (populated on KV-source layers where x.key_source == x.layer):
-    uint32_t             idx_head_dim       = 128u;
+    int32_t              layer               = -1;
+    int32_t              kv_source           = -1;
+    uint32_t             kv_row              = 512u;
+    uint32_t             window              = 128u;
+    uint32_t             ring                = 128u;
+    uint32_t             ratio               = 0u;   // >0 only on KV-source layers (L2/L8/L14=2, L20=1)
+    uint32_t             read_ratio          = 0u;
+    uint32_t             pool_rows_per_slot  = 0u;   // Per-slot row stride `r.pool.rows` (NEVER `slots * r.pool.rows`)
+    uint32_t             kv_block_tokens     = 128u; // ge::kDsv41KvBlockTokens
+    uint64_t             pool_va             = 0ULL; // r.views.kv[i].pool_va (slot 0 base)
+    uint64_t             cache_va            = 0ULL; // r.views.kv[i].cache_va (slot 0 window ring)
+    std::vector<int32_t> write_block_table;          // r.pool.write[i] (slot 0 physical block IDs)
+    // Indexer key pool (populated on KV-source layers and inherited by L24/L28/L32/L36 via `idx_key_source`):
+    uint32_t             idx_head_dim        = 128u;
     uint32_t             idx_blocks_per_slot = 0u;
-    uint64_t             idx_keys_va        = 0ULL; // r.views.indexer[k].keys_va
+    uint64_t             idx_keys_va         = 0ULL; // r.views.indexer[k].keys_va (slot 0 base)
     // Compressor tails (populated on ratio-2 KV-source layers):
-    uint32_t             tail_ring          = 0u;
-    uint64_t             kv_state_va        = 0ULL;
-    uint64_t             score_state_va     = 0ULL;
+    uint32_t             tail_ring           = 0u;
+    uint64_t             kv_state_va         = 0ULL;
+    uint64_t             score_state_va      = 0ULL;
+    // Multi-slot bounds & inherited index key metadata (0 / -1 preserve backwards compatibility):
+    uint32_t             max_slots           = 0u;   // >0 enforces `slot_id < max_slots` fail-closed
+    int32_t              idx_key_source      = -1;   // KV-source layer owning this layer's index key pool
+    uint32_t             idx_ratio           = 0u;   // Index key ratio (>0 on all 8 index-source layers; 0 falls back to `ratio`)
+
+    // Normalizes `DenseKvVa::pool_rows` (which `dw::page_slots` scales by `slots`) into per-slot rows.
+    static constexpr uint32_t per_slot_pool_rows(uint32_t view_pool_rows, uint32_t view_slots) noexcept {
+        return (view_slots > 1u) ? (view_pool_rows / view_slots) : view_pool_rows;
+    }
+
+    bool slot_valid(uint32_t slot_id) const noexcept {
+        return (max_slots == 0u) || (slot_id < max_slots);
+    }
+
+    uint32_t effective_idx_ratio() const noexcept {
+        return (idx_ratio > 0u) ? idx_ratio : ratio;
+    }
+
+    // Total index key rows allocated per chat slot (covers both KV-source layers and L24/L28/L32/L36 readers).
+    uint32_t index_key_rows_per_slot() const noexcept {
+        const uint32_t r = effective_idx_ratio();
+        if (r == 0u || idx_keys_va == 0ULL || idx_blocks_per_slot == 0u || kv_block_tokens == 0u ||
+            (kv_block_tokens % r) != 0u) {
+            return 0u;
+        }
+        return idx_blocks_per_slot * (kv_block_tokens / r);
+    }
+
+    // Base VA of `slot_id`'s KV pool slice (used by direct-chain attention for multi-slot offset binding).
+    uint64_t slot_pool_base_va(uint32_t slot_id) const noexcept {
+        if (pool_va == 0ULL || kv_row == 0u || !slot_valid(slot_id)) return 0ULL;
+        if (slot_id > 0u && pool_rows_per_slot == 0u) return 0ULL;
+        return pool_va + uint64_t(slot_id) * uint64_t(pool_rows_per_slot) * uint64_t(kv_row) * 2ULL;
+    }
 
     // Exact HBM byte VA of window ring row for `(slot_id, pos)` matching `dsv41_views.cpp::ring_view`.
     uint64_t window_ring_row_va(uint32_t slot_id, uint32_t pos) const noexcept {
+        if (cache_va == 0ULL || ring == 0u || kv_row == 0u || !slot_valid(slot_id)) return 0ULL;
+        if (slot_id > 0u && pool_rows_per_slot == 0u) return 0ULL;
         const uint64_t slot_off = uint64_t(slot_id) * uint64_t(pool_rows_per_slot) * uint64_t(kv_row) * 2ULL;
         const uint64_t row_off  = uint64_t(pos % ring) * uint64_t(kv_row) * 2ULL;
         return cache_va + slot_off + row_off;
@@ -1099,10 +1379,17 @@ struct Cp4LayerKvTarget {
 
     // Exact HBM byte VA of compressed KV row `ci = pos / ratio` matching `dsv41_views.cpp::kv_write_views`.
     uint64_t compressed_kv_row_va(uint32_t slot_id, uint32_t comp_idx) const noexcept {
-        if (ratio == 0u || kv_block_tokens == 0u || write_block_table.empty()) return 0ULL;
+        if (pool_va == 0ULL || ratio == 0u || kv_block_tokens == 0u || (kv_block_tokens % ratio) != 0u ||
+            kv_row == 0u || write_block_table.empty() || !slot_valid(slot_id)) {
+            return 0ULL;
+        }
         const uint32_t block_rows = kv_block_tokens / ratio;
-        const uint32_t lb         = comp_idx / block_rows;
-        const uint32_t in_blk     = comp_idx % block_rows;
+        if (block_rows == 0u) return 0ULL;
+        if (slot_id > 0u && (pool_rows_per_slot == 0u || (pool_rows_per_slot % block_rows) != 0u)) {
+            return 0ULL;
+        }
+        const uint32_t lb     = comp_idx / block_rows;
+        const uint32_t in_blk = comp_idx % block_rows;
         if (lb >= write_block_table.size() || write_block_table[lb] < 0) return 0ULL;
         const uint64_t phys_blk =
             static_cast<uint64_t>(write_block_table[lb]) +
@@ -1111,21 +1398,29 @@ struct Cp4LayerKvTarget {
     }
 
     // Exact HBM byte VA of indexer key row `ci = pos / ratio` matching `dsv41_views.cpp::key_views`.
+    // Bounds-checked against `slot_rows` so `slot_id` can never overflow into `slot_id + 1`.
     uint64_t index_key_row_va(uint32_t slot_id, uint32_t comp_idx) const noexcept {
-        if (ratio == 0u || idx_keys_va == 0ULL || idx_blocks_per_slot == 0u) return 0ULL;
-        const uint32_t block_rows = kv_block_tokens / ratio;
+        const uint32_t r = effective_idx_ratio();
+        if (r == 0u || idx_keys_va == 0ULL || idx_blocks_per_slot == 0u || kv_block_tokens == 0u ||
+            (kv_block_tokens % r) != 0u || idx_head_dim == 0u || !slot_valid(slot_id)) {
+            return 0ULL;
+        }
+        const uint32_t block_rows = kv_block_tokens / r;
         const uint64_t slot_rows  = uint64_t(idx_blocks_per_slot) * uint64_t(block_rows);
+        if (uint64_t(comp_idx) >= slot_rows) return 0ULL;
         return idx_keys_va + (uint64_t(slot_id) * slot_rows + uint64_t(comp_idx)) * uint64_t(idx_head_dim) * 2ULL;
     }
 
     // Exact HBM byte VA of compressor tail state slice for `slot_id`.
     uint64_t kv_state_slot_va(uint32_t slot_id) const noexcept {
-        return (kv_state_va == 0ULL) ? 0ULL
-                                     : (kv_state_va + uint64_t(slot_id) * uint64_t(tail_ring) * uint64_t(kv_row) * sizeof(float));
+        if (kv_state_va == 0ULL || kv_row == 0u || !slot_valid(slot_id)) return 0ULL;
+        if (slot_id > 0u && tail_ring == 0u) return 0ULL;
+        return kv_state_va + uint64_t(slot_id) * uint64_t(tail_ring) * uint64_t(kv_row) * sizeof(float);
     }
     uint64_t score_state_slot_va(uint32_t slot_id) const noexcept {
-        return (score_state_va == 0ULL) ? 0ULL
-                                        : (score_state_va + uint64_t(slot_id) * uint64_t(tail_ring) * uint64_t(kv_row) * sizeof(float));
+        if (score_state_va == 0ULL || kv_row == 0u || !slot_valid(slot_id)) return 0ULL;
+        if (slot_id > 0u && tail_ring == 0u) return 0ULL;
+        return score_state_va + uint64_t(slot_id) * uint64_t(tail_ring) * uint64_t(kv_row) * sizeof(float);
     }
 };
 
@@ -1133,17 +1428,19 @@ struct Cp4LayerKvTarget {
 
 // What a rank's indexer score launch reads from the bucket plan and the scratch pool.
 struct Cp4IndexScoreInputs {
-    uint32_t pos_beg           = 0u;    // First position of this rank's rows
-    uint32_t tp_per_rank       = 0u;    // Real rows of this rank
-    uint32_t bucket_rows       = 0u;    // Launch rows R of the bucket plan
-    uint32_t ratio             = 1u;    // Compress ratio of the layer's keys
-    bool     use_cand          = false; // The layer scores the candidate blocks of the candidate source
-    uint32_t cand_blocks       = 0u;    // Candidate blocks a row (MC)
-    uint32_t full_slots        = 0u;    // Score slots S the bucket plan compiled (its reach, on the 128 grid)
-    uint64_t pool_base_va      = 0ULL;  // Scratch pool the 4 head-shard score planes sit in
-    uint64_t pool_cap_bytes    = 0ULL;
-    uint32_t key_rows_per_slot = 0u;    // Index key rows one chat slot holds (0: not checked)
-    uint32_t tpc_cores         = 24u;
+    uint32_t pos_beg               = 0u;    // First position of this rank's rows
+    uint32_t tp_per_rank           = 0u;    // Real rows of this rank
+    uint32_t bucket_rows           = 0u;    // Launch rows R of the bucket plan
+    uint32_t ratio                 = 1u;    // Compress ratio of the layer's keys
+    bool     use_cand              = false; // The layer scores the candidate blocks of the candidate source
+    uint32_t cand_blocks           = 0u;    // Candidate blocks a row (MC)
+    uint32_t full_slots            = 0u;    // Score slots S the bucket plan compiled (its reach, on the 128 grid)
+    uint64_t pool_base_va          = 0ULL;  // Scratch pool the 4 head-shard score planes sit in
+    uint64_t pool_cap_bytes        = 0ULL;
+    uint32_t key_rows_per_slot     = 0u;    // Index key rows one chat slot holds (0: not checked)
+    uint32_t tpc_cores             = 24u;
+    bool     tight_512_slots       = false; // When true, rounds >2048 slots to 512-slot multiples (matches TP4)
+    uint32_t max_pos_excl_override = 0u;    // Optional explicit exclusive max pos (used for zig-zag ranks)
 };
 
 // The launch geometry of the 4 head-shard score planes `[s_act, R]` BF16 and of `banz_dsv41_idx_score_bf16`.
@@ -1152,7 +1449,7 @@ struct Cp4IndexScorePlan {
     std::string                         why;
     uint32_t                            max_comp    = 0u; // Compressed rows the rank's last position reaches
     uint32_t                            need_slots  = 0u; // Score slots that reach needs
-    uint32_t                            s_act       = 0u; // Slots launched: need_slots rounded up to 128 * 2^k
+    uint32_t                            s_act       = 0u; // Slots launched: rounded up on the 128-slot kernel grid
     uint64_t                            shard_bytes = 0ULL;
     std::array<uint64_t, kCp4WorldSize> slot_va{};
     uint32_t                            grid0 = 0u, grid1 = 0u, box0 = 0u, box1 = 0u;
@@ -1173,10 +1470,17 @@ inline Cp4IndexScorePlan plan_cp4_index_scores(const Cp4IndexScoreInputs& in) {
     if (in.full_slots == 0u || (in.full_slots % 128u) != 0u) {
         return fail("cp4 idx: the bucket's score slots are not a positive multiple of 128");
     }
-    const uint32_t max_pos = in.pos_beg + in.tp_per_rank;
-    p.max_comp             = cp4_ceil_div_u32(max_pos, in.ratio);
-    const uint32_t blocks  = cp4_ceil_div_u32(p.max_comp, 8u);
-    p.need_slots           = in.use_cand ? (8u * std::min(blocks, in.cand_blocks)) : p.max_comp;
+    if (in.max_pos_excl_override == 0u &&
+        in.tp_per_rank > (std::numeric_limits<uint32_t>::max() - in.pos_beg)) {
+        return fail("cp4 idx: rank position range overflows uint32");
+    }
+    const uint32_t max_pos = (in.max_pos_excl_override > 0u) ? in.max_pos_excl_override : (in.pos_beg + in.tp_per_rank);
+    if (max_pos < in.pos_beg) {
+        return fail("cp4 idx: max_pos_excl_override precedes pos_beg");
+    }
+    p.max_comp            = cp4_ceil_div_u32(max_pos, in.ratio);
+    const uint32_t blocks = cp4_ceil_div_u32(p.max_comp, 8u);
+    p.need_slots          = in.use_cand ? (8u * std::min(blocks, in.cand_blocks)) : p.max_comp;
     if (p.need_slots > in.full_slots) {
         return fail("cp4 idx: positions up to " + std::to_string(max_pos) + " need " + std::to_string(p.need_slots) +
                     " score slots, the bucket plan compiled " + std::to_string(in.full_slots));
@@ -1185,9 +1489,19 @@ inline Cp4IndexScorePlan plan_cp4_index_scores(const Cp4IndexScoreInputs& in) {
         return fail("cp4 idx: " + std::to_string(p.max_comp) + " compressed rows pass the index key pool's " +
                     std::to_string(in.key_rows_per_slot) + " rows a slot");
     }
-    p.s_act = 128u;
-    while (p.s_act < p.need_slots && p.s_act < in.full_slots) p.s_act <<= 1u;
-    p.s_act       = std::min(p.s_act, in.full_slots);
+    if (in.tight_512_slots && p.need_slots > 2048u) {
+        p.s_act = std::min<uint32_t>(cp4_align_up_u32(p.need_slots, 512u), in.full_slots);
+    } else {
+        p.s_act = 128u;
+        while (p.s_act < p.need_slots && p.s_act < in.full_slots &&
+               p.s_act <= (std::numeric_limits<uint32_t>::max() >> 1u)) {
+            p.s_act <<= 1u;
+        }
+        p.s_act = std::min(p.s_act, in.full_slots);
+    }
+    if (p.s_act < p.need_slots || (p.s_act % 128u) != 0u) {
+        return fail("cp4 idx: rounded s_act failed 128-slot alignment or coverage invariant");
+    }
     p.shard_bytes = uint64_t(p.s_act) * in.bucket_rows * sizeof(uint16_t);
     if (in.pool_base_va == 0ULL || uint64_t(kCp4WorldSize) * p.shard_bytes > in.pool_cap_bytes) {
         return fail("cp4 idx: 4 score planes of " + std::to_string(p.shard_bytes) + " B exceed the scratch pool");
@@ -1258,17 +1572,20 @@ enum class Cp4RunStatus : uint8_t {
 };
 
 struct Cp4StepStats {
-    uint64_t rounds_executed      = 0ULL;
-    uint64_t cp4_tokens_processed = 0ULL;
-    uint64_t tp4_lead_tokens      = 0ULL;
-    uint64_t tp4_tail_tokens      = 0ULL;
-    double   total_ms             = 0.0;
-    double   kv_seam_ms           = 0.0;
-    double   attn64_ms            = 0.0;
-    double   moe_allgather_ms     = 0.0;
-    double   moe_compute_ms       = 0.0;
-    double   moe_reducescatter_ms = 0.0;
-    double   lm_head_ms           = 0.0;
+    uint64_t rounds_executed        = 0ULL;
+    uint64_t cp4_tokens_processed   = 0ULL;
+    uint64_t tp4_lead_tokens        = 0ULL;
+    uint64_t tp4_tail_tokens        = 0ULL;
+    uint64_t collective_ag_calls    = 0ULL;
+    uint64_t collective_rs_calls    = 0ULL;
+    uint64_t collective_bcast_calls = 0ULL;
+    double   total_ms               = 0.0;
+    double   kv_seam_ms             = 0.0;
+    double   attn64_ms              = 0.0;
+    double   moe_allgather_ms       = 0.0;
+    double   moe_compute_ms         = 0.0;
+    double   moe_reducescatter_ms   = 0.0;
+    double   lm_head_ms             = 0.0;
 };
 
 // Device-level layer execution hooks invoked by `Cp4PrefillEngine::run_prefill_4rank`.
@@ -1501,6 +1818,7 @@ public:
             shutdown(&alloc);
             return false;
         }
+        mesh_        = &mesh;
         initialized_ = true;
         return true;
     }
@@ -1508,6 +1826,7 @@ public:
     void shutdown(const Cp4HbmAllocator* alloc = nullptr) noexcept {
         workspace_.clear(alloc);
         weight_bank_.clear(alloc);
+        mesh_        = nullptr;
         initialized_ = false;
     }
 
@@ -1536,22 +1855,26 @@ public:
         const auto t_round0 = Clock::now();
 
         const uint32_t tp          = round.tp_per_rank;
-        const uint32_t my_row_beg  = round.rank_batch_offset(rank_);
         const uint32_t my_pos_beg  = round.rank_start_pos(rank_);
+        const uint32_t tail_owner  = round.tail_owner_rank();
+        const uint32_t last_owner  = round.last_token_owner_rank();
         const uint32_t w_tail      = std::min<uint32_t>(tp, std::max<uint32_t>(cfg_.win_tail_rows, dims_.sliding_window));
         const uint32_t n_slices    = static_cast<uint32_t>(round.slices.size());
         const uint32_t se_ag_split = (n_slices * 3u) / 8u;
 
         // 1. Local embedding lookup for this rank's `tp` tokens.
+        // Abort the shared mesh immediately on any rank failure so peers waiting in a collective wake
+        // in microseconds instead of stalling until barrier/watchdog timeout.
         auto fail_stage = [&](int li, const char* stage) -> bool {
+            if (mesh_ != nullptr) mesh_->abort();
             std::fprintf(stderr, "[CP4_ERR] rank=%u li=%d stage=%s err=%s\n",
                          rank_, li, stage, (err != nullptr && !err->empty()) ? err->c_str() : "(empty)");
             std::fflush(stderr);
             return false;
         };
         if (rank_ == 0u) {
-            std::fprintf(stderr, "[PROF_CP4] start round_tokens=%u tp=%u slices=%u pos_beg=%u\n",
-                         round.round_tokens, tp, n_slices, my_pos_beg);
+            std::fprintf(stderr, "[PROF_CP4] start round_tokens=%u tp=%u slices=%u pos_beg=%u layout=%s\n",
+                         round.round_tokens, tp, n_slices, my_pos_beg, round.is_zigzag() ? "zigzag" : "contiguous");
             std::fflush(stderr);
         }
         // The traced layer (`BANZ_DSV41_CP4_TRACE_LAYER`) names each stage a rank enters, so a stalled round
@@ -1564,7 +1887,7 @@ public:
         };
         std::vector<int32_t> local_toks(tp);
         for (uint32_t i = 0u; i < tp; ++i) {
-            local_toks[i] = all_rows[my_row_beg + i].token;
+            local_toks[i] = all_rows[round.local_to_batch_idx(rank_, i)].token;
         }
         if (!ops.run_embed(rank_, local_toks.data(), tp, my_pos_beg, workspace_.x_res_va, err)) {
             return fail_stage(-1, "run_embed");
@@ -1596,19 +1919,29 @@ public:
                                                    comp_rows_rank * dims_.kv_lora_rank * 2ULL, err)) {
                         return fail_stage(static_cast<int>(li), "ag_comp");
                     }
+                    ++stats_.collective_ag_calls;
                     if (!coll.allgather_contiguous(rank_, workspace_.idxk_send_va, workspace_.idxk_all_va,
                                                    comp_rows_rank * dims_.idx_head_dim * 2ULL, err)) {
                         return fail_stage(static_cast<int>(li), "ag_idxk");
                     }
-                    // Broadcast rank 3's final ratio-2 compressor tail state so all 4 ranks stay bit-identical.
+                    ++stats_.collective_ag_calls;
+                    // Broadcast tail owner rank's final ratio-2 compressor tail state so all 4 ranks stay bit-identical.
                     if (ratio == 2u && kv.kv_state_va != 0ULL && kv.score_state_va != 0ULL && kv.tail_ring > 0u) {
                         const uint64_t st_bytes = uint64_t(kv.tail_ring) * dims_.kv_lora_rank * sizeof(float);
                         const uint64_t ks_va    = kv.kv_state_slot_va(slot_id);
                         const uint64_t ss_va    = kv.score_state_slot_va(slot_id);
-                        if (!coll.broadcast_bytes(rank_, 3u, ks_va, ks_va, st_bytes, err) ||
-                            !coll.broadcast_bytes(rank_, 3u, ss_va, ss_va, st_bytes, err)) {
+                        if (ks_va == 0ULL || ss_va == 0ULL) {
+                            if (err != nullptr && err->empty()) {
+                                *err = "cp4 bcast_tail: invalid multi-slot tail state VA for slot_id=" +
+                                       std::to_string(slot_id);
+                            }
                             return fail_stage(static_cast<int>(li), "bcast_tail");
                         }
+                        if (!coll.broadcast_bytes(rank_, tail_owner, ks_va, ks_va, st_bytes, err) ||
+                            !coll.broadcast_bytes(rank_, tail_owner, ss_va, ss_va, st_bytes, err)) {
+                            return fail_stage(static_cast<int>(li), "bcast_tail");
+                        }
+                        stats_.collective_bcast_calls += 2ULL;
                     }
                     // Scatter-write ALL 4*tp/ratio rows directly into this rank's standard TP4 KV & index pools!
                     if (!ops.scatter_kv_to_tp4_pool(rank_, li, slot_id, round,
@@ -1626,6 +1959,7 @@ public:
                                                uint64_t(w_tail) * dims_.kv_lora_rank * 2ULL, err)) {
                     return fail_stage(static_cast<int>(li), "ag_win_tail");
                 }
+                ++stats_.collective_ag_calls;
                 add_ms(stats_.kv_seam_ms, t_seam0);
             }
 
@@ -1671,6 +2005,7 @@ public:
                                                uint64_t(tp) * dims_.top_k * sizeof(float), err)) {
                     return fail_stage(static_cast<int>(li), "ag_moe");
                 }
+                stats_.collective_ag_calls += 4ULL;
                 if (se_ag_split > 0u) {
                     if (!ops.run_shared_expert_slices(rank_, li, round, 0u, se_ag_split, cw,
                                                       workspace_.local_x_fp8_va, workspace_.local_xs_va,
@@ -1702,6 +2037,7 @@ public:
                                               size_t(tp) * dims_.hidden_size, err)) {
                     return fail_stage(static_cast<int>(li), "reduce_scatter");
                 }
+                ++stats_.collective_rs_calls;
                 if (se_ag_split < n_slices) {
                     if (!ops.run_shared_expert_slices(rank_, li, round, se_ag_split, n_slices, cw,
                                                       workspace_.local_x_fp8_va, workspace_.local_xs_va,
@@ -1724,16 +2060,17 @@ public:
             }
         }
 
-        // 3. Final-Token LM Head (broadcast ONLY last prompt token's hidden state from rank 3 -> all 4 ranks!).
+        // 3. Final-Token LM Head (broadcast ONLY last prompt token's hidden state from last-token owner -> all 4 ranks!).
         if (round.compute_logits_on_last && ops.run_final_lm_head) {
             const auto t_lm0 = Clock::now();
             const uint64_t tok_bytes = uint64_t(dims_.hc_mult) * dims_.hidden_size * 2ULL;
             const uint64_t src_last  = workspace_.x_res_va + uint64_t(tp - 1u) * tok_bytes;
-            if (!coll.broadcast_bytes(rank_, 3u, src_last, workspace_.last_tok_x_va, tok_bytes, err)) {
-                return false;
+            if (!coll.broadcast_bytes(rank_, last_owner, src_last, workspace_.last_tok_x_va, tok_bytes, err)) {
+                return fail_stage(static_cast<int>(dims_.num_layers), "bcast_last_tok");
             }
+            ++stats_.collective_bcast_calls;
             if (!ops.run_final_lm_head(rank_, round, workspace_.last_tok_x_va, err)) {
-                return false;
+                return fail_stage(static_cast<int>(dims_.num_layers), "run_final_lm_head");
             }
             add_ms(stats_.lm_head_ms, t_lm0);
         }
@@ -1785,14 +2122,15 @@ public:
     }
 
 private:
-    bool         initialized_ = false;
-    uint32_t     rank_        = 0u;
-    uint32_t     world_       = 0u;
-    Cp4ModelDims dims_{};
-    Cp4Config    cfg_{};
+    bool          initialized_ = false;
+    uint32_t      rank_        = 0u;
+    uint32_t      world_       = 0u;
+    Cp4MeshSync*  mesh_        = nullptr;
+    Cp4ModelDims  dims_{};
+    Cp4Config     cfg_{};
     Cp4WeightBank weight_bank_{};
-    Cp4Workspace workspace_{};
-    Cp4StepStats stats_{};
+    Cp4Workspace  workspace_{};
+    Cp4StepStats  stats_{};
 };
 
 // ============================================================================
@@ -1850,10 +2188,10 @@ inline Cp4CollectiveOps make_roce_cp4_collectives(
                                  uint64_t bytes_per_rank,
                                  std::string* err) -> bool {
         if (bytes_per_rank == 0ULL) return true;
-        // Exchange each rank's destination slot VA for every sender via `mesh`.
+        // Exchange each rank's destination slot VA for every sender via `mesh` (checked against abort/timeout).
         std::array<std::array<uint64_t, kCp4WorldSize>, kCp4WorldSize> peer_dst{};
         for (uint32_t src = 0u; src < kCp4WorldSize; ++src) {
-            peer_dst[src] = mesh.exchange_u64(my_rank, dst_vas[src]);
+            if (!mesh.exchange_u64_checked(my_rank, dst_vas[src], peer_dst[src], err)) return false;
         }
         bool ok = true;
         // Local self-copy first (purely local, no RoCE).
@@ -1883,19 +2221,31 @@ inline Cp4CollectiveOps make_roce_cp4_collectives(
                                    uint64_t bytes_per_rank,
                                    std::string* err) -> bool {
         if (bytes_per_rank == 0ULL) return true;
-        const auto all_dst_bases = mesh.exchange_u64(my_rank, dst_va);
-        bool ok = true;
+        std::array<uint64_t, kCp4WorldSize> all_dst_bases{};
+        if (!mesh.exchange_u64_checked(my_rank, dst_va, all_dst_bases, err)) return false;
+        bool ok = (all_dst_bases[my_rank] != 0ULL);
+        if (!ok && err != nullptr && err->empty()) {
+            *err = "cp4 allgather_contiguous: null destination VA";
+        }
         const uint64_t slice_off = uint64_t(my_rank) * bytes_per_rank;
-        const uint64_t self_va   = all_dst_bases[my_rank] + slice_off;
-        if (self_va != local_src_va && local_copy_fn) {
-            ok = local_copy_fn(my_rank, self_va, local_src_va, bytes_per_rank, err);
+        if (ok) {
+            const uint64_t self_va = all_dst_bases[my_rank] + slice_off;
+            if (self_va != local_src_va && local_copy_fn) {
+                ok = local_copy_fn(my_rank, self_va, local_src_va, bytes_per_rank, err);
+            }
         }
         if (!mesh.barrier_all_ok(my_rank, ok, err)) return false;
         for (const auto& phase : kDisjointPhases) {
             for (const auto& p : phase) {
                 if (my_rank == p.src && ok) {
-                    const uint64_t target_va = all_dst_bases[p.dst] + slice_off;
-                    ok = chunked_rdma_write(my_rank, p.dst, local_src_va, target_va, bytes_per_rank, err);
+                    const uint64_t peer_base = all_dst_bases[p.dst];
+                    if (peer_base == 0ULL) {
+                        ok = false;
+                        if (err != nullptr && err->empty()) *err = "cp4 allgather_contiguous: null peer base VA";
+                    } else {
+                        ok = chunked_rdma_write(my_rank, p.dst, local_src_va, peer_base + slice_off,
+                                                bytes_per_rank, err);
+                    }
                 }
             }
             if (!mesh.barrier_all_ok(my_rank, ok, err)) return false;
@@ -1910,7 +2260,12 @@ inline Cp4CollectiveOps make_roce_cp4_collectives(
                                   size_t elems_per_rank,
                                   std::string* err) -> bool {
         if (elems_per_rank == 0u) return true;
-        const size_t rx_cap_elems = std::max<size_t>(1u, roce.rx_slot_bytes() / 2u);
+        if (roce.rx_slot_bytes() < 2u || local_src_va == 0ULL || local_dst_va == 0ULL) {
+            if (err != nullptr && err->empty()) *err = "cp4 reduce_scatter_bf16: invalid rx_slot_bytes or VA";
+            mesh.abort();
+            return false;
+        }
+        const size_t rx_cap_elems = roce.rx_slot_bytes() / 2u;
         bool ok = true;
         for (size_t off = 0u; off < elems_per_rank && ok; off += rx_cap_elems) {
             const size_t   chunk_elems = std::min<size_t>(rx_cap_elems, elems_per_rank - off);
@@ -1920,7 +2275,13 @@ inline Cp4CollectiveOps make_roce_cp4_collectives(
                     if (my_rank == p.src && ok) {
                         const uint64_t src_va = local_src_va + (uint64_t(p.dst) * elems_per_rank + off) * 2ULL;
                         const uint64_t rx_va  = roce.roce_peer_rx_va(p.dst, my_rank);
-                        ok = roce.rdma_write_striped(my_rank, p.dst, src_va, rx_va, chunk_bytes, 0u, timeout_ms, err);
+                        if (rx_va == 0ULL) {
+                            ok = false;
+                            if (err != nullptr && err->empty()) *err = "cp4 reduce_scatter_bf16: null peer rx VA";
+                        } else {
+                            ok = roce.rdma_write_striped(my_rank, p.dst, src_va, rx_va, chunk_bytes, 0u,
+                                                         timeout_ms, err);
+                        }
                     }
                 }
                 if (!mesh.barrier_all_ok(my_rank, ok, err)) return false;
@@ -1946,10 +2307,16 @@ inline Cp4CollectiveOps make_roce_cp4_collectives(
                               uint64_t bytes,
                               std::string* err) -> bool {
         if (bytes == 0ULL) return true;
-        const auto all_dsts = mesh.exchange_u64(my_rank, dst_va);
-        bool ok = true;
-        if (my_rank == root_rank) {
+        std::array<uint64_t, kCp4WorldSize> all_dsts{};
+        if (!mesh.exchange_u64_checked(my_rank, dst_va, all_dsts, err)) return false;
+        bool ok = (root_rank < kCp4WorldSize);
+        if (ok && my_rank == root_rank) {
             for (uint32_t dst_rank = 0u; dst_rank < kCp4WorldSize && ok; ++dst_rank) {
+                if (all_dsts[dst_rank] == 0ULL) {
+                    ok = false;
+                    if (err != nullptr && err->empty()) *err = "cp4 broadcast_bytes: null destination VA";
+                    break;
+                }
                 if (dst_rank == my_rank) {
                     if (dst_va != src_va && local_copy_fn) {
                         ok = local_copy_fn(my_rank, dst_va, src_va, bytes, err);

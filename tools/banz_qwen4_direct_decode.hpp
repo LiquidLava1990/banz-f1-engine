@@ -100,7 +100,34 @@ struct Qwen4DirectKernelNames {
     // Optional fast-path kernels:
     static constexpr const char* kHcPreMixT1Fp8    = "banz_qwen4_hc_pre_mix_t1_fp8";
     static constexpr const char* kQsaSparseIdx     = "banz_qwen4_qsa_sparse_idx_bf16";
+    // Opt-in 1-SCAL-doorbell fused verify+accept+PLE-commit+DF2-draft kernels:
+    static constexpr const char* kSpecAcceptI32     = "banz_qwen4_spec_accept_i32";
+    static constexpr const char* kPleCommitBf16     = "banz_qwen4_ple_commit_bf16";
+    // Q1 Dense-FP8 + Q2 Op-Diet (Rows 1-5) + Q3 MoE kernels:
+    static constexpr const char* kMoeMmeOps         = "banz_moe_mme_ops_bf16";
+    static constexpr const char* kHcSiluF8          = "banz_qwen4_hc_silu_f8_bf16";
+    static constexpr const char* kHcGmeanF8Sc       = "banz_qwen4_hc_gmean_f8sc_bf16";
+    static constexpr const char* kSwigluF8QuantFull = "banz_swiglu_f8quant_bf16";
+    static constexpr const char* kEmbedRep4Norm     = "banz_qwen4_embed_rep4_norm_bf16";
+    static constexpr const char* kQsaPrepKv         = "banz_qwen4_qsa_prep_kv_bf16";
+    static constexpr const char* kSplitKvInt4Gated  = "banz_qwen4_splitkv_int4_gated_bf16";
+    static constexpr const char* kMoePrep           = "banz_qwen4_moe_prep_bf16";
+    static constexpr const char* kPleFuse           = "banz_qwen4_ple_fuse_bf16";
+    static constexpr const char* kPrmoeReg2T8       = "banz_prmoe_f8mac_reg2_t8";
 };
+
+// Shared ABI constants for `banz_qwen4_spec_accept_i32.o` (versioned INT32 control/result blocks).
+inline constexpr uint32_t kQwen4FusedSpecAbiVersion  = 1u;
+inline constexpr uint32_t kQwen4FusedSpecMaxBlk      = 8u;
+inline constexpr uint32_t kQwen4FusedSpecCtrlWords   = 28u;
+inline constexpr uint32_t kQwen4FusedSpecOutWords    = 16u;
+inline constexpr uint32_t kQwen4FusedSpecCowOutWords = 4u;
+inline constexpr uint32_t kQwen4FusedSpecFlagEos     = 1u << 0u;
+inline constexpr uint32_t kQwen4FusedSpecFlagBudget  = 1u << 1u;
+inline constexpr int32_t  kQwen4FusedSpecStopNone    = 0;
+inline constexpr int32_t  kQwen4FusedSpecStopEos     = 1;
+inline constexpr int32_t  kQwen4FusedSpecStopBudget  = 2;
+inline constexpr int32_t  kQwen4FusedSpecStopInvalid = 3;
 
 inline constexpr uint64_t q4_align_up(uint64_t v, uint64_t align) noexcept {
     return (align == 0ULL) ? v : ((v + align - 1ULL) & ~(align - 1ULL));
@@ -163,20 +190,87 @@ struct Qwen4DirectConfig {
     bool use_hc_pre_mix_t8 = false;  // Different reduction order changed greedy output in the card 4 trial.
     bool dedup_moe = true;
     bool async_d2 = true;
+    bool p3_grp_moe = false;         // Opt-in Phase 3 SLM-grouped MoE C2 kernels (`BANZ_QWEN4_P3_GRP_MOE=1`)
+    uint32_t p3_grp_moe_max_grp = 4u; // 4 (`grp_c2_fp8`) or 2 (`grp2_c2_fp8`) via `BANZ_QWEN4_P3_GRP_MOE_MAX_GRP`
+    bool p3_gdn_tile4_cow = false;   // Opt-in Phase 3 Tile4 GDN with CoW+SPLIT_HV (`BANZ_QWEN4_P3_GDN_TILE4_COW=1`)
+    bool fused_spec = false;         // Opt-in 1-doorbell fused verify+accept+commit+5L-DF2 (`BANZ_QWEN4_DD_FUSED_SPEC=1`)
+    // Q1 All-FP8 Dense MME path (set from runner when `dense_fp8_loaded && levers.dense_fp8_mme`):
+    bool dense_fp8_mme         = false;
+    bool dense_fp8_per_channel = false;
+    // Q2 Op-Diet Rows 1..5 (master `BANZ_QWEN4_DD_OP_DIET=1|0x1f|0x7f|0xff`, or per-row flags):
+    bool op_diet_row1      = false; // bit0: Fused embed + repeat4 + Layer-0 norm (-2 ops)
+    bool op_diet_row2      = false; // bit1: Fused QSA Q/K norm+RoPE + KV INT4 scatter + folded SplitKV gate (-40 ops)
+    bool op_diet_row3      = false; // bit2: Fused MLP router top-8 + shared SwiGLU [+ mixed FP8 quant] (-80 / -40 ops)
+    bool op_diet_row4      = false; // bit3: Packed 512-col DF2 context K/V projection (-5 ops)
+    bool op_diet_row5      = false; // bit4: Joined PLE K/V + dual input norms + fuse_add+L1 norm (-3 ops)
+    // Wave-2A Op-Diet + GDN upgrades (bits 5..7 of `BANZ_QWEN4_DD_OP_DIET` or dedicated env vars):
+    bool op_diet_df2_w2    = false; // bit5: DF2 draft packed QKV (-10 MME) + 2D split top-k (-20 TPC) + L4 fused norm+f8 (-1 TPC)
+    bool op_diet_short_qsa = false; // bit6: Short-ctx (kv<=1024) 1-pass gated QSA skipping Mode-1 LSE (-10 TPC ops)
+    bool op_diet_hc_tap    = false; // bit7: Fused tap dual-store in hc_mean_tap (-5 TPC ops)
+    bool gdn_tile4_w2      = true;  // Hoisted tile_k/tile_q K<=8 GDN megakernel (`BANZ_QWEN4_DD_GDN_W2=0|1`, default 1)
+    bool gdn_split_v2      = false; // Opt-in 64-block SPLIT_V2 GDN + hc_pre_fused normsig (`BANZ_QWEN4_DD_GDN_SPLIT_V2=1`)
+    // Q3 Balanced TPC MoE Down (`reg2_t8`) + MME B2B EB=0 elision with exact VA footprints:
+    bool reg2_down     = false; // `BANZ_QWEN4_DD_REG2_DOWN=1` (0-ULP register-only 2-token reuse down)
+    bool mme_b2b_no_eb = false; // `BANZ_QWEN4_DD_MME_B2B_NO_EB=1` (multi-predecessor WAR-checked EB=0)
+    // Wave-2B Rescaled-FP8 MME MoE (`kWaveMmeOp9`) inside DirectDecode unbroken chain (`BANZ_QWEN4_DD_OP9_MOE=1`):
+    bool     op9_moe          = false;
+    uint32_t op9_moe_min_rows = 16u; // `BANZ_QWEN4_DD_OP9_MIN_ROWS` (default 16: TPC MoE for R<=8, 2-MME op9 for R>=16)
 
     static Qwen4DirectConfig from_env() noexcept {
         Qwen4DirectConfig c{};
         c.enabled  = qwen4_direct_decode_on();
         c.max_rows = qwen4_direct_decode_max_rows();
         const auto flag = [](const char* value, bool fallback) {
-            if (!value) return fallback;
-            if (std::strcmp(value, "0") == 0) return false;
-            if (std::strcmp(value, "1") == 0) return true;
+            if (!value || !value[0]) return fallback;
+            if (std::strcmp(value, "0") == 0 || std::strcmp(value, "off") == 0 ||
+                std::strcmp(value, "false") == 0) return false;
+            if (std::strcmp(value, "1") == 0 || std::strcmp(value, "on") == 0 ||
+                std::strcmp(value, "true") == 0) return true;
             return fallback;
         };
         c.use_hc_pre_mix_t8 = flag(std::getenv("BANZ_QWEN4_DD_PREMIX_T8"), false);
         c.dedup_moe = flag(std::getenv("BANZ_QWEN4_DD_DEDUP_MOE"), true);
         c.async_d2 = flag(std::getenv("BANZ_QWEN4_DD_ASYNC_D2"), true);
+        c.p3_grp_moe = flag(std::getenv("BANZ_QWEN4_P3_GRP_MOE"), false);
+        if (const char* mg = std::getenv("BANZ_QWEN4_P3_GRP_MOE_MAX_GRP"); mg && mg[0] == '2' && mg[1] == '\0') {
+            c.p3_grp_moe_max_grp = 2u;
+        }
+        c.p3_gdn_tile4_cow = flag(std::getenv("BANZ_QWEN4_P3_GDN_TILE4_COW"), false);
+        c.fused_spec = flag(std::getenv("BANZ_QWEN4_DD_FUSED_SPEC"), false);
+        // Support decimal (`1`, `31`, `255`), hex (`0x1f`, `0x7f`, `0xff`), or `all`!
+        // `1` enables Wave-1 rows 1..5 (`0x1f`); `2` or `all` enables Wave-1 + Wave-2A (`0xff`).
+        uint32_t diet_mask = 0u;
+        if (const char* dv = std::getenv("BANZ_QWEN4_DD_OP_DIET"); dv && dv[0]) {
+            if (std::strcmp(dv, "all") == 0 || std::strcmp(dv, "2") == 0) {
+                diet_mask = 0xFFu;
+            } else if (std::strcmp(dv, "1") == 0 || std::strcmp(dv, "on") == 0 || std::strcmp(dv, "true") == 0) {
+                diet_mask = 0x1Fu;
+            } else {
+                char* endp = nullptr;
+                const unsigned long parsed = std::strtoul(dv, &endp, 0);
+                if (endp && endp != dv) diet_mask = static_cast<uint32_t>(parsed);
+            }
+        }
+        c.op_diet_row1      = flag(std::getenv("BANZ_QWEN4_DD_ROW1"),      (diet_mask & 0x01u) != 0u);
+        c.op_diet_row2      = flag(std::getenv("BANZ_QWEN4_DD_ROW2"),      (diet_mask & 0x02u) != 0u);
+        c.op_diet_row3      = flag(std::getenv("BANZ_QWEN4_DD_ROW3"),      (diet_mask & 0x04u) != 0u);
+        c.op_diet_row4      = flag(std::getenv("BANZ_QWEN4_DD_ROW4"),      (diet_mask & 0x08u) != 0u);
+        c.op_diet_row5      = flag(std::getenv("BANZ_QWEN4_DD_ROW5"),      (diet_mask & 0x10u) != 0u);
+        c.op_diet_df2_w2    = flag(std::getenv("BANZ_QWEN4_DD_DF2_W2"),    (diet_mask & 0x20u) != 0u);
+        c.op_diet_short_qsa = flag(std::getenv("BANZ_QWEN4_DD_SHORT_QSA"), (diet_mask & 0x40u) != 0u);
+        c.op_diet_hc_tap    = flag(std::getenv("BANZ_QWEN4_DD_HC_TAP"),    (diet_mask & 0x80u) != 0u);
+        c.gdn_tile4_w2      = flag(std::getenv("BANZ_QWEN4_DD_GDN_W2"),    true);
+        c.gdn_split_v2      = flag(std::getenv("BANZ_QWEN4_DD_GDN_SPLIT_V2"), false);
+        c.reg2_down     = flag(std::getenv("BANZ_QWEN4_DD_REG2_DOWN"), false);
+        c.mme_b2b_no_eb = flag(std::getenv("BANZ_QWEN4_DD_MME_B2B_NO_EB"), false);
+        c.op9_moe       = flag(std::getenv("BANZ_QWEN4_DD_OP9_MOE"), false);
+        if (const char* mr = std::getenv("BANZ_QWEN4_DD_OP9_MIN_ROWS"); mr && mr[0] >= '0' && mr[0] <= '9') {
+            char* ep = nullptr;
+            const unsigned long parsed = std::strtoul(mr, &ep, 10);
+            if (ep != mr && *ep == '\0' && parsed >= 1ul && parsed <= kQwen4DirectMaxRowsCap) {
+                c.op9_moe_min_rows = static_cast<uint32_t>(parsed);
+            }
+        }
         return c;
     }
 };
@@ -222,6 +316,7 @@ struct Qwen4DirectDims {
     uint32_t qsa_idx_kpool        = 4u;
     uint32_t qsa_idx_topk         = 2048u;
     uint32_t qsa_idx_tail_pools   = 16u;
+    uint32_t qsa_idx_work_rows    = 0u;      // 0 -> max_batch (override with idx_arena.max_work_rows for verify)
 
     // Layer-1 PLE / Engram dimensions
     uint32_t ple_layer_idx        = kQwen4DirectPleLayerIdx;
@@ -484,6 +579,8 @@ struct Qwen4DirectSramLayout {
     // 4-stream mHC residual & norm activations
     uint64_t h_res          = 0ULL; // [4*H, R] BF16
     uint64_t h_norm         = 0ULL; // [4*H, R] BF16
+    uint64_t h_norm_f8      = 0ULL; // [4*H, R] FP8_143 (Q1 dense FP8 w_down input)
+    uint64_t h_norm_sc      = 0ULL; // [R]      FP32
     uint64_t hc_dn          = 0ULL; // [256, R] BF16
     uint64_t hc_dn_f8       = 0ULL; // [256, R] FP8_143
     uint64_t hc_dn_sc       = 0ULL; // [R]      FP32
@@ -502,6 +599,8 @@ struct Qwen4DirectSramLayout {
     uint64_t gdn_qkvz       = 0ULL; // [12288, R] BF16
     uint64_t gdn_ab         = 0ULL; // [64, R]    BF16
     uint64_t gdn_out        = 0ULL; // [4096, R]  BF16
+    uint64_t gdn_out_f8     = 0ULL; // [4096, R]  FP8_143 (Q1 dense FP8 gdn_out / qsa_o input)
+    uint64_t gdn_out_sc     = 0ULL; // [R]        FP32
     uint64_t gdn_conv_ping  = 0ULL; // [8192, 3, R] BF16
     uint64_t gdn_state_tile[2] = {0ULL, 0ULL}; // 2 x [128, 128, 32] FP32 (2 x 2.0 MiB)
 
@@ -533,6 +632,8 @@ struct Qwen4DirectSramLayout {
     uint64_t expert_hist    = 0ULL; // [256]    INT32
     uint64_t sh_gu_out      = 0ULL; // [1024, R] BF16
     uint64_t sh_act_bf16    = 0ULL; // [512, R]  BF16 (feeds BF16 mb.sh_down MME)
+    uint64_t sh_act_f8      = 0ULL; // [512, R]  FP8_143 (Q1 dense FP8 sh_down input)
+    uint64_t sh_act_sc      = 0ULL; // [R]       FP32
     uint64_t sh_out         = 0ULL; // [2048, R] BF16
     uint64_t routed_mid_f8[2] = {0ULL, 0ULL}; // 2 x [512, 8*R] FP8_143
     uint64_t routed_mid_sc[2] = {0ULL, 0ULL}; // 2 x [8*R]      FP32
@@ -612,6 +713,8 @@ struct Qwen4DirectSramLayout {
         // 1. Core 4-stream mHC residual & norm activations
         s.h_res          = ab.alloc("h_res", R * d.hidden4 * 2ULL);
         s.h_norm         = ab.alloc("h_norm", R * d.hidden4 * 2ULL);
+        s.h_norm_f8      = ab.alloc("h_norm_f8", R * d.hidden4 * 1ULL);
+        s.h_norm_sc      = ab.alloc("h_norm_sc", R * 4ULL);
         s.hc_dn          = ab.alloc("hc_dn", R * (d.hc_lowrank + d.hc_mult) * 2ULL);
         s.hc_dn_f8       = ab.alloc("hc_dn_f8", R * d.hc_lowrank * 1ULL);
         s.hc_dn_sc       = ab.alloc("hc_dn_sc", R * 4ULL);
@@ -630,6 +733,8 @@ struct Qwen4DirectSramLayout {
         s.gdn_qkvz          = ab.alloc("gdn_qkvz", R * (d.gdn_qkvz_dim + d.gdn_ab_dim) * 2ULL);
         s.gdn_ab            = ab.alloc("gdn_ab", R * d.gdn_ab_dim * 2ULL);
         s.gdn_out           = ab.alloc("gdn_out", R * d.gdn_out_dim * 2ULL);
+        s.gdn_out_f8        = ab.alloc("gdn_out_f8", R * d.gdn_out_dim * 1ULL);
+        s.gdn_out_sc        = ab.alloc("gdn_out_sc", R * 4ULL);
         if (reserve_staging) {
             s.gdn_conv_ping     = ab.alloc("gdn_conv_ping", R * d.gdn_qkv_dim * 3ULL * 2ULL);
             s.gdn_state_tile[0] = ab.alloc("gdn_state_tile_0", d.gdn_state_slot_bytes());
@@ -664,6 +769,8 @@ struct Qwen4DirectSramLayout {
         s.expert_hist      = ab.alloc("expert_hist", static_cast<uint64_t>(d.moe_num_experts) * 4ULL);
         s.sh_gu_out        = ab.alloc("sh_gu_out", R * (2ULL * d.shared_inter) * 2ULL);
         s.sh_act_bf16      = ab.alloc("sh_act_bf16", R * d.shared_inter * 2ULL);
+        s.sh_act_f8        = ab.alloc("sh_act_f8", R * d.shared_inter * 1ULL);
+        s.sh_act_sc        = ab.alloc("sh_act_sc", R * 4ULL);
         s.sh_out           = ab.alloc("sh_out", R * d.hidden_size * 2ULL);
         s.routed_mid_f8[0] = ab.alloc("routed_mid_f8_0", routes * d.moe_inter * 1ULL);
         s.routed_mid_f8[1] = ab.alloc("routed_mid_f8_1", routes * d.moe_inter * 1ULL);
@@ -1179,8 +1286,14 @@ inline bool build_synthetic_chain_ecb(const std::vector<::ge::ChainOpSpec>& ops,
     out = ::ge::CompiledChainImages{};
     std::vector<uint8_t> tpc_payload;
     std::vector<uint8_t> mme_payload;
-    std::vector<std::pair<uint32_t, uint32_t>> tpc_descs;
-    std::vector<std::pair<uint32_t, uint32_t>> mme_descs;
+    struct SynthEcbItem {
+        uint32_t off     = 0u;
+        uint32_t sz      = 0u;
+        bool     is_op9  = false;
+        uint32_t ctrl_ca = 0u;
+    };
+    std::vector<SynthEcbItem> tpc_descs;
+    std::vector<SynthEcbItem> mme_descs;
     tpc_payload.reserve(ops.size() * 1024u);
     mme_payload.reserve(ops.size() * 768u);
 
@@ -1222,7 +1335,35 @@ inline bool build_synthetic_chain_ecb(const std::vector<::ge::ChainOpSpec>& ops,
                 if (err != nullptr) *err = "Synthetic TPC descriptor exceeds 8191 B";
                 return false;
             }
-            tpc_descs.emplace_back(start, sz);
+            tpc_descs.push_back(SynthEcbItem{start, sz, false, 0u});
+        } else if (op.engine_group == ::ge::kScalGroupMme && op.kind == ::ge::ChainOpKind::kWaveMmeOp9) {
+            ++out.mme_op_count;
+            ++out.wave_op9_count;
+            if (op.wave_op9 == nullptr) {
+                if (err != nullptr) *err = "Synthetic kWaveMmeOp9 missing wave_op9 spec";
+                return false;
+            }
+            const uint32_t tpc_wait = op.wait_sob_mask & 0xFFFFu;
+            uint32_t tpc_bits = 0u;
+            uint32_t tmp_m = tpc_wait;
+            while (tmp_m != 0u) {
+                tpc_bits += (tmp_m & 1u);
+                tmp_m >>= 1u;
+            }
+            if (tpc_bits > 1u) {
+                if (err != nullptr) *err = "Synthetic kWaveMmeOp9 exceeds 1 pending TPC SOB slot";
+                return false;
+            }
+            if (op.wave_op9->patch_ctrl_sob) {
+                if (!op.wave_op9->patch_ctrl_sob(0u, 100u, 1u, tpc_bits != 0u)) {
+                    if (err != nullptr) *err = "Synthetic kWaveMmeOp9 patch_ctrl_sob failed";
+                    return false;
+                }
+            }
+            const uint32_t ctrl_ca = op.wave_op9->ctrl_core_addr
+                                         ? op.wave_op9->ctrl_core_addr
+                                         : op.wave_op9->eng_ctrl_core_addrs[0];
+            mme_descs.push_back(SynthEcbItem{0u, 0u, true, ctrl_ca});
         } else if (op.engine_group == ::ge::kScalGroupMme) {
             ++out.mme_op_count;
             const uint32_t start = static_cast<uint32_t>(mme_payload.size());
@@ -1244,17 +1385,20 @@ inline bool build_synthetic_chain_ecb(const std::vector<::ge::ChainOpSpec>& ops,
             stamp64(6u, static_cast<uint64_t>(static_cast<int64_t>(op.mme_addr_b) + db));
             append_wreg_bulk(mme_payload, ::ge::kRegMmeBaseAddrCout1Lo, dws.data(), 182u);
             const uint32_t sz = static_cast<uint32_t>(mme_payload.size()) - start;
-            mme_descs.emplace_back(start, sz);
+            mme_descs.push_back(SynthEcbItem{start, sz, false, 0u});
         }
     }
 
     auto assemble = [](const std::vector<uint8_t>& payload,
-                       const std::vector<std::pair<uint32_t, uint32_t>>& descs,
+                       const std::vector<SynthEcbItem>& descs,
                        std::vector<uint8_t>& img,
                        uint16_t& stat_chunks) {
         if (descs.empty()) return;
         stat_chunks = 1u;
-        const uint32_t raw_stat_bytes = 4u + static_cast<uint32_t>(descs.size()) * sizeof(::ge::EngCmdStaticDescV2);
+        uint32_t raw_stat_bytes = 4u;
+        for (const auto& it : descs) {
+            raw_stat_bytes += it.is_op9 ? 8u : static_cast<uint32_t>(sizeof(::ge::EngCmdStaticDescV2));
+        }
         const uint32_t stat_bytes     = static_cast<uint32_t>(q4_align_up(raw_stat_bytes, ::ge::kEcbChunkBytes));
         const uint32_t payload_base   = ::ge::kEcbChunkBytes + stat_bytes;
         const uint32_t total_bytes    = static_cast<uint32_t>(
@@ -1277,15 +1421,21 @@ inline bool build_synthetic_chain_ecb(const std::vector<::ge::ChainOpSpec>& ops,
         std::memcpy(img.data() + ::ge::kEcbChunkBytes, &stat_ls, sizeof(stat_ls));
 
         uint32_t cur = ::ge::kEcbChunkBytes + 4u;
-        for (const auto& [off, sz] : descs) {
-            ::ge::EngCmdStaticDescV2 sd{};
-            sd.cmd_type    = ::ge::kEcbStaticDescV2;
-            sd.cpu_index   = ::ge::kCpuIndexAll;
-            sd.size        = static_cast<uint16_t>(sz);
-            sd.addr_index  = 0u;
-            sd.addr_offset = payload_base + off;
-            std::memcpy(img.data() + cur, &sd, sizeof(sd));
-            cur += sizeof(sd);
+        for (const auto& it : descs) {
+            if (it.is_op9) {
+                const uint32_t dw[2] = {static_cast<uint32_t>(::ge::kEcbCmdBanzMoeExec), it.ctrl_ca};
+                std::memcpy(img.data() + cur, dw, sizeof(dw));
+                cur += 8u;
+            } else {
+                ::ge::EngCmdStaticDescV2 sd{};
+                sd.cmd_type    = ::ge::kEcbStaticDescV2;
+                sd.cpu_index   = ::ge::kCpuIndexAll;
+                sd.size        = static_cast<uint16_t>(it.sz);
+                sd.addr_index  = 0u;
+                sd.addr_offset = payload_base + it.off;
+                std::memcpy(img.data() + cur, &sd, sizeof(sd));
+                cur += sizeof(sd);
+            }
         }
         if (cur < ::ge::kEcbChunkBytes + stat_bytes) {
             ::ge::EngCmdNop pad{};
@@ -1314,7 +1464,12 @@ struct PatchedHostEcbChain {
     uint32_t            op_count      = 0u;
     uint32_t            tpc_op_count  = 0u;
     uint32_t            mme_op_count  = 0u;
+    uint32_t            wave_op9_count = 0u;
     uint32_t            barrier_count = 0u;
+    uint32_t            verify_op_count        = 0u;
+    uint32_t            accept_commit_op_count = 0u;
+    uint32_t            draft_op_count         = 0u;
+    bool                fused_spec             = false;
     bool                valid         = false;
 
     size_t tpc_bytes() const noexcept { return prepared.tpc_image_bytes; }
@@ -1415,10 +1570,20 @@ public:
     HostEcbSlice alloc(size_t bytes) noexcept {
         if (bytes == 0u || slabs_.empty()) return {};
         const size_t aligned = static_cast<size_t>(q4_align_up(bytes, ::ge::kEcbChunkBytes));
-        if (slabs_.back().cursor + aligned > slabs_.back().cap) {
-            const size_t next_sz = std::max<size_t>(slab_bytes_, static_cast<size_t>(q4_align_up(aligned, 4096ULL)));
-            if (!add_slab(next_sz, nullptr)) return {};
+        for (auto& sl : slabs_) {
+            if (sl.cursor + aligned <= sl.cap) {
+                HostEcbSlice s{};
+                s.host_ptr  = sl.host_base + sl.cursor;
+                s.dev_va    = sl.dev_base + sl.cursor;
+                s.core_addr = sl.core_base + static_cast<uint32_t>(sl.cursor);
+                s.bytes     = static_cast<uint32_t>(aligned);
+                sl.cursor += aligned;
+                total_used_ += aligned;
+                return s;
+            }
         }
+        const size_t next_sz = std::max<size_t>(slab_bytes_, static_cast<size_t>(q4_align_up(aligned, 4096ULL)));
+        if (!add_slab(next_sz, nullptr)) return {};
         Slab& cur = slabs_.back();
         if (cur.cursor + aligned > cur.cap) return {};
         HostEcbSlice s{};
@@ -1429,6 +1594,11 @@ public:
         cur.cursor += aligned;
         total_used_ += aligned;
         return s;
+    }
+
+    void rewind_slabs() noexcept {
+        for (auto& sl : slabs_) sl.cursor = 0u;
+        total_used_ = 0u;
     }
 
     void reset() noexcept {
@@ -1575,6 +1745,29 @@ struct Qwen4KernelBank {
     Qwen4KernelEntry hc_pre_mix_t8, paired_down, dedup_t8;
     Qwen4KernelEntry hc_post_norm, moe_epilogue, hc_act, hc_mean;
     Qwen4KernelEntry qsa_sparse_idx;
+    // Opt-in Phase 3 TPC kernels
+    Qwen4KernelEntry prmoe_gu_grp_c2;   // banz_prmoe_f8mac_gu_swiglu_grp_c2_fp8.o (MAX_GRP=4, flags=0x1820, grid {24,1,1})
+    Qwen4KernelEntry prmoe_gu_grp2_c2;  // banz_prmoe_f8mac_gu_swiglu_grp2_c2_fp8.o (MAX_GRP=2, flags=0x1820, grid {24,1,1})
+    Qwen4KernelEntry prmoe_dn_grp_c2;   // banz_prmoe_f8mac_grp_c2.o (SLM-sorted grouped down R<=256, flags=0x320, grid {8,3,1})
+    Qwen4KernelEntry gdn_tile4_cow;     // banz_gdn_tile4_cow.o (Tile4 GDN with CoW + SPLIT_HV)
+    // Opt-in 1-SCAL-doorbell fused verify+accept+commit+5L-DF2 kernels
+    Qwen4KernelEntry spec_accept_i32;   // banz_qwen4_spec_accept_i32.o (1-TPC greedy accept + CoW + DF2 meta)
+    Qwen4KernelEntry ple_commit_bf16;   // banz_qwen4_ple_commit_bf16.o (device-acc PLE 9-row state commit)
+    // Q1 Dense-FP8 + Q2 Op-Diet (Rows 1-5) + Q3 MoE kernels
+    Qwen4KernelEntry moe_mme_ops;         // banz_moe_mme_ops_bf16.o (Mode 2 dense FP8 post-scale)
+    Qwen4KernelEntry hc_silu_f8;          // banz_qwen4_hc_silu_f8_bf16.o (w_down scale + silu + FP8 quant)
+    Qwen4KernelEntry hc_gmean_f8sc;       // banz_qwen4_hc_gmean_f8sc_bf16.o (w_up scale + gmean + optional tap)
+    Qwen4KernelEntry swiglu_f8quant_full; // banz_swiglu_f8quant_bf16.o (supports width > 4096, e.g. h_norm=8192)
+    Qwen4KernelEntry embed_rep4_norm;     // banz_qwen4_embed_rep4_norm_bf16.o (Row 1, -2 ops)
+    Qwen4KernelEntry qsa_prep_kv;         // banz_qwen4_qsa_prep_kv_bf16.o (Row 2a, -30 ops)
+    Qwen4KernelEntry splitkv_int4_gated;  // banz_qwen4_splitkv_int4_gated_bf16.o (Row 2b, -10 ops)
+    Qwen4KernelEntry moe_prep;            // banz_qwen4_moe_prep_bf16.o (Row 3, -80 / -40 ops)
+    Qwen4KernelEntry ple_fuse;            // banz_qwen4_ple_fuse_bf16.o (Row 5b+5c, -2 ops)
+    Qwen4KernelEntry reg2_t8;             // banz_prmoe_f8mac_reg2_t8.o (Q3 0-ULP register-only 2-token reuse down)
+    // Wave-2A TPC kernels
+    Qwen4KernelEntry hc_mean_tap;         // banz_qwen4_hc_mean_tap_bf16.o (fused hc_mean + tap dual-store, -5 ops)
+    Qwen4KernelEntry gdn_tile4_cow_w2;    // banz_qwen4_gdn_tile4_cow_w2.o (hoisted tile_k/tile_q K<=8 GDN)
+    Qwen4KernelEntry hc_pre_fused;        // qwen4_hc_pre_fused_bf16.o (mode=1 GDN norm+sig for SPLIT_V2)
 
     bool core_complete(bool has_head_norm = false) const noexcept {
         return embedding_lookup.valid() && hc_ops.valid() && mega_post_f8.valid() &&
@@ -1613,22 +1806,52 @@ struct Qwen4MmeBank {
     ::ge::MmeDescriptorTemplate sh_down{};       // [R, 512]  x [512, 2048]
 
     ::ge::MmeDescriptorTemplate gdn_qkvz_ab{}, router_shared{}, hc_down_inj{}, tap_projection{};
+    ::ge::MmeDescriptorTemplate ple_kv{}; // Row 5a joined BF16 PLE K+V [R, 2048] x [2048, 10240]
 
-    // Final LM Head MME template
-    ::ge::MmeDescriptorTemplate lm_head{};       // [R, 2048] x [2048, 248320]
+    // Q1 All-FP8 Dense MME templates (`FP8_143` inputs -> BF16 outputs + per-N-block-128 post-scale)
+    ::ge::MmeDescriptorTemplate hc_w_down_f8{};   // [R, 8192] x [8192, 256]
+    ::ge::MmeDescriptorTemplate hc_w_up_f8{};     // [R, 256]  x [256, 8192]
+    ::ge::MmeDescriptorTemplate ple_key_f8{};     // [R, 2048] x [2048, 8192]
+    ::ge::MmeDescriptorTemplate ple_val_f8{};     // [R, 2048] x [2048, 2048]
+    ::ge::MmeDescriptorTemplate ple_kv_f8{};      // [R, 2048] x [2048, 10240]
+    ::ge::MmeDescriptorTemplate gdn_qkvz_f8{};    // [R, 2048] x [2048, 12288]
+    ::ge::MmeDescriptorTemplate gdn_out_f8{};     // [R, 4096] x [4096, 2048]
+    ::ge::MmeDescriptorTemplate qsa_q_f8{};       // [R, 2048] x [2048, 8192]
+    ::ge::MmeDescriptorTemplate qsa_kv_f8{};      // [R, 2048] x [2048, 512]
+    ::ge::MmeDescriptorTemplate qsa_qkv_f8{};     // [R, 2048] x [2048, 9216]
+    ::ge::MmeDescriptorTemplate qsa_o_f8{};       // [R, 4096] x [4096, 2048]
+    ::ge::MmeDescriptorTemplate sh_gate_up_f8{};  // [R, 2048] x [2048, 1024]
+    ::ge::MmeDescriptorTemplate sh_down_f8{};     // [R, 512]  x [512, 2048]
+
+    // Final LM Head MME templates
+    ::ge::MmeDescriptorTemplate lm_head{};       // BF16    [R, 2048] x [2048, 248320]
+    ::ge::MmeDescriptorTemplate lm_head_f8{};    // Optional FP8_143 [R, 2048] x [2048, 248320]
 
     static bool tmpl_ready(const ::ge::MmeDescriptorTemplate& t) noexcept {
         return t.key.m > 0u && t.key.k > 0u && t.key.n > 0u &&
                (!t.descs.empty() || t.dwords[0] != 0u || t.dwords[10] != 0u);
     }
 
-    bool core_ready() const noexcept {
-        return tmpl_ready(hc_w_down) && tmpl_ready(hc_w_up) && tmpl_ready(hc_w_inj) &&
+    bool dense_fp8_ready() const noexcept {
+        const bool ple_ok = tmpl_ready(ple_kv_f8) || (tmpl_ready(ple_key_f8) && tmpl_ready(ple_val_f8));
+        const bool qsa_ok = tmpl_ready(qsa_qkv_f8) || (tmpl_ready(qsa_q_f8) && tmpl_ready(qsa_kv_f8));
+        return tmpl_ready(hc_w_down_f8) && tmpl_ready(hc_w_up_f8) && ple_ok &&
+               tmpl_ready(gdn_qkvz_f8) && tmpl_ready(gdn_out_f8) &&
+               qsa_ok && tmpl_ready(qsa_o_f8) &&
+               tmpl_ready(sh_gate_up_f8) && tmpl_ready(sh_down_f8);
+    }
+
+    bool core_ready(bool dense_fp8 = false) const noexcept {
+        const bool lm_ok = tmpl_ready(lm_head) || (dense_fp8 && tmpl_ready(lm_head_f8));
+        const bool bf16_always = tmpl_ready(hc_w_inj) && tmpl_ready(gdn_ab) &&
+                                 tmpl_ready(router) && lm_ok;
+        if (dense_fp8) return bf16_always && dense_fp8_ready();
+        return bf16_always && tmpl_ready(lm_head) &&
+               tmpl_ready(hc_w_down) && tmpl_ready(hc_w_up) &&
                tmpl_ready(ple_key) && tmpl_ready(ple_val) &&
-               tmpl_ready(gdn_qkvz) && tmpl_ready(gdn_ab) && tmpl_ready(gdn_out) &&
+               tmpl_ready(gdn_qkvz) && tmpl_ready(gdn_out) &&
                tmpl_ready(qsa_q) && tmpl_ready(qsa_kv) && tmpl_ready(qsa_o) &&
-               tmpl_ready(router) && tmpl_ready(sh_gate_up) && tmpl_ready(sh_down) &&
-               tmpl_ready(lm_head);
+               tmpl_ready(sh_gate_up) && tmpl_ready(sh_down);
     }
 };
 
@@ -1645,6 +1868,9 @@ struct Qwen4HcWeights {
     uint64_t w_inj_kfast   = 0ULL; // BF16 [8192, 4]
 
     uint64_t w_up_t = 0;
+    // Q1 Dense-FP8 1D per-N-block-128 / per-channel F32 scale VAs
+    uint64_t w_down_sc = 0ULL;
+    uint64_t w_up_sc   = 0ULL;
 
     bool valid(bool need_inj = true) const noexcept {
         return hc_norm != 0ULL && w_down != 0ULL && w_up != 0ULL && (!need_inj || w_inj != 0ULL);
@@ -1657,8 +1883,12 @@ struct Qwen4HcWeights {
 };
 
 struct Qwen4PleWeights {
-    uint64_t key_proj   = 0ULL; // BF16 [8192, 2048]
-    uint64_t value_proj = 0ULL; // BF16 [2048, 2048]
+    uint64_t key_proj   = 0ULL; // BF16 or FP8 [8192, 2048]
+    uint64_t value_proj = 0ULL; // BF16 or FP8 [2048, 2048]
+    uint64_t kv_fused   = 0ULL; // Optional contiguous [10240, 2048] (Row 5a / Q1)
+    uint64_t key_sc     = 0ULL; // Q1 Dense-FP8 F32 scale
+    uint64_t val_sc     = 0ULL; // Q1 Dense-FP8 F32 scale
+    uint64_t kv_sc      = 0ULL; // Q1 Dense-FP8 fused F32 scale
     uint64_t norm_key   = 0ULL; // BF16 [8192]
     uint64_t norm_query = 0ULL; // BF16 [8192]
     uint64_t norm_conv  = 0ULL; // BF16 [8192]
@@ -1717,6 +1947,16 @@ struct Qwen4LayerWeights {
     uint64_t s_gate_up_f32_va     = 0ULL; // FP32 [8, 16, 256]
     uint64_t w_down_f8_va         = 0ULL; // U8   [2048, 512, 256]  native FP8_143
     uint64_t s_down_f32_va        = 0ULL; // FP32 [16, 4, 256]
+    // Q1 Dense-FP8 1D F32 scale VAs for dense projections in allfp8 packs
+    uint64_t gdn_qkvz_sc          = 0ULL;
+    uint64_t gdn_out_sc           = 0ULL;
+    uint64_t qsa_q_sc             = 0ULL;
+    uint64_t qsa_k_sc             = 0ULL;
+    uint64_t qsa_v_sc             = 0ULL;
+    uint64_t qsa_qkv_sc           = 0ULL;
+    uint64_t qsa_o_sc             = 0ULL;
+    uint64_t sh_gate_up_sc        = 0ULL;
+    uint64_t sh_down_sc           = 0ULL;
 
     bool valid(uint32_t layer_id) const noexcept {
         if (!attn_hc.valid(true) || !mlp_hc.valid(true)) return false;
@@ -1741,23 +1981,92 @@ struct Qwen4LayerWeights {
     }
 };
 
+// Shared explicit 24-SOB allocator (16 TPC + 8 MME slots) spanning verify, accept, commit, and draft.
+struct Qwen4SobTracker {
+    uint32_t next_tpc = 0u;
+    uint32_t next_mme = 0u;
+
+    int32_t alloc_tpc() noexcept { return static_cast<int32_t>((next_tpc++) & 15u); }
+    int32_t alloc_mme() noexcept { return static_cast<int32_t>((next_mme++) & 7u); }
+
+    static constexpr uint32_t tpc_bit(int32_t slot) noexcept {
+        return (slot >= 0) ? (1u << (static_cast<uint32_t>(slot) & 15u)) : 0u;
+    }
+    static constexpr uint32_t mme_bit(int32_t slot) noexcept {
+        return (slot >= 0) ? (1u << (16u + (static_cast<uint32_t>(slot) & 7u))) : 0u;
+    }
+};
+
+struct Qwen4ChainSectionCounts {
+    uint32_t verify_ops        = 0u;
+    uint32_t accept_commit_ops = 0u;
+    uint32_t draft_ops         = 0u;
+};
+
+// Wave-2B per-bucket `kWaveMmeOp9` Rescaled-FP8 MME MoE session injected by the runner.
+// Keeps all WaveOp9OwnedArena/spec ownership cleanly encapsulated inside `Qwen4DirectBucketState`.
+struct Qwen4DirectOp9Session {
+    bool is_dedup = true;
+    std::function<uint64_t(uint32_t /*layer_idx*/)> layer_topk_ids_va;
+    std::function<uint32_t(uint32_t /*layer_idx*/,
+                           std::vector<::ge::ChainOpSpec>& /*ops*/,
+                           Qwen4SobTracker& /*sob*/,
+                           uint32_t /*wait_routed_in*/,
+                           const Qwen4DirectSramLayout& /*S*/)> emit_layer;
+    std::function<bool(std::string* /*err*/)> upload_after_compile;
+    std::shared_ptr<void> owner;
+
+    bool valid() const noexcept { return static_cast<bool>(emit_layer); }
+};
+
 struct Qwen4WorkspaceVas {
     uint64_t ple_save_va = 0;
     uint64_t tap_va = 0;
     uint64_t tap_weight = 0, tap_projected = 0, tap_normalized = 0;
-    struct ContextLayer { uint64_t key, value, key_out, value_out; };
+    struct ContextLayer {
+        uint64_t key       = 0ULL;
+        uint64_t value     = 0ULL;
+        uint64_t key_out   = 0ULL;
+        uint64_t value_out = 0ULL;
+        uint64_t kv_packed = 0ULL; // Row 4 optional contiguous [512, 2048] BF16 [K; V]
+        uint64_t kv_out    = 0ULL; // Row 4 optional [512, R] BF16 output slab
+    };
     std::array<ContextLayer, 5> context{};
     std::function<::ge::TpcLaunchParams(uint32_t)> context_norm;
     std::function<std::vector<::ge::TpcLaunchParams>(uint32_t, uint32_t, bool)> context_store;
+    std::function<std::vector<::ge::TpcLaunchParams>(uint32_t, uint32_t, bool, bool)> context_store_ex;
     uint64_t conv_table_va = 0;
     uint64_t ssm_table_va = 0;
     std::function<::ge::TpcLaunchParams(uint32_t)> greedy_sampler;
     std::function<::ge::TpcLaunchParams(uint64_t, uint32_t, uint32_t, uint64_t,
                                        uint64_t, uint32_t, uint32_t, uint64_t)> head_norm;
+    // Opt-in 1-SCAL-doorbell fused verify+accept+PLE-commit+5L-DFlash2 draft workspace VAs & emitter:
+    uint64_t samp_tok_va           = 0ULL; // INT32 [max_batch] verify greedy sampler output
+    uint64_t fused_spec_ctrl_va    = 0ULL; // INT32 [28] host-staged accept control block
+    uint64_t fused_spec_out_va     = 0ULL; // INT32 [16] compact versioned accept output
+    uint64_t fused_spec_cow_out_va = 0ULL; // INT32 [4]  device CoW indirection slot pointers
+    uint64_t df2_meta_va           = 0ULL; // INT32 [4, 8] DF2 attention seq_meta
+    uint64_t df2_blk_pos_va        = 0ULL; // INT32 [8]  DF2 block positions
+    uint64_t df2_blk_ids_va        = 0ULL; // INT32 [8]  DF2 block token IDs
+    uint64_t df2_bonus_va          = 0ULL; // INT32 [1]  DF2 anchor token
+    uint64_t df2_cur_pos_va        = 0ULL; // INT32 [1]  DF2 anchor position
+    uint64_t df2_next_ids_va       = 0ULL; // INT32 [8]  DF2 drafted next block IDs
+    std::function<bool(std::vector<::ge::ChainOpSpec>&,
+                       Qwen4SobTracker&,
+                       uint32_t /*wait_accept_mask*/,
+                       uint32_t /*wait_ple_mask*/,
+                       uint32_t /*blk_rows*/)> fused_df2_draft_emitter;
+    // Wave-2B opt-in `kWaveMmeOp9` Rescaled-FP8 MME MoE session factory (per bucket rows):
+    using Op9SessionFactory = std::function<bool(uint32_t /*rows*/,
+                                                 Qwen4DirectOp9Session& /*out*/,
+                                                 std::string* /*err*/)>;
+    Op9SessionFactory create_op9_session;
 
     // Global model weights outside per-layer array
     uint64_t embed_tokens_va      = 0ULL; // BF16 [2048, 248320]
     uint64_t lm_head_w_va         = 0ULL; // BF16 [248320, 2048]
+    uint64_t lm_head_w_f8_va      = 0ULL; // Optional FP8_143 [248320, 2048]
+    uint64_t lm_head_x_sc_va      = 0ULL; // Optional FP32 [max_rows] dynamic x_scale dst for host readback
     Qwen4HcWeights  final_hc{};
     Qwen4PleWeights ple_w{};
 
@@ -1776,6 +2085,7 @@ struct Qwen4WorkspaceVas {
     uint64_t route_tok_const_va   = 0ULL; // INT32 [8 * max_batch] constant {0x8, 1x8, ...}
     uint64_t logits_dst_va        = 0ULL; // BF16  [248320, max_batch]
     uint64_t dummy_va             = 0ULL; // 256B zero scratch for unused optional tensor slots
+    uint64_t zero_i32_va          = 0ULL; // INT32 [max_rows] zero vector for moe_mme_ops Mode 2 post-scale
     // Optional on-device QSA sparse indexer work buffers
     uint64_t qsa_idx_scores_va    = 0ULL; // BF16  [max_pools, max_batch]
     uint64_t qsa_idx_gt_bits_va   = 0ULL; // U32   [max_words, max_batch]
@@ -1819,6 +2129,8 @@ struct Qwen4StepRequest {
     bool ingest_taps = false;
     bool index_only = false;
     bool greedy = false;
+    bool fused_spec = false;
+    bool short_qsa = false; // Wave-2A: 1-pass gated QSA when R in [4..8], dense, seq_len <= 1024 (-10 TPC ops)
 
     uint32_t conv_index() const noexcept { return conv_slot == ~0u ? first_slot : conv_slot; }
 
@@ -1826,7 +2138,10 @@ struct Qwen4StepRequest {
         return bucket_rows | ((tokens_per_sequence - 1u) << 8u) | (uint32_t(ingest_taps) << 26u) |
                (uint32_t(unified_conv) << 16u) | (uint32_t(capture_taps) << 17u) |
                (uint32_t(greedy) << 18u) | (uint32_t(index_only) << 19u) |
-               ((active_rows && active_rows != bucket_rows ? active_rows : 0u) << 20u);
+               ((active_rows && active_rows != bucket_rows ? active_rows : 0u) << 20u) |
+               (uint32_t(is_spec_verify && qsa_k_sparse != 0u) << 27u) |
+               (uint32_t(fused_spec) << 28u) |
+               (uint32_t(short_qsa) << 29u);
     }
 
     uint32_t bucket_rows            = 0u;
@@ -1863,12 +2178,17 @@ struct Qwen4StepStats {
     uint32_t qsa_layers_executed = 0u;
     uint32_t chains_submitted    = 0u; // Strictly 1 for unbroken 40-layer chain!
     uint32_t host_breaks         = 0u; // Strictly 0 across all 40 layers + LM head!
-    uint32_t op_count            = 0u;
-    uint32_t tpc_op_count        = 0u;
-    uint32_t mme_op_count        = 0u;
-    uint64_t total_patches       = 0ULL;
-    double   patch_us            = 0.0;
-    double   step_us             = 0.0;
+    uint32_t op_count               = 0u;
+    uint32_t tpc_op_count           = 0u;
+    uint32_t mme_op_count           = 0u;
+    uint32_t wave_op9_count         = 0u;
+    uint32_t verify_op_count        = 0u;
+    uint32_t accept_commit_op_count = 0u;
+    uint32_t draft_op_count         = 0u;
+    bool     fused_spec             = false;
+    uint64_t total_patches          = 0ULL;
+    double   patch_us               = 0.0;
+    double   step_us                = 0.0;
 };
 
 // ============================================================================
@@ -1877,20 +2197,7 @@ struct Qwen4StepStats {
 
 namespace detail_dag {
 
-struct SobTracker {
-    uint32_t next_tpc = 0u;
-    uint32_t next_mme = 0u;
-
-    int32_t alloc_tpc() noexcept { return static_cast<int32_t>((next_tpc++) & 15u); }
-    int32_t alloc_mme() noexcept { return static_cast<int32_t>((next_mme++) & 7u); }
-
-    static constexpr uint32_t tpc_bit(int32_t slot) noexcept {
-        return (slot >= 0) ? (1u << (static_cast<uint32_t>(slot) & 15u)) : 0u;
-    }
-    static constexpr uint32_t mme_bit(int32_t slot) noexcept {
-        return (slot >= 0) ? (1u << (16u + (static_cast<uint32_t>(slot) & 7u))) : 0u;
-    }
-};
+using SobTracker = Qwen4SobTracker;
 
 inline ::ge::ChainOpSpec make_tpc_op_1d(const Qwen4KernelEntry& k,
                                         std::vector<::ge::BlockTpcTensor> tensors,
@@ -1908,6 +2215,8 @@ inline ::ge::ChainOpSpec make_tpc_op_1d(const Qwen4KernelEntry& k,
     if (signal_slot >= 0) {
         op.signal_after    = true;
         op.signal_sob_slot = static_cast<uint8_t>(signal_slot);
+    } else {
+        op.signal_after    = false;
     }
     op.tpc.kernel_text_hbm_va = k.hbm_va;
     op.tpc.code_hash          = k.code_hash;
@@ -1935,6 +2244,8 @@ inline ::ge::ChainOpSpec make_tpc_op_nd(const Qwen4KernelEntry& k,
     if (signal_slot >= 0) {
         op.signal_after    = true;
         op.signal_sob_slot = static_cast<uint8_t>(signal_slot);
+    } else {
+        op.signal_after    = false;
     }
     op.tpc.kernel_text_hbm_va = k.hbm_va;
     op.tpc.code_hash          = k.code_hash;
@@ -1963,24 +2274,111 @@ inline ::ge::ChainOpSpec make_mme_op(const ::ge::MmeDescriptorTemplate* tmpl,
     if (signal_slot >= 0) {
         op.signal_after    = true;
         op.signal_sob_slot = static_cast<uint8_t>(signal_slot);
+    } else {
+        op.signal_after    = false;
     }
     op.mme_tmpl   = tmpl;
     op.mme_addr_a = addr_a;
     op.mme_addr_b = addr_b;
     op.mme_addr_c = addr_c;
+    // Stamp exact VA-range footprints for multi-predecessor WAR-checked MME B2B EB=0 elision.
+    // Fail closed (`mme_b2b_footprint_valid = false`) whenever any address is a dynamic sentinel VA.
+    auto is_sentinel = [](uint64_t va) noexcept {
+        return (va >> 41u) == (kQ4EcbSentinelVaBase >> 41u);
+    };
+    if (tmpl != nullptr && tmpl->key.m > 0u && tmpl->key.k > 0u && tmpl->key.n > 0u &&
+        addr_a != 0ULL && addr_b != 0ULL && addr_c != 0ULL &&
+        !is_sentinel(addr_a) && !is_sentinel(addr_b) && !is_sentinel(addr_c)) {
+        const uint64_t in_eb = (tmpl->key.dtype == ::ge::MmeDType::FP8_143 ||
+                                tmpl->key.dtype == ::ge::MmeDType::FP8_152) ? 1ULL : 2ULL;
+        const uint64_t out_eb = (tmpl->key.out_dtype == ::ge::MmeDType::FP32) ? 4ULL : 2ULL;
+        const uint64_t bytes_a = uint64_t(tmpl->key.m) * uint64_t(tmpl->key.k) * in_eb;
+        const uint64_t bytes_b = uint64_t(tmpl->key.k) * uint64_t(tmpl->key.n) * in_eb;
+        const uint64_t bytes_c = uint64_t(tmpl->key.m) * uint64_t(tmpl->key.n) * out_eb;
+        op.mme_b2b_reads[0]       = {addr_a, addr_a + bytes_a};
+        op.mme_b2b_reads[1]       = {addr_b, addr_b + bytes_b};
+        op.mme_b2b_read_count     = 2u;
+        op.mme_b2b_writes[0]      = {addr_c, addr_c + bytes_c};
+        op.mme_b2b_write_count    = 1u;
+        op.mme_b2b_footprint_valid = true;
+    }
     return op;
+}
+
+inline int32_t emit_quant_f8(std::vector<::ge::ChainOpSpec>& ops,
+                             SobTracker& sob,
+                             const Qwen4KernelBank& kb,
+                             const Qwen4WorkspaceVas& ws,
+                             uint64_t in_bf16_va,
+                             uint64_t out_f8_va,
+                             uint64_t out_sc_va,
+                             uint32_t width,
+                             uint32_t rows,
+                             uint32_t wait_mask) {
+    const Qwen4KernelEntry& qk = (width <= 4096u && kb.slim_swiglu_f8.valid())
+                                     ? kb.slim_swiglu_f8
+                                     : kb.swiglu_f8quant_full;
+    const ::ge::BlockTpcTensor dum = q4_make_tpc_tensor_1d(ws.dummy_va, ::ge::kTpcDtBf16, 128u);
+    const int32_t sig = sob.alloc_tpc();
+    auto op = make_tpc_op_1d(
+        qk,
+        {q4_make_tpc_tensor_2d(in_bf16_va, ::ge::kTpcDtBf16, width, rows),
+         dum,
+         q4_make_tpc_tensor_2d(out_f8_va, ::ge::kTpcDtUint8, width, rows),
+         q4_make_tpc_tensor_1d(out_sc_va, ::ge::kTpcDtFp32, rows)},
+        {2u /*QuantOnly*/, 0u, 0u, 0u, rows},
+        rows, q4_active_tpcs(rows), wait_mask, sig);
+    op.tpc.small_vlm = false;
+    ops.push_back(std::move(op));
+    return sig;
+}
+
+inline int32_t emit_dense_post_scale(std::vector<::ge::ChainOpSpec>& ops,
+                                     SobTracker& sob,
+                                     const Qwen4KernelBank& kb,
+                                     const Qwen4WorkspaceVas& ws,
+                                     uint64_t out_bf16_va,
+                                     uint64_t w_scale_va,
+                                     uint64_t x_scale_va,
+                                     uint32_t N,
+                                     uint32_t rows,
+                                     bool per_channel,
+                                     uint32_t wait_mask) {
+    const uint32_t sc_d0 = per_channel ? N : (N / 128u);
+    const uint32_t g0 = N / 128u;
+    uint32_t b0 = 1u, b1 = 1u;
+    if (g0 * rows > kQwen4DirectDefaultTpcCores) {
+        b0 = std::max(1u, q4_ceil_div(g0, kQwen4DirectDefaultTpcCores));
+        const uint32_t act0 = std::max(1u, q4_ceil_div(g0, b0));
+        b1 = std::max(1u, q4_ceil_div(rows, std::max(1u, kQwen4DirectDefaultTpcCores / act0)));
+    }
+    const ::ge::BlockTpcTensor dum = q4_make_tpc_tensor_1d(ws.dummy_va, ::ge::kTpcDtBf16, 16u);
+    const int32_t sig = sob.alloc_tpc();
+    auto op = make_tpc_op_nd(
+        kb.moe_mme_ops,
+        {q4_make_tpc_tensor_3d(out_bf16_va, ::ge::kTpcDtBf16, N, rows, 1u),
+         q4_make_tpc_tensor_3d(w_scale_va, ::ge::kTpcDtFp32, sc_d0, 1u, 1u),
+         q4_make_tpc_tensor_1d(ws.zero_i32_va, ::ge::kTpcDtInt32, rows),
+         q4_make_tpc_tensor_1d(x_scale_va, ::ge::kTpcDtFp32, rows),
+         q4_make_tpc_tensor_2d(out_bf16_va, ::ge::kTpcDtBf16, N, rows),
+         dum},
+        {2u /*mode=2 post_scale*/, N, rows, 1u /*num_kb=1*/, per_channel ? 2u : 0u, 0u},
+        {g0, rows, 1u}, {b0, b1, 1u}, wait_mask, sig);
+    op.tpc.small_vlm = false;
+    ops.push_back(std::move(op));
+    return sig;
 }
 
 // Emits a complete Qwen4 HyperConnection Pre-Mix block (`h_norm -> mixed` [+ `hc_inj`]) and
 // returns `(mixed_sob_mask, inj_sob_mask)` so consumers overlap immediately with zero extra sync.
 inline bool use_tiled_mix(uint32_t rows, const Qwen4DirectConfig& cfg, const Qwen4KernelBank& kb,
                           const Qwen4HcWeights& hc) {
-    return rows >= 2 && cfg.use_hc_pre_mix_t8 && kb.hc_pre_mix_t8.valid() && hc.w_up_t;
+    return !cfg.dense_fp8_mme && rows >= 2 && cfg.use_hc_pre_mix_t8 && kb.hc_pre_mix_t8.valid() && hc.w_up_t;
 }
 
 inline bool combined_injection(const Qwen4HcWeights& hc, const Qwen4DirectDims& d,
-                               const Qwen4MmeBank& mb, uint32_t rows) {
-    return rows >= 2 && hc.w_inj == hc.w_down + 2ULL * d.hidden4 * d.hc_lowrank &&
+                               const Qwen4MmeBank& mb, uint32_t rows, bool dense_fp8 = false) {
+    return !dense_fp8 && rows >= 2 && hc.w_inj == hc.w_down + 2ULL * d.hidden4 * d.hc_lowrank &&
            Qwen4MmeBank::tmpl_ready(mb.hc_down_inj);
 }
 
@@ -1996,9 +2394,107 @@ inline std::pair<uint32_t, uint32_t> emit_hc_pre_mix(std::vector<::ge::ChainOpSp
                                                      const Qwen4MmeBank& mb,
                                                      const Qwen4HcWeights& hc,
                                                      const Qwen4WorkspaceVas& ws,
-                                                     uint64_t tap = 0) {
+                                                     uint64_t tap = 0,
+                                                     bool* out_tap_written = nullptr) {
+    if (out_tap_written) *out_tap_written = false;
+    // Q1 All-FP8 Dense HC Pre-Mix (works cleanly for all R in {1..32}):
+    //   1. Quant(h_norm [8192, R] -> h_norm_f8, h_norm_sc) || BF16 MME w_inj (h_norm -> hc_inj)
+    //   2. FP8 MME w_down: h_norm_f8 [8192, R] -> hc_dn [256, R]
+    //   3. Fused `hc_silu_f8`: post-scale(w_down) + silu_scale + FP8 quant -> hc_dn_f8, hc_dn_sc (1 op!)
+    //   4. FP8 MME w_up: hc_dn_f8 [256, R] -> hc_up [8192, R]
+    //   5. Fused `hc_gmean_f8sc`: post-scale(w_up) + hc_gated_mean4 [+ tap] -> mixed (1 op!)
+    const bool use_df8_hc = cfg.dense_fp8_mme && hc.w_down_sc != 0ULL && hc.w_up_sc != 0ULL &&
+                            Qwen4MmeBank::tmpl_ready(mb.hc_w_down_f8) &&
+                            Qwen4MmeBank::tmpl_ready(mb.hc_w_up_f8) &&
+                            kb.swiglu_f8quant_full.valid() && kb.moe_mme_ops.valid() &&
+                            ws.zero_i32_va != 0ULL;
+    if (use_df8_hc) {
+        uint32_t inj_bit = 0u;
+        if (compute_inj) {
+            const int32_t m_inj = sob.alloc_mme();
+            ops.push_back(make_mme_op(&mb.hc_w_inj, S.h_norm, hc.w_inj, S.hc_inj, wait_h_norm, m_inj));
+            inj_bit = SobTracker::mme_bit(m_inj);
+        }
+        const int32_t t_hnq = emit_quant_f8(ops, sob, kb, ws, S.h_norm, S.h_norm_f8, S.h_norm_sc,
+                                            d.hidden4, rows, wait_h_norm);
+        const int32_t m_dn = sob.alloc_mme();
+        ops.push_back(make_mme_op(&mb.hc_w_down_f8, S.h_norm_f8, hc.w_down, S.hc_dn,
+                                  SobTracker::tpc_bit(t_hnq), m_dn));
+        uint32_t wait_up_in = 0u;
+        if (!cfg.dense_fp8_per_channel && kb.hc_silu_f8.valid()) {
+            const int32_t t_hs = sob.alloc_tpc();
+            const uint32_t rb = std::max(1u, q4_ceil_div(rows, kQwen4DirectDefaultTpcCores));
+            ops.push_back(make_tpc_op_nd(
+                kb.hc_silu_f8,
+                {q4_make_tpc_tensor_2d(S.hc_dn, ::ge::kTpcDtBf16, d.hc_lowrank, rows),
+                 q4_make_tpc_tensor_1d(hc.w_down_sc, ::ge::kTpcDtFp32, d.hc_lowrank / 128u),
+                 q4_make_tpc_tensor_1d(S.h_norm_sc, ::ge::kTpcDtFp32, rows),
+                 q4_make_tpc_tensor_2d(S.hc_dn_f8, ::ge::kTpcDtUint8, d.hc_lowrank, rows),
+                 q4_make_tpc_tensor_1d(S.hc_dn_sc, ::ge::kTpcDtFp32, rows)},
+                {d.hc_lowrank, q4_f32_bits(d.hc_silu_scale)},
+                {1u, rows, 1u}, {1u, rb, 1u}, SobTracker::mme_bit(m_dn), t_hs));
+            wait_up_in = SobTracker::tpc_bit(t_hs);
+        } else {
+            const int32_t t_dsc = emit_dense_post_scale(ops, sob, kb, ws, S.hc_dn, hc.w_down_sc, S.h_norm_sc,
+                                                        d.hc_lowrank, rows, cfg.dense_fp8_per_channel,
+                                                        SobTracker::mme_bit(m_dn));
+            const int32_t t_silu = sob.alloc_tpc();
+            const ::ge::BlockTpcTensor dum = q4_make_tpc_tensor_1d(ws.dummy_va, ::ge::kTpcDtBf16, 128u);
+            ops.push_back(make_tpc_op_nd(
+                kb.hc_act.valid() ? kb.hc_act : kb.hc_ops,
+                {q4_make_tpc_tensor_2d(S.hc_dn, ::ge::kTpcDtBf16, d.hc_lowrank, rows), dum, dum,
+                 q4_make_tpc_tensor_2d(S.hc_dn, ::ge::kTpcDtBf16, d.hc_lowrank, rows)},
+                {0u, 1u, q4_f32_bits(d.hc_silu_scale)},
+                {q4_ceil_div(d.hc_lowrank, 128u), rows, 1u},
+                {1u, std::max(1u, q4_ceil_div(rows, 12u)), 1u},
+                SobTracker::tpc_bit(t_dsc), t_silu));
+            const int32_t t_dq = emit_quant_f8(ops, sob, kb, ws, S.hc_dn, S.hc_dn_f8, S.hc_dn_sc,
+                                               d.hc_lowrank, rows, SobTracker::tpc_bit(t_silu));
+            wait_up_in = SobTracker::tpc_bit(t_dq);
+        }
+        const int32_t m_up = sob.alloc_mme();
+        ops.push_back(make_mme_op(&mb.hc_w_up_f8, S.hc_dn_f8, hc.w_up, S.hc_up, wait_up_in, m_up));
+        if (kb.hc_gmean_f8sc.valid()) {
+            const uint32_t gm_flags = (tap ? 1u : 0u) | (cfg.dense_fp8_per_channel ? 2u : 0u);
+            const uint32_t sc_d0 = cfg.dense_fp8_per_channel ? d.hidden4 : (d.hidden4 / 128u);
+            const int32_t t_gm = sob.alloc_tpc();
+            ops.push_back(make_tpc_op_nd(
+                kb.hc_gmean_f8sc,
+                {q4_make_tpc_tensor_2d(S.hc_up, ::ge::kTpcDtBf16, d.hidden4, rows),
+                 q4_make_tpc_tensor_2d(S.h_norm, ::ge::kTpcDtBf16, d.hidden4, rows),
+                 q4_make_tpc_tensor_1d(hc.w_up_sc, ::ge::kTpcDtFp32, sc_d0),
+                 q4_make_tpc_tensor_1d(S.hc_dn_sc, ::ge::kTpcDtFp32, rows),
+                 q4_make_tpc_tensor_2d(S.mixed, ::ge::kTpcDtBf16, d.hidden_size, rows),
+                 tap ? q4_make_tpc_tensor_2d_strided(tap, ::ge::kTpcDtBf16, d.hidden_size, rows, 5u * d.hidden_size)
+                     : q4_make_tpc_tensor_1d(ws.dummy_va, ::ge::kTpcDtBf16, 16u)},
+                {d.hidden_size, gm_flags, q4_f32_bits(d.hc_mean_scale)},
+                {d.hidden_size / 128u, rows, 1u},
+                {std::max(1u, q4_ceil_div((d.hidden_size / 128u) * rows, kQwen4DirectDefaultTpcCores)), 1u, 1u},
+                SobTracker::mme_bit(m_up), t_gm));
+            if (out_tap_written && tap != 0ULL) *out_tap_written = true;
+            return {SobTracker::tpc_bit(t_gm), inj_bit};
+        }
+        const int32_t t_usc = emit_dense_post_scale(ops, sob, kb, ws, S.hc_up, hc.w_up_sc, S.hc_dn_sc,
+                                                    d.hidden4, rows, cfg.dense_fp8_per_channel,
+                                                    SobTracker::mme_bit(m_up));
+        const int32_t t_gmean = sob.alloc_tpc();
+        const ::ge::BlockTpcTensor dum = q4_make_tpc_tensor_1d(ws.dummy_va, ::ge::kTpcDtBf16, 128u);
+        ops.push_back(make_tpc_op_nd(
+            kb.hc_mean.valid() ? kb.hc_mean : kb.hc_ops,
+            {q4_make_tpc_tensor_2d(S.hc_up, ::ge::kTpcDtBf16, d.hidden4, rows),
+             q4_make_tpc_tensor_2d(S.h_norm, ::ge::kTpcDtBf16, d.hidden4, rows),
+             dum,
+             q4_make_tpc_tensor_2d(S.mixed, ::ge::kTpcDtBf16, d.hidden_size, rows)},
+            {1u /*hc_gated_mean4*/, d.hidden_size, q4_f32_bits(d.hc_mean_scale)},
+            {d.hidden_size / 128u, rows, 1u},
+            {std::max(1u, q4_ceil_div((d.hidden_size / 128u) * rows, kQwen4DirectDefaultTpcCores)), 1u, 1u},
+            SobTracker::tpc_bit(t_usc), t_gmean));
+        return {SobTracker::tpc_bit(t_gmean), inj_bit};
+    }
+
     // Fast 24-TPC FP8 pre-mix at R=1 when weights & kernel are supplied (saves 3 tiny MME launches/HC).
-    if (rows == 1u && cfg.use_hc_pre_mix_t1_fp8 && kb.hc_pre_mix_t1_fp8.valid() && hc.has_t1_fp8(compute_inj)) {
+    if (!cfg.dense_fp8_mme && rows == 1u && cfg.use_hc_pre_mix_t1_fp8 && kb.hc_pre_mix_t1_fp8.valid() &&
+        hc.has_t1_fp8(compute_inj)) {
         const uint32_t k_splits = 24u;
         const uint32_t f_m0     = compute_inj ? 4u /*COMPUTE_INJ*/ : 0u;
         const uint32_t f_m1     = 1u /*FROM_PARTIALS*/ | 2u /*WUP_INTERLEAVED4*/ |
@@ -2053,7 +2549,7 @@ inline std::pair<uint32_t, uint32_t> emit_hc_pre_mix(std::vector<::ge::ChainOpSp
     //   5. TPC hc_gated_mean4: (hc_up, h_norm) -> mixed [2048, R]
     const int32_t m_dn = sob.alloc_mme();
     const bool tiled = use_tiled_mix(rows, cfg, kb, hc);
-    const bool combined = compute_inj && combined_injection(hc, d, mb, rows);
+    const bool combined = compute_inj && combined_injection(hc, d, mb, rows, cfg.dense_fp8_mme);
     ops.push_back(make_mme_op(combined ? &mb.hc_down_inj : &mb.hc_w_down,
                               S.h_norm, hc.w_down, S.hc_dn, wait_h_norm, m_dn));
 
@@ -2078,6 +2574,7 @@ inline std::pair<uint32_t, uint32_t> emit_hc_pre_mix(std::vector<::ge::ChainOpSp
              q4_f32_bits(d.hc_mean_scale)}, {d.hidden_size / 128u, rows, 1u}, {1u, std::min(8u, rows), 1u},
             SobTracker::mme_bit(m_dn), signal));
         ops.back().tpc.small_vlm = false;
+        if (out_tap_written && tap != 0ULL) *out_tap_written = true;
         return {SobTracker::tpc_bit(signal), inj_bit};
     }
 
@@ -2098,17 +2595,21 @@ inline std::pair<uint32_t, uint32_t> emit_hc_pre_mix(std::vector<::ge::ChainOpSp
     const int32_t m_up = sob.alloc_mme();
     ops.push_back(make_mme_op(&mb.hc_w_up, activated, hc.w_up, S.hc_up, SobTracker::tpc_bit(t_silu), m_up));
 
+    const bool fuse_tap = (tap != 0ULL) && cfg.op_diet_hc_tap && kb.hc_mean_tap.valid();
     const int32_t t_gmean = sob.alloc_tpc();
     ops.push_back(make_tpc_op_nd(
-        kb.hc_mean.valid() ? kb.hc_mean : kb.hc_ops,
+        fuse_tap ? kb.hc_mean_tap : (kb.hc_mean.valid() ? kb.hc_mean : kb.hc_ops),
         {q4_make_tpc_tensor_2d(S.hc_up, ::ge::kTpcDtBf16, d.hidden4, rows),
          q4_make_tpc_tensor_2d(S.h_norm, ::ge::kTpcDtBf16, d.hidden4, rows),
-         dum,
+         fuse_tap ? q4_make_tpc_tensor_2d_strided(tap, ::ge::kTpcDtBf16, d.hidden_size, rows, 5u * d.hidden_size)
+                  : dum,
          q4_make_tpc_tensor_2d(S.mixed, ::ge::kTpcDtBf16, d.hidden_size, rows)},
-        {1u /*hc_gated_mean4*/, d.hidden_size, q4_f32_bits(d.hc_mean_scale)},
+        {fuse_tap ? 9u /*hc_gated_mean4 + write_tap*/ : 1u /*hc_gated_mean4*/,
+         d.hidden_size, q4_f32_bits(d.hc_mean_scale)},
         {d.hidden_size / 128u, rows, 1u},
         {std::max(1u, q4_ceil_div((d.hidden_size / 128u) * rows, kQwen4DirectDefaultTpcCores)), 1u, 1u},
         SobTracker::mme_bit(m_up), t_gmean));
+    if (fuse_tap && out_tap_written != nullptr) *out_tap_written = true;
 
     return {SobTracker::tpc_bit(t_gmean), inj_bit};
 }
@@ -2211,7 +2712,9 @@ inline std::vector<::ge::ChainOpSpec> build_full_decode_chain_ops(uint32_t rows,
                                                                   const Qwen4MmeBank& mb,
                                                                   const std::vector<Qwen4LayerWeights>& layers,
                                                                   const Qwen4WorkspaceVas& ws,
-                                                                  const Qwen4StepRequest& plan = {}) {
+                                                                  const Qwen4StepRequest& plan = {},
+                                                                  Qwen4ChainSectionCounts* sec_counts = nullptr,
+                                                                  const Qwen4DirectOp9Session* op9_sess = nullptr) {
     const uint32_t tokens = plan.tokens_per_sequence;
     const uint32_t batch = rows / tokens;
     const bool verify = plan.is_spec_verify;
@@ -2238,41 +2741,61 @@ inline std::vector<::ge::ChainOpSpec> build_full_decode_chain_ops(uint32_t rows,
     const ::ge::BlockTpcTensor dum = q4_make_tpc_tensor_1d(ws.dummy_va, ::ge::kTpcDtBf16, 128u);
 
     // ---- Prologue: Embedding Lookup -> 4-Stream Repeat -> Layer-0 Grouped RMSNorm ----
-    const int32_t t_emb = sob.alloc_tpc();
-    {
-        const uint32_t n_parts = verify ? 2u : 4u;
-        const uint32_t g0      = rows * n_parts;
-        ops.push_back(make_tpc_op_1d(
-            kb.embedding_lookup,
+    uint32_t wait_layer_ready = 0u;
+    if (cfg.op_diet_row1 && kb.embed_rep4_norm.valid()) {
+        // Row 1 (-2 ops): Fused embed + 4-stream repeat + Layer-0 grouped GemmaRMSNorm
+        const int32_t t_ern = sob.alloc_tpc();
+        ops.push_back(make_tpc_op_nd(
+            kb.embed_rep4_norm,
             {q4_make_tpc_tensor_2d(ws.embed_tokens_va, ::ge::kTpcDtBf16, d.hidden_size, d.vocab_size),
              q4_make_tpc_tensor_1d(tok_ids_sent, ::ge::kTpcDtInt32, rows),
-             q4_make_tpc_tensor_2d(S.mixed, ::ge::kTpcDtBf16, d.hidden_size, rows)},
-            {rows, n_parts, 1u /*clamp_oob*/, q4_f32_bits(1.0f)},
-            g0, q4_active_tpcs(g0), 0u, t_emb));
+             q4_make_tpc_tensor_1d(layers[0].attn_hc.hc_norm, ::ge::kTpcDtBf16, d.hidden4),
+             q4_make_tpc_tensor_2d(S.h_res, ::ge::kTpcDtBf16, d.hidden4, rows),
+             q4_make_tpc_tensor_2d(S.h_norm, ::ge::kTpcDtBf16, d.hidden4, rows)},
+            {d.hidden_size, rows, q4_f32_bits(d.rms_norm_eps), q4_f32_bits(d.gemma_w_off)},
+            {d.hc_mult, rows, 1u}, {1u, std::max(1u, q4_ceil_div(rows, 6u)), 1u},
+            0u, t_ern));
+        wait_layer_ready = SobTracker::tpc_bit(t_ern);
+    } else {
+        const int32_t t_emb = sob.alloc_tpc();
+        {
+            const uint32_t n_parts = verify ? 2u : 4u;
+            const uint32_t g0      = rows * n_parts;
+            ops.push_back(make_tpc_op_1d(
+                kb.embedding_lookup,
+                {q4_make_tpc_tensor_2d(ws.embed_tokens_va, ::ge::kTpcDtBf16, d.hidden_size, d.vocab_size),
+                 q4_make_tpc_tensor_1d(tok_ids_sent, ::ge::kTpcDtInt32, rows),
+                 q4_make_tpc_tensor_2d(S.mixed, ::ge::kTpcDtBf16, d.hidden_size, rows)},
+                {rows, n_parts, 1u /*clamp_oob*/, q4_f32_bits(1.0f)},
+                g0, q4_active_tpcs(g0), 0u, t_emb));
+        }
+
+        const int32_t t_rep4 = sob.alloc_tpc();
+        ops.push_back(make_tpc_op_nd(
+            kb.hc_ops,
+            {q4_make_tpc_tensor_2d(S.mixed, ::ge::kTpcDtBf16, d.hidden_size, rows), dum, dum,
+             q4_make_tpc_tensor_2d(S.h_res, ::ge::kTpcDtBf16, d.hidden4, rows)},
+            {3u /*repeat4*/, d.hc_mult, q4_f32_bits(1.0f)},
+            {d.hidden_size / 128u, rows, 1u},
+            {std::max(1u, q4_ceil_div((d.hidden_size / 128u) * rows, kQwen4DirectDefaultTpcCores)), 1u, 1u},
+            SobTracker::tpc_bit(t_emb), t_rep4));
+
+        const int32_t t_norm0 = sob.alloc_tpc();
+        ops.push_back(make_tpc_op_nd(
+            kb.hc_ops,
+            {q4_make_tpc_tensor_2d(S.h_res, ::ge::kTpcDtBf16, d.hidden4, rows),
+             q4_make_tpc_tensor_1d(layers[0].attn_hc.hc_norm, ::ge::kTpcDtBf16, d.hidden4),
+             dum,
+             q4_make_tpc_tensor_2d(S.h_norm, ::ge::kTpcDtBf16, d.hidden4, rows)},
+            {7u /*grouped_rmsnorm_1p*/, d.hidden_size, q4_f32_bits(d.rms_norm_eps)},
+            {d.hc_mult, rows, 1u}, {1u, std::max(1u, q4_ceil_div(rows, 6u)), 1u},
+            SobTracker::tpc_bit(t_rep4), t_norm0));
+
+        wait_layer_ready = SobTracker::tpc_bit(t_norm0);
     }
 
-    const int32_t t_rep4 = sob.alloc_tpc();
-    ops.push_back(make_tpc_op_nd(
-        kb.hc_ops,
-        {q4_make_tpc_tensor_2d(S.mixed, ::ge::kTpcDtBf16, d.hidden_size, rows), dum, dum,
-         q4_make_tpc_tensor_2d(S.h_res, ::ge::kTpcDtBf16, d.hidden4, rows)},
-        {3u /*repeat4*/, d.hc_mult, q4_f32_bits(1.0f)},
-        {d.hidden_size / 128u, rows, 1u},
-        {std::max(1u, q4_ceil_div((d.hidden_size / 128u) * rows, kQwen4DirectDefaultTpcCores)), 1u, 1u},
-        SobTracker::tpc_bit(t_emb), t_rep4));
-
-    const int32_t t_norm0 = sob.alloc_tpc();
-    ops.push_back(make_tpc_op_nd(
-        kb.hc_ops,
-        {q4_make_tpc_tensor_2d(S.h_res, ::ge::kTpcDtBf16, d.hidden4, rows),
-         q4_make_tpc_tensor_1d(layers[0].attn_hc.hc_norm, ::ge::kTpcDtBf16, d.hidden4),
-         dum,
-         q4_make_tpc_tensor_2d(S.h_norm, ::ge::kTpcDtBf16, d.hidden4, rows)},
-        {7u /*grouped_rmsnorm_1p*/, d.hidden_size, q4_f32_bits(d.rms_norm_eps)},
-        {d.hc_mult, rows, 1u}, {1u, std::max(1u, q4_ceil_div(rows, 6u)), 1u},
-        SobTracker::tpc_bit(t_rep4), t_norm0));
-
-    uint32_t wait_layer_ready = SobTracker::tpc_bit(t_norm0);
+    const bool use_df8 = cfg.dense_fp8_mme && kb.moe_mme_ops.valid() &&
+                         kb.swiglu_f8quant_full.valid() && ws.zero_i32_va != 0ULL;
 
     // ---- Main 40-Layer Unbroken Loop (30 GDN + 10 QSA + Layer-1 PLE + 40 MoE) ----
     for (uint32_t li = 0u; li < d.num_layers; ++li) {
@@ -2280,45 +2803,117 @@ inline std::vector<::ge::ChainOpSpec> build_full_decode_chain_ops(uint32_t rows,
 
         // ---- Layer-1 PLE / Engram Injection (before Layer-1 Attention HC Norm) ----
         if (Qwen4Topology::is_ple_layer(li)) {
-            const int32_t m_pk = sob.alloc_mme();
-            const int32_t m_pv = sob.alloc_mme();
-            ops.push_back(make_mme_op(&mb.ple_key, ple_emb_sent, ws.ple_w.key_proj, S.ple_k,
-                                      wait_layer_ready, m_pk));
-            ops.push_back(make_mme_op(&mb.ple_val, ple_emb_sent, ws.ple_w.value_proj, S.ple_v,
-                                      wait_layer_ready, m_pv));
+            const uint32_t ple_kv_dim = d.hidden4 + d.hidden_size; // 10240
+            const bool ple_df8_joined = use_df8 && ws.ple_w.kv_fused != 0ULL && ws.ple_w.kv_sc != 0ULL &&
+                                        Qwen4MmeBank::tmpl_ready(mb.ple_kv_f8);
+            const bool ple_df8_split  = use_df8 && !ple_df8_joined && ws.ple_w.key_sc != 0ULL && ws.ple_w.val_sc != 0ULL &&
+                                        Qwen4MmeBank::tmpl_ready(mb.ple_key_f8) && Qwen4MmeBank::tmpl_ready(mb.ple_val_f8);
+            const bool ple_bf16_joined = !use_df8 && cfg.op_diet_row5 && ws.ple_w.kv_fused != 0ULL &&
+                                         Qwen4MmeBank::tmpl_ready(mb.ple_kv);
+            const bool ple_joined = ple_df8_joined || ple_bf16_joined;
+            const uint64_t ple_k_src = ple_joined ? S.gdn_qkvz : S.ple_k;
+            const uint64_t ple_v_src = ple_joined ? (S.gdn_qkvz + uint64_t(d.hidden4) * 2ULL) : S.ple_v;
+            const uint32_t ple_k_stride = ple_joined ? ple_kv_dim : d.hidden4;
+            const uint32_t ple_v_stride = ple_joined ? ple_kv_dim : d.hidden_size;
+            uint32_t wait_pk = 0u;
+            uint32_t wait_pv = 0u;
+            if (ple_df8_joined) {
+                const int32_t t_pq = emit_quant_f8(ops, sob, kb, ws, ple_emb_sent, S.mixed_f8, S.mixed_sc,
+                                                   d.hidden_size, rows, wait_layer_ready);
+                const int32_t m_pkv = sob.alloc_mme();
+                ops.push_back(make_mme_op(&mb.ple_kv_f8, S.mixed_f8, ws.ple_w.kv_fused, S.gdn_qkvz,
+                                          SobTracker::tpc_bit(t_pq), m_pkv));
+                const int32_t t_psc = emit_dense_post_scale(ops, sob, kb, ws, S.gdn_qkvz, ws.ple_w.kv_sc,
+                                                            S.mixed_sc, ple_kv_dim, rows,
+                                                            cfg.dense_fp8_per_channel, SobTracker::mme_bit(m_pkv));
+                wait_pk = SobTracker::tpc_bit(t_psc);
+                wait_pv = wait_pk;
+            } else if (ple_df8_split) {
+                const int32_t t_pq = emit_quant_f8(ops, sob, kb, ws, ple_emb_sent, S.mixed_f8, S.mixed_sc,
+                                                   d.hidden_size, rows, wait_layer_ready);
+                const int32_t m_pk = sob.alloc_mme();
+                const int32_t m_pv = sob.alloc_mme();
+                ops.push_back(make_mme_op(&mb.ple_key_f8, S.mixed_f8, ws.ple_w.key_proj, S.ple_k,
+                                          SobTracker::tpc_bit(t_pq), m_pk));
+                ops.push_back(make_mme_op(&mb.ple_val_f8, S.mixed_f8, ws.ple_w.value_proj, S.ple_v,
+                                          SobTracker::tpc_bit(t_pq), m_pv));
+                const int32_t t_pks = emit_dense_post_scale(ops, sob, kb, ws, S.ple_k, ws.ple_w.key_sc,
+                                                            S.mixed_sc, d.hidden4, rows,
+                                                            cfg.dense_fp8_per_channel, SobTracker::mme_bit(m_pk));
+                const int32_t t_pvs = emit_dense_post_scale(ops, sob, kb, ws, S.ple_v, ws.ple_w.val_sc,
+                                                            S.mixed_sc, d.hidden_size, rows,
+                                                            cfg.dense_fp8_per_channel, SobTracker::mme_bit(m_pv));
+                wait_pk = SobTracker::tpc_bit(t_pks);
+                wait_pv = SobTracker::tpc_bit(t_pvs);
+            } else if (ple_bf16_joined) {
+                const int32_t m_pkv = sob.alloc_mme();
+                ops.push_back(make_mme_op(&mb.ple_kv, ple_emb_sent, ws.ple_w.kv_fused, S.gdn_qkvz,
+                                          wait_layer_ready, m_pkv));
+                wait_pk = SobTracker::mme_bit(m_pkv);
+                wait_pv = wait_pk;
+            } else {
+                const int32_t m_pk = sob.alloc_mme();
+                const int32_t m_pv = sob.alloc_mme();
+                ops.push_back(make_mme_op(&mb.ple_key, ple_emb_sent, ws.ple_w.key_proj, S.ple_k,
+                                          wait_layer_ready, m_pk));
+                ops.push_back(make_mme_op(&mb.ple_val, ple_emb_sent, ws.ple_w.value_proj, S.ple_v,
+                                          wait_layer_ready, m_pv));
+                wait_pk = SobTracker::mme_bit(m_pk);
+                wait_pv = SobTracker::mme_bit(m_pv);
+            }
 
-            const int32_t t_pnk = sob.alloc_tpc();
-            const int32_t t_pnq = sob.alloc_tpc();
-            ops.push_back(make_tpc_op_nd(
-                kb.hc_ops,
-                {q4_make_tpc_tensor_2d(S.ple_k, ::ge::kTpcDtBf16, d.hidden4, rows),
-                 q4_make_tpc_tensor_1d(ws.ple_w.norm_key, ::ge::kTpcDtBf16, d.hidden4),
-                 dum, q4_make_tpc_tensor_2d(S.ple_k, ::ge::kTpcDtBf16, d.hidden4, rows)},
-                {7u, d.hidden_size, q4_f32_bits(d.rms_norm_eps)},
-                {d.hc_mult, rows, 1u}, {1u, std::max(1u, q4_ceil_div(rows, 6u)), 1u},
-                SobTracker::mme_bit(m_pk), t_pnk));
-            ops.push_back(make_tpc_op_nd(
-                kb.hc_ops,
-                {q4_make_tpc_tensor_2d(S.h_res, ::ge::kTpcDtBf16, d.hidden4, rows),
-                 q4_make_tpc_tensor_1d(ws.ple_w.norm_query, ::ge::kTpcDtBf16, d.hidden4),
-                 dum, q4_make_tpc_tensor_2d(S.ple_qn, ::ge::kTpcDtBf16, d.hidden4, rows)},
-                {7u, d.hidden_size, q4_f32_bits(d.rms_norm_eps)},
-                {d.hc_mult, rows, 1u}, {1u, std::max(1u, q4_ceil_div(rows, 6u)), 1u},
-                wait_layer_ready, t_pnq));
+            uint32_t wait_ple_norms = 0u;
+            if (cfg.op_diet_row5 && kb.ple_fuse.valid()) {
+                // Row 5b (-1 op): combined norm_key (strided -> contiguous S.ple_k) + norm_query
+                const int32_t t_pnkq = sob.alloc_tpc();
+                ops.push_back(make_tpc_op_nd(
+                    kb.ple_fuse,
+                    {q4_make_tpc_tensor_2d_strided(ple_k_src, ::ge::kTpcDtBf16, d.hidden4, rows, ple_k_stride),
+                     q4_make_tpc_tensor_2d(S.h_res, ::ge::kTpcDtBf16, d.hidden4, rows),
+                     q4_make_tpc_tensor_1d(ws.ple_w.norm_key, ::ge::kTpcDtBf16, d.hidden4),
+                     q4_make_tpc_tensor_1d(ws.ple_w.norm_query, ::ge::kTpcDtBf16, d.hidden4),
+                     q4_make_tpc_tensor_2d(S.ple_k, ::ge::kTpcDtBf16, d.hidden4, rows),
+                     q4_make_tpc_tensor_2d(S.ple_qn, ::ge::kTpcDtBf16, d.hidden4, rows)},
+                    {0u /*mode=0 dual_norm_kq*/, d.hidden_size,
+                     q4_f32_bits(d.rms_norm_eps), q4_f32_bits(d.gemma_w_off)},
+                    {2u * d.hc_mult, rows, 1u}, {1u, std::max(1u, q4_ceil_div(rows, 3u)), 1u},
+                    wait_pk | wait_layer_ready, t_pnkq));
+                wait_ple_norms = SobTracker::tpc_bit(t_pnkq);
+            } else {
+                const int32_t t_pnk = sob.alloc_tpc();
+                const int32_t t_pnq = sob.alloc_tpc();
+                ops.push_back(make_tpc_op_nd(
+                    kb.hc_ops,
+                    {q4_make_tpc_tensor_2d_strided(ple_k_src, ::ge::kTpcDtBf16, d.hidden4, rows, ple_k_stride),
+                     q4_make_tpc_tensor_1d(ws.ple_w.norm_key, ::ge::kTpcDtBf16, d.hidden4),
+                     dum, q4_make_tpc_tensor_2d(S.ple_k, ::ge::kTpcDtBf16, d.hidden4, rows)},
+                    {7u, d.hidden_size, q4_f32_bits(d.rms_norm_eps)},
+                    {d.hc_mult, rows, 1u}, {1u, std::max(1u, q4_ceil_div(rows, 6u)), 1u},
+                    wait_pk, t_pnk));
+                ops.push_back(make_tpc_op_nd(
+                    kb.hc_ops,
+                    {q4_make_tpc_tensor_2d(S.h_res, ::ge::kTpcDtBf16, d.hidden4, rows),
+                     q4_make_tpc_tensor_1d(ws.ple_w.norm_query, ::ge::kTpcDtBf16, d.hidden4),
+                     dum, q4_make_tpc_tensor_2d(S.ple_qn, ::ge::kTpcDtBf16, d.hidden4, rows)},
+                    {7u, d.hidden_size, q4_f32_bits(d.rms_norm_eps)},
+                    {d.hc_mult, rows, 1u}, {1u, std::max(1u, q4_ceil_div(rows, 6u)), 1u},
+                    wait_layer_ready, t_pnq));
+                wait_ple_norms = SobTracker::tpc_bit(t_pnk) | SobTracker::tpc_bit(t_pnq);
+            }
 
             const int32_t t_pgate = sob.alloc_tpc();
             ops.push_back(make_tpc_op_nd(
                 kb.ple_gate,
                 {q4_make_tpc_tensor_2d(S.ple_k, ::ge::kTpcDtBf16, d.hidden4, rows),
                  q4_make_tpc_tensor_2d(S.ple_qn, ::ge::kTpcDtBf16, d.hidden4, rows),
-                 q4_make_tpc_tensor_2d(S.ple_v, ::ge::kTpcDtBf16, d.hidden_size, rows),
+                 q4_make_tpc_tensor_2d_strided(ple_v_src, ::ge::kTpcDtBf16, d.hidden_size, rows, ple_v_stride),
                  dum,
                  q4_make_tpc_tensor_2d(S.ple_gv, ::ge::kTpcDtBf16, d.hidden4, rows)},
                 {0u /*signed_sqrt_gate*/, d.hidden_size,
                  q4_f32_bits(1.0f / std::sqrt(static_cast<float>(d.hidden_size))),
                  q4_f32_bits(d.rms_norm_eps)},
                 {d.hc_mult, rows, 1u}, {1u, 1u, 1u},
-                SobTracker::tpc_bit(t_pnk) | SobTracker::tpc_bit(t_pnq) | SobTracker::mme_bit(m_pv),
+                wait_ple_norms | wait_pv,
                 t_pgate));
 
             const int32_t t_pnc = sob.alloc_tpc();
@@ -2343,42 +2938,62 @@ inline std::vector<::ge::ChainOpSpec> build_full_decode_chain_ops(uint32_t rows,
                 {std::max(1u, q4_ceil_div((d.hidden4 / 128u) * batch, kQwen4DirectDefaultTpcCores)), 1u, 1u},
                 SobTracker::tpc_bit(t_pnc), t_pconv));
 
-            const int32_t t_pfuse = sob.alloc_tpc();
-            ops.push_back(make_tpc_op_nd(
-                kb.ple_gate,
-                {q4_make_tpc_tensor_2d(S.ple_gv, ::ge::kTpcDtBf16, d.hidden4, rows),
-                 q4_make_tpc_tensor_2d(S.ple_conv, ::ge::kTpcDtBf16, d.hidden4, rows),
-                 q4_make_tpc_tensor_2d(S.h_res, ::ge::kTpcDtBf16, d.hidden4, rows),
-                 dum,
-                 q4_make_tpc_tensor_2d(S.h_res, ::ge::kTpcDtBf16, d.hidden4, rows)},
-                {1u /*fuse_add*/, 1u, q4_f32_bits(1.0f), q4_f32_bits(d.rms_norm_eps)},
-                {d.hidden4 / 128u, rows, 1u},
-                {std::max(1u, q4_ceil_div((d.hidden4 / 128u) * rows, kQwen4DirectDefaultTpcCores)), 1u, 1u},
-                SobTracker::tpc_bit(t_pconv), t_pfuse));
+            if (cfg.op_diet_row5 && kb.ple_fuse.valid()) {
+                // Row 5c (-1 op): combined ple_fuse_add + Layer-1 attn_hc.hc_norm
+                const int32_t t_pfuse_n = sob.alloc_tpc();
+                ops.push_back(make_tpc_op_nd(
+                    kb.ple_fuse,
+                    {q4_make_tpc_tensor_2d(S.ple_gv, ::ge::kTpcDtBf16, d.hidden4, rows),
+                     q4_make_tpc_tensor_2d(S.ple_conv, ::ge::kTpcDtBf16, d.hidden4, rows),
+                     q4_make_tpc_tensor_2d(S.h_res, ::ge::kTpcDtBf16, d.hidden4, rows),
+                     q4_make_tpc_tensor_1d(lw.attn_hc.hc_norm, ::ge::kTpcDtBf16, d.hidden4),
+                     q4_make_tpc_tensor_2d(S.h_res, ::ge::kTpcDtBf16, d.hidden4, rows),
+                     q4_make_tpc_tensor_2d(S.h_norm, ::ge::kTpcDtBf16, d.hidden4, rows)},
+                    {1u /*mode=1 fuse_add_l1_norm*/, d.hidden_size,
+                     q4_f32_bits(d.rms_norm_eps), q4_f32_bits(d.gemma_w_off)},
+                    {d.hc_mult, rows, 1u}, {1u, std::max(1u, q4_ceil_div(rows, 6u)), 1u},
+                    SobTracker::tpc_bit(t_pconv), t_pfuse_n));
+                wait_layer_ready = SobTracker::tpc_bit(t_pfuse_n);
+            } else {
+                const int32_t t_pfuse = sob.alloc_tpc();
+                ops.push_back(make_tpc_op_nd(
+                    kb.ple_gate,
+                    {q4_make_tpc_tensor_2d(S.ple_gv, ::ge::kTpcDtBf16, d.hidden4, rows),
+                     q4_make_tpc_tensor_2d(S.ple_conv, ::ge::kTpcDtBf16, d.hidden4, rows),
+                     q4_make_tpc_tensor_2d(S.h_res, ::ge::kTpcDtBf16, d.hidden4, rows),
+                     dum,
+                     q4_make_tpc_tensor_2d(S.h_res, ::ge::kTpcDtBf16, d.hidden4, rows)},
+                    {1u /*fuse_add*/, 1u, q4_f32_bits(1.0f), q4_f32_bits(d.rms_norm_eps)},
+                    {d.hidden4 / 128u, rows, 1u},
+                    {std::max(1u, q4_ceil_div((d.hidden4 / 128u) * rows, kQwen4DirectDefaultTpcCores)), 1u, 1u},
+                    SobTracker::tpc_bit(t_pconv), t_pfuse));
 
-            const int32_t t_l1norm = sob.alloc_tpc();
-            ops.push_back(make_tpc_op_nd(
-                kb.hc_ops,
-                {q4_make_tpc_tensor_2d(S.h_res, ::ge::kTpcDtBf16, d.hidden4, rows),
-                 q4_make_tpc_tensor_1d(lw.attn_hc.hc_norm, ::ge::kTpcDtBf16, d.hidden4),
-                 dum, q4_make_tpc_tensor_2d(S.h_norm, ::ge::kTpcDtBf16, d.hidden4, rows)},
-                {7u, d.hidden_size, q4_f32_bits(d.rms_norm_eps)},
-                {d.hc_mult, rows, 1u}, {1u, std::max(1u, q4_ceil_div(rows, 6u)), 1u},
-                SobTracker::tpc_bit(t_pfuse), t_l1norm));
-            wait_layer_ready = SobTracker::tpc_bit(t_l1norm);
+                const int32_t t_l1norm = sob.alloc_tpc();
+                ops.push_back(make_tpc_op_nd(
+                    kb.hc_ops,
+                    {q4_make_tpc_tensor_2d(S.h_res, ::ge::kTpcDtBf16, d.hidden4, rows),
+                     q4_make_tpc_tensor_1d(lw.attn_hc.hc_norm, ::ge::kTpcDtBf16, d.hidden4),
+                     dum, q4_make_tpc_tensor_2d(S.h_norm, ::ge::kTpcDtBf16, d.hidden4, rows)},
+                    {7u, d.hidden_size, q4_f32_bits(d.rms_norm_eps)},
+                    {d.hc_mult, rows, 1u}, {1u, std::max(1u, q4_ceil_div(rows, 6u)), 1u},
+                    SobTracker::tpc_bit(t_pfuse), t_l1norm));
+                wait_layer_ready = SobTracker::tpc_bit(t_l1norm);
+            }
         }
 
         // ---- A. Attention / Token-Mixer HC Pre-Mix ----
         const auto combined = [&](const Qwen4HcWeights& hc) {
-            return combined_injection(hc, d, mb, rows);
+            return combined_injection(hc, d, mb, rows, use_df8);
         };
         const uint64_t tap = plan.capture_taps && li >= 20u && li <= 36u && li % 4u == 0u
             ? ws.tap_va + uint64_t((li - 20u) / 4u) * d.hidden_size * 2u : 0;
+        bool tap_already_written = false;
         const auto [mixed_ready, wait_attn_inj] = emit_hc_pre_mix(
-            ops, sob, rows, /*compute_inj=*/true, wait_layer_ready, d, cfg, S, kb, mb, lw.attn_hc, ws, tap);
+            ops, sob, rows, /*compute_inj=*/true, wait_layer_ready, d, cfg, S, kb, mb, lw.attn_hc, ws, tap,
+            &tap_already_written);
 
         uint32_t wait_attn_in = mixed_ready;
-        if (tap && !use_tiled_mix(rows, cfg, kb, lw.attn_hc)) {
+        if (tap && !tap_already_written) {
             const auto copy = plan.ingest_taps && li == 36 ? sob.alloc_tpc() : -1;
             ops.push_back(make_tpc_op_nd(
                 kb.hc_ops,
@@ -2393,24 +3008,52 @@ inline std::vector<::ge::ChainOpSpec> build_full_decode_chain_ops(uint32_t rows,
         // ---- B. Token Mixer: 30 Recurrent GDN Layers vs 10 SparseGQA (QSA) Layers ----
         if (!lw.is_qsa) {
             // GDN: MME qkvz || MME ab -> 24-TPC 5-in-1 GDN Megakernel -> MME gdn_out
-            const int32_t m_qkvz = sob.alloc_mme();
-            const bool packed = lw.gdn_qkvz_ab_va && Qwen4MmeBank::tmpl_ready(mb.gdn_qkvz_ab);
+            const bool gdn_df8 = use_df8 && lw.gdn_qkvz_sc != 0ULL && lw.gdn_out_sc != 0ULL &&
+                                 Qwen4MmeBank::tmpl_ready(mb.gdn_qkvz_f8) &&
+                                 Qwen4MmeBank::tmpl_ready(mb.gdn_out_f8);
+            const bool packed = !gdn_df8 && lw.gdn_qkvz_ab_va && Qwen4MmeBank::tmpl_ready(mb.gdn_qkvz_ab);
             const uint32_t stride = d.gdn_qkvz_dim + d.gdn_ab_dim;
-            const int32_t m_ab = packed ? -1 : sob.alloc_mme();
-            ops.push_back(make_mme_op(packed ? &mb.gdn_qkvz_ab : &mb.gdn_qkvz, S.mixed,
-                                      packed ? lw.gdn_qkvz_ab_va : lw.gdn_qkvz_va, S.gdn_qkvz, wait_attn_in, m_qkvz));
-            if (!packed)
+            uint32_t wait_gdn_in = 0u;
+            if (gdn_df8) {
+                const int32_t t_mq = emit_quant_f8(ops, sob, kb, ws, S.mixed, S.mixed_f8, S.mixed_sc,
+                                                   d.hidden_size, rows, wait_attn_in);
+                const int32_t m_ab = sob.alloc_mme();
                 ops.push_back(make_mme_op(&mb.gdn_ab, S.mixed, lw.gdn_ab_va, S.gdn_ab, wait_attn_in, m_ab));
+                const int32_t m_qkvz = sob.alloc_mme();
+                ops.push_back(make_mme_op(&mb.gdn_qkvz_f8, S.mixed_f8, lw.gdn_qkvz_va, S.gdn_qkvz,
+                                          SobTracker::tpc_bit(t_mq), m_qkvz));
+                const int32_t t_qsc = emit_dense_post_scale(ops, sob, kb, ws, S.gdn_qkvz, lw.gdn_qkvz_sc,
+                                                            S.mixed_sc, d.gdn_qkvz_dim, rows,
+                                                            cfg.dense_fp8_per_channel, SobTracker::mme_bit(m_qkvz));
+                wait_gdn_in = SobTracker::tpc_bit(t_qsc) | SobTracker::mme_bit(m_ab);
+            } else {
+                const int32_t m_qkvz = sob.alloc_mme();
+                const int32_t m_ab = packed ? -1 : sob.alloc_mme();
+                ops.push_back(make_mme_op(packed ? &mb.gdn_qkvz_ab : &mb.gdn_qkvz, S.mixed,
+                                          packed ? lw.gdn_qkvz_ab_va : lw.gdn_qkvz_va, S.gdn_qkvz, wait_attn_in, m_qkvz));
+                if (!packed)
+                    ops.push_back(make_mme_op(&mb.gdn_ab, S.mixed, lw.gdn_ab_va, S.gdn_ab, wait_attn_in, m_ab));
+                wait_gdn_in = SobTracker::mme_bit(m_qkvz) | SobTracker::mme_bit(m_ab);
+            }
 
             const uint64_t conv_in_sent  = make_q4_sentinel_va(Qwen4PatchTag::kGdnConvInAddr,
                                                                static_cast<uint16_t>(li));
             const uint32_t ssm_slots = d.gdn_ssm_total_slots ? d.gdn_ssm_total_slots : d.max_batch;
             const uint32_t cow_slots = plan.unified_conv ? d.gdn_conv_total_slots : d.conv_cow_slots;
             const uint64_t cow_va = plan.unified_conv ? lw.gdn_conv_state_a_va : lw.conv_cow_va;
-            const uint32_t gdn_flags = verify ? 15u : 7u;
+            const bool use_gdn_w2 = cfg.p3_gdn_tile4_cow && cfg.gdn_tile4_w2 &&
+                                    kb.gdn_tile4_cow_w2.valid() && verify && rows <= 8u;
+            const bool use_split_v2 = cfg.gdn_split_v2 && verify && batch == 1u &&
+                                      kb.hc_pre_fused.valid();
+            const uint32_t gdn_flags = verify ? (use_split_v2 ? 27u /*SILU|GATING|SPLIT_HV|SPLIT_V2*/ : 15u) : 7u;
+            const auto& gdn_kernel = use_gdn_w2
+                                         ? kb.gdn_tile4_cow_w2
+                                         : ((cfg.p3_gdn_tile4_cow && kb.gdn_tile4_cow.valid())
+                                                ? kb.gdn_tile4_cow
+                                                : kb.gdn_mega_24tpc);
             const int32_t t_gdn = sob.alloc_tpc();
             ops.push_back(make_tpc_op_nd(
-                kb.gdn_mega_24tpc,
+                gdn_kernel,
                 {q4_make_tpc_tensor_2d_strided(S.gdn_qkvz, ::ge::kTpcDtBf16, d.gdn_qkvz_dim, rows,
                                                 packed ? stride : d.gdn_qkvz_dim),
                  q4_make_tpc_tensor_2d(lw.gdn_conv_w_va, ::ge::kTpcDtBf16, d.gdn_qkv_dim, d.gdn_conv_kernel),
@@ -2435,46 +3078,106 @@ inline std::vector<::ge::ChainOpSpec> build_full_decode_chain_ops(uint32_t rows,
                  q4_make_tpc_tensor_1d(gdn_hi_sent, ::ge::kTpcDtInt32, batch)},
                 ::banz::decode::Recurrent{batch, d.gdn_qk_heads, d.gdn_v_heads, q4_f32_bits(d.gdn_q_scale),
                                           verify ? 1u : 0u, -1, q4_f32_bits(d.rms_norm_eps), 0u, gdn_flags}.srfs(),
-                {1u, verify ? d.gdn_v_heads : d.gdn_qk_heads, batch}, {1u, 1u, 1u},
-                SobTracker::mme_bit(m_qkvz) | SobTracker::mme_bit(m_ab), t_gdn));
+                {use_split_v2 ? 2u : 1u, verify ? d.gdn_v_heads : d.gdn_qk_heads, batch}, {1u, 1u, 1u},
+                wait_gdn_in, t_gdn));
 
-            const int32_t m_gout = sob.alloc_mme();
-            ops.push_back(make_mme_op(&mb.gdn_out, S.gdn_out, lw.gdn_out_va, S.sub_out,
-                                      SobTracker::tpc_bit(t_gdn), m_gout));
-            wait_sub_out = SobTracker::mme_bit(m_gout);
+            uint32_t wait_gdn_out = SobTracker::tpc_bit(t_gdn);
+            if (use_split_v2) {
+                const uint32_t b1_ns = std::max(1u, q4_ceil_div(d.gdn_v_heads * rows, kQwen4DirectDefaultTpcCores));
+                const uint32_t box0  = std::min(d.gdn_v_heads, b1_ns);
+                const uint32_t box1  = std::max(1u, q4_ceil_div(b1_ns, box0));
+                const int32_t  t_ns  = sob.alloc_tpc();
+                ops.push_back(make_tpc_op_nd(
+                    kb.hc_pre_fused,
+                    {q4_make_tpc_tensor_2d(S.gdn_out, ::ge::kTpcDtBf16, d.gdn_out_dim, rows),
+                     q4_make_tpc_tensor_1d(lw.gdn_norm_va, ::ge::kTpcDtBf16, d.gdn_val_head_dim),
+                     q4_make_tpc_tensor_2d_strided(S.gdn_qkvz + 2ULL * d.gdn_qkv_dim, ::ge::kTpcDtBf16,
+                                                   d.gdn_out_dim, rows, packed ? stride : d.gdn_qkvz_dim),
+                     dum, dum, dum, dum, dum,
+                     q4_make_tpc_tensor_2d(S.gdn_out, ::ge::kTpcDtBf16, d.gdn_out_dim, rows),
+                     dum},
+                    {1u /*mode=1 gdn_norm_sig*/, d.gdn_v_heads, 0u, 0u, q4_f32_bits(0.0f),
+                     q4_f32_bits(d.rms_norm_eps)},
+                    {d.gdn_v_heads, rows, 1u}, {box0, box1, 1u}, wait_gdn_out, t_ns));
+                wait_gdn_out = SobTracker::tpc_bit(t_ns);
+            }
+
+            if (gdn_df8) {
+                const int32_t t_goq = emit_quant_f8(ops, sob, kb, ws, S.gdn_out, S.gdn_out_f8, S.gdn_out_sc,
+                                                    d.gdn_out_dim, rows, wait_gdn_out);
+                const int32_t m_gout = sob.alloc_mme();
+                ops.push_back(make_mme_op(&mb.gdn_out_f8, S.gdn_out_f8, lw.gdn_out_va, S.sub_out,
+                                          SobTracker::tpc_bit(t_goq), m_gout));
+                const int32_t t_gosc = emit_dense_post_scale(ops, sob, kb, ws, S.sub_out, lw.gdn_out_sc,
+                                                             S.gdn_out_sc, d.hidden_size, rows,
+                                                             cfg.dense_fp8_per_channel, SobTracker::mme_bit(m_gout));
+                wait_sub_out = SobTracker::tpc_bit(t_gosc);
+            } else {
+                const int32_t m_gout = sob.alloc_mme();
+                ops.push_back(make_mme_op(&mb.gdn_out, S.gdn_out, lw.gdn_out_va, S.sub_out,
+                                          wait_gdn_out, m_gout));
+                wait_sub_out = SobTracker::mme_bit(m_gout);
+            }
         } else {
-            // QSA / SparseGQA Full-Attention Layer:
-            //   1. Q/K/V projections (strictly BF16 MME; joined rows have a 9216-element stride)
-            //   2. Per-head RMSNorm + NeoX RoPE-64 on Q & K (`banz_megafused_norm_rope_f8` Mode 1)
-            //   3. Direct INT4 KV scatter (`banz_int4_kv_quant_idx_bf16`) for K & V
-            //   4. Optional on-device 4-mode QSA sparse indexer (`banz_qwen4_qsa_sparse_idx_bf16`)
-            //   5. 24-TPC Full-GQA-8 Direct INT4 Split-KV Attention (`banz_qwen4_splitkv_int4_bf16`)
-            //   6. Sigmoid output gate (`sigmoid_mul_bf16`, `gate_mode=2, head_dim=256`)
-            //   7. O-proj MME (`4096 -> 2048`)
-            // A standalone prepack is certified for one row. For multiple rows
-            // require the actual contiguous BF16 views used to derive the stride.
-            const bool joined = lw.qsa_qkv_fused_va == lw.qsa_q_va &&
+            // QSA / SparseGQA Full-Attention Layer (BF16 or Q1 Dense-FP8 + Row 2 Fusions)
+            const uint32_t qkv_stride = d.qsa_qg_dim + 2u * d.qsa_kv_dim; // 9216
+            const bool qsa_df8_fused = use_df8 && cfg.use_fused_qsa_qkv &&
+                                       lw.qsa_qkv_fused_va != 0ULL && lw.qsa_qkv_sc != 0ULL &&
+                                       Qwen4MmeBank::tmpl_ready(mb.qsa_qkv_f8);
+            const bool qsa_df8_split = use_df8 && !qsa_df8_fused &&
+                                       lw.qsa_q_sc != 0ULL && lw.qsa_k_sc != 0ULL && lw.qsa_v_sc != 0ULL &&
+                                       Qwen4MmeBank::tmpl_ready(mb.qsa_q_f8) && Qwen4MmeBank::tmpl_ready(mb.qsa_kv_f8);
+            const bool joined = !use_df8 && lw.qsa_qkv_fused_va == lw.qsa_q_va &&
                 lw.qsa_k_va == lw.qsa_q_va + 2ULL * d.qsa_qg_dim * d.hidden_size &&
                 lw.qsa_v_va == lw.qsa_k_va + 2ULL * d.qsa_kv_dim * d.hidden_size;
-            const bool fused_qkv = cfg.use_fused_qsa_qkv && (rows == 1 || joined) &&
+            const bool bf16_fused_qkv = !use_df8 && cfg.use_fused_qsa_qkv && (rows == 1 || joined) &&
                 lw.qsa_qkv_fused_va && Qwen4MmeBank::tmpl_ready(mb.qsa_qkv_fused);
+            const bool fused_qkv = qsa_df8_fused || bf16_fused_qkv;
             uint64_t qsa_qg_va = S.qsa_qg;
             uint64_t qsa_k_va  = S.qsa_k;
             uint64_t qsa_v_va  = S.qsa_v;
             uint32_t wait_q    = 0u;
             uint32_t wait_k    = 0u;
             uint32_t wait_v    = 0u;
-            const uint32_t qkv_stride = d.qsa_qg_dim + 2u * d.qsa_kv_dim;
-            if (fused_qkv) {
+            if (qsa_df8_fused) {
+                const int32_t t_mq = emit_quant_f8(ops, sob, kb, ws, S.mixed, S.mixed_f8, S.mixed_sc,
+                                                   d.hidden_size, rows, wait_attn_in);
+                const int32_t m_qkv = sob.alloc_mme();
+                ops.push_back(make_mme_op(&mb.qsa_qkv_f8, S.mixed_f8, lw.qsa_qkv_fused_va, S.gdn_qkvz,
+                                          SobTracker::tpc_bit(t_mq), m_qkv));
+                const int32_t t_qsc = emit_dense_post_scale(ops, sob, kb, ws, S.gdn_qkvz, lw.qsa_qkv_sc,
+                                                            S.mixed_sc, qkv_stride, rows,
+                                                            cfg.dense_fp8_per_channel, SobTracker::mme_bit(m_qkv));
+                qsa_qg_va = S.gdn_qkvz;
+                qsa_k_va  = S.gdn_qkvz + static_cast<uint64_t>(d.qsa_qg_dim) * 2ULL;
+                qsa_v_va  = qsa_k_va + static_cast<uint64_t>(d.qsa_kv_dim) * 2ULL;
+                wait_q = wait_k = wait_v = SobTracker::tpc_bit(t_qsc);
+            } else if (qsa_df8_split) {
+                const int32_t t_mq = emit_quant_f8(ops, sob, kb, ws, S.mixed, S.mixed_f8, S.mixed_sc,
+                                                   d.hidden_size, rows, wait_attn_in);
+                const int32_t m_q = sob.alloc_mme();
+                const int32_t m_k = sob.alloc_mme();
+                const int32_t m_v = sob.alloc_mme();
+                ops.push_back(make_mme_op(&mb.qsa_q_f8,  S.mixed_f8, lw.qsa_q_va, S.qsa_qg, SobTracker::tpc_bit(t_mq), m_q));
+                ops.push_back(make_mme_op(&mb.qsa_kv_f8, S.mixed_f8, lw.qsa_k_va, S.qsa_k,  SobTracker::tpc_bit(t_mq), m_k));
+                ops.push_back(make_mme_op(&mb.qsa_kv_f8, S.mixed_f8, lw.qsa_v_va, S.qsa_v,  SobTracker::tpc_bit(t_mq), m_v));
+                const int32_t t_qs = emit_dense_post_scale(ops, sob, kb, ws, S.qsa_qg, lw.qsa_q_sc, S.mixed_sc,
+                                                           d.qsa_qg_dim, rows, cfg.dense_fp8_per_channel, SobTracker::mme_bit(m_q));
+                const int32_t t_ks = emit_dense_post_scale(ops, sob, kb, ws, S.qsa_k,  lw.qsa_k_sc, S.mixed_sc,
+                                                           d.qsa_kv_dim, rows, cfg.dense_fp8_per_channel, SobTracker::mme_bit(m_k));
+                const int32_t t_vs = emit_dense_post_scale(ops, sob, kb, ws, S.qsa_v,  lw.qsa_v_sc, S.mixed_sc,
+                                                           d.qsa_kv_dim, rows, cfg.dense_fp8_per_channel, SobTracker::mme_bit(m_v));
+                wait_q = SobTracker::tpc_bit(t_qs);
+                wait_k = SobTracker::tpc_bit(t_ks);
+                wait_v = SobTracker::tpc_bit(t_vs);
+            } else if (bf16_fused_qkv) {
                 const int32_t m_qkv = sob.alloc_mme();
                 ops.push_back(make_mme_op(&mb.qsa_qkv_fused, S.mixed, lw.qsa_qkv_fused_va, S.gdn_qkvz,
                                           wait_attn_in, m_qkv));
                 qsa_qg_va = S.gdn_qkvz;
                 qsa_k_va  = S.gdn_qkvz + static_cast<uint64_t>(d.qsa_qg_dim) * 2ULL;
                 qsa_v_va  = qsa_k_va + static_cast<uint64_t>(d.qsa_kv_dim) * 2ULL;
-                wait_q    = SobTracker::mme_bit(m_qkv);
-                wait_k    = wait_q;
-                wait_v    = wait_q;
+                wait_q = wait_k = wait_v = SobTracker::mme_bit(m_qkv);
             } else {
                 const int32_t m_q = sob.alloc_mme();
                 const int32_t m_k = sob.alloc_mme();
@@ -2496,67 +3199,104 @@ inline std::vector<::ge::ChainOpSpec> build_full_decode_chain_ops(uint32_t rows,
             const uint64_t v_sc_sent    = make_q4_sentinel_va(Qwen4PatchTag::kQsaVScaleAddr,
                                                               static_cast<uint16_t>(li));
 
-            auto normalize = [&](uint64_t input, uint32_t head_stride, uint32_t row_stride,
-                                 uint64_t gamma, uint64_t output, uint32_t heads, uint32_t wait) {
-                const int32_t signal = sob.alloc_tpc();
-                if (ws.head_norm) {
-                    auto op = make_tpc_op_1d({}, {}, {}, rows, q4_active_tpcs(rows), wait, signal);
-                    op.tpc = ws.head_norm(input, head_stride, row_stride, gamma, output, heads, rows, pos_sent);
-                    ops.push_back(std::move(op));
-                } else {
-                    ops.push_back(make_tpc_op_nd(
-                        kb.megafused_norm_rope_f8,
-                        {q4_make_tpc_tensor_3d_strided(input, ::ge::kTpcDtBf16, d.qsa_head_dim, heads,
-                                                       rows, head_stride, row_stride),
-                         q4_make_tpc_tensor_1d(pos_sent, ::ge::kTpcDtInt32, rows),
-                         q4_make_tpc_tensor_1d(gamma, ::ge::kTpcDtBf16, d.qsa_head_dim),
-                         q4_make_tpc_tensor_2d(ws.rope_table_va, ::ge::kTpcDtFp32, 128u, d.max_seq),
-                         q4_make_tpc_tensor_3d(output, ::ge::kTpcDtBf16, d.qsa_head_dim, heads, rows),
-                         dum, dum, dum},
-                        {1u, 7u /*norm, rotary, linear output*/, 0u, d.qsa_rotary_dim,
-                         q4_f32_bits(d.rms_norm_eps), q4_f32_bits(d.gemma_w_off)},
-                        {heads, rows, 1u}, {1u, std::max(1u, q4_ceil_div(heads * rows, 24u)), 1u},
-                        wait, signal));
-                }
-                return signal;
-            };
-            const int32_t t_qnr = normalize(qsa_qg_va, 2u * d.qsa_head_dim, fused_qkv ? qkv_stride : d.qsa_qg_dim,
-                                            lw.qsa_q_norm_va, S.qsa_q, d.qsa_q_heads, wait_q);
-            const int32_t t_knr = normalize(qsa_k_va, d.qsa_head_dim, fused_qkv ? qkv_stride : d.qsa_kv_dim,
-                                            lw.qsa_k_norm_va, S.qsa_k, d.qsa_kv_heads, wait_k);
-
-            // A singleton binds a rebased slab. Both writes and reads use local slot zero.
             const uint32_t total_kv_rows = d.max_seq * batch;
             const ::banz::decode::Block block{batch, tokens};
             const ::banz::decode::KvScatter scatter{d.qsa_kv_heads, rows, total_kv_rows,
                                                     block.slot_stride(srf_ring_off), tokens, cfg.int4_kv_swizzled};
-            const int32_t t_qk = sob.alloc_tpc();
-            ops.push_back(make_tpc_op_nd(
-                kb.kv_quant_idx,
-                {q4_make_tpc_tensor_2d(S.qsa_k, ::ge::kTpcDtBf16, d.qsa_kv_dim, rows),
-                 q4_make_tpc_tensor_1d(pos_sent, ::ge::kTpcDtInt32, rows),
-                 q4_make_tpc_tensor_2d(k_int4_sent, ::ge::kTpcDtUint8, d.qsa_kv_dim / 2u, total_kv_rows),
-                 q4_make_tpc_tensor_2d(k_sc_sent, ::ge::kTpcDtFp32, d.qsa_kv_heads, total_kv_rows)},
-                scatter.srfs(),
-                {d.qsa_kv_heads, rows, 1u}, {d.qsa_kv_heads, std::max(1u, q4_ceil_div(rows, 24u)), 1u},
-                SobTracker::tpc_bit(t_knr), t_qk));
+            uint32_t wait_splitkv = 0u;
+            if (cfg.op_diet_row2 && kb.qsa_prep_kv.valid() && d.qsa_kv_heads == 2u) {
+                // Row 2a (-30 ops across 10 QSA layers): fused Q/K norm+RoPE + K/V INT4 scatter!
+                const auto sc_srfs = scatter.srfs(); // {num_tiles, +-rows, total_kv_rows, slot_stride, tokens}
+                const uint32_t g0 = d.qsa_q_heads + 2u; // 18 disjoint owners
+                const uint32_t b1 = std::max(1u, q4_ceil_div(g0 * rows, kQwen4DirectDefaultTpcCores));
+                const uint32_t box0 = (g0 * rows <= kQwen4DirectDefaultTpcCores) ? 1u
+                                    : std::min(g0, std::max(1u, q4_ceil_div(g0, std::max(1u, kQwen4DirectDefaultTpcCores / rows))));
+                const uint32_t box1 = (g0 * rows <= kQwen4DirectDefaultTpcCores) ? 1u
+                                    : std::max(1u, q4_ceil_div(rows, std::max(1u, kQwen4DirectDefaultTpcCores / std::max(1u, q4_ceil_div(g0, box0)))));
+                (void)b1;
+                const int32_t t_qpk = sob.alloc_tpc();
+                ops.push_back(make_tpc_op_nd(
+                    kb.qsa_prep_kv,
+                    {q4_make_tpc_tensor_3d_strided(qsa_qg_va, ::ge::kTpcDtBf16, d.qsa_head_dim, d.qsa_q_heads,
+                                                   rows, 2u * d.qsa_head_dim, fused_qkv ? qkv_stride : d.qsa_qg_dim),
+                     q4_make_tpc_tensor_3d_strided(qsa_k_va, ::ge::kTpcDtBf16, d.qsa_head_dim, d.qsa_kv_heads,
+                                                   rows, d.qsa_head_dim, fused_qkv ? qkv_stride : d.qsa_kv_dim),
+                     q4_make_tpc_tensor_2d_strided(qsa_v_va, ::ge::kTpcDtBf16, d.qsa_kv_dim, rows,
+                                                   fused_qkv ? qkv_stride : d.qsa_kv_dim),
+                     q4_make_tpc_tensor_1d(lw.qsa_q_norm_va, ::ge::kTpcDtBf16, d.qsa_head_dim),
+                     q4_make_tpc_tensor_1d(lw.qsa_k_norm_va, ::ge::kTpcDtBf16, d.qsa_head_dim),
+                     q4_make_tpc_tensor_1d(pos_sent, ::ge::kTpcDtInt32, rows),
+                     q4_make_tpc_tensor_2d(ws.rope_table_va, ::ge::kTpcDtFp32, 128u, d.max_seq),
+                     q4_make_tpc_tensor_3d(S.qsa_q, ::ge::kTpcDtBf16, d.qsa_head_dim, d.qsa_q_heads, rows),
+                     q4_make_tpc_tensor_2d(k_int4_sent, ::ge::kTpcDtUint8, d.qsa_kv_dim / 2u, total_kv_rows),
+                     q4_make_tpc_tensor_2d(k_sc_sent, ::ge::kTpcDtFp32, d.qsa_kv_heads, total_kv_rows),
+                     q4_make_tpc_tensor_2d(v_int4_sent, ::ge::kTpcDtUint8, d.qsa_kv_dim / 2u, total_kv_rows),
+                     q4_make_tpc_tensor_2d(v_sc_sent, ::ge::kTpcDtFp32, d.qsa_kv_heads, total_kv_rows)},
+                    {d.qsa_q_heads, sc_srfs[1], sc_srfs[2], sc_srfs[3], sc_srfs[4],
+                     q4_f32_bits(d.rms_norm_eps), q4_f32_bits(d.gemma_w_off), 0u},
+                    {g0, rows, 1u}, {box0, box1, 1u},
+                    wait_q | wait_k | wait_v, t_qpk));
+                wait_splitkv = SobTracker::tpc_bit(t_qpk);
+            } else {
+                auto normalize = [&](uint64_t input, uint32_t head_stride, uint32_t row_stride,
+                                     uint64_t gamma, uint64_t output, uint32_t heads, uint32_t wait) {
+                    const int32_t signal = sob.alloc_tpc();
+                    if (ws.head_norm) {
+                        auto op = make_tpc_op_1d({}, {}, {}, rows, q4_active_tpcs(rows), wait, signal);
+                        op.tpc = ws.head_norm(input, head_stride, row_stride, gamma, output, heads, rows, pos_sent);
+                        ops.push_back(std::move(op));
+                    } else {
+                        ops.push_back(make_tpc_op_nd(
+                            kb.megafused_norm_rope_f8,
+                            {q4_make_tpc_tensor_3d_strided(input, ::ge::kTpcDtBf16, d.qsa_head_dim, heads,
+                                                           rows, head_stride, row_stride),
+                             q4_make_tpc_tensor_1d(pos_sent, ::ge::kTpcDtInt32, rows),
+                             q4_make_tpc_tensor_1d(gamma, ::ge::kTpcDtBf16, d.qsa_head_dim),
+                             q4_make_tpc_tensor_2d(ws.rope_table_va, ::ge::kTpcDtFp32, 128u, d.max_seq),
+                             q4_make_tpc_tensor_3d(output, ::ge::kTpcDtBf16, d.qsa_head_dim, heads, rows),
+                             dum, dum, dum},
+                            {1u, 7u /*norm, rotary, linear output*/, 0u, d.qsa_rotary_dim,
+                             q4_f32_bits(d.rms_norm_eps), q4_f32_bits(d.gemma_w_off)},
+                            {heads, rows, 1u}, {1u, std::max(1u, q4_ceil_div(heads * rows, 24u)), 1u},
+                            wait, signal));
+                    }
+                    return signal;
+                };
+                const int32_t t_qnr = normalize(qsa_qg_va, 2u * d.qsa_head_dim, fused_qkv ? qkv_stride : d.qsa_qg_dim,
+                                                lw.qsa_q_norm_va, S.qsa_q, d.qsa_q_heads, wait_q);
+                const int32_t t_knr = normalize(qsa_k_va, d.qsa_head_dim, fused_qkv ? qkv_stride : d.qsa_kv_dim,
+                                                lw.qsa_k_norm_va, S.qsa_k, d.qsa_kv_heads, wait_k);
 
-            const int32_t t_qv = sob.alloc_tpc();
-            ops.push_back(make_tpc_op_nd(
-                kb.kv_quant_idx,
-                {q4_make_tpc_tensor_2d_strided(qsa_v_va, ::ge::kTpcDtBf16, d.qsa_kv_dim, rows,
-                                               fused_qkv ? qkv_stride : d.qsa_kv_dim),
-                 q4_make_tpc_tensor_1d(pos_sent, ::ge::kTpcDtInt32, rows),
-                 q4_make_tpc_tensor_2d(v_int4_sent, ::ge::kTpcDtUint8, d.qsa_kv_dim / 2u, total_kv_rows),
-                 q4_make_tpc_tensor_2d(v_sc_sent, ::ge::kTpcDtFp32, d.qsa_kv_heads, total_kv_rows)},
-                scatter.srfs(),
-                {d.qsa_kv_heads, rows, 1u}, {d.qsa_kv_heads, std::max(1u, q4_ceil_div(rows, 24u)), 1u},
-                wait_v, t_qv));
+                const int32_t t_qk = sob.alloc_tpc();
+                ops.push_back(make_tpc_op_nd(
+                    kb.kv_quant_idx,
+                    {q4_make_tpc_tensor_2d(S.qsa_k, ::ge::kTpcDtBf16, d.qsa_kv_dim, rows),
+                     q4_make_tpc_tensor_1d(pos_sent, ::ge::kTpcDtInt32, rows),
+                     q4_make_tpc_tensor_2d(k_int4_sent, ::ge::kTpcDtUint8, d.qsa_kv_dim / 2u, total_kv_rows),
+                     q4_make_tpc_tensor_2d(k_sc_sent, ::ge::kTpcDtFp32, d.qsa_kv_heads, total_kv_rows)},
+                    scatter.srfs(),
+                    {d.qsa_kv_heads, rows, 1u}, {d.qsa_kv_heads, std::max(1u, q4_ceil_div(rows, 24u)), 1u},
+                    SobTracker::tpc_bit(t_knr), t_qk));
 
-            uint32_t wait_splitkv = SobTracker::tpc_bit(t_qnr) | SobTracker::tpc_bit(t_qk) | SobTracker::tpc_bit(t_qv);
+                const int32_t t_qv = sob.alloc_tpc();
+                ops.push_back(make_tpc_op_nd(
+                    kb.kv_quant_idx,
+                    {q4_make_tpc_tensor_2d_strided(qsa_v_va, ::ge::kTpcDtBf16, d.qsa_kv_dim, rows,
+                                                   fused_qkv ? qkv_stride : d.qsa_kv_dim),
+                     q4_make_tpc_tensor_1d(pos_sent, ::ge::kTpcDtInt32, rows),
+                     q4_make_tpc_tensor_2d(v_int4_sent, ::ge::kTpcDtUint8, d.qsa_kv_dim / 2u, total_kv_rows),
+                     q4_make_tpc_tensor_2d(v_sc_sent, ::ge::kTpcDtFp32, d.qsa_kv_heads, total_kv_rows)},
+                    scatter.srfs(),
+                    {d.qsa_kv_heads, rows, 1u}, {d.qsa_kv_heads, std::max(1u, q4_ceil_div(rows, 24u)), 1u},
+                    wait_v, t_qv));
 
-            // Optional on-device 4-mode QSA sparse indexer (when enabled & weights/workspace supplied)
-            if (!verify && cfg.use_qsa_sparse_idx && kb.qsa_sparse_idx.valid() &&
+                wait_splitkv = SobTracker::tpc_bit(t_qnr) | SobTracker::tpc_bit(t_qk) | SobTracker::tpc_bit(t_qv);
+            }
+
+            // Optional on-device 4-mode QSA sparse indexer (decode + B==1 verify when weights/workspace supplied)
+            if (cfg.use_qsa_sparse_idx &&
+                (!verify || (batch == 1u && (plan.index_only || plan.qsa_k_sparse != 0u))) &&
+                kb.qsa_sparse_idx.valid() &&
                 Qwen4MmeBank::tmpl_ready(mb.qsa_idx_qk) && lw.qsa_idx_qk_proj_va != 0ULL &&
                 ws.qsa_idx_scores_va != 0ULL && ws.qsa_idx_gt_bits_va != 0ULL &&
                 ws.qsa_idx_eq_bits_va != 0ULL && ws.qsa_idx_tau_meta_va != 0ULL) {
@@ -2586,13 +3326,19 @@ inline std::vector<::ge::ChainOpSpec> build_full_decode_chain_ops(uint32_t rows,
                     };
                 };
                 const uint32_t idx_splits = std::max(1u, kQwen4DirectDefaultTpcCores / std::min(rows, 24u));
-                const int32_t  t_im0      = sob.alloc_tpc();
+                // B==1 multi-token verify updates consecutive tokens of one sequence: use PREFILL_CHUNK
+                // so each TPC owns a distinct 4-token pool with zero k_ring/k_pool write races.
+                const uint32_t m0_flags = verify
+                    ? (1u /*USE_SLOT_IDS*/ | 2u /*PREFILL_CHUNK*/ | (plan.index_only ? 4u /*SKIP_Q_NORM*/ : 0u))
+                    : 1u /*USE_SLOT_IDS*/;
+                const uint32_t m0_grid = verify ? (q4_ceil_div(rows, d.qsa_idx_kpool) + 1u) : rows;
+                const int32_t  t_im0   = sob.alloc_tpc();
                 ops.push_back(make_tpc_op_1d(
                     kb.qsa_sparse_idx, make_idx_tensors(pos_sent),
-                    {0u, rows, 1u, d.qsa_idx_topk, d.qsa_idx_tail_pools, 1u /*USE_SLOT_IDS*/,
+                    {0u, rows, 1u, d.qsa_idx_topk, d.qsa_idx_tail_pools, m0_flags,
                      q4_f32_bits(d.rms_norm_eps), q4_f32_bits(d.gemma_w_off),
                      q4_f32_bits(1.0f / static_cast<float>(d.qsa_idx_head_dim))},
-                    rows, q4_active_tpcs(rows), SobTracker::mme_bit(m_iqk), t_im0));
+                    m0_grid, q4_active_tpcs(m0_grid), SobTracker::mme_bit(m_iqk), t_im0));
 
                 if (plan.index_only) {
                     wait_splitkv |= SobTracker::tpc_bit(t_im0);
@@ -2625,12 +3371,14 @@ inline std::vector<::ge::ChainOpSpec> build_full_decode_chain_ops(uint32_t rows,
                 }
             }
 
-            // 24-TPC Full-GQA-8 Direct INT4 Split-KV Decode Attention
-            const uint32_t num_splits  = S.qsa_splits;
-            const uint32_t q_per_kv    = d.qsa_q_heads / d.qsa_kv_heads; // 8
-            const uint32_t skv_flags   = (cfg.int4_kv_swizzled ? 1u : 0u) | (rows > 1u ? 4u : 0u);
+            // 24-TPC Full-GQA-8 Direct INT4 Split-KV Decode Attention (+ folded gate + Wave-2A 1-pass short-ctx!)
+            const bool     fuse_skv_gate = (cfg.op_diet_row2 || cfg.op_diet_short_qsa) && kb.splitkv_int4_gated.valid();
+            const uint32_t num_splits   = (plan.short_qsa && fuse_skv_gate) ? 1u : S.qsa_splits;
+            const uint32_t q_per_kv     = d.qsa_q_heads / d.qsa_kv_heads; // 8
+            const uint32_t skv_flags    = (cfg.int4_kv_swizzled ? 1u : 0u) | (rows > 1u ? 4u : 0u) |
+                                          (fuse_skv_gate ? 16u /*Q4SKV_FLAG_FUSE_GATE*/ : 0u);
             auto make_skv_tensors = [&]() {
-                return std::vector<::ge::BlockTpcTensor>{
+                std::vector<::ge::BlockTpcTensor> ts{
                     q4_make_tpc_tensor_3d(S.qsa_q, ::ge::kTpcDtBf16, d.qsa_head_dim, d.qsa_q_heads, rows),
                     q4_make_tpc_tensor_3d(k_int4_sent, ::ge::kTpcDtUint8, d.qsa_head_dim / 2u, d.qsa_kv_heads,
                                           total_kv_rows),
@@ -2647,11 +3395,18 @@ inline std::vector<::ge::ChainOpSpec> build_full_decode_chain_ops(uint32_t rows,
                     q4_make_tpc_tensor_3d(S.qsa_m_part, ::ge::kTpcDtFp32, num_splits, d.qsa_q_heads, rows),
                     q4_make_tpc_tensor_3d(S.qsa_l_part, ::ge::kTpcDtFp32, num_splits, d.qsa_q_heads, rows),
                 };
+                if (fuse_skv_gate) {
+                    ts.push_back(q4_make_tpc_tensor_2d_strided(
+                        qsa_qg_va, ::ge::kTpcDtBf16, d.qsa_qg_dim, rows,
+                        fused_qkv ? qkv_stride : d.qsa_qg_dim));
+                }
+                return ts;
             };
+            const Qwen4KernelEntry& skv_kern = fuse_skv_gate ? kb.splitkv_int4_gated : kb.splitkv_int4;
 
             const int32_t t_skv0 = sob.alloc_tpc();
             ops.push_back(make_tpc_op_nd(
-                kb.splitkv_int4, make_skv_tensors(),
+                skv_kern, make_skv_tensors(),
                 {q4_f32_bits(d.qsa_softmax_scale), 0u /*mode=0*/, num_splits, q_per_kv,
                  srf_ring_off, srf_k_sparse, skv_flags},
                 {d.qsa_kv_heads, num_splits, rows}, {1u, 1u, 1u}, wait_splitkv, t_skv0));
@@ -2660,30 +3415,46 @@ inline std::vector<::ge::ChainOpSpec> build_full_decode_chain_ops(uint32_t rows,
             if (num_splits > 1u) {
                 const int32_t t_skv1 = sob.alloc_tpc();
                 ops.push_back(make_tpc_op_nd(
-                    kb.splitkv_int4, make_skv_tensors(),
+                    skv_kern, make_skv_tensors(),
                     {q4_f32_bits(d.qsa_softmax_scale), 1u /*mode=1 LSE finalize*/, num_splits, q_per_kv,
                      srf_ring_off, srf_k_sparse, skv_flags},
                     {d.qsa_q_heads, 1u, rows}, {1u, 1u, 1u}, wait_attn_out, t_skv1));
                 wait_attn_out = SobTracker::tpc_bit(t_skv1);
             }
 
-            // Attention Output Sigmoid Gate (`gate_mode = 2` interleaved per-head `[Q_h, gate_h]`)
-            const int32_t t_sig = sob.alloc_tpc();
-            ops.push_back(make_tpc_op_nd(
-                kb.sigmoid_mul,
-                {q4_make_tpc_tensor_2d(S.qsa_attn_out, ::ge::kTpcDtBf16, d.qsa_q_dim, rows),
-                 q4_make_tpc_tensor_2d_strided(qsa_qg_va, ::ge::kTpcDtBf16, d.qsa_qg_dim, rows,
-                                               fused_qkv ? qkv_stride : d.qsa_qg_dim),
-                 q4_make_tpc_tensor_2d(S.qsa_attn_out, ::ge::kTpcDtBf16, d.qsa_q_dim, rows)},
-                {2u /*gate_mode=interleaved_per_head*/, d.qsa_head_dim},
-                {d.qsa_q_dim / 128u, rows, 1u},
-                {std::max(1u, q4_ceil_div((d.qsa_q_dim / 128u) * rows, kQwen4DirectDefaultTpcCores)), 1u, 1u},
-                wait_attn_out, t_sig));
+            uint32_t wait_qsa_o_in = wait_attn_out;
+            if (!fuse_skv_gate) {
+                // Attention Output Sigmoid Gate (`gate_mode = 2` interleaved per-head `[Q_h, gate_h]`)
+                const int32_t t_sig = sob.alloc_tpc();
+                ops.push_back(make_tpc_op_nd(
+                    kb.sigmoid_mul,
+                    {q4_make_tpc_tensor_2d(S.qsa_attn_out, ::ge::kTpcDtBf16, d.qsa_q_dim, rows),
+                     q4_make_tpc_tensor_2d_strided(qsa_qg_va, ::ge::kTpcDtBf16, d.qsa_qg_dim, rows,
+                                                   fused_qkv ? qkv_stride : d.qsa_qg_dim),
+                     q4_make_tpc_tensor_2d(S.qsa_attn_out, ::ge::kTpcDtBf16, d.qsa_q_dim, rows)},
+                    {2u /*gate_mode=interleaved_per_head*/, d.qsa_head_dim},
+                    {d.qsa_q_dim / 128u, rows, 1u},
+                    {std::max(1u, q4_ceil_div((d.qsa_q_dim / 128u) * rows, kQwen4DirectDefaultTpcCores)), 1u, 1u},
+                    wait_attn_out, t_sig));
+                wait_qsa_o_in = SobTracker::tpc_bit(t_sig);
+            }
 
-            const int32_t m_qo = sob.alloc_mme();
-            ops.push_back(make_mme_op(&mb.qsa_o, S.qsa_attn_out, lw.qsa_o_va, S.sub_out,
-                                      SobTracker::tpc_bit(t_sig), m_qo));
-            wait_sub_out = SobTracker::mme_bit(m_qo);
+            if (use_df8 && lw.qsa_o_sc != 0ULL && Qwen4MmeBank::tmpl_ready(mb.qsa_o_f8)) {
+                const int32_t t_oq = emit_quant_f8(ops, sob, kb, ws, S.qsa_attn_out, S.gdn_out_f8, S.gdn_out_sc,
+                                                   d.qsa_q_dim, rows, wait_qsa_o_in);
+                const int32_t m_qo = sob.alloc_mme();
+                ops.push_back(make_mme_op(&mb.qsa_o_f8, S.gdn_out_f8, lw.qsa_o_va, S.sub_out,
+                                          SobTracker::tpc_bit(t_oq), m_qo));
+                const int32_t t_osc = emit_dense_post_scale(ops, sob, kb, ws, S.sub_out, lw.qsa_o_sc,
+                                                            S.gdn_out_sc, d.hidden_size, rows,
+                                                            cfg.dense_fp8_per_channel, SobTracker::mme_bit(m_qo));
+                wait_sub_out = SobTracker::tpc_bit(t_osc);
+            } else {
+                const int32_t m_qo = sob.alloc_mme();
+                ops.push_back(make_mme_op(&mb.qsa_o, S.qsa_attn_out, lw.qsa_o_va, S.sub_out,
+                                          wait_qsa_o_in, m_qo));
+                wait_sub_out = SobTracker::mme_bit(m_qo);
+            }
         }
 
         // ---- C. Attention HC Post + MLP Grouped GemmaRMSNorm (24-TPC Mega-Post) ----
@@ -2696,68 +3467,196 @@ inline std::vector<::ge::ChainOpSpec> build_full_decode_chain_ops(uint32_t rows,
             ops, sob, rows, /*compute_inj=*/true, wait_mlp_norm, d, cfg, S, kb, mb, lw.mlp_hc, ws);
 
         // ---- E. MoE FFN (Router || Shared Expert || Native FP8-MAC Per-Route MoE) ----
-        const int32_t m_rtr  = sob.alloc_mme();
-        const bool joint = lw.sh_gate_up_va == lw.router_w_va + 2ULL * d.hidden_size * d.moe_num_experts &&
+        const bool sh_df8 = use_df8 && lw.sh_gate_up_sc != 0ULL && lw.sh_down_sc != 0ULL &&
+                            Qwen4MmeBank::tmpl_ready(mb.sh_gate_up_f8) &&
+                            Qwen4MmeBank::tmpl_ready(mb.sh_down_f8);
+        const bool joint = !sh_df8 &&
+                           lw.sh_gate_up_va == lw.router_w_va + 2ULL * d.hidden_size * d.moe_num_experts &&
                            Qwen4MmeBank::tmpl_ready(mb.router_shared);
         const uint32_t joint_stride = d.moe_num_experts + 2u * d.shared_inter;
-        // The mixer is finished. Its large scratch is free through shared down.
         const uint64_t logits = joint ? S.gdn_qkvz : S.router_logits;
         const uint64_t shared = joint ? logits + 2ULL * d.moe_num_experts : S.sh_gu_out;
-        const int32_t m_shgu = joint ? m_rtr : sob.alloc_mme();
-        ops.push_back(make_mme_op(joint ? &mb.router_shared : &mb.router, S.mixed, lw.router_w_va,
-                                  logits, wait_mlp_in, m_rtr));
-        if (!joint)
-            ops.push_back(make_mme_op(&mb.sh_gate_up, S.mixed, lw.sh_gate_up_va, shared, wait_mlp_in, m_shgu));
 
-        // Dynamic FP8_143 quant of `S.mixed` overlapped with router + sh_gate_up MMEs!
-        const int32_t t_xq = sob.alloc_tpc();
-        ops.push_back(make_tpc_op_1d(
-            kb.slim_swiglu_f8,
-            {q4_make_tpc_tensor_2d(S.mixed, ::ge::kTpcDtBf16, d.hidden_size, rows),
-             dum,
-             q4_make_tpc_tensor_2d(S.mixed_f8, ::ge::kTpcDtUint8, d.hidden_size, rows),
-             q4_make_tpc_tensor_1d(S.mixed_sc, ::ge::kTpcDtFp32, rows)},
-            {2u /*QuantOnly*/, 0u, 0u, 0u, rows},
-            rows, q4_active_tpcs(rows), wait_mlp_in, t_xq));
+        uint32_t wait_routed_in = 0u;
+        uint32_t wait_sh_done   = 0u;
+        const bool use_op9_layer = (op9_sess != nullptr && op9_sess->valid() && !sh_df8);
+        const uint64_t router_topk_dst_va =
+            (use_op9_layer && !op9_sess->is_dedup && op9_sess->layer_topk_ids_va)
+                ? op9_sess->layer_topk_ids_va(li)
+                : S.topk_ids;
+        const bool use_row3_prep = cfg.op_diet_row3 && kb.moe_prep.valid() &&
+                                   d.moe_num_experts == 256u && d.moe_topk == 8u;
 
-        // Top-8 Softmax Router (`banz_moe_router_topk_fast_bf16`)
-        const int32_t t_topk = sob.alloc_tpc();
-        ops.push_back(make_tpc_op_1d(
-            kb.router_topk_fast,
-            {q4_make_tpc_tensor_2d_strided(logits, ::ge::kTpcDtBf16, d.moe_num_experts, rows,
-                                           joint ? joint_stride : d.moe_num_experts),
-             q4_make_tpc_tensor_1d(ws.dummy_va, ::ge::kTpcDtFp32, d.moe_num_experts),
-             q4_make_tpc_tensor_2d(S.topk_ids, ::ge::kTpcDtInt32, d.moe_topk, rows),
-             q4_make_tpc_tensor_2d(S.topk_weights, ::ge::kTpcDtFp32, d.moe_topk, rows),
-             q4_make_tpc_tensor_1d(S.expert_hist, ::ge::kTpcDtInt32, d.moe_num_experts)},
-            {d.moe_topk, 0u /*softmax*/, 1u /*renorm*/, 0u /*no bias*/,
-             q4_f32_bits(d.routed_scale), 0u /*parallel topk*/, 0u, 0u},
-            rows, q4_active_tpcs(rows), SobTracker::mme_bit(m_rtr), t_topk));
+        if (sh_df8) {
+            // Q1 Dense-FP8 MoE Preamble: quant S.mixed ONCE (shared by sh_gate_up_f8 AND routed GU!)
+            const int32_t m_rtr = sob.alloc_mme();
+            ops.push_back(make_mme_op(&mb.router, S.mixed, lw.router_w_va, logits, wait_mlp_in, m_rtr));
+            const int32_t t_xq = emit_quant_f8(ops, sob, kb, ws, S.mixed, S.mixed_f8, S.mixed_sc,
+                                               d.hidden_size, rows, wait_mlp_in);
+            const int32_t m_shgu = sob.alloc_mme();
+            ops.push_back(make_mme_op(&mb.sh_gate_up_f8, S.mixed_f8, lw.sh_gate_up_va, shared,
+                                      SobTracker::tpc_bit(t_xq), m_shgu));
+            const int32_t t_shsc = emit_dense_post_scale(ops, sob, kb, ws, shared, lw.sh_gate_up_sc,
+                                                         S.mixed_sc, 2u * d.shared_inter, rows,
+                                                         cfg.dense_fp8_per_channel, SobTracker::mme_bit(m_shgu));
+            uint32_t wait_sh_dn_in = 0u;
+            if (use_row3_prep) {
+                // Row 3 (dense FP8 variant, -40 ops): fused router top-8 + shared SwiGLU->FP8!
+                const int32_t t_mp = sob.alloc_tpc();
+                auto op = make_tpc_op_nd(
+                    kb.moe_prep,
+                    {q4_make_tpc_tensor_2d(logits, ::ge::kTpcDtBf16, d.moe_num_experts, rows),
+                     q4_make_tpc_tensor_2d(shared, ::ge::kTpcDtBf16, 2u * d.shared_inter, rows),
+                     dum,
+                     q4_make_tpc_tensor_2d(S.topk_ids, ::ge::kTpcDtInt32, d.moe_topk, rows),
+                     q4_make_tpc_tensor_2d(S.topk_weights, ::ge::kTpcDtFp32, d.moe_topk, rows),
+                     dum,
+                     q4_make_tpc_tensor_2d(S.sh_act_f8, ::ge::kTpcDtUint8, d.shared_inter, rows),
+                     q4_make_tpc_tensor_1d(S.sh_act_sc, ::ge::kTpcDtFp32, rows),
+                     dum, dum},
+                    {d.hidden_size, d.shared_inter, rows, 3u /*SH_F8 | SKIP_QUANT*/, q4_f32_bits(d.routed_scale)},
+                    {2u, rows, 1u}, {1u, std::max(1u, q4_ceil_div(2u * rows, kQwen4DirectDefaultTpcCores)), 1u},
+                    SobTracker::mme_bit(m_rtr) | SobTracker::tpc_bit(t_shsc), t_mp);
+                op.tpc.small_vlm = false;
+                ops.push_back(std::move(op));
+                wait_routed_in = SobTracker::tpc_bit(t_xq) | SobTracker::tpc_bit(t_mp);
+                wait_sh_dn_in  = SobTracker::tpc_bit(t_mp);
+            } else {
+                const int32_t t_topk = sob.alloc_tpc();
+                ops.push_back(make_tpc_op_1d(
+                    kb.router_topk_fast,
+                    {q4_make_tpc_tensor_2d(logits, ::ge::kTpcDtBf16, d.moe_num_experts, rows),
+                     q4_make_tpc_tensor_1d(ws.dummy_va, ::ge::kTpcDtFp32, d.moe_num_experts),
+                     q4_make_tpc_tensor_2d(S.topk_ids, ::ge::kTpcDtInt32, d.moe_topk, rows),
+                     q4_make_tpc_tensor_2d(S.topk_weights, ::ge::kTpcDtFp32, d.moe_topk, rows),
+                     q4_make_tpc_tensor_1d(S.expert_hist, ::ge::kTpcDtInt32, d.moe_num_experts)},
+                    {d.moe_topk, 0u, 1u, 0u, q4_f32_bits(d.routed_scale), 0u, 0u, 0u},
+                    rows, q4_active_tpcs(rows), SobTracker::mme_bit(m_rtr), t_topk));
+                const int32_t t_shsw = sob.alloc_tpc();
+                auto swop = make_tpc_op_1d(
+                    kb.slim_swiglu_f8,
+                    {q4_make_tpc_tensor_2d(shared, ::ge::kTpcDtBf16, 2u * d.shared_inter, rows),
+                     dum,
+                     q4_make_tpc_tensor_2d(S.sh_act_f8, ::ge::kTpcDtUint8, d.shared_inter, rows),
+                     q4_make_tpc_tensor_1d(S.sh_act_sc, ::ge::kTpcDtFp32, rows)},
+                    {0u /*SwiGLU->FP8*/, q4_f32_bits(d.swiglu_limit), q4_f32_bits(1.0f), q4_f32_bits(0.0f), rows},
+                    rows, q4_active_tpcs(rows), SobTracker::tpc_bit(t_shsc), t_shsw);
+                swop.tpc.small_vlm = false;
+                ops.push_back(std::move(swop));
+                wait_routed_in = SobTracker::tpc_bit(t_xq) | SobTracker::tpc_bit(t_topk);
+                wait_sh_dn_in  = SobTracker::tpc_bit(t_shsw);
+            }
+            const int32_t m_shdn = sob.alloc_mme();
+            ops.push_back(make_mme_op(&mb.sh_down_f8, S.sh_act_f8, lw.sh_down_va, S.sh_out,
+                                      wait_sh_dn_in, m_shdn));
+            const int32_t t_shdsc = emit_dense_post_scale(ops, sob, kb, ws, S.sh_out, lw.sh_down_sc,
+                                                          S.sh_act_sc, d.hidden_size, rows,
+                                                          cfg.dense_fp8_per_channel, SobTracker::mme_bit(m_shdn));
+            wait_sh_done = SobTracker::tpc_bit(t_shdsc);
+        } else {
+            const int32_t m_rtr  = sob.alloc_mme();
+            const int32_t m_shgu = joint ? m_rtr : sob.alloc_mme();
+            ops.push_back(make_mme_op(joint ? &mb.router_shared : &mb.router, S.mixed, lw.router_w_va,
+                                      logits, wait_mlp_in, m_rtr));
+            if (!joint)
+                ops.push_back(make_mme_op(&mb.sh_gate_up, S.mixed, lw.sh_gate_up_va, shared, wait_mlp_in, m_shgu));
 
-        // Shared Expert SwiGLU -> BF16 (matching BF16 mb.sh_down MME!) + Shared Down MME (overlaps routed experts!)
-        const int32_t t_shsw = sob.alloc_tpc();
-        {
-            const uint32_t g0 = std::max(1u, d.shared_inter / 128u); // 4
-            const uint32_t b1 = std::max(1u, q4_ceil_div(rows, std::max(1u, kQwen4DirectDefaultTpcCores / g0)));
-            ops.push_back(make_tpc_op_nd(
-                kb.swiglu_bf16,
-                {q4_make_tpc_tensor_2d_strided(shared, ::ge::kTpcDtBf16, 2u * d.shared_inter, rows,
-                                               joint ? joint_stride : 2u * d.shared_inter),
-                 q4_make_tpc_tensor_2d(S.sh_act_bf16, ::ge::kTpcDtBf16, d.shared_inter, rows)},
-                {q4_f32_bits(1.0f), q4_f32_bits(0.0f), q4_f32_bits(0.0f), 0u},
-                {g0, rows, 1u}, {1u, b1, 1u}, SobTracker::mme_bit(m_shgu), t_shsw));
+            uint32_t wait_sh_dn_in = 0u;
+            if (use_row3_prep) {
+                // Row 3 (-80 ops across 40 layers): combined router top-8 + shared SwiGLU + mixed FP8 quant!
+                const int32_t t_mp = sob.alloc_tpc();
+                auto op = make_tpc_op_nd(
+                    kb.moe_prep,
+                    {q4_make_tpc_tensor_2d_strided(logits, ::ge::kTpcDtBf16, d.moe_num_experts, rows,
+                                                   joint ? joint_stride : d.moe_num_experts),
+                     q4_make_tpc_tensor_2d_strided(shared, ::ge::kTpcDtBf16, 2u * d.shared_inter, rows,
+                                                   joint ? joint_stride : 2u * d.shared_inter),
+                     q4_make_tpc_tensor_2d(S.mixed, ::ge::kTpcDtBf16, d.hidden_size, rows),
+                     q4_make_tpc_tensor_2d(router_topk_dst_va, ::ge::kTpcDtInt32, d.moe_topk, rows),
+                     q4_make_tpc_tensor_2d(S.topk_weights, ::ge::kTpcDtFp32, d.moe_topk, rows),
+                     q4_make_tpc_tensor_2d(S.sh_act_bf16, ::ge::kTpcDtBf16, d.shared_inter, rows),
+                     dum, dum,
+                     q4_make_tpc_tensor_2d(S.mixed_f8, ::ge::kTpcDtUint8, d.hidden_size, rows),
+                     q4_make_tpc_tensor_1d(S.mixed_sc, ::ge::kTpcDtFp32, rows)},
+                    {d.hidden_size, d.shared_inter, rows, 0u, q4_f32_bits(d.routed_scale)},
+                    {3u, rows, 1u}, {1u, std::max(1u, q4_ceil_div(3u * rows, kQwen4DirectDefaultTpcCores)), 1u},
+                    SobTracker::mme_bit(m_rtr) | SobTracker::mme_bit(m_shgu), t_mp);
+                op.tpc.small_vlm = false;
+                ops.push_back(std::move(op));
+                wait_routed_in = SobTracker::tpc_bit(t_mp);
+                wait_sh_dn_in  = SobTracker::tpc_bit(t_mp);
+            } else {
+                // Dynamic FP8_143 quant of `S.mixed` overlapped with router + sh_gate_up MMEs!
+                const int32_t t_xq = sob.alloc_tpc();
+                ops.push_back(make_tpc_op_1d(
+                    kb.slim_swiglu_f8,
+                    {q4_make_tpc_tensor_2d(S.mixed, ::ge::kTpcDtBf16, d.hidden_size, rows),
+                     dum,
+                     q4_make_tpc_tensor_2d(S.mixed_f8, ::ge::kTpcDtUint8, d.hidden_size, rows),
+                     q4_make_tpc_tensor_1d(S.mixed_sc, ::ge::kTpcDtFp32, rows)},
+                    {2u /*QuantOnly*/, 0u, 0u, 0u, rows},
+                    rows, q4_active_tpcs(rows), wait_mlp_in, t_xq));
+
+                // Top-8 Softmax Router (`banz_moe_router_topk_fast_bf16`)
+                const int32_t t_topk = sob.alloc_tpc();
+                ops.push_back(make_tpc_op_1d(
+                    kb.router_topk_fast,
+                    {q4_make_tpc_tensor_2d_strided(logits, ::ge::kTpcDtBf16, d.moe_num_experts, rows,
+                                                   joint ? joint_stride : d.moe_num_experts),
+                     q4_make_tpc_tensor_1d(ws.dummy_va, ::ge::kTpcDtFp32, d.moe_num_experts),
+                     q4_make_tpc_tensor_2d(router_topk_dst_va, ::ge::kTpcDtInt32, d.moe_topk, rows),
+                     q4_make_tpc_tensor_2d(S.topk_weights, ::ge::kTpcDtFp32, d.moe_topk, rows),
+                     q4_make_tpc_tensor_1d(S.expert_hist, ::ge::kTpcDtInt32, d.moe_num_experts)},
+                    {d.moe_topk, 0u /*softmax*/, 1u /*renorm*/, 0u /*no bias*/,
+                     q4_f32_bits(d.routed_scale), 0u /*parallel topk*/, 0u, 0u},
+                    rows, q4_active_tpcs(rows), SobTracker::mme_bit(m_rtr), t_topk));
+
+                // Shared Expert SwiGLU -> BF16 (matching BF16 mb.sh_down MME!)
+                const int32_t t_shsw = sob.alloc_tpc();
+                {
+                    const uint32_t g0 = std::max(1u, d.shared_inter / 128u); // 4
+                    const uint32_t b1 = std::max(1u, q4_ceil_div(rows, std::max(1u, kQwen4DirectDefaultTpcCores / g0)));
+                    ops.push_back(make_tpc_op_nd(
+                        kb.swiglu_bf16,
+                        {q4_make_tpc_tensor_2d_strided(shared, ::ge::kTpcDtBf16, 2u * d.shared_inter, rows,
+                                                       joint ? joint_stride : 2u * d.shared_inter),
+                         q4_make_tpc_tensor_2d(S.sh_act_bf16, ::ge::kTpcDtBf16, d.shared_inter, rows)},
+                        {q4_f32_bits(1.0f), q4_f32_bits(0.0f), q4_f32_bits(0.0f), 0u},
+                        {g0, rows, 1u}, {1u, b1, 1u}, SobTracker::mme_bit(m_shgu), t_shsw));
+                }
+                wait_routed_in = SobTracker::tpc_bit(t_xq) | SobTracker::tpc_bit(t_topk);
+                wait_sh_dn_in  = SobTracker::tpc_bit(t_shsw);
+            }
+
+            const int32_t m_shdn = sob.alloc_mme();
+            ops.push_back(make_mme_op(&mb.sh_down, S.sh_act_bf16, lw.sh_down_va, S.sh_out,
+                                      wait_sh_dn_in, m_shdn));
+            wait_sh_done = SobTracker::mme_bit(m_shdn);
         }
 
-        const int32_t m_shdn = sob.alloc_mme();
-        ops.push_back(make_mme_op(&mb.sh_down, S.sh_act_bf16, lw.sh_down_va, S.sh_out,
-                                  SobTracker::tpc_bit(t_shsw), m_shdn));
-
-        // Routed MoE Gate+Up+SwiGLU+FP8 (`banz_prmoe_f8mac_gu_swiglu_fp8`)
+        // Routed MoE: Wave-2B Rescaled-FP8 2-MME (`kWaveMmeOp9`) OR native TPC FP8-MAC
+        uint32_t wait_moe_routed = 0u;
+        bool     fuse_epi        = false;
+        if (use_op9_layer) {
+            wait_moe_routed = op9_sess->emit_layer(li, ops, sob, wait_routed_in, S);
+            if (wait_moe_routed == 0u) return {};
+            fuse_epi = false; // `dn_scale_scatter` wrote the final weighted routed sum into `S.sub_out`.
+        } else {
         const uint32_t num_routes = rows * d.moe_topk;
         const uint32_t rbank      = li & 1u;
-        const int32_t  t_rgu      = sob.alloc_tpc();
+        const Qwen4KernelEntry& p3_gu_cand =
+            (cfg.p3_grp_moe_max_grp == 2u && kb.prmoe_gu_grp2_c2.valid())
+                ? kb.prmoe_gu_grp2_c2
+                : (kb.prmoe_gu_grp_c2.valid() ? kb.prmoe_gu_grp_c2 : kb.prmoe_gu_grp2_c2);
+        const bool use_p3_gu_grp = cfg.p3_grp_moe && p3_gu_cand.valid() &&
+                                   rows >= 2u && num_routes <= 256u &&
+                                   d.moe_num_experts <= 512u && d.moe_inter <= 1024u;
+        const uint32_t gu_flags = use_p3_gu_grp ? (0x20u | (kQwen4DirectDefaultTpcCores << 8u)) : 0u;
+        const uint32_t gu_grid  = use_p3_gu_grp ? kQwen4DirectDefaultTpcCores : num_routes;
+        const uint32_t gu_tpcs  = use_p3_gu_grp ? kQwen4DirectDefaultTpcCores : q4_active_tpcs(num_routes);
+        const int32_t  t_rgu    = sob.alloc_tpc();
         ops.push_back(make_tpc_op_1d(
-            kb.prmoe_gu_swiglu_fp8,
+            use_p3_gu_grp ? p3_gu_cand : kb.prmoe_gu_swiglu_fp8,
             {q4_make_tpc_tensor_2d(S.mixed_f8, ::ge::kTpcDtUint8, d.hidden_size, rows),
              q4_make_tpc_tensor_3d(lw.w_gate_up_f8_va, ::ge::kTpcDtUint8,
                                    2u * d.moe_inter, d.hidden_size, d.moe_num_experts),
@@ -2768,26 +3667,35 @@ inline std::vector<::ge::ChainOpSpec> build_full_decode_chain_ops(uint32_t rows,
              q4_make_tpc_tensor_1d(S.mixed_sc, ::ge::kTpcDtFp32, rows),
              q4_make_tpc_tensor_2d(S.routed_mid_f8[rbank], ::ge::kTpcDtUint8, d.moe_inter, num_routes),
              q4_make_tpc_tensor_1d(S.routed_mid_sc[rbank], ::ge::kTpcDtFp32, num_routes)},
-            {num_routes, 0u /*linear FP8*/, q4_f32_bits(1.0f), 1u /*use_dyn_xscale*/,
+            {num_routes, gu_flags, q4_f32_bits(1.0f), 1u /*use_dyn_xscale*/,
              q4_f32_bits(d.swiglu_limit)},
-            num_routes, q4_active_tpcs(num_routes),
-            SobTracker::tpc_bit(t_xq) | SobTracker::tpc_bit(t_topk), t_rgu));
+            gu_grid, gu_tpcs,
+            wait_routed_in, t_rgu));
 
         ops.back().tpc.small_vlm = false;
-        // Worker SLM holds 128 routes. Slice all per-route tensors together, leaving
-        // the token IDs and token count global and the final reduction in token order.
-        const bool dedup = rows >= 16 && cfg.dedup_moe && kb.dedup_t8.valid();
-        const bool paired = !dedup && rows >= 2 && kb.paired_down.valid() &&
+        // Opt-in Phase 3 SLM-sorted grouped down handles R<=256 in 1 launch (grid {8,3,1}, flags=0x320).
+        // Q3 opt-in 0-ULP register-only 2-token reuse down (`reg2_t8`) handles R<=128 (grid {8,3,1}, flags=0x320).
+        const bool p3_dn_grp = cfg.p3_grp_moe && kb.prmoe_dn_grp_c2.valid() &&
+                               rows >= 2u && num_routes <= 256u && d.moe_num_experts <= 512u;
+        const bool reg2_dn   = !p3_dn_grp && cfg.reg2_down && kb.reg2_t8.valid() &&
+                               rows >= 2u && num_routes <= 128u &&
+                               d.hidden_size == 2048u && d.moe_inter == 512u;
+        const bool dedup = !p3_dn_grp && !reg2_dn && rows >= 16 && cfg.dedup_moe && kb.dedup_t8.valid();
+        const bool paired = !p3_dn_grp && !reg2_dn && !dedup && rows >= 2 && kb.paired_down.valid() &&
                             d.hidden_size == 2048 && d.moe_inter == 512;
-        const bool accumulate = !paired && !dedup && rows <= 16;
-        const bool fuse_epi = !accumulate && kb.moe_epilogue.valid();
-        const auto& down = dedup ? kb.dedup_t8 : paired ? kb.paired_down : kb.prmoe_f8mac_fast;
-        uint32_t wait_moe_routed = 0;
+        const bool accumulate = !p3_dn_grp && !reg2_dn && !paired && !dedup && rows <= 16;
+        fuse_epi = !accumulate && kb.moe_epilogue.valid();
+        const auto& down = p3_dn_grp ? kb.prmoe_dn_grp_c2
+                         : reg2_dn   ? kb.reg2_t8
+                         : dedup     ? kb.dedup_t8
+                         : paired    ? kb.paired_down
+                                     : kb.prmoe_f8mac_fast;
         for (uint32_t offset = 0; offset < num_routes; ) {
             const uint32_t count = dedup ? std::min(128u, num_routes - offset) : num_routes;
             const uint32_t columns = d.hidden_size / (paired ? 512u : 256u);
             const uint32_t workers = std::max(1u, kQwen4DirectDefaultTpcCores / columns);
-            const uint32_t flags = dedup ? 0x20u | (workers << 8u) : 0u;
+            const bool worker_mode = p3_dn_grp || reg2_dn || dedup;
+            const uint32_t flags = worker_mode ? (0x20u | (workers << 8u)) : 0u;
             const uint64_t output = accumulate ? S.sub_out : S.routed_dn_out + 2ULL * offset * d.hidden_size;
             const int32_t signal = sob.alloc_tpc();
             ops.push_back(make_tpc_op_nd(down,
@@ -2803,8 +3711,8 @@ inline std::vector<::ge::ChainOpSpec> build_full_decode_chain_ops(uint32_t rows,
                  q4_make_tpc_tensor_2d(output, ::ge::kTpcDtBf16, d.hidden_size, accumulate ? rows : count),
                  q4_make_tpc_tensor_1d(S.routed_mid_sc[rbank] + offset * 4ULL, ::ge::kTpcDtFp32, count)},
                 {count, rows, 1u, uint32_t(accumulate), uint32_t(accumulate), flags, q4_f32_bits(1.0f), 1u},
-                {columns, dedup ? workers : accumulate ? 1u : count, 1u},
-                {1u, dedup || accumulate ? 1u : q4_ceil_div(count, workers), 1u},
+                {columns, worker_mode ? workers : accumulate ? 1u : count, 1u},
+                {1u, worker_mode || accumulate ? 1u : q4_ceil_div(count, workers), 1u},
                 SobTracker::tpc_bit(t_rgu), signal));
             ops.back().tpc.small_vlm = false;
             wait_moe_routed |= SobTracker::tpc_bit(signal);
@@ -2825,6 +3733,7 @@ inline std::vector<::ge::ChainOpSpec> build_full_decode_chain_ops(uint32_t rows,
                 wait_moe_routed, t_msum));
             wait_moe_routed = SobTracker::tpc_bit(t_msum);
         }
+        }
 
         // ---- F. Fused Gated Shared Add + MLP HC Post + Next-Layer Grouped RMSNorm ----
         const bool     fuse_next  = Qwen4Topology::can_fuse_next_norm(li);
@@ -2833,7 +3742,7 @@ inline std::vector<::ge::ChainOpSpec> build_full_decode_chain_ops(uint32_t rows,
                                         : ws.final_hc.hc_norm;
         wait_layer_ready = emit_mega_post_norm(
             ops, sob, rows, /*sh_mode=*/1u /*gated shared add*/, lw.sh_expert_gate_va, next_gamma,
-            fuse_next, wait_moe_routed | SobTracker::mme_bit(m_shdn) | wait_mlp_inj, d, S, kb, ws,
+            fuse_next, wait_moe_routed | wait_sh_done | wait_mlp_inj, d, S, kb, ws,
             combined(lw.mlp_hc), fuse_epi);
 
         // The fifth tap completes the context input. All following projections
@@ -2849,21 +3758,44 @@ inline std::vector<::ge::ChainOpSpec> build_full_decode_chain_ops(uint32_t rows,
                 ops.push_back(std::move(op));
             };
             emit(ws.context_norm(rows), SobTracker::mme_bit(fc), norm);
+            int32_t prev_store = -1;
+            int32_t prev2_store = -1;
             for (uint32_t i = 0; i < ws.context.size(); ++i) {
                 const auto& c = ws.context[i];
-                const auto k = sob.alloc_mme(), v = sob.alloc_mme();
-                ops.push_back(make_mme_op(&mb.router, ws.tap_normalized, c.key, c.key_out, SobTracker::tpc_bit(norm), k));
-                ops.push_back(make_mme_op(&mb.router, ws.tap_normalized, c.value, c.value_out, SobTracker::tpc_bit(norm), v));
-                auto stores = ws.context_store(i, rows, batch == 1);
-                if (stores.empty() || stores.size() > 4) return {};
-                uint32_t wait = SobTracker::mme_bit(k) | SobTracker::mme_bit(v);
-                for (size_t j = 0; j < stores.size(); ++j) {
-                    const bool last = i + 1 == ws.context.size() && j + 1 == stores.size();
-                    const auto signal = last || j + 1 < stores.size() ? sob.alloc_tpc() : -1;
-                    if (last) wait_layer_ready = SobTracker::tpc_bit(signal);
-                    emit(std::move(stores[j]), wait, signal);
-                    wait = SobTracker::tpc_bit(signal);
+                const uint32_t mme_wait = (prev2_store >= 0)
+                    ? SobTracker::tpc_bit(prev2_store)
+                    : SobTracker::tpc_bit(norm);
+                const bool use_packed_kv = cfg.op_diet_row4 && c.kv_packed != 0ULL && c.kv_out != 0ULL &&
+                                           Qwen4MmeBank::tmpl_ready(mb.qsa_kv) &&
+                                           static_cast<bool>(ws.context_store_ex);
+                uint32_t kv_wait = 0u;
+                if (use_packed_kv) {
+                    // Row 4 (-5 MME ops): packed 512-col DF2 context K/V projection!
+                    const auto kv = sob.alloc_mme();
+                    ops.push_back(make_mme_op(&mb.qsa_kv, ws.tap_normalized, c.kv_packed, c.kv_out, mme_wait, kv));
+                    kv_wait = SobTracker::mme_bit(kv);
+                } else {
+                    const auto k = sob.alloc_mme(), v = sob.alloc_mme();
+                    ops.push_back(make_mme_op(&mb.router, ws.tap_normalized, c.key, c.key_out, mme_wait, k));
+                    ops.push_back(make_mme_op(&mb.router, ws.tap_normalized, c.value, c.value_out, mme_wait, v));
+                    kv_wait = SobTracker::mme_bit(k) | SobTracker::mme_bit(v);
                 }
+                auto stores = use_packed_kv
+                    ? ws.context_store_ex(i, rows, batch == 1, true)
+                    : ws.context_store(i, rows, batch == 1);
+                if (stores.empty() || stores.size() > 4) return {};
+                uint32_t wait = kv_wait | ((prev_store >= 0) ? SobTracker::tpc_bit(prev_store) : 0u);
+                int32_t last_sig = -1;
+                for (size_t j = 0; j < stores.size(); ++j) {
+                    last_sig = sob.alloc_tpc();
+                    emit(std::move(stores[j]), wait, last_sig);
+                    wait = SobTracker::tpc_bit(last_sig);
+                }
+                prev2_store = prev_store;
+                prev_store = last_sig;
+            }
+            if (prev_store >= 0) {
+                wait_layer_ready = SobTracker::tpc_bit(prev_store);
             }
         }
     }
@@ -2873,13 +3805,94 @@ inline std::vector<::ge::ChainOpSpec> build_full_decode_chain_ops(uint32_t rows,
         ops, sob, rows, /*compute_inj=*/false, wait_layer_ready, d, cfg, S, kb, mb, ws.final_hc, ws);
     (void)unused_inj;
 
+    const bool use_lm_fp8 = ws.lm_head_w_f8_va != 0ULL && kb.slim_swiglu_f8.valid() &&
+                            Qwen4MmeBank::tmpl_ready(mb.lm_head_f8);
     const int32_t lm_signal = plan.greedy ? sob.alloc_mme() : -1;
-    ops.push_back(make_mme_op(&mb.lm_head, S.mixed, ws.lm_head_w_va, logits_sent, wait_lm_in, lm_signal));
+    if (use_lm_fp8) {
+        const uint64_t lm_sc_va = (ws.lm_head_x_sc_va != 0ULL) ? ws.lm_head_x_sc_va : S.mixed_sc;
+        const int32_t t_lmq = sob.alloc_tpc();
+        ops.push_back(make_tpc_op_1d(
+            kb.slim_swiglu_f8,
+            {q4_make_tpc_tensor_2d(S.mixed, ::ge::kTpcDtBf16, d.hidden_size, rows),
+             dum,
+             q4_make_tpc_tensor_2d(S.mixed_f8, ::ge::kTpcDtUint8, d.hidden_size, rows),
+             q4_make_tpc_tensor_1d(lm_sc_va, ::ge::kTpcDtFp32, rows)},
+            {2u /*QuantOnly*/, 0u, 0u, 0u, rows},
+            rows, q4_active_tpcs(rows), wait_lm_in, t_lmq));
+        ops.push_back(make_mme_op(&mb.lm_head_f8, S.mixed_f8, ws.lm_head_w_f8_va, logits_sent,
+                                  SobTracker::tpc_bit(t_lmq), lm_signal));
+    } else {
+        ops.push_back(make_mme_op(&mb.lm_head, S.mixed, ws.lm_head_w_va, logits_sent, wait_lm_in, lm_signal));
+    }
     if (plan.greedy) {
-        auto tail = make_tpc_op_1d({}, {}, {}, rows, q4_active_tpcs(rows), SobTracker::mme_bit(lm_signal), -1);
+        const int32_t samp_sig = plan.fused_spec ? sob.alloc_tpc() : -1;
+        auto tail = make_tpc_op_1d({}, {}, {}, rows, q4_active_tpcs(rows), SobTracker::mme_bit(lm_signal), samp_sig);
         tail.tpc = ws.greedy_sampler(rows);
         if (!tail.tpc.kernel_text_hbm_va || tail.tpc.srfs.size() != 11u) return {};
         ops.push_back(std::move(tail));
+        if (sec_counts != nullptr) {
+            sec_counts->verify_ops = static_cast<uint32_t>(ops.size());
+        }
+        if (plan.fused_spec) {
+            if (!kb.spec_accept_i32.valid() || !kb.ple_commit_bf16.valid() ||
+                !ws.fused_df2_draft_emitter || !ws.samp_tok_va ||
+                !ws.fused_spec_ctrl_va || !ws.fused_spec_out_va || !ws.fused_spec_cow_out_va ||
+                !ws.df2_meta_va || !ws.df2_blk_pos_va || !ws.df2_blk_ids_va ||
+                !ws.df2_bonus_va || !ws.df2_cur_pos_va || !ws.df2_next_ids_va ||
+                batch != 1u || tokens != kQwen4FusedSpecMaxBlk) {
+                return {};
+            }
+            // Stage 2: Pinned 1-TPC on-device greedy accept + CoW slot selector + DF2 metadata writer.
+            const int32_t t_accept = sob.alloc_tpc();
+            {
+                auto op_acc = make_tpc_op_nd(
+                    kb.spec_accept_i32,
+                    {q4_make_tpc_tensor_1d(tok_ids_sent, ::ge::kTpcDtInt32, tokens),
+                     q4_make_tpc_tensor_1d(ws.samp_tok_va, ::ge::kTpcDtInt32, tokens),
+                     q4_make_tpc_tensor_1d(ws.fused_spec_ctrl_va, ::ge::kTpcDtInt32, kQwen4FusedSpecCtrlWords),
+                     q4_make_tpc_tensor_1d(ws.fused_spec_out_va, ::ge::kTpcDtInt32, kQwen4FusedSpecOutWords),
+                     q4_make_tpc_tensor_2d(ws.df2_meta_va, ::ge::kTpcDtInt32, 4u, tokens),
+                     q4_make_tpc_tensor_1d(ws.df2_blk_pos_va, ::ge::kTpcDtInt32, tokens),
+                     q4_make_tpc_tensor_1d(ws.df2_blk_ids_va, ::ge::kTpcDtInt32, tokens),
+                     q4_make_tpc_tensor_1d(ws.df2_bonus_va, ::ge::kTpcDtInt32, 1u),
+                     q4_make_tpc_tensor_1d(ws.df2_cur_pos_va, ::ge::kTpcDtInt32, 1u),
+                     q4_make_tpc_tensor_1d(ws.fused_spec_cow_out_va, ::ge::kTpcDtInt32, kQwen4FusedSpecCowOutWords)},
+                    {d.vocab_size, 0u},
+                    {1u, 1u, 1u}, {1u, 1u, 1u},
+                    SobTracker::tpc_bit(samp_sig), t_accept);
+                op_acc.flags |= ::ge::kChainOpExplicitTpcStart;
+                op_acc.tpc_start_engine = 0u;
+                ops.push_back(std::move(op_acc));
+            }
+            // Stage 3: On-device Layer-1 PLE 9-row state commit reading device `acc` from `accept_out[1]`.
+            const int32_t t_ple = sob.alloc_tpc();
+            {
+                const uint32_t ple_tiles = d.hidden4 / 128u;
+                const uint32_t ple_box0  = std::max(1u, q4_ceil_div(ple_tiles, kQwen4DirectDefaultTpcCores));
+                ops.push_back(make_tpc_op_nd(
+                    kb.ple_commit_bf16,
+                    {q4_make_tpc_tensor_3d(ws.ple_save_va, ::ge::kTpcDtBf16, d.hidden4, tokens, 1u),
+                     q4_make_tpc_tensor_3d(ple_state, ::ge::kTpcDtBf16, d.hidden4, d.ple_conv_slots, 1u),
+                     q4_make_tpc_tensor_1d(ws.fused_spec_out_va, ::ge::kTpcDtInt32, kQwen4FusedSpecOutWords)},
+                    {srf_ple_init, tokens, 1u /*acc_index*/},
+                    {ple_tiles, 1u, 1u}, {ple_box0, 1u, 1u},
+                    SobTracker::tpc_bit(t_accept), t_ple));
+            }
+            if (sec_counts != nullptr) {
+                sec_counts->accept_commit_ops = static_cast<uint32_t>(ops.size()) - sec_counts->verify_ops;
+            }
+            const size_t ops_before_draft = ops.size();
+            // Stage 4: 5-layer DFlash2 draft + head + on-card top-k merge + selection walk in the same chain.
+            if (!ws.fused_df2_draft_emitter(ops, sob, SobTracker::tpc_bit(t_accept),
+                                            SobTracker::tpc_bit(t_ple), tokens)) {
+                return {};
+            }
+            if (sec_counts != nullptr) {
+                sec_counts->draft_ops = static_cast<uint32_t>(ops.size() - ops_before_draft);
+            }
+        }
+    } else if (sec_counts != nullptr) {
+        sec_counts->verify_ops = static_cast<uint32_t>(ops.size());
     }
     return ops;
 }
@@ -2996,6 +4009,8 @@ struct Qwen4DirectBucketState {
     bool predicted = false;
     bool next_alternate = false;
     bool attempted_clone = false;
+    bool uses_op9_moe = false;
+    std::shared_ptr<void> op9_owner;
 };
 
 class Qwen4DirectDecodeEngine {
@@ -3067,9 +4082,9 @@ public:
             return false;
         }
 
-        // Multi-slab Host-ECB arena (16 MiB slabs growing dynamically up to 512 MiB inside host_shared).
-        constexpr size_t kSlabBytes = 16u * 1024u * 1024u;
-        constexpr size_t kMaxBytes  = 512u * 1024u * 1024u;
+        // Multi-slab Host-ECB arena (32 MiB slabs growing dynamically up to 768 MiB inside 1024 MiB host_shared).
+        constexpr size_t kSlabBytes = 32u * 1024u * 1024u;
+        constexpr size_t kMaxBytes  = 768u * 1024u * 1024u;
         const bool arena_ok = backend_.use_scal_host_ecb
                                   ? host_ecb_.init_scal(backend_.owner_scal, kSlabBytes, err, kMaxBytes)
                                   : host_ecb_.init_cpu(kSlabBytes, 0x00007F0000000000ULL, 0x41000000u, kMaxBytes);
@@ -3078,7 +4093,7 @@ public:
         mme_banks_ = mme_banks_by_bucket;
         for (uint32_t rows : valid_buckets) {
             const auto mit = mme_banks_by_bucket.find(rows);
-            if (mit == mme_banks_by_bucket.end() || !mit->second.core_ready()) {
+            if (mit == mme_banks_by_bucket.end() || !mit->second.core_ready(cfg_.dense_fp8_mme)) {
                 if (err != nullptr) {
                     *err = "Qwen4DirectDecodeEngine missing MME templates for bucket R=" + std::to_string(rows);
                 }
@@ -3108,7 +4123,8 @@ public:
     bool ready() const noexcept { return initialized_ && cfg_.enabled; }
 
     bool supports_index(uint32_t rows) const noexcept {
-        if (!cfg_.use_qsa_sparse_idx || !kernels_.qsa_sparse_idx.valid() ||
+        const uint32_t work_cap = dims_.qsa_idx_work_rows ? dims_.qsa_idx_work_rows : dims_.max_batch;
+        if (!cfg_.use_qsa_sparse_idx || !kernels_.qsa_sparse_idx.valid() || rows == 0u || rows > work_cap ||
             !ws_.qsa_idx_scores_va || !ws_.qsa_idx_gt_bits_va || !ws_.qsa_idx_eq_bits_va ||
             !ws_.qsa_idx_tau_meta_va) return false;
         const auto bank = mme_banks_.find(rows);
@@ -3117,6 +4133,71 @@ public:
                    return !l.is_qsa || (l.qsa_idx_qk_proj_va && l.qsa_idx_q_ln_va && l.qsa_idx_k_ln_va &&
                                         l.qsa_idx_k_ring_va && l.qsa_idx_k_pool_va);
                });
+    }
+
+    bool uses_lm_head_fp8(uint32_t rows) const noexcept {
+        if (!ready() || ws_.lm_head_w_f8_va == 0ULL || !kernels_.slim_swiglu_f8.valid()) return false;
+        const auto bank = mme_banks_.find(rows);
+        return bank != mme_banks_.end() && Qwen4MmeBank::tmpl_ready(bank->second.lm_head_f8);
+    }
+
+    bool uses_gdn_tile4_cow() const noexcept {
+        return ready() && cfg_.p3_gdn_tile4_cow && kernels_.gdn_tile4_cow.valid();
+    }
+
+    bool uses_p3_grp_moe() const noexcept {
+        return ready() && cfg_.p3_grp_moe &&
+               (kernels_.prmoe_gu_grp_c2.valid() || kernels_.prmoe_gu_grp2_c2.valid() ||
+                kernels_.prmoe_dn_grp_c2.valid());
+    }
+
+    bool uses_dense_fp8() const noexcept {
+        return ready() && cfg_.dense_fp8_mme && kernels_.moe_mme_ops.valid() &&
+               kernels_.swiglu_f8quant_full.valid() && ws_.zero_i32_va != 0ULL;
+    }
+
+    bool uses_reg2_down() const noexcept {
+        return ready() && cfg_.reg2_down && kernels_.reg2_t8.valid();
+    }
+
+    bool uses_mme_b2b_no_eb() const noexcept {
+        return ready() && cfg_.mme_b2b_no_eb;
+    }
+
+    uint32_t op_diet_mask() const noexcept {
+        return (uint32_t(cfg_.op_diet_row1 && kernels_.embed_rep4_norm.valid()) << 0u) |
+               (uint32_t(cfg_.op_diet_row2 && (kernels_.qsa_prep_kv.valid() || kernels_.splitkv_int4_gated.valid())) << 1u) |
+               (uint32_t(cfg_.op_diet_row3 && kernels_.moe_prep.valid()) << 2u) |
+               (uint32_t(cfg_.op_diet_row4 && ws_.context[0].kv_packed != 0ULL) << 3u) |
+               (uint32_t(cfg_.op_diet_row5 && kernels_.ple_fuse.valid()) << 4u) |
+               (uint32_t(cfg_.op_diet_df2_w2) << 5u) |
+               (uint32_t(cfg_.op_diet_short_qsa && kernels_.splitkv_int4_gated.valid()) << 6u) |
+               (uint32_t(cfg_.op_diet_hc_tap && kernels_.hc_mean_tap.valid()) << 7u);
+    }
+
+    bool uses_df2_w2_diet() const noexcept { return ready() && cfg_.op_diet_df2_w2; }
+    bool uses_gdn_tile4_w2() const noexcept {
+        return ready() && cfg_.p3_gdn_tile4_cow && cfg_.gdn_tile4_w2 && kernels_.gdn_tile4_cow_w2.valid();
+    }
+    bool uses_gdn_split_v2() const noexcept {
+        return ready() && cfg_.gdn_split_v2 && kernels_.hc_pre_fused.valid();
+    }
+    bool uses_op9_moe() const noexcept {
+        return ready() && cfg_.op9_moe && !cfg_.dense_fp8_mme && static_cast<bool>(ws_.create_op9_session);
+    }
+
+    bool fused_spec_enabled() const noexcept { return ready() && cfg_.fused_spec; }
+
+    bool supports_fused_spec(uint32_t rows) const noexcept {
+        return ready() && cfg_.fused_spec && rows == kQwen4FusedSpecMaxBlk &&
+               supports_ingest(rows) &&
+               kernels_.spec_accept_i32.valid() && kernels_.ple_commit_bf16.valid() &&
+               static_cast<bool>(ws_.fused_df2_draft_emitter) &&
+               ws_.samp_tok_va != 0ULL && ws_.fused_spec_ctrl_va != 0ULL &&
+               ws_.fused_spec_out_va != 0ULL && ws_.fused_spec_cow_out_va != 0ULL &&
+               ws_.df2_meta_va != 0ULL && ws_.df2_blk_pos_va != 0ULL &&
+               ws_.df2_blk_ids_va != 0ULL && ws_.df2_bonus_va != 0ULL &&
+               ws_.df2_cur_pos_va != 0ULL && ws_.df2_next_ids_va != 0ULL;
     }
 
     bool supports_bucket(uint32_t rows) const noexcept {
@@ -3165,20 +4246,31 @@ public:
             (req.ring_offset && req.seq_len > req.ring_offset) || req.ring_offset > dims_.max_seq || (req.first_slot && req.ring_offset && req.ring_offset != dims_.max_seq) ||
             (req.greedy && (!ws_.greedy_sampler || (req.logits_dst_va && req.logits_dst_va != ws_.logits_dst_va))))
             return false;
-        if (req.index_only && (req.qsa_k_sparse || req.is_spec_verify || !supports_index(req.bucket_rows)))
+        if (req.index_only && (req.qsa_k_sparse || !supports_index(req.bucket_rows) ||
+                               (req.is_spec_verify && (block.sequences != 1u || req.first_slot != 0u))))
             return false;
         if (req.qsa_k_sparse && (req.qsa_k_sparse != dims_.qsa_idx_topk || !supports_index(req.bucket_rows)))
             return false;
-        if (!req.is_spec_verify) return !req.capture_taps && !req.unified_conv && supports_bucket(req.bucket_rows);
+        if (!req.is_spec_verify) return !req.fused_spec && !req.capture_taps && !req.unified_conv && supports_bucket(req.bucket_rows);
+        if (req.fused_spec) {
+            if (!req.greedy || !req.capture_taps || !req.ingest_taps || !req.unified_conv ||
+                req.first_slot != 0u || block.sequences != 1u || block.tokens != kQwen4FusedSpecMaxBlk ||
+                req.bucket_rows != kQwen4FusedSpecMaxBlk || req.active_rows != kQwen4FusedSpecMaxBlk ||
+                !supports_fused_spec(req.bucket_rows)) {
+                return false;
+            }
+        }
         if (block.tokens > 16u || block.tokens > dims_.cow_stride || !ws_.ple_save_va || !ws_.conv_table_va ||
-            !ws_.ssm_table_va || !req.slot_ids_va || req.qsa_k_sparse || (req.capture_taps && !ws_.tap_va) ||
+            !ws_.ssm_table_va || !req.slot_ids_va ||
+            (req.qsa_k_sparse && (block.sequences != 1u || req.first_slot != 0u)) ||
+            (req.capture_taps && !ws_.tap_va) ||
             (req.unified_conv && (block.sequences != 1u || dims_.gdn_conv_total_slots <= dims_.max_batch)))
             return false;
         if (!req.unified_conv && (!dims_.conv_cow_slots ||
             std::any_of(layers_.begin(), layers_.end(), [](const auto& l) { return !l.is_qsa && !l.conv_cow_va; })))
             return false;
         const auto bank = mme_banks_.find(req.bucket_rows);
-        return bank != mme_banks_.end() && bank->second.core_ready();
+        return bank != mme_banks_.end() && bank->second.core_ready(cfg_.dense_fp8_mme);
     }
 
     // Fail-closed eligibility gate + full 40-layer unbroken-chain execution (`host_breaks == 0`!).
@@ -3218,11 +4310,30 @@ private:
             if (pending_ && err) *err = "Drain outstanding Direct steps before fallback";
             return false; // Clean decline -> legacy Qwen4 runner fallback
         }
-        const auto key = req.chain_key();
-        if (buckets_.find(key) == buckets_.end() &&
-            !prepare_bucket(req.bucket_rows, mme_banks_.at(req.bucket_rows), err, req)) {
-            if (err && err->empty()) *err = "Block chain preparation failed";
-            return false;
+        Qwen4StepRequest eff_req = req;
+        if (cfg_.op_diet_short_qsa && kernels_.splitkv_int4_gated.valid() &&
+            eff_req.bucket_rows >= 4u && eff_req.bucket_rows <= 8u &&
+            eff_req.qsa_k_sparse == 0u && eff_req.seq_len <= 1024u) {
+            eff_req.short_qsa = true;
+        }
+        const auto key = eff_req.chain_key();
+        if (buckets_.find(key) == buckets_.end()) {
+            std::string prep_err;
+            if (!prepare_bucket(eff_req.bucket_rows, mme_banks_.at(eff_req.bucket_rows), &prep_err, eff_req)) {
+                const bool arena_full = prep_err.find("HostEcbArena exhausted") != std::string::npos;
+                if (arena_full && !buckets_.empty() && wait_steps(err)) {
+                    buckets_.clear();
+                    host_ecb_.rewind_slabs();
+                    prep_err.clear();
+                    if (!prepare_bucket(eff_req.bucket_rows, mme_banks_.at(eff_req.bucket_rows), &prep_err, eff_req)) {
+                        if (err) *err = prep_err.empty() ? "Block chain preparation failed" : prep_err;
+                        return false;
+                    }
+                } else {
+                    if (err && err->empty()) *err = prep_err.empty() ? "Block chain preparation failed" : prep_err;
+                    return false;
+                }
+            }
         }
         Qwen4DirectBucketState& bs = *buckets_.at(key);
 
@@ -3264,14 +4375,16 @@ private:
             if (!defer) {
                 // Only the descriptors are predicted. Acceptance, positions and
                 // slot changes must match exactly before the next launch.
-                auto next = req;
-                if (next.seq_len <= dims_.max_seq - next.tokens_per_sequence) {
-                    next.kv_pos += next.tokens_per_sequence;
-                    next.seq_len += next.tokens_per_sequence;
-                    next.has_initial_state = true;
-                    bs.prediction = build_step_patch_values(next);
-                    auto& spare = bs.next_alternate ? bs.alternate : bs.full_chain;
-                    bs.predicted = spare.patch(bs.prediction);
+                if (!req.fused_spec) {
+                    auto next = req;
+                    if (next.seq_len <= dims_.max_seq - next.tokens_per_sequence) {
+                        next.kv_pos += next.tokens_per_sequence;
+                        next.seq_len += next.tokens_per_sequence;
+                        next.has_initial_state = true;
+                        bs.prediction = build_step_patch_values(next);
+                        auto& spare = bs.next_alternate ? bs.alternate : bs.full_chain;
+                        bs.predicted = spare.patch(bs.prediction);
+                    }
                 }
                 if (!wait_steps(err)) return false;
             }
@@ -3289,9 +4402,14 @@ private:
             st.qsa_layers_executed = kQwen4DirectNumQsaLayers;
             st.chains_submitted    = 1u;
             st.host_breaks         = 0u;
-            st.op_count            = bs.full_chain.op_count;
-            st.tpc_op_count        = bs.full_chain.tpc_op_count;
-            st.mme_op_count        = bs.full_chain.mme_op_count;
+            st.op_count               = bs.full_chain.op_count;
+            st.tpc_op_count           = bs.full_chain.tpc_op_count;
+            st.mme_op_count           = bs.full_chain.mme_op_count;
+            st.wave_op9_count         = bs.full_chain.wave_op9_count;
+            st.verify_op_count        = bs.full_chain.verify_op_count;
+            st.accept_commit_op_count = bs.full_chain.accept_commit_op_count;
+            st.draft_op_count         = bs.full_chain.draft_op_count;
+            st.fused_spec             = bs.full_chain.fused_spec;
             st.total_patches       = n_patches;
             st.patch_us            = patch_us;
             st.step_us             = std::chrono::duration<double, std::micro>(clk::now() - t_step0).count();
@@ -3382,6 +4500,7 @@ private:
         opts.initial_cold_icache           = true;  // First op on each TPC after prefill must invalidate I-cache.
         opts.enable_tpc_shadow_preload_fix = true;
         opts.enable_mme_hw_autosignal      = true;
+        opts.enable_mme_b2b_no_eb          = cfg_.mme_b2b_no_eb;
         opts.enable_qman_compaction        = true;
         opts.enable_qman_delta_compaction  = false; // Preserve explicit tensor/MME base packets for O(1) patching
 
@@ -3405,11 +4524,12 @@ private:
         }
 
         PatchedHostEcbChain ch{};
-        ch.patches       = std::move(pt);
-        ch.op_count      = compiled.op_count;
-        ch.tpc_op_count  = compiled.tpc_op_count;
-        ch.mme_op_count  = compiled.mme_op_count;
-        ch.barrier_count = compiled.barrier_count;
+        ch.patches        = std::move(pt);
+        ch.op_count       = compiled.op_count;
+        ch.tpc_op_count   = compiled.tpc_op_count;
+        ch.mme_op_count   = compiled.mme_op_count;
+        ch.wave_op9_count = compiled.wave_op9_count;
+        ch.barrier_count  = compiled.barrier_count;
 
         ch.prepared.owner_scal         = backend_.owner_scal;
         ch.prepared.owner_instance_id  = backend_.owner_instance_id;
@@ -3417,6 +4537,9 @@ private:
         ch.prepared.op_count           = compiled.op_count;
         ch.prepared.tpc_op_count       = compiled.tpc_op_count;
         ch.prepared.mme_op_count       = compiled.mme_op_count;
+        ch.prepared.wave_op9_count     = compiled.wave_op9_count;
+        ch.prepared.dyn_hbm_qman_count = compiled.dyn_hbm_qman_count;
+        ch.prepared.mme_rw_qman_hbm_va = compiled.mme_rw_qman_hbm_va;
         ch.prepared.barrier_count      = compiled.barrier_count;
         ch.prepared.in_chain_sob_reset = compiled.in_chain_sob_reset;
         ch.prepared.used_sobs          = compiled.used_sobs;
@@ -3480,12 +4603,29 @@ private:
             return false;
         }
         auto config = cfg_;
-        config.use_qsa_sparse_idx = !plan.is_spec_verify && supports_index(rows);
+        config.use_qsa_sparse_idx =
+            (!plan.is_spec_verify || plan.index_only || plan.qsa_k_sparse != 0u) && supports_index(rows);
         // Dense MME descriptors and scratch retain their padded extent. All TPC launches,
         // including KV scatter, index history, PLE convolution and recurrent state, stop
         // at the live prefix. No dummy row can commit state or participate in routing.
+        const uint32_t eff_rows = plan.active_rows ? plan.active_rows : rows;
+        Qwen4DirectOp9Session op9_sess{};
+        const Qwen4DirectOp9Session* op9_ptr = nullptr;
+        if (config.op9_moe && !config.dense_fp8_mme &&
+            eff_rows >= config.op9_moe_min_rows && static_cast<bool>(ws_.create_op9_session)) {
+            std::string op9_err;
+            if (ws_.create_op9_session(eff_rows, op9_sess, &op9_err) && op9_sess.valid()) {
+                op9_ptr = &op9_sess;
+            } else {
+                std::fprintf(stderr,
+                             "[WARN] [QWEN4-DIRECT] op9_moe unavailable for rows=%u (fallback to TPC MoE): %s\n",
+                             eff_rows, op9_err.c_str());
+            }
+        }
+        Qwen4ChainSectionCounts sec_counts{};
         const auto ops = detail_dag::build_full_decode_chain_ops(
-            plan.active_rows ? plan.active_rows : rows, dims_, config, bs->sram, kernels_, mme_bank, layers_, ws_, plan);
+            eff_rows, dims_, config, bs->sram, kernels_, mme_bank, layers_, ws_, plan,
+            &sec_counts, op9_ptr);
         if (ops.empty()) {
             if (err != nullptr) *err = "Qwen4DirectDecodeEngine built empty chain ops";
             return false;
@@ -3493,6 +4633,17 @@ private:
         if (!compile_and_stage_chain(ops, bs->full_chain, err)) {
             return false;
         }
+        if (op9_ptr != nullptr && op9_sess.upload_after_compile) {
+            if (!op9_sess.upload_after_compile(err)) {
+                return false;
+            }
+        }
+        bs->op9_owner                         = std::move(op9_sess.owner);
+        bs->uses_op9_moe                      = (bs->full_chain.wave_op9_count == 2u * dims_.num_layers);
+        bs->full_chain.verify_op_count        = sec_counts.verify_ops;
+        bs->full_chain.accept_commit_op_count = sec_counts.accept_commit_ops;
+        bs->full_chain.draft_op_count         = sec_counts.draft_ops;
+        bs->full_chain.fused_spec             = plan.fused_spec;
         bs->ready      = true;
         buckets_[plan.chain_key()] = std::move(bs);
         return true;

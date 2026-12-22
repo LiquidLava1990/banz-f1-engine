@@ -9,8 +9,8 @@
 //                             BF16 <-> FP8_143 quant/rescale from `banz_dsv4_bf16_to_f8_row.o`.
 //   - BANZ_DSV41_DUAL_MME=1 : Enables `NativeMmeOptions::single_engine_independent` Dual-MME
 //                             dispatch (MME Pair 0 || MME Pair 1 on independent even/odd tiles)
-//                             when `batch == 1` and `N % 512 == 0` (0 B extra HBM; works for both
-//                             BF16 and FP8 MME).
+//                             when `batch == 1` and `N >= 64 && N % 64 == 0` (0 B extra HBM; works
+//                             for both BF16 and FP8 MME, including TP4-sharded `inter = 576`).
 
 #include "banz_dsv41_roce_fp32.hpp"
 
@@ -52,7 +52,7 @@ inline bool dual_mme_on() noexcept {
 }
 
 inline bool dual_mme_shape_eligible(const ::ge::MmeShapeKey& key) noexcept {
-    return key.batch == 1u && key.m > 0u && key.k > 0u && key.n > 0u && (key.n % 256u) == 0u;
+    return key.batch == 1u && key.m > 0u && key.k > 0u && key.n >= 64u && (key.n % 64u) == 0u;
 }
 
 inline uint64_t tpc_tensor_va(const ::ge::BlockTpcTensor& t) noexcept {

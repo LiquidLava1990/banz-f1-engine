@@ -264,7 +264,26 @@ if(BANZ_BUILD_DECODE_ELFS)
             banz_dsv4_dec_mla_pv_oq_bf16
             banz_dsv4_dec_rmw_2op_f8
             banz_dsv4_dec_route_rmw_i32
-            banz_ondev_spec_verify_i32)
+            banz_ondev_spec_verify_i32
+            banz_dsv41_idx_k_gather_bf16
+            banz_dsv41_idx_mme_reduce_bf16
+            banz_dsv4_compact_b8_moe_f8
+            banz_dsv4_compact_b8_route_i32
+            banz_dsv4_mxfp4_repack_a2
+            banz_dsv4_mxfp4_unpack_sram_f8_a2
+            banz_dsv4_mxfp4_vmoe_a2_m0
+            banz_dsv4_mxfp4_vmoe_a2_m1
+            banz_dsv4_slice_shared_tp4
+            banz_qwen4_df2_conv_res_norm_f8_bf16
+            banz_qwen4_df2_split_topk_bf16
+            banz_qwen4_embed_rep4_norm_bf16
+            banz_qwen4_gdn_tile4_cow_w2
+            banz_qwen4_hc_gmean_f8sc_bf16
+            banz_qwen4_hc_mean_tap_bf16
+            banz_qwen4_moe_prep_bf16
+            banz_qwen4_ple_fuse_bf16
+            banz_qwen4_qsa_prep_kv_bf16
+            banz_qwen4_splitkv_int4_gated_bf16)
         banz_decode_object(${dsv41_kernel} -I${CMAKE_CURRENT_SOURCE_DIR}/kernels/common)
         list(APPEND dsv41_elf_outputs ${decode_dir}/${dsv41_kernel}.o)
     endforeach()
