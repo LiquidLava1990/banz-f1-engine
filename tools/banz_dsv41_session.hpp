@@ -2268,6 +2268,11 @@ inline bool swizzle_graph_fp4(Rank& r, const ge::LayerGraph& graph, const dw::Ro
 }
 
 inline bool swizzle_routed_fp4_weights(Rank& r, std::string& err) {
+    const bool keep_backbone_linear = dw::a2_sram_unpack_on();
+    const bool use_fast_swz_compact = !keep_backbone_linear && dw::fast5_swz_on() && !dw::fast5_swz_ep4_only_on();
+    r.compact_moe.fp8_scales.prefer_fast_linear_unpack = keep_backbone_linear;
+    r.compact_moe.fp8_scales.prefer_fast_swz_unpack    = use_fast_swz_compact;
+    r.mtp_compact_moe.fp8_scales.prefer_fast_swz_unpack = use_fast_swz_compact;
     if (!swz_weights_on()) return true;
     if (r.kernels != Kernels::UnpackSram) {
         return (err = "BANZ_DSV41_SWZ_WEIGHTS=1 requires BANZ_DSV41_KERNEL_MODE=unpack_sram (rgemv reads linear nibbles)", false);
@@ -2281,7 +2286,33 @@ inline bool swizzle_routed_fp4_weights(Rank& r, std::string& err) {
     std::unordered_set<uint64_t> seen;
     size_t count = 0u, launches = 0u;
     uint64_t total_bytes = 0u;
-    bool ok = swizzle_graph_fp4(r, r.driver.graph(), kern, seen, count, launches, total_bytes, err);
+    bool ok = true;
+    if (keep_backbone_linear) {
+        // Reserve every backbone routed FP4 VA in `seen` without launching the SWZ-0x100 kernel
+        // so the MTP swizzle loop below ONLY swizzles MTP experts (~288 pieces) and NEVER touches
+        // the 40-layer backbone routed experts (which stay native linear `.bnzw`).
+        size_t skipped_backbone_pieces = 0u;
+        for (const dw::GemmSource& g : dw::gemm_sources(r.driver.graph())) {
+            if (g.expand != dw::Expand::Fp4K32) continue;
+            const size_t dot = g.key.rfind('.');
+            const std::string_view op = (dot != std::string::npos && dot + 1u < g.key.size())
+                ? std::string_view(g.key.data() + dot + 1u, g.key.size() - dot - 1u)
+                : std::string_view(g.key);
+            if (op != "dsv4_moe_up" && op != "dsv4_moe_down") continue;
+            for (const dw::BPiece& p : g.pieces) {
+                const auto wit = r.addrs.sources.find(p.weight);
+                if (wit != r.addrs.sources.end() && seen.insert(wit->second).second) {
+                    ++skipped_backbone_pieces;
+                }
+            }
+        }
+        if (r.rank == 0u) {
+            std::printf("[INFO] rank 0 BANZ_DSV41_A2_SRAM_UNPACK=1: kept %zu backbone routed FP4 pieces native linear (0 ms repack, 0 extra HBM)\n",
+                        skipped_backbone_pieces);
+        }
+    } else {
+        ok = swizzle_graph_fp4(r, r.driver.graph(), kern, seen, count, launches, total_bytes, err);
+    }
     if (ok && r.mtp != nullptr) {
         const auto& spec = r.driver.graph().spec();
         const uint32_t H = spec.hidden_size;
@@ -3481,11 +3512,14 @@ inline void attach_direct_decode_ep4_pingpong(Rank& r,
             const uint64_t mme_base0_va =
                 (!bs->ep4_pp_chains.empty()) ? bs->ep4_pp_chains[0].prepared.mme_exec_dev_va : 0ULL;
             std::fprintf(stderr,
-                         "[INFO] dsv41 ep4_pingpong: attached (R<=%u, k_sram=%u, fb_k=%u, slim_qman=%d, hbm=%.2f MiB, "
+                         "[INFO] dsv41 ep4_pingpong: attached (R<=%u, k_sram=%u, fb_k=%u, deq=%s, slim_qman=%d, hbm=%.2f MiB, "
                          "qman=%zu B, sram_disjoint=%d, mme_base0_hi32=0x%08x recipe_base1=0x%llx)\n",
                          bs->rows,
                          bind.plan.k_sram,
                          r.direct_decode_live.ep4_pp_fb_on ? fb_k : 0u,
+                         dw::a2_sram_unpack_on()
+                             ? "fast5_lin"
+                             : (dw::fast5_swz_on() ? "fast5_swz" : "swz_batched"),
                          dw::ep4_pingpong_slim_qman_on() ? 1 : 0,
                          double(lay.total_bytes) / double(1ULL << 20u),
                          bind.plan.qman_init_bytes.size(),
@@ -3587,9 +3621,14 @@ inline void init_direct_decode(Rank& r, bool setup_ok) {
     }
     if (local_ok) {
         const char* swz_env = std::getenv("BANZ_DSV41_SWZ_WEIGHTS");
-        if (swz_env != nullptr && std::strcmp(swz_env, "0") == 0) {
+        const bool fast_lin = dw::a2_sram_unpack_on();
+        if (!fast_lin && swz_env != nullptr && std::strcmp(swz_env, "0") == 0) {
             local_ok = false;
             why      = "requires SWZ-0x100 FP4 routed expert weights (BANZ_DSV41_SWZ_WEIGHTS!=0)";
+        }
+        if (fast_lin && cfg.vmoe_a2) {
+            local_ok = false;
+            why      = "BANZ_DSV41_A2_SRAM_UNPACK=1 is mutually exclusive with BANZ_DSV41_DD_VMOE_A2=1";
         }
     }
 
@@ -3611,6 +3650,10 @@ inline void init_direct_decode(Rank& r, bool setup_ok) {
             dims.kv_ring      = std::max<uint32_t>(1u, r.views.kv[0].ring);
             dims.kv_slots     = std::max<uint32_t>(1u, r.views.kv[0].slots);
         }
+    }
+    if (local_ok && dw::a2_sram_unpack_on() && (!cfg.ep4_pingpong || dims.moe_tp_sharded)) {
+        local_ok = false;
+        why      = "BANZ_DSV41_A2_SRAM_UNPACK=1 direct decode requires EP4 pack with BANZ_DSV41_DD_EP4_PINGPONG=1";
     }
     if (local_ok && (int64_t(dims.rank_moe_inter()) != r.moe_layout.moe_local_inter ||
                      int64_t(dims.rank_experts()) != r.moe_layout.moe_local_experts)) {
@@ -3705,7 +3748,13 @@ inline void init_direct_decode(Rank& r, bool setup_ok) {
         if (local_ok && cfg.ep4_pingpong && !cfg.vmoe_a2 && !dims.moe_tp_sharded) {
             using EKN = dw::Ep4PingPongKernelNames;
             (void)load_kern(EKN::kPackQman, ep4_pp_kernels.pack_qman, false);
-            (void)load_kern(EKN::kDeqBatchedF8, ep4_pp_kernels.deq_batched_f8, false);
+            if (dw::a2_sram_unpack_on()) {
+                (void)load_kern(EKN::kDeqFastF8, ep4_pp_kernels.deq_batched_f8, false);
+            } else if (dw::fast5_swz_on()) {
+                (void)load_kern(EKN::kDeqFastSwzF8, ep4_pp_kernels.deq_batched_f8, false);
+            } else {
+                (void)load_kern(EKN::kDeqBatchedF8, ep4_pp_kernels.deq_batched_f8, false);
+            }
             (void)load_kern(EKN::kSramSwigluF8, ep4_pp_kernels.sram_swiglu_f8, false);
             (void)load_kern(EKN::kMmeReduceF8, ep4_pp_kernels.mme_reduce_f8, false);
         }
@@ -4399,6 +4448,15 @@ inline void init_direct_decode(Rank& r, bool setup_ok) {
         attach_direct_decode_vmoe_a2(r, dims, layers, std::move(vmoe_a2_bind));
     } else {
         if (cfg.ep4_pingpong) attach_direct_decode_ep4_pingpong(r, dims, std::move(ep4_pp_kernels));
+        if (dw::a2_sram_unpack_on() && !r.direct_decode_live.ep4_pp_on) {
+            r.direct_decode_live.clear(r.card.dev(), r.direct_decode);
+            if (r.rank == 0u) {
+                std::fprintf(stderr,
+                             "[WARN] dsv41 direct_decode: disabled (BANZ_DSV41_A2_SRAM_UNPACK=1 requires ep4_pingpong; "
+                             "refusing SWZ-only RMW fallback on linear weights)\n");
+            }
+            return;
+        }
         if (cfg.inline_vmoe) attach_direct_decode_vmoe(r, dims, layers, std::move(vmoe_bind));
     }
     if (r.rank == 0u) {
@@ -8423,6 +8481,11 @@ inline void prewarm_rank_kernels(Rank& r, uint32_t top_rows) {
     if (dw::compact_moe_mme_on()) {
         (void)r.compact_moe.ensure_gather_kernel(dev, r.driver, r.cfg->elfs, &ign);
         if (dw::fp8_moe_mme_on()) {
+            const bool use_fast_lin = dw::a2_sram_unpack_on() && !r.direct_decode_live.vmoe_a2_on;
+            const bool use_fast_swz = !use_fast_lin && dw::fast5_swz_on() && !dw::fast5_swz_ep4_only_on() &&
+                                      !r.direct_decode_live.vmoe_a2_on;
+            r.compact_moe.fp8_scales.prefer_fast_linear_unpack = use_fast_lin;
+            r.compact_moe.fp8_scales.prefer_fast_swz_unpack    = use_fast_swz;
             (void)r.compact_moe.fp8_scales.ensure_kernels(dev, r.driver, r.cfg->elfs, &ign);
             if (r.direct_decode_live.vmoe_a2_on && r.direct_decode_live.vmoe_a2_unpack_kern.valid()) {
                 r.compact_moe.fp8_scales.unpack_va        = r.direct_decode_live.vmoe_a2_unpack_kern.hbm_va;
@@ -8439,6 +8502,8 @@ inline void prewarm_rank_kernels(Rank& r, uint32_t top_rows) {
         if (dw::compact_moe_mme_on()) {
             (void)r.mtp_compact_moe.ensure_gather_kernel(dev, r.driver, r.cfg->elfs, &ign);
             if (dw::fp8_moe_mme_on()) {
+                r.mtp_compact_moe.fp8_scales.prefer_fast_swz_unpack =
+                    !dw::a2_sram_unpack_on() && dw::fast5_swz_on() && !dw::fast5_swz_ep4_only_on();
                 (void)r.mtp_compact_moe.fp8_scales.ensure_kernels(dev, r.driver, r.cfg->elfs, &ign);
             }
         }

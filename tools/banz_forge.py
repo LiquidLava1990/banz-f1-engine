@@ -98,11 +98,11 @@ MME_BATCH_ROWS_P7: Tuple[int, ...] = (
 )
 SHORTLIST_VOCAB_SIZE: int = 32768
 CANONICAL_KV_BLOCK_TOKENS: int = 128
-# 164 mapped kernels on disk, 4 diagnostic companions and 31 runner variants in kernels/src, plus 7 standalone kernels.
-ELF_CATALOG_TOTAL: int = 199
+# 170 mapped kernels on disk, 4 diagnostic companions and 31 runner variants in kernels/src, plus 7 standalone kernels.
+ELF_CATALOG_TOTAL: int = 205
 ELF_CATALOG_TOTAL_W16: int = 85
 ELF_CATALOG_TOTAL_W20: int = 98
-ELF_CATALOG_TOTAL_W23: int = 206
+ELF_CATALOG_TOTAL_W23: int = 212
 DEFAULT_TPC_KERNELS_DIR = REPO_ROOT / "tpc_kernels"
 
 # Standalone Direct-SCAL TPC-C kernels in tpc_kernels/.
@@ -317,6 +317,14 @@ OP_TO_KERNEL: Dict[str, Tuple[str, str]] = {
                              "24-TPC in-place MXFP4 A2 weight repacker"),
     "dsv4_mxfp4_unpack_sram_f8_a2": ("banz_dsv4_mxfp4_unpack_sram_f8_a2.c",
                                      "A2-layout MXFP4 to per-channel FP8_143 SRAM unpacker"),
+    "dsv4_mxfp4_deq_ep4_fast_f8": ("banz_dsv4_mxfp4_deq_ep4_fast_f8.c",
+                                   "5-VPU-op linear MXFP4 to FP8_143 EP4 ping-pong SRAM unpacker"),
+    "dsv4_mxfp4_unpack_sram_f8_fast": ("banz_dsv4_mxfp4_unpack_sram_f8_fast.c",
+                                       "5-VPU-op linear MXFP4 to per-channel FP8_143 CompactMoE SRAM unpacker"),
+    "dsv4_mxfp4_deq_ep4_fast_swz_f8": ("banz_dsv4_mxfp4_deq_ep4_fast_swz_f8.c",
+                                       "6.5-VPU-op SWZ-0x100 hardware FP8 MXFP4 EP4 ping-pong SRAM unpacker"),
+    "dsv4_mxfp4_unpack_sram_f8_fast_swz": ("banz_dsv4_mxfp4_unpack_sram_f8_fast_swz.c",
+                                           "6.5-VPU-op SWZ-0x100 hardware FP8 MXFP4 CompactMoE SRAM unpacker"),
     "dsv4_mxfp4_vmoe_a2_m0": ("banz_dsv4_mxfp4_vmoe_a2_m0.c",
                               "Split A2 VMoE Mode 0 (gate+up+SwiGLU)"),
     "dsv4_mxfp4_vmoe_a2_m1": ("banz_dsv4_mxfp4_vmoe_a2_m1.c",
@@ -337,10 +345,14 @@ OP_TO_KERNEL: Dict[str, Tuple[str, str]] = {
                           "Qwen4 fused hyper-connection mean with DFlash2 tap copy"),
     "qwen4_moe_prep": ("banz_qwen4_moe_prep_bf16.c",
                        "Qwen4 fused MoE route prep and dedup"),
+    "qwen4_op9_epilogue": ("banz_qwen4_op9_epilogue_bf16.c",
+                           "Qwen4 Wave-3 fused op9 post-MoE scale, shared-gate add, HC post, and next norm"),
     "qwen4_ple_fuse": ("banz_qwen4_ple_fuse_bf16.c",
                        "Qwen4 fused per-layer embedding helper"),
     "qwen4_qsa_prep_kv": ("banz_qwen4_qsa_prep_kv_bf16.c",
                           "Qwen4 fused QSA Q/K/V RoPE and INT4 KV prep"),
+    "qwen4_spec_accept": ("banz_qwen4_spec_accept_i32.c",
+                          "Qwen4 pinned on-device speculative accept, CoW slot select, and DF2 metadata writer"),
     "qwen4_splitkv_int4_gated": ("banz_qwen4_splitkv_int4_gated_bf16.c",
                                  "Qwen4 fused 1-pass gated INT4 split-KV attention"),
     "dsv4_moe_active_plan": ("banz_dsv4_moe_active_plan_i32.c",

@@ -30,10 +30,39 @@
 
 namespace banz::dsv41 {
 
-inline constexpr const char* kDsv41Fp8UnpackKernelFile = "banz_dsv4_mxfp4_unpack_sram_f8_pc.o";
-inline constexpr const char* kDsv41Fp8UnpackKernelName = "banz_dsv4_mxfp4_unpack_sram_f8_pc";
-inline constexpr const char* kDsv41Bf16ToF8KernelFile  = "banz_dsv4_bf16_to_f8_row.o";
-inline constexpr const char* kDsv41Bf16ToF8KernelName  = "banz_dsv4_bf16_to_f8_row";
+inline constexpr const char* kDsv41Fp8UnpackKernelFile        = "banz_dsv4_mxfp4_unpack_sram_f8_pc.o";
+inline constexpr const char* kDsv41Fp8UnpackKernelName        = "banz_dsv4_mxfp4_unpack_sram_f8_pc";
+inline constexpr const char* kDsv41Fp8UnpackFastKernelFile    = "banz_dsv4_mxfp4_unpack_sram_f8_fast.o";
+inline constexpr const char* kDsv41Fp8UnpackFastKernelName    = "banz_dsv4_mxfp4_unpack_sram_f8_fast";
+inline constexpr const char* kDsv41Fp8UnpackFastSwzKernelFile = "banz_dsv4_mxfp4_unpack_sram_f8_fast_swz.o";
+inline constexpr const char* kDsv41Fp8UnpackFastSwzKernelName = "banz_dsv4_mxfp4_unpack_sram_f8_fast_swz";
+inline constexpr const char* kDsv41Bf16ToF8KernelFile         = "banz_dsv4_bf16_to_f8_row.o";
+inline constexpr const char* kDsv41Bf16ToF8KernelName         = "banz_dsv4_bf16_to_f8_row";
+
+// Opt-in 5-VPU-op linear MXFP4 -> FP8_143 SRAM unpack (`BANZ_DSV41_A2_SRAM_UNPACK=1`, default OFF).
+// Keeps backbone routed weights in native linear `.bnzw` nibble layout (0 extra HBM, skips backbone
+// boot SWZ-0x100 swizzle) and routes ep4_pingpong, CompactMoE, CompactB8OnDev, and EPLB through
+// the 5-op hardware `SW_UNPCK_4_TO_8` + `mul.f8_143` + `convert.f32->f8_143` unpackers.
+inline bool a2_sram_unpack_on() noexcept {
+    const char* v = std::getenv("BANZ_DSV41_A2_SRAM_UNPACK");
+    return v != nullptr && std::strcmp(v, "1") == 0;
+}
+
+// Opt-in 6.5-VPU-op SWZ-0x100 256B `SW_L0CS` streaming unpack (`BANZ_DSV41_FAST5_SWZ=1`, default OFF).
+// Keeps standard SWZ-0x100 weights across backbone + MTP (100% compatible with vmoe_f8, RMW, HotFp8,
+// CompactB8OnDev, EPLB) while replacing 8.5-9.5-op shift/clamp math with hardware FP8 mul+convert.
+inline bool fast5_swz_on() noexcept {
+    const char* v = std::getenv("BANZ_DSV41_FAST5_SWZ");
+    return v != nullptr && std::strcmp(v, "1") == 0;
+}
+
+// Optional split toggle (`BANZ_DSV41_FAST5_SWZ_EP4_ONLY=1`, default OFF): when paired with
+// `BANZ_DSV41_FAST5_SWZ=1`, routes `ep4_pingpong` through `deq_ep4_fast_swz_f8.o` while keeping
+// `CompactMoE` / `mtp_compact_moe` on stock `unpack_sram_f8_pc.o` for clean per-subsystem A/B.
+inline bool fast5_swz_ep4_only_on() noexcept {
+    const char* v = std::getenv("BANZ_DSV41_FAST5_SWZ_EP4_ONLY");
+    return v != nullptr && std::strcmp(v, "1") == 0;
+}
 
 inline bool fp8_moe_mme_on() noexcept {
     static const bool on = []() noexcept {
@@ -416,8 +445,12 @@ struct MoeChanScaleTable {
     uint64_t       row_hash         = 0ULL;
     bool           row_small_vlm    = false;
 
-    bool           kernels_tried    = false;
-    bool           kernels_ready    = false;
+    bool           kernels_tried            = false;
+    bool           kernels_ready            = false;
+    bool           prefer_fast_linear_unpack = false;
+    bool           prefer_fast_swz_unpack    = false;
+    bool           unpack_is_fast_linear     = false;
+    bool           unpack_is_fast_swz        = false;
 
     ::ge::HbmAlloc scale_alloc{};
     uint64_t       epoch            = 0ULL;
@@ -536,10 +569,20 @@ struct MoeChanScaleTable {
             return true;
         };
 
-        if (!load_or_borrow(kDsv41Fp8UnpackKernelName, kDsv41Fp8UnpackKernelFile,
+        const char* const unpack_name = prefer_fast_linear_unpack
+                                            ? kDsv41Fp8UnpackFastKernelName
+                                            : (prefer_fast_swz_unpack ? kDsv41Fp8UnpackFastSwzKernelName
+                                                                      : kDsv41Fp8UnpackKernelName);
+        const char* const unpack_file = prefer_fast_linear_unpack
+                                            ? kDsv41Fp8UnpackFastKernelFile
+                                            : (prefer_fast_swz_unpack ? kDsv41Fp8UnpackFastSwzKernelFile
+                                                                      : kDsv41Fp8UnpackKernelFile);
+        if (!load_or_borrow(unpack_name, unpack_file,
                             unpack_kernel, unpack_borrowed, unpack_va, unpack_hash, unpack_small_vlm)) {
             return false;
         }
+        unpack_is_fast_linear = prefer_fast_linear_unpack;
+        unpack_is_fast_swz    = !prefer_fast_linear_unpack && prefer_fast_swz_unpack;
         if (!load_or_borrow(kDsv41Bf16ToF8KernelName, kDsv41Bf16ToF8KernelFile,
                             row_kernel, row_borrowed, row_va, row_hash, row_small_vlm)) {
             if (!unpack_borrowed && unpack_kernel.text_alloc.valid() && dev.is_open()) {
@@ -577,8 +620,10 @@ struct MoeChanScaleTable {
         row_kernel    = RoceFp32Kernel{};
         unpack_va     = 0ULL;
         row_va        = 0ULL;
-        kernels_tried = false;
-        kernels_ready = false;
+        kernels_tried            = false;
+        kernels_ready            = false;
+        unpack_is_fast_linear    = false;
+        unpack_is_fast_swz       = false;
         attempted     = false;
         epoch         = 0ULL;
     }
@@ -734,14 +779,20 @@ struct MoeChanScaleTable {
 
 namespace banz::dsv41_weights {
 using ::banz::dsv41::MoeChanScaleTable;
+using ::banz::dsv41::a2_sram_unpack_on;
 using ::banz::dsv41::choose_tpc_2d_box;
 using ::banz::dsv41::compile_compact_mme_template;
 using ::banz::dsv41::compile_fp8_mme_template;
 using ::banz::dsv41::dual_mme_on;
 using ::banz::dsv41::dual_mme_shape_eligible;
+using ::banz::dsv41::fast5_swz_on;
 using ::banz::dsv41::fp8_moe_mme_on;
 using ::banz::dsv41::kDsv41Bf16ToF8KernelFile;
 using ::banz::dsv41::kDsv41Bf16ToF8KernelName;
+using ::banz::dsv41::kDsv41Fp8UnpackFastKernelFile;
+using ::banz::dsv41::kDsv41Fp8UnpackFastKernelName;
+using ::banz::dsv41::kDsv41Fp8UnpackFastSwzKernelFile;
+using ::banz::dsv41::kDsv41Fp8UnpackFastSwzKernelName;
 using ::banz::dsv41::kDsv41Fp8UnpackKernelFile;
 using ::banz::dsv41::kDsv41Fp8UnpackKernelName;
 using ::banz::dsv41::make_bf16_to_f8_quant_params;

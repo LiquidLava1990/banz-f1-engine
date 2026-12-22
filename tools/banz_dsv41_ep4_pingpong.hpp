@@ -99,21 +99,31 @@ inline constexpr uint32_t ep4_pingpong_swiglu_wave_b(uint32_t k_sram) noexcept {
     return k_sram - ep4_pingpong_swiglu_wave_a(k_sram);
 }
 
-// Reads `BANZ_DSV41_DD_EP4_PP_KSRAM` (even integer in [8..36]); defaults to 18 (27 stages, 81 KiB QMAN).
+// Reads `BANZ_DSV41_DD_EP4_PP_KSRAM` (even integer in [8..36]); defaults to 18 (27 stages, 81 KiB QMAN),
+// or 36 (overflow-free for R<=6, topk=6) when `BANZ_DSV41_A2_SRAM_UNPACK=1` keeps weights linear.
 inline uint32_t ep4_pingpong_configured_ksram() noexcept {
     const char* raw = std::getenv("BANZ_DSV41_DD_EP4_PP_KSRAM");
-    if (raw == nullptr || raw[0] == '\0') return kEp4PingPongDefaultKSram;
+    const char* fast_env = std::getenv("BANZ_DSV41_A2_SRAM_UNPACK");
+    const uint32_t def_k =
+        (fast_env != nullptr && std::strcmp(fast_env, "1") == 0) ? kEp4PingPongMaxKSram : kEp4PingPongDefaultKSram;
+    if (raw == nullptr || raw[0] == '\0') return def_k;
     char* end = nullptr;
     const unsigned long val = std::strtoul(raw, &end, 10);
-    if (end == raw || (end != nullptr && *end != '\0')) return kEp4PingPongDefaultKSram;
+    if (end == raw || (end != nullptr && *end != '\0')) return def_k;
     const uint32_t k = static_cast<uint32_t>(val);
-    return ep4_pingpong_valid_ksram(k) ? k : kEp4PingPongDefaultKSram;
+    return ep4_pingpong_valid_ksram(k) ? k : def_k;
 }
 
 // Reads `BANZ_DSV41_DD_EP4_PP_FALLBACK_KSRAM` (0 = disabled; even integer in [primary+2..36]).
 // Enables overflow-safe dual-tier promotion (e.g. primary 12 or 14 -> fallback 24) without dropping
 // all the way to StepExecutor when a rare routing spike exceeds tight `k_sram`.
+// When `BANZ_DSV41_A2_SRAM_UNPACK=1`, promotes fallback to 36 (overflow-free for R<=6, topk=6)
+// whenever `primary_ksram < 36` so linear weights never fall back to SWZ-only RMW.
 inline uint32_t ep4_pingpong_fallback_ksram(uint32_t primary_ksram) noexcept {
+    const char* fast_env = std::getenv("BANZ_DSV41_A2_SRAM_UNPACK");
+    if (fast_env != nullptr && std::strcmp(fast_env, "1") == 0) {
+        return (primary_ksram < kEp4PingPongMaxKSram) ? kEp4PingPongMaxKSram : 0u;
+    }
     const char* raw = std::getenv("BANZ_DSV41_DD_EP4_PP_FALLBACK_KSRAM");
     if (raw == nullptr || raw[0] == '\0') return 0u;
     char* end = nullptr;
@@ -314,6 +324,8 @@ struct Ep4PingPongWorkspaceLayout {
 struct Ep4PingPongKernelNames {
     static constexpr const char* kPackQman      = "banz_dsv4_ep4_sram_pack_qman";
     static constexpr const char* kDeqBatchedF8  = "banz_dsv4_mxfp4_deq_ep4_batched_f8";
+    static constexpr const char* kDeqFastF8     = "banz_dsv4_mxfp4_deq_ep4_fast_f8";
+    static constexpr const char* kDeqFastSwzF8  = "banz_dsv4_mxfp4_deq_ep4_fast_swz_f8";
     static constexpr const char* kSramSwigluF8  = "banz_dsv4_ep4_sram_swiglu_f8";
     static constexpr const char* kMmeReduceF8   = "banz_dsv4_ep4_mxfp4_mme_reduce_f8";
 };

@@ -3,6 +3,9 @@
 
 #include <algorithm>
 #include <array>
+#ifdef NDEBUG
+#undef NDEBUG
+#endif
 #include <cassert>
 #include <cstdint>
 #include <cstdio>
@@ -85,6 +88,8 @@ static Qwen4KernelBank make_full_kb() {
     kb.hc_mean_tap            = nxt(41);
     kb.gdn_tile4_cow_w2       = nxt(42);
     kb.hc_pre_fused           = nxt(43);
+    kb.prmoe_gu_htdedup       = nxt(44);
+    kb.prmoe_dn_htdedup       = nxt(45);
     return kb;
 }
 
@@ -677,18 +682,38 @@ int main() {
             assert(st1.op_count == st1.verify_op_count + 4u);
         }
 
-        // Step 2: advance kv_pos & seq_len, verify in-place Host-ECB re-patching
+        // Step 2: flip has_initial_state (0 vs 1), verify delta-only Host-ECB re-patching
         Qwen4StepRequest s2 = s1;
-        s2.kv_pos  = 72u;
-        s2.seq_len = 80u;
+        s2.kv_pos  = 0u;
+        s2.seq_len = 8u;
+        s2.has_initial_state = false;
         Qwen4StepStats st2{};
         if (!eng.try_step(s2, &st2, &err)) {
             std::fprintf(stderr, "[FAIL] try_step2(%s): %s\n", tag, err.c_str());
             assert(false);
         }
-        assert(st2.total_patches == st1.total_patches);
-        std::printf("[TEST] %-22s init+patch PASS (ops=%u tpc=%u mme=%u patches=%zu ecb=%.2f MiB)\n",
-                    tag, st1.op_count, st1.tpc_op_count, st1.mme_op_count, st1.total_patches,
+        assert(st2.total_patches > 0u && st2.total_patches < st1.total_patches);
+        // Step 3: steady-state fused_spec step (identical VAs/SRFs) -> 0 WC PCIe writes!
+        Qwen4StepRequest s3 = s1;
+        s3.kv_pos  = 72u;
+        s3.seq_len = 80u;
+        Qwen4StepStats st3{};
+        if (!eng.try_step(s3, &st3, &err)) {
+            std::fprintf(stderr, "[FAIL] try_step3(%s): %s\n", tag, err.c_str());
+            assert(false);
+        }
+        Qwen4StepRequest s4 = s3;
+        s4.kv_pos  = 79u;
+        s4.seq_len = 87u;
+        Qwen4StepStats st4{};
+        if (!eng.try_step(s4, &st4, &err)) {
+            std::fprintf(stderr, "[FAIL] try_step4(%s): %s\n", tag, err.c_str());
+            assert(false);
+        }
+        assert(st4.total_patches == 0u);
+        std::printf("[TEST] %-22s init+delta_patch PASS (ops=%u tpc=%u mme=%u p1=%zu p2=%zu p4=%zu ecb=%.2f MiB)\n",
+                    tag, st1.op_count, st1.tpc_op_count, st1.mme_op_count,
+                    st1.total_patches, st2.total_patches, st4.total_patches,
                     double(eng.host_ecb_used_bytes()) / (1024.0 * 1024.0));
     };
 
@@ -825,6 +850,7 @@ int main() {
         uint32_t total_patched    = 0u;
         uint32_t total_uploads    = 0u;
 
+        bool mock_fused_epi = false;
         Qwen4WorkspaceVas ws_op9 = ws_bf16;
         ws_op9.create_op9_session = [&](uint32_t rows, Qwen4DirectOp9Session& out, std::string*) -> bool {
             created_rows_sum += rows;
@@ -846,14 +872,17 @@ int main() {
                     return true;
                 };
             }
+            const bool f_epi = mock_fused_epi;
             out.is_dedup = true;
+            out.fused_epilogue = f_epi;
             out.layer_topk_ids_va = [](uint32_t l) { return 0x100180000000ULL + uint64_t(l) * 4096ULL; };
             out.owner = st;
-            out.emit_layer = [st, kb, rows](uint32_t li,
+            out.emit_layer = [st, kb, rows, f_epi](uint32_t li,
                                             std::vector<::ge::ChainOpSpec>& ops,
                                             Qwen4SobTracker& sob,
                                             uint32_t wait_routed_in,
-                                            const Qwen4DirectSramLayout& S) -> uint32_t {
+                                            const Qwen4DirectSramLayout& S,
+                                            const Qwen4DirectOp9EpilogueInfo& epi) -> uint32_t {
                 auto mk_tpc = [&](uint32_t wait_m, int32_t sig_s, uint64_t dst_va) {
                     ::ge::ChainOpSpec op{};
                     op.engine_group    = ::ge::kScalGroupTpc;
@@ -900,7 +929,10 @@ int main() {
                 }
 
                 const int32_t t_sc = sob.alloc_tpc();
-                mk_tpc(Qwen4SobTracker::mme_bit(m_dn), t_sc, S.sub_out);
+                const uint32_t epi_wait = f_epi
+                    ? (Qwen4SobTracker::mme_bit(m_dn) | epi.wait_sh_done | epi.wait_mlp_inj)
+                    : Qwen4SobTracker::mme_bit(m_dn);
+                mk_tpc(epi_wait, t_sc, f_epi ? S.h_norm : S.sub_out);
                 return Qwen4SobTracker::tpc_bit(t_sc);
             };
             out.upload_after_compile = [st, &total_uploads](std::string*) -> bool {
@@ -1006,9 +1038,381 @@ int main() {
 
         eng_op9.clear();
         assert(alive_owners.load() == 0);
+
+        // ------------------------------------------------------------------------
+        // Test 7: Wave-3 Fused `op9_epilogue` (-79 TPC ops) + Wide-K `fused_spec` (blk=12 & blk=16)
+        // ------------------------------------------------------------------------
+        mock_fused_epi = true;
+        Qwen4DirectOp9Session sess_epi{};
+        assert(ws_op9.create_op9_session(8u, sess_epi, &sess_err));
+        assert(sess_epi.fused_epilogue);
+        const auto epi_ops = detail_dag::build_full_decode_chain_ops(
+            8u, dims, c_op9, S8, kb, mb8, layers_bf16, ws_op9, req8_op9, nullptr, &sess_epi);
+        verify_sob_chain("w3_op9_epi_dag", epi_ops);
+        std::printf("[TEST] %-22s op9_base=%zu op9_epi=%zu delta=%+zd (expect -79)\n",
+                    "w3_op9_fused_epi", op9_ops.size(), epi_ops.size(),
+                    static_cast<ssize_t>(epi_ops.size()) - static_cast<ssize_t>(op9_ops.size()));
+        assert(epi_ops.size() + 79u == op9_ops.size());
+        sess_epi = Qwen4DirectOp9Session{};
+        assert(alive_owners.load() == 0);
+
+        // Verify wide-K `fused_spec=1` at blk=12 and blk=16 with op9_moe + fused_epilogue + ctrl_words=44!
+        for (uint32_t wblk : {12u, 16u}) {
+            const Qwen4MmeBank mbw = make_full_mb(wblk, dims);
+            std::unordered_map<uint32_t, Qwen4MmeBank> wbanks;
+            wbanks.emplace(wblk, mbw);
+            Qwen4DirectBackend bw = Qwen4DirectBackend::make_cpu_mock();
+            bw.sram_base = 0x10000000ULL;
+            bw.sram_bytes = kQwen4DirectG2TotalSramBytes;
+            Qwen4DirectConfig cw = c_op9;
+            cw.p3_gdn_tile4_cow = true;
+            cw.gdn_tile4_w2 = true;
+            cw.op9_moe_min_rows = 12u;
+            Qwen4DirectDecodeEngine eng_w;
+            std::string werr;
+            created_rows_sum = 0u;
+            total_patched = 0u;
+            total_uploads = 0u;
+            assert(eng_w.init(cw, dims, bw, kb, wbanks, layers_bf16, ws_op9, {wblk}, &werr));
+            assert(eng_w.supports_fused_spec(wblk));
+            Qwen4StepRequest rw = make_verify_req(wblk, true, ws_op9);
+            // Direct op check: verify spec_accept ctrl_in dim0 == 44 and GDN uses CHUNK=16 tile4_cow (NOT w2)!
+            Qwen4DirectOp9Session sw{};
+            assert(ws_op9.create_op9_session(wblk, sw, &werr));
+            Qwen4DirectSramLayout Sw{};
+            assert(Qwen4DirectSramLayout::build(0x10000000ULL, kQwen4DirectG2TotalSramBytes, wblk, dims, Sw, nullptr, 0ULL, false));
+            const auto wops = detail_dag::build_full_decode_chain_ops(
+                wblk, dims, cw, Sw, kb, mbw, layers_bf16, ws_op9, rw, nullptr, &sw);
+            verify_sob_chain(wblk == 12u ? "w3_fused_spec_12" : "w3_fused_spec_16", wops);
+            bool saw_ctrl44 = false;
+            size_t gdn_c16 = 0u, gdn_w2_bad = 0u;
+            for (const auto& op : wops) {
+                if (op.engine_group == ::ge::kScalGroupTpc) {
+                    if (op.tpc.kernel_text_hbm_va == kb.spec_accept_i32.hbm_va) {
+                        assert(op.tpc.tensors.size() >= 3u && op.tpc.tensors[2].dim_0_size == 44u);
+                        saw_ctrl44 = true;
+                    }
+                    if (op.tpc.kernel_text_hbm_va == kb.gdn_tile4_cow.hbm_va) ++gdn_c16;
+                    if (op.tpc.kernel_text_hbm_va == kb.gdn_tile4_cow_w2.hbm_va) ++gdn_w2_bad;
+                }
+            }
+            assert(saw_ctrl44 && gdn_c16 == 30u && gdn_w2_bad == 0u);
+            sw = Qwen4DirectOp9Session{};
+
+            Qwen4StepStats stw{};
+            assert(eng_w.try_step(rw, &stw, &werr));
+            std::printf("[TEST] w3_fused_spec_blk=%-2u   ops=%u tpc=%u mme=%u op9_waves=%u ctrl44=1 gdn_c16=%zu\n",
+                        wblk, stw.op_count, stw.tpc_op_count, stw.mme_op_count, stw.wave_op9_count, gdn_c16);
+            assert(stw.wave_op9_count == 80u && stw.fused_spec);
+            eng_w.clear();
+            assert(alive_owners.load() == 0);
+        }
     }
 
-    std::printf("[PASS] ALL QWEN4 ROOF W1+W2A+W2B CPU TESTS PASSED (100%%)!\n");
+    // ------------------------------------------------------------------------
+    // Test 8: Wave-4 Half-Tile Deduped MoE + Delta-Only Host-ECB + 0-ULP Parity
+    // ------------------------------------------------------------------------
+    {
+        Qwen4DirectConfig c_base{};
+        c_base.enabled = true;
+        c_base.p3_gdn_tile4_cow = true;
+        c_base.gdn_tile4_w2 = true;
+        c_base.mme_b2b_no_eb = true;
+        c_base.fused_spec = true;
+        c_base.async_d2 = false;
+
+        Qwen4DirectConfig c_ht = c_base;
+        c_ht.moe_halftile_dedup = true;
+
+        Qwen4StepRequest req8_w4 = make_verify_req(8u, true, ws_bf16);
+        std::vector<::ge::ChainOpSpec> base_ops, ht_ops;
+        const size_t n_base = count_ops(c_base, dims, kb, mb8, layers_bf16, ws_bf16, req8_w4,
+                                        "w4_base_r8", nullptr, nullptr, &base_ops);
+        const size_t n_ht   = count_ops(c_ht, dims, kb, mb8, layers_bf16, ws_bf16, req8_w4,
+                                        "w4_htdedup_r8", nullptr, nullptr, &ht_ops);
+        assert(n_ht == n_base); // STRICT: 0 extra ops vs baseline!
+        size_t ht_gu = 0u, ht_dn = 0u;
+        for (const auto& op : ht_ops) {
+            if (op.engine_group == ::ge::kScalGroupTpc) {
+                if (op.tpc.kernel_text_hbm_va == kb.prmoe_gu_htdedup.hbm_va) {
+                    ++ht_gu;
+                    assert(op.tpc.small_vlm == false);
+                    assert(op.tpc.grid_size[0] == 24u && op.tpc.grid_size[1] == 1u);
+                    assert(op.tpc.tensors.size() == 8u);
+                    assert(op.tpc.tensors[6].dim_0_size == 512u && op.tpc.tensors[6].dim_1_size == 64u);
+                    assert(op.tpc.tensors[7].dim_0_size == 2u   && op.tpc.tensors[7].dim_1_size == 64u);
+                    assert(op.tpc.srfs.size() == 5u && op.tpc.srfs[1] == 0x1801u);
+                }
+                if (op.tpc.kernel_text_hbm_va == kb.prmoe_dn_htdedup.hbm_va) {
+                    ++ht_dn;
+                    assert(op.tpc.small_vlm == false);
+                    assert(op.tpc.grid_size[0] == 24u && op.tpc.grid_size[1] == 1u);
+                    assert(op.tpc.tensors.size() == 7u);
+                    assert(op.tpc.tensors[0].dim_0_size == 512u && op.tpc.tensors[0].dim_1_size == 64u);
+                    assert(op.tpc.tensors[1].dim_0_size == 2u   && op.tpc.tensors[1].dim_1_size == 64u);
+                    assert(op.tpc.tensors[6].dim_0_size == 2048u && op.tpc.tensors[6].dim_1_size == 64u);
+                    assert(op.tpc.srfs.size() == 3u && op.tpc.srfs[2] == 0x1801u);
+                }
+            }
+        }
+        assert(ht_gu == 40u && ht_dn == 40u);
+
+        // Verify delta-only Host-ECB patching produces bit-exact identical ECB bytes to full patch!
+        Qwen4DirectSramLayout S8_w4{};
+        assert(Qwen4DirectSramLayout::build(0x10000000ULL, kQwen4DirectG2TotalSramBytes, 8u, dims, S8_w4, nullptr, 0ULL, true));
+        assert(S8_w4.validate());
+        ::ge::CompiledChainImages img_delta{}, img_full{};
+        assert(detail_ecb::build_synthetic_chain_ecb(ht_ops, img_delta));
+        assert(detail_ecb::build_synthetic_chain_ecb(ht_ops, img_full));
+        Qwen4PatchTable pt{};
+        assert(detail_ecb::scan_ecb_image_for_patches(img_delta.tpc_img, img_delta.tpc_stat_chunks,
+                                                      img_delta.tpc_eng_off_chunks, 24u,
+                                                      img_delta.tpc_single_static, false, pt.tpc_sites));
+        assert(detail_ecb::scan_ecb_image_for_patches(img_delta.mme_img, img_delta.mme_stat_chunks,
+                                                      img_delta.mme_eng_off_chunks, 4u,
+                                                      img_delta.mme_single_static, true, pt.mme_sites));
+        assert(pt.total_sites() > 0u);
+
+        Qwen4DirectDecodeEngine eng_ht;
+        std::unordered_map<uint32_t, Qwen4MmeBank> b_ht;
+        b_ht.emplace(8u, mb8);
+        Qwen4DirectBackend bk_ht = Qwen4DirectBackend::make_cpu_mock();
+        bk_ht.sram_base = 0x10000000ULL;
+        bk_ht.sram_bytes = kQwen4DirectG2TotalSramBytes;
+        std::string herr;
+        assert(eng_ht.init(c_ht, dims, bk_ht, kb, b_ht, layers_bf16, ws_bf16, {8u}, &herr));
+        assert(eng_ht.uses_moe_halftile_dedup());
+
+        PatchedHostEcbChain ch_delta{};
+        ch_delta.tpc_host_ptr = img_delta.tpc_img.data();
+        ch_delta.mme_host_ptr = img_delta.mme_img.data();
+        ch_delta.prepared.tpc_image_bytes = img_delta.tpc_img.size();
+        ch_delta.prepared.mme_image_bytes = img_delta.mme_img.size();
+        ch_delta.patches = pt;
+        ch_delta.valid = true;
+
+        std::vector<size_t> delta_counts;
+        for (uint32_t step = 0u; step < 3u; ++step) {
+            Qwen4StepRequest rs = req8_w4;
+            rs.kv_pos = (step == 0u) ? 0u : (64u + step * 7u);
+            rs.seq_len = (step == 0u) ? 8u : (72u + step * 7u);
+            rs.has_initial_state = (step > 0u);
+            const Qwen4PatchValues pv = eng_ht.build_step_patch_values(rs);
+            size_t cnt_d = 0u, cnt_f = 0u;
+            assert(ch_delta.patch(pv, &cnt_d));
+            assert(pt.apply(img_full.tpc_img.data(), img_full.tpc_img.size(),
+                            img_full.mme_img.data(), img_full.mme_img.size(), pv, &cnt_f, nullptr));
+            assert(img_delta.tpc_img == img_full.tpc_img);
+            assert(img_delta.mme_img == img_full.mme_img);
+            delta_counts.push_back(cnt_d);
+        }
+        assert(delta_counts[0] == pt.total_sites());
+        assert(delta_counts[1] > 0u && delta_counts[1] < delta_counts[0]);
+        assert(delta_counts[2] == 0u);
+
+        // 0-ULP Bit-Exact CPU Numerical Parity Test: Half-Tile Deduped GU + Inline VLM Quant Down vs Baseline!
+        constexpr int R_NUM = 64;
+        constexpr int N_INT = 512;
+        constexpr int N_OUT = 2048;
+        constexpr int NUM_W = 24;
+        constexpr int NUM_E = 256;
+        // Construct realistic R=64 route list with U=44 unique experts (m1, m2, m3, m4, m5) + 2 invalid routes.
+        std::array<int, R_NUM> rexp{};
+        std::array<int, R_NUM> rtok{};
+        for (int r = 0; r < R_NUM; ++r) rtok[r] = r >> 3;
+        int cur = 0;
+        for (int i = 0; i < 5; ++i) rexp[cur++] = 7;   // m5 (tests >4 chunking!)
+        for (int i = 0; i < 4; ++i) rexp[cur++] = 42;  // m4
+        for (int i = 0; i < 3; ++i) rexp[cur++] = 99;  // m3
+        for (int i = 0; i < 3; ++i) rexp[cur++] = 131; // m3
+        for (int k = 0; k < 9; ++k) { rexp[cur++] = 10 + k * 5; rexp[cur++] = 10 + k * 5; } // 9x m2
+        for (int k = 0; k < 29; ++k) rexp[cur++] = 150 + k; // 29x m1
+        rexp[cur++] = -1;  // invalid expert
+        rexp[cur++] = 300; // out-of-range expert
+        assert(cur == R_NUM);
+
+        auto to_bf16_rhne = [](float v) -> uint16_t {
+            uint32_t u = 0u;
+            std::memcpy(&u, &v, 4u);
+            const uint32_t lsb = (u >> 16u) & 1u;
+            u += 0x7FFFu + lsb;
+            return static_cast<uint16_t>(u >> 16u);
+        };
+        auto bf16_to_f32 = [](uint16_t b) -> float {
+            const uint32_t u = static_cast<uint32_t>(b) << 16u;
+            float f = 0.0f;
+            std::memcpy(&f, &u, 4u);
+            return f;
+        };
+        // Exact deterministic FP32 SwiGLU test rows with outliers, negatives, and small values.
+        std::vector<float> swiglu_f32(R_NUM * N_INT, 0.0f);
+        uint32_t rng = 0x13579BDFu;
+        auto next_f = [&]() -> float {
+            rng = rng * 1664525u + 1013904223u;
+            const float u = static_cast<float>(static_cast<int32_t>(rng)) * (1.0f / 2147483648.0f);
+            return (rng & 31u) == 0u ? (u * 350.0f) : (u * 4.0f);
+        };
+        for (int r = 0; r < R_NUM; ++r) {
+            if (rexp[r] < 0 || rexp[r] >= NUM_E) continue;
+            for (int c = 0; c < N_INT; ++c) swiglu_f32[r * N_INT + c] = next_f();
+        }
+
+        // Baseline: full-row absmax -> sc -> isc -> quantize -> down
+        std::vector<uint16_t> base_q(R_NUM * N_INT, 0u);
+        std::vector<float>    base_sc(R_NUM, 1.0e-12f);
+        for (int r = 0; r < R_NUM; ++r) {
+            if (rexp[r] < 0 || rexp[r] >= NUM_E) continue;
+            float rmax = 0.0f;
+            for (int c = 0; c < N_INT; ++c) rmax = std::max(rmax, std::fabs(swiglu_f32[r * N_INT + c]));
+            const float sc = std::max(rmax * (1.0f / 240.0f), 1.0e-12f);
+            const float isc = 1.0f / sc;
+            base_sc[r] = sc;
+            for (int c = 0; c < N_INT; ++c) {
+                const float cl = std::min(std::max(swiglu_f32[r * N_INT + c] * isc, -240.0f), 240.0f);
+                base_q[r * N_INT + c] = to_bf16_rhne(cl);
+            }
+        }
+
+        // Wave-4 Half-Tile Deduped simulation (exact worker LPT schedule + write-once check!)
+        std::vector<float>    ht_mid(R_NUM * N_INT, -999.0f);
+        std::vector<float>    ht_hmax(R_NUM * 2, -999.0f);
+        std::vector<int>      gu_writes(R_NUM * 2, 0);
+        std::vector<uint16_t> ht_dn_q(R_NUM * N_INT, 0u);
+        std::vector<float>    ht_dn_sc(R_NUM, 0.0f);
+        std::vector<int>      dn_writes(R_NUM * 4, 0);
+
+        for (int w = 0; w < NUM_W; ++w) {
+            std::array<int, NUM_E> eidx{}; eidx.fill(-1);
+            std::array<int, R_NUM> uexp{}, ucnt{}, uhead{}, utail{}, rnext{};
+            int num_u = 0, inv_rem = 0;
+            for (int r = 0; r < R_NUM; ++r) {
+                const int e = rexp[r];
+                if (e < 0 || e >= NUM_E) {
+                    rnext[r] = -1;
+                    if (inv_rem == w) {
+                        for (int nt = 0; nt < 2; ++nt) {
+                            for (int c = 0; c < 256; ++c) ht_mid[r * N_INT + nt * 256 + c] = 0.0f;
+                            ht_hmax[r * 2 + nt] = 0.0f;
+                            gu_writes[r * 2 + nt]++;
+                        }
+                    }
+                    inv_rem = (inv_rem + 1) % NUM_W;
+                    continue;
+                }
+                const int f = eidx[e];
+                rnext[r] = -1;
+                if (f >= 0) { rnext[utail[f]] = r; utail[f] = r; ucnt[f]++; }
+                else { uexp[num_u] = e; ucnt[num_u] = 1; uhead[num_u] = utail[num_u] = r; eidx[e] = num_u++; }
+            }
+            int out_i = 0;
+            for (int bkt = 0; bkt < 3; ++bkt) {
+                for (int u = 0; u < num_u; ++u) {
+                    const int c = ucnt[u];
+                    const bool take = (bkt == 0) ? (c >= 4) : ((bkt == 1) ? (c >= 2 && c <= 3) : (c == 1));
+                    if (take) utail[out_i++] = u;
+                }
+            }
+            // GU phase: (u, nt in 0..1)
+            int rem = 0;
+            for (int ui = 0; ui < out_i; ++ui) {
+                const int u = utail[ui];
+                for (int nt = 0; nt < 2; ++nt) {
+                    if (rem == w) {
+                        int cr = uhead[u];
+                        while (cr >= 0) {
+                            float hm = 0.0f;
+                            for (int c = 0; c < 256; ++c) {
+                                const float y = swiglu_f32[cr * N_INT + nt * 256 + c];
+                                ht_mid[cr * N_INT + nt * 256 + c] = y;
+                                hm = std::max(hm, std::fabs(y));
+                            }
+                            ht_hmax[cr * 2 + nt] = hm;
+                            gu_writes[cr * 2 + nt]++;
+                            cr = rnext[cr];
+                        }
+                    }
+                    rem = (rem + 1) % NUM_W;
+                }
+            }
+        }
+        // Verify GU wrote EVERY (route, half_tile) EXACTLY ONCE!
+        for (int i = 0; i < R_NUM * 2; ++i) assert(gu_writes[i] == 1);
+
+        // Down phase: (u, ct in 0..3)
+        int max_dn_items = 0;
+        for (int w = 0; w < NUM_W; ++w) {
+            std::array<int, NUM_E> eidx{}; eidx.fill(-1);
+            std::array<int, R_NUM> uexp{}, ucnt{}, uhead{}, utail{}, rnext{};
+            int num_u = 0, inv_rem = 0;
+            for (int r = 0; r < R_NUM; ++r) {
+                const int e = rexp[r];
+                if (e < 0 || e >= NUM_E) {
+                    rnext[r] = -1;
+                    if (inv_rem == w) {
+                        for (int ct = 0; ct < 4; ++ct) dn_writes[r * 4 + ct]++;
+                        ht_dn_sc[r] = 1.0e-12f;
+                    }
+                    inv_rem = (inv_rem + 1) % NUM_W;
+                    continue;
+                }
+                const int f = eidx[e];
+                rnext[r] = -1;
+                if (f >= 0) { rnext[utail[f]] = r; utail[f] = r; ucnt[f]++; }
+                else { uexp[num_u] = e; ucnt[num_u] = 1; uhead[num_u] = utail[num_u] = r; eidx[e] = num_u++; }
+            }
+            int out_i = 0;
+            for (int bkt = 0; bkt < 3; ++bkt) {
+                for (int u = 0; u < num_u; ++u) {
+                    const int c = ucnt[u];
+                    const bool take = (bkt == 0) ? (c >= 4) : ((bkt == 1) ? (c >= 2 && c <= 3) : (c == 1));
+                    if (take) utail[out_i++] = u;
+                }
+            }
+            int rem = 0, my_items = 0;
+            for (int ui = 0; ui < out_i; ++ui) {
+                const int u = utail[ui];
+                for (int ct = 0; ct < 4; ++ct) {
+                    if (rem == w) {
+                        ++my_items;
+                        int cr = uhead[u];
+                        while (cr >= 0) {
+                            const float rmax = std::max(ht_hmax[cr * 2 + 0], ht_hmax[cr * 2 + 1]);
+                            const float sc = std::max(rmax * (1.0f / 240.0f), 1.0e-12f);
+                            const float isc = 1.0f / sc;
+                            if (ct == 0) {
+                                ht_dn_sc[cr] = sc;
+                                for (int c = 0; c < N_INT; ++c) {
+                                    const float cl = std::min(std::max(ht_mid[cr * N_INT + c] * isc, -240.0f), 240.0f);
+                                    ht_dn_q[cr * N_INT + c] = to_bf16_rhne(cl);
+                                }
+                            }
+                            dn_writes[cr * 4 + ct]++;
+                            cr = rnext[cr];
+                        }
+                    }
+                    rem = (rem + 1) % NUM_W;
+                }
+            }
+            max_dn_items = std::max(max_dn_items, my_items);
+        }
+        for (int i = 0; i < R_NUM * 4; ++i) assert(dn_writes[i] == 1);
+        size_t ulp_diffs = 0u;
+        for (int r = 0; r < R_NUM; ++r) {
+            if (ht_dn_sc[r] != base_sc[r]) ++ulp_diffs;
+            for (int c = 0; c < N_INT; ++c) {
+                if (ht_dn_q[r * N_INT + c] != base_q[r * N_INT + c]) ++ulp_diffs;
+            }
+        }
+        (void)bf16_to_f32;
+        (void)N_OUT;
+        assert(ulp_diffs == 0u);
+        assert(max_dn_items <= 8); // At U=44, max_dn_items = ceil(176/24) = 8 (2.0 MiB/TPC vs 2.75 MiB!)
+        std::printf("[TEST] %-22s PASS (ops=%zu==%zu, gu=%zu dn=%zu, delta_patch=%zu->%zu, max_dn_items=%d, 0-ULP diffs=%zu)\n",
+                    "w4_htdedup_parity", n_ht, n_base, ht_gu, ht_dn, delta_counts[0], delta_counts[1],
+                    max_dn_items, ulp_diffs);
+    }
+
+    std::printf("[PASS] ALL QWEN4 ROOF W1+W2A+W2B+W3+W4 CPU TESTS PASSED (100%%)!\n");
     std::fflush(stdout);
     return 0;
 }

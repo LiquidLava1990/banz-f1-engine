@@ -74,7 +74,7 @@ StepExecutor::RecordPass tile_pass(const std::vector<TiledGemm>& gemms, TilePipe
 // MME tiles A as the GEMM's A (its batch slice for a batched GEMM) and C a column slice of the GEMM's C. Refuses a
 // GEMM without a route in `base` and two layers whose tiles of one op differ (routes key by op name).
 bool tile_routes(const act::RouteTable& base, const std::vector<TiledGemm>& gemms, act::RouteTable& out,
-                 std::string* err);
+                 std::string* err, bool is_mtp_graph = false);
 
 // Where the tile launches read and write: every stored piece by uploaded tensor name (WeightAddrs::sources) and the
 // two SRAM tile buffers.

@@ -65,6 +65,7 @@
 
 #include "../common/tpc_math_safe.h"
 #include "../common/banz_dsv4_lanes.h"
+#include "../common/banz_dsv4_f8_unpack_fast.h"
 
 #define CB8_N_TPCS            24
 #define CB8_FP8_MAX           240.0f
@@ -143,186 +144,174 @@ static inline float64 cb8_rcp_pos(float64 x) {
   return y;
 }
 
-// ---- 12-Op Linear & 15-Op SWZ MXFP4 -> FP8_143 SRAM Unpack (0 VRF spills!) ----
+// ---- 5.0-Op Linear & 6.5-Op SWZ-0x100 Hardware FP8 MXFP4 -> FP8_143 SRAM Unpack (0 VRF spills!) ----
 
-static inline uchar256 cb8_build_mag_lut(uchar256 lid) {
-  const uchar256 mag = lid & (unsigned char)7u;
-  uchar256 lut = (unsigned char)0x7Cu;
-  lut = v_u8_sel_eq_u8_b(mag, (unsigned char)6u, (unsigned char)0x78u, lut);
-  lut = v_u8_sel_eq_u8_b(mag, (unsigned char)5u, (unsigned char)0x74u, lut);
-  lut = v_u8_sel_eq_u8_b(mag, (unsigned char)4u, (unsigned char)0x70u, lut);
-  lut = v_u8_sel_eq_u8_b(mag, (unsigned char)3u, (unsigned char)0x6Cu, lut);
-  lut = v_u8_sel_eq_u8_b(mag, (unsigned char)2u, (unsigned char)0x68u, lut);
-  lut = v_u8_sel_eq_u8_b(mag, (unsigned char)1u, (unsigned char)0x60u, lut);
-  lut = v_u8_sel_eq_u8_b(mag, (unsigned char)0u, (unsigned char)0x00u, lut);
-  return lut;
-}
-
-static inline uchar256 cb8_build_sign_lut(uchar256 lid) {
-  return v_u8_sel_eq_u8_b(lid & (unsigned char)8u, (unsigned char)0u,
-                          (unsigned char)0u, (unsigned char)0x80u);
-}
-
-static inline uchar256 cb8_make_shifts(uchar256 cc_vec, uchar256 raw_sc, int no_nan) {
-  const uchar256 diff    = v_u8_sub_b(cc_vec, raw_sc, SW_SAT);
-  const uchar256 d_clamp = v_u8_min_b(diff, (unsigned char)16u);
-  const uchar256 sh      = d_clamp << (unsigned char)3u;
-  if (no_nan != 0) return sh;
-  return v_u8_sel_eq_u8_b(raw_sc, (unsigned char)255u, (unsigned char)0xFFu, sh);
-}
-
-// 12-Op Linear 2-Tile Lockstep Pair (12 VPU ops / 256 B packed FP4 = 512 weights, <= 18 live VRFs, 0 spills!).
-#define CB8_LIN_PAIR_12OP(U0, U1, SH_DG, IXA, IXB, LUT, SLUT, OUT_T, CO) \
-  do {                                                                   \
-    const uchar256 _e0 = (U0) | (unsigned char)0x80u;                    \
-    const uchar256 _e1 = (U1) | (unsigned char)0x80u;                    \
-    const uchar256 _s0 = v_u8_shuffle_b((SH_DG), (IXA), 0, (U0));        \
-    const uchar256 _s1 = v_u8_shuffle_b((SH_DG), (IXB), 0, (U1));        \
-    const uchar256 _m0 = v_u8_shuffle_b((LUT), _e0, 0, (LUT));           \
-    const uchar256 _m1 = v_u8_shuffle_b((LUT), _e1, 0, (LUT));           \
-    const uchar256 _g0 = v_u8_shuffle_b((SLUT), _e0, 0, (SLUT));         \
-    const uchar256 _g1 = v_u8_shuffle_b((SLUT), _e1, 0, (SLUT));         \
-    const uchar256 _d0 = v_u8_sub_b(_m0, _s0, SW_SAT);                   \
-    const uchar256 _d1 = v_u8_sub_b(_m1, _s1, SW_SAT);                   \
-    v_f8_st_tnsr((CO), (OUT_T), (minifloat256)(_d0 | _g0), 0); (CO)[0] += 256; \
-    v_f8_st_tnsr((CO), (OUT_T), (minifloat256)(_d1 | _g1), 0); (CO)[0] += 256; \
-  } while (0)
-
-// 15-Op SWZ 0x100 2-Tile Lockstep Pair (15 VPU ops / 256 B packed FP4 = 512 weights, <= 20 live VRFs, 0 spills!).
-#define CB8_SWZ_PAIR_15OP(BRAW, SH_DG, IXA, IXB, LUT, SLUT, OUT_T, CO)   \
-  do {                                                                   \
-    const uchar256 _lo = (BRAW) | (unsigned char)0x80u;                  \
-    const uchar256 _hi = (BRAW) >> (unsigned char)4u;                    \
-    const uchar256 _he = _hi | (unsigned char)0x80u;                     \
-    const uchar256 _s0 = v_u8_shuffle_b((SH_DG), (IXA), 0, (BRAW));      \
-    const uchar256 _s1 = v_u8_shuffle_b((SH_DG), (IXB), 0, _hi);         \
-    const uchar256 _u0 = v_u8_mov_dual_group_all_b(_he, 0xFFFFFFFFu, 0, 0, 0, 1, MkWrA(0, 0, 3, 3), _lo); \
-    const uchar256 _u1 = v_u8_mov_dual_group_all_b(_lo, 0xFFFFFFFFu, 2, 3, 0, 0, MkWrA(3, 3, 0, 0), _he); \
-    const uchar256 _m0 = v_u8_shuffle_b((LUT), _u0, 0, _lo);             \
-    const uchar256 _m1 = v_u8_shuffle_b((LUT), _u1, 0, _he);             \
-    const uchar256 _g0 = v_u8_shuffle_b((SLUT), _u0, 0, (SLUT));         \
-    const uchar256 _d0 = v_u8_sub_b(_m0, _s0, SW_SAT);                   \
-    const uchar256 _g1 = v_u8_shuffle_b((SLUT), _u1, 0, _m0);            \
-    const uchar256 _d1 = v_u8_sub_b(_m1, _s1, SW_SAT);                   \
-    v_f8_st_tnsr((CO), (OUT_T), (minifloat256)(_d0 | _g0), 0); (CO)[0] += 256; \
-    v_f8_st_tnsr((CO), (OUT_T), (minifloat256)(_d1 | _g1), 0); (CO)[0] += 256; \
-  } while (0)
-
-static inline minifloat256 cb8_convert_tile_safe(uchar256 u, uchar256 sh, uchar256 mag_lut) {
-  const uchar256 mt = v_u8_shuffle_b(mag_lut, u | (unsigned char)0x80u, 0, mag_lut);
-  const uchar256 ms = v_u8_sub_b(mt, sh, SW_SAT);
-  const uchar256 ok = v_u8_min_b(ms, (unsigned char)0x77u);
-  const uchar256 sg = v_u8_sel_grt_u8_b(u, (unsigned char)7u, (unsigned char)0x80u, (unsigned char)0u);
-  return (minifloat256)v_u8_sel_eq_u8_b(sh, (unsigned char)0xFFu, (unsigned char)0x7Fu, ok | sg);
-}
-
-static inline void cb8_unpack_columns(tensor t_w_packed, tensor t_w_scales, tensor t_out_w_sram,
-                                      tensor t_w_ccode, int col_beg, int col_end,
-                                      int e_w, int e_s, int e_c, int k_dim, int is_linear, int no_nan,
-                                      int n_part, int is_4d) {
-  const uchar256 lid      = read_lane_id_1b_b();
-  const uchar256 mag_lut  = cb8_build_mag_lut(lid);
-  const uchar256 sign_lut = cb8_build_sign_lut(lid);
-  const uchar256 blk_id   = (lid >> (unsigned char)5u) | (unsigned char)0x80u;
-  const int n_tiles       = k_dim >> 8;
-  const int has_tail64    = ((k_dim & 255) == 64) ? 1 : 0;
+static inline void cb8_unpack_columns_lin_fast(tensor t_w_packed, tensor t_w_scales,
+                                               tensor t_out_w_sram, tensor t_w_ccode,
+                                               const int col_beg, const int col_end,
+                                               const int e_w, const int e_s, const int e_c,
+                                               const int k_dim, const int n_part, const int is_4d) {
+  const uchar256 lid    = read_lane_id_1b_b();
+  const uchar256 lut    = f8u_build_signed_e2m1_lut(lid);
+  const uchar256 blk_id = (lid >> (unsigned char)5u) | (unsigned char)0x80u;
+  const uchar256 ix0    = blk_id;
+  const uchar256 ix1    = v_u8_add_b(ix0, (unsigned char)8u);
+  const uchar256 ix2    = v_u8_add_b(ix1, (unsigned char)8u);
+  const uchar256 ix3    = v_u8_add_b(ix2, (unsigned char)8u);
+  const int n_tiles     = k_dim >> 8;
+  const int has_tail64  = ((k_dim & 255) == 64) ? 1 : 0;
+  uchar256 d0 = lut, d1 = lut, d2 = lut, d3 = lut;
 
 #pragma clang loop unroll(disable)
   for (int n = col_beg; n < col_end; ++n) {
     const unsigned char cc_b = s_u8_ld_g(gen_addr((int5){n, e_c, 0, 0, 0}, t_w_ccode));
     const uchar256 cc_vec    = (uchar256)cc_b;
-    const int fast_ok        = (no_nan != 0 && cc_b < (unsigned char)254u) ? 1 : 0;
-
     const int part = (is_4d != 0 && n >= n_part) ? 1 : 0;
     const int n_in = (part != 0) ? (n - n_part) : n;
     int5 cp = (is_4d != 0) ? (int5){0, n_in, part, e_w, 0} : (int5){0, n, e_w, 0, 0};
     int5 cs = (is_4d != 0) ? (int5){0, n_in, part, e_s, 0} : (int5){0, n, e_s, 0, 0};
     int5 co = {0, n, 0, 0, 0};
-    int tile = 0;
 
+    int tile = 0;
 #pragma clang loop unroll(disable)
     while (tile < n_tiles) {
       const int rem  = n_tiles - tile;
       const int take = (rem >= 8) ? 8 : rem;
       const uchar256 raw_sc = v_u8_ld_tnsr_partial_b(cs, t_w_scales, (char)((take << 3) - 1), 0, 0);
       cs[0] += (take << 3);
-      const uchar256 sh_all = cb8_make_shifts(cc_vec, raw_sc, fast_ok);
-      uchar256 sh_dg        = v_u8_mov_dual_group_all_b(sh_all, 0xFFFFFFFFu, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
+      const uchar256 sc_all = f8u_make_pot_scales(cc_vec, raw_sc);
+      uchar256 sc_dg = v_u8_mov_dual_group_all_b(sc_all, 0xFFFFFFFFu, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
 
-      if (fast_ok != 0) {
-        int s = 0;
-        uchar256 ix_a = blk_id;
-        uchar256 ix_b = v_u8_add_b(blk_id, (unsigned char)8u);
+      int r = take;
+      if (r >= 4) {
+        const uchar256 u0 = v_u8_ld_tnsr_b(cp, t_w_packed, F8U_LD_LIN4); cp[0] += 128;
+        const uchar256 u1 = v_u8_ld_tnsr_b(cp, t_w_packed, F8U_LD_LIN4); cp[0] += 128;
+        const uchar256 u2 = v_u8_ld_tnsr_b(cp, t_w_packed, F8U_LD_LIN4); cp[0] += 128;
+        const uchar256 u3 = v_u8_ld_tnsr_b(cp, t_w_packed, F8U_LD_LIN4); cp[0] += 128;
+        F8U_LIN_QUAD_5OP_D(u0, u1, u2, u3, sc_dg, ix0, ix1, ix2, ix3, lut, d0, d1, d2, d3, t_out_w_sram, co);
+        sc_dg = v_u8_mov_group_b(sc_dg, 0xFFFFFFFFu, F8U_SWAP_GRP, 0);
+        r -= 4;
+      }
+      if (r >= 4) {
+        const uchar256 u0 = v_u8_ld_tnsr_b(cp, t_w_packed, F8U_LD_LIN4); cp[0] += 128;
+        const uchar256 u1 = v_u8_ld_tnsr_b(cp, t_w_packed, F8U_LD_LIN4); cp[0] += 128;
+        const uchar256 u2 = v_u8_ld_tnsr_b(cp, t_w_packed, F8U_LD_LIN4); cp[0] += 128;
+        const uchar256 u3 = v_u8_ld_tnsr_b(cp, t_w_packed, F8U_LD_LIN4); cp[0] += 128;
+        F8U_LIN_QUAD_5OP_D(u0, u1, u2, u3, sc_dg, ix0, ix1, ix2, ix3, lut, d0, d1, d2, d3, t_out_w_sram, co);
+        r -= 4;
+      }
+      uchar256 ix = blk_id;
 #pragma clang loop unroll(disable)
-        for (; s + 2 <= take; s += 2) {
-          if (s == 4) {
-            sh_dg = v_u8_mov_group_b(sh_dg, 0xFFFFFFFFu, CB8_SWAP_GRP, 0);
-            ix_a  = blk_id;
-            ix_b  = v_u8_add_b(blk_id, (unsigned char)8u);
-          }
-          if (is_linear != 0) {
-            const uchar256 u0 = v_u8_ld_tnsr_b(cp, t_w_packed, CB8_LD_LIN4); cp[0] += 128;
-            const uchar256 u1 = v_u8_ld_tnsr_b(cp, t_w_packed, CB8_LD_LIN4); cp[0] += 128;
-            CB8_LIN_PAIR_12OP(u0, u1, sh_dg, ix_a, ix_b, mag_lut, sign_lut, t_out_w_sram, co);
-          } else {
-            const uchar256 bp = v_u8_ld_tnsr_b(cp, t_w_packed, SW_L0CS); cp[0] += 256;
-            CB8_SWZ_PAIR_15OP(bp, sh_dg, ix_a, ix_b, mag_lut, sign_lut, t_out_w_sram, co);
-          }
-          ix_a = v_u8_add_b(ix_a, (unsigned char)16u);
-          ix_b = v_u8_add_b(ix_b, (unsigned char)16u);
-        }
-        if (s < take) {
-          if (s == 4) {
-            sh_dg = v_u8_mov_group_b(sh_dg, 0xFFFFFFFFu, CB8_SWAP_GRP, 0);
-            ix_a  = blk_id;
-          }
-          uchar256 ue;
-          if (is_linear != 0) {
-            ue = v_u8_ld_tnsr_b(cp, t_w_packed, CB8_LD_LIN4) | (unsigned char)0x80u;
-          } else {
-            const uchar256 bh = v_u8_ld_tnsr_partial_b(cp, t_w_packed, 127, 0, 0);
-            const uchar256 lo = bh | (unsigned char)0x80u;
-            const uchar256 hi = (bh >> (unsigned char)4u) | (unsigned char)0x80u;
-            ue = v_u8_mov_dual_group_all_b(hi, 0xFFFFFFFFu, 0, 0, 0, 1, MkWrA(0, 0, 3, 3), lo);
-          }
-          cp[0] += 128;
-          const uchar256 st = v_u8_shuffle_b(sh_dg, ix_a, 0, sh_dg);
-          const uchar256 mt = v_u8_shuffle_b(mag_lut, ue, 0, mag_lut);
-          const uchar256 gt = v_u8_shuffle_b(sign_lut, ue, 0, sign_lut);
-          v_f8_st_tnsr(co, t_out_w_sram, (minifloat256)(v_u8_sub_b(mt, st, SW_SAT) | gt), 0);
-          co[0] += 256;
-        }
-      } else {
-        uchar256 ix = blk_id;
-#pragma clang loop unroll(disable)
-        for (int s = 0; s < take; ++s) {
-          uchar256 u0;
-          if (is_linear != 0) {
-            u0 = v_u8_ld_tnsr_b(cp, t_w_packed, CB8_LD_LIN4);
-          } else {
-            const uchar256 bh = v_u8_ld_tnsr_partial_b(cp, t_w_packed, 127, 0, 0);
-            const uchar256 lo = bh & (unsigned char)0x0Fu;
-            const uchar256 hi = bh >> (unsigned char)4u;
-            u0 = v_u8_mov_dual_group_all_b(hi, 0xFFFFFFFFu, 0, 0, 0, 1, MkWrA(0, 0, 3, 3), lo);
-          }
-          cp[0] += 128;
-          const uchar256 s0 = v_u8_shuffle_b(sh_dg, ix, 0, sh_dg);
-          ix = v_u8_add_b(ix, (unsigned char)8u);
-          v_f8_st_tnsr(co, t_out_w_sram, cb8_convert_tile_safe(u0, s0, mag_lut), 0);
-          co[0] += 256;
-        }
+      for (int s = 0; s < r; ++s) {
+        const uchar256 u0 = v_u8_ld_tnsr_b(cp, t_w_packed, F8U_LD_LIN4);
+        cp[0] += 128;
+        const uchar256 s0 = v_u8_shuffle_b(sc_dg, ix, 0, d0);
+        ix = v_u8_add_b(ix, (unsigned char)8u);
+        d0 = (uchar256)f8u_convert_tile(u0, s0, lut);
+        v_f8_st_tnsr(co, t_out_w_sram, (minifloat256)d0, 0);
+        co[0] += 256;
       }
       tile += take;
     }
 
     if (has_tail64 != 0) {
       const uchar256 raw_sc = v_u8_ld_tnsr_partial_b(cs, t_w_scales, 1, 0, 0);
-      const uchar256 sh_all = cb8_make_shifts(cc_vec, raw_sc, 0);
-      const uchar256 sh_dg  = v_u8_mov_dual_group_all_b(sh_all, 0xFFFFFFFFu, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
-      const uchar256 u_lin  = v_u8_ld_tnsr_b(cp, t_w_packed, CB8_LD_LIN4);
-      const uchar256 s0     = v_u8_shuffle_b(sh_dg, blk_id, 0, sh_dg);
-      v_f8_st_tnsr_partial(co, t_out_w_sram, cb8_convert_tile_safe(u_lin, s0, mag_lut), 63, 0, 0);
+      const uchar256 sc_all = f8u_make_pot_scales(cc_vec, raw_sc);
+      const uchar256 sc_dg  = v_u8_mov_dual_group_all_b(sc_all, 0xFFFFFFFFu, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
+      const uchar256 u_lin  = v_u8_ld_tnsr_b(cp, t_w_packed, F8U_LD_LIN4);
+      const uchar256 s0     = v_u8_shuffle_b(sc_dg, blk_id, 0, d0);
+      v_f8_st_tnsr_partial(co, t_out_w_sram, f8u_convert_tile(u_lin, s0, lut), 63, 0, 0);
     }
+  }
+}
+
+static inline void cb8_unpack_columns_swz_fast(tensor t_w_packed, tensor t_w_scales,
+                                               tensor t_out_w_sram, tensor t_w_ccode,
+                                               const int col_beg, const int col_end,
+                                               const int e_w, const int e_s, const int e_c,
+                                               const int k_dim, const int n_part, const int is_4d) {
+  const uchar256 lid    = read_lane_id_1b_b();
+  const uchar256 lut    = f8u_build_signed_e2m1_lut(lid);
+  const uchar256 blk_id = (lid >> (unsigned char)5u) | (unsigned char)0x80u;
+  const uchar256 ix0    = blk_id;
+  const uchar256 ix1    = v_u8_add_b(ix0, (unsigned char)8u);
+  const uchar256 ix2    = v_u8_add_b(ix1, (unsigned char)8u);
+  const uchar256 ix3    = v_u8_add_b(ix2, (unsigned char)8u);
+  const int n_tiles     = k_dim >> 8;
+  const int has_tail64  = ((k_dim & 255) == 64) ? 1 : 0;
+  const int ld_sw       = ((k_dim & 511) == 0) ? SW_L0CS : 0;
+  uchar256 d0 = lut, d1 = lut, d2 = lut, d3 = lut;
+
+#pragma clang loop unroll(disable)
+  for (int n = col_beg; n < col_end; ++n) {
+    const unsigned char cc_b = s_u8_ld_g(gen_addr((int5){n, e_c, 0, 0, 0}, t_w_ccode));
+    const uchar256 cc_vec    = (uchar256)cc_b;
+    const int part = (is_4d != 0 && n >= n_part) ? 1 : 0;
+    const int n_in = (part != 0) ? (n - n_part) : n;
+    int5 cp = (is_4d != 0) ? (int5){0, n_in, part, e_w, 0} : (int5){0, n, e_w, 0, 0};
+    int5 cs = (is_4d != 0) ? (int5){0, n_in, part, e_s, 0} : (int5){0, n, e_s, 0, 0};
+    int5 co = {0, n, 0, 0, 0};
+
+    int tile = 0;
+#pragma clang loop unroll(disable)
+    while (tile < n_tiles) {
+      const int rem  = n_tiles - tile;
+      const int take = (rem >= 8) ? 8 : rem;
+      const uchar256 raw_sc = v_u8_ld_tnsr_partial_b(cs, t_w_scales, (char)((take << 3) - 1), 0, 0);
+      cs[0] += (take << 3);
+      const uchar256 sc_all = f8u_make_pot_scales(cc_vec, raw_sc);
+      uchar256 sc_dg = v_u8_mov_dual_group_all_b(sc_all, 0xFFFFFFFFu, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
+
+      int r = take;
+      if (r >= 4) {
+        const uchar256 b0 = v_u8_ld_tnsr_b(cp, t_w_packed, ld_sw); cp[0] += 256;
+        const uchar256 b1 = v_u8_ld_tnsr_b(cp, t_w_packed, ld_sw); cp[0] += 256;
+        F8U_SWZ_QUAD_65OP_D(b0, b1, sc_dg, ix0, ix1, ix2, ix3, lut, d0, d1, d2, d3, t_out_w_sram, co);
+        sc_dg = v_u8_mov_group_b(sc_dg, 0xFFFFFFFFu, F8U_SWAP_GRP, 0);
+        r -= 4;
+      }
+      if (r >= 4) {
+        const uchar256 b0 = v_u8_ld_tnsr_b(cp, t_w_packed, ld_sw); cp[0] += 256;
+        const uchar256 b1 = v_u8_ld_tnsr_b(cp, t_w_packed, ld_sw); cp[0] += 256;
+        F8U_SWZ_QUAD_65OP_D(b0, b1, sc_dg, ix0, ix1, ix2, ix3, lut, d0, d1, d2, d3, t_out_w_sram, co);
+        r -= 4;
+      }
+      uchar256 ix = blk_id;
+#pragma clang loop unroll(disable)
+      for (int s = 0; s < r; ++s) {
+        const uchar256 bh = v_u8_ld_tnsr_partial_b(cp, t_w_packed, 127, 0, 0);
+        cp[0] += 128;
+        const uchar256 s0 = v_u8_shuffle_b(sc_dg, ix, 0, d0);
+        ix = v_u8_add_b(ix, (unsigned char)8u);
+        d0 = (uchar256)f8u_convert_swz_half(bh, s0, lut);
+        v_f8_st_tnsr(co, t_out_w_sram, (minifloat256)d0, 0);
+        co[0] += 256;
+      }
+      tile += take;
+    }
+
+    if (has_tail64 != 0) {
+      const uchar256 raw_sc = v_u8_ld_tnsr_partial_b(cs, t_w_scales, 1, 0, 0);
+      const uchar256 sc_all = f8u_make_pot_scales(cc_vec, raw_sc);
+      const uchar256 sc_dg  = v_u8_mov_dual_group_all_b(sc_all, 0xFFFFFFFFu, 0, 0, 0, 0, MkWrA(3, 3, 3, 3), 0);
+      const uchar256 u_lin  = v_u8_ld_tnsr_b(cp, t_w_packed, F8U_LD_LIN4);
+      const uchar256 s0     = v_u8_shuffle_b(sc_dg, blk_id, 0, d0);
+      v_f8_st_tnsr_partial(co, t_out_w_sram, f8u_convert_tile(u_lin, s0, lut), 63, 0, 0);
+    }
+  }
+}
+
+static inline void cb8_unpack_columns(tensor t_w_packed, tensor t_w_scales, tensor t_out_w_sram,
+                                      tensor t_w_ccode, int col_beg, int col_end,
+                                      int e_w, int e_s, int e_c, int k_dim, int is_linear, int no_nan,
+                                      int n_part, int is_4d) {
+  (void)no_nan;
+  if (is_linear != 0) {
+    cb8_unpack_columns_lin_fast(t_w_packed, t_w_scales, t_out_w_sram, t_w_ccode,
+                                col_beg, col_end, e_w, e_s, e_c, k_dim, n_part, is_4d);
+  } else {
+    cb8_unpack_columns_swz_fast(t_w_packed, t_w_scales, t_out_w_sram, t_w_ccode,
+                                col_beg, col_end, e_w, e_s, e_c, k_dim, n_part, is_4d);
   }
 }
 

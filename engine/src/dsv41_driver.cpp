@@ -770,10 +770,11 @@ bool RankDriver::plan(const WeightAddrs& addrs, binders::TensorProvider external
     trace_    = exec_->compile_step_plan(request());
     if (!trace_.ok) return fail(err, "dsv41 driver: step plan: " + first_errors(trace_.errors));
     std::string            why;
+    const bool             is_mtp = opts_.graph != GraphKind::Backbone;
     const bool             commit = opts_.graph == GraphKind::MtpCommit;
     const act::RouteTable& base   = commit ? act::dsv41_mtp_commit_routes() : act::dsv41_routes();
     routes_                       = act::RouteTable{};
-    if (!tile_routes(base, gemms_, routes_, &why)) return fail(err, "dsv41 driver: routes: " + why);
+    if (!tile_routes(base, gemms_, routes_, &why, is_mtp)) return fail(err, "dsv41 driver: routes: " + why);
     for (const std::string& name : opts_.step_inputs) {
         routes_.step_inputs.push_back(act::ParamRoute{"x", name, act::Role::StepIn});
     }

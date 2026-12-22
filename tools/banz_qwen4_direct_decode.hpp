@@ -77,8 +77,8 @@ inline constexpr uint64_t kQwen4DirectG2TotalSramBytes  = 50329600ULL;          
 inline constexpr uint32_t kQwen4DirectInvalidOffset     = 0xFFFFFFFFu;
 inline constexpr uint16_t kQwen4DirectGlobalPatchLayer  = 0x3Fu;                   // 63 = global/non-layer tag
 
-inline constexpr std::array<uint32_t, 9> kQwen4DirectSupportedBuckets = {
-    1u, 2u, 4u, 5u, 6u, 8u, 16u, 24u, 32u
+inline constexpr std::array<uint32_t, 10> kQwen4DirectSupportedBuckets = {
+    1u, 2u, 4u, 5u, 6u, 8u, 12u, 16u, 24u, 32u
 };
 
 // Required & optional Qwen4-35B-A3B decode TPC kernel ELF symbol names.
@@ -117,11 +117,17 @@ struct Qwen4DirectKernelNames {
 };
 
 // Shared ABI constants for `banz_qwen4_spec_accept_i32.o` (versioned INT32 control/result blocks).
-inline constexpr uint32_t kQwen4FusedSpecAbiVersion  = 1u;
-inline constexpr uint32_t kQwen4FusedSpecMaxBlk      = 8u;
-inline constexpr uint32_t kQwen4FusedSpecCtrlWords   = 28u;
-inline constexpr uint32_t kQwen4FusedSpecOutWords    = 16u;
-inline constexpr uint32_t kQwen4FusedSpecCowOutWords = 4u;
+inline constexpr uint32_t kQwen4FusedSpecAbiVersion   = 1u;
+inline constexpr uint32_t kQwen4FusedSpecMaxBlk       = 8u;
+inline constexpr uint32_t kQwen4FusedSpecMaxBlkV2     = 16u;
+inline constexpr uint32_t kQwen4FusedSpecCtrlWords    = 28u;
+inline constexpr uint32_t kQwen4FusedSpecCtrlWordsV2  = 44u;
+inline constexpr uint32_t kQwen4FusedSpecOutWords     = 16u;
+inline constexpr uint32_t kQwen4FusedSpecCowOutWords  = 4u;
+
+inline constexpr bool is_qwen4_fused_spec_blk(uint32_t blk) noexcept {
+    return blk == 8u || blk == 12u || blk == 16u;
+}
 inline constexpr uint32_t kQwen4FusedSpecFlagEos     = 1u << 0u;
 inline constexpr uint32_t kQwen4FusedSpecFlagBudget  = 1u << 1u;
 inline constexpr int32_t  kQwen4FusedSpecStopNone    = 0;
@@ -212,9 +218,12 @@ struct Qwen4DirectConfig {
     // Q3 Balanced TPC MoE Down (`reg2_t8`) + MME B2B EB=0 elision with exact VA footprints:
     bool reg2_down     = false; // `BANZ_QWEN4_DD_REG2_DOWN=1` (0-ULP register-only 2-token reuse down)
     bool mme_b2b_no_eb = false; // `BANZ_QWEN4_DD_MME_B2B_NO_EB=1` (multi-predecessor WAR-checked EB=0)
-    // Wave-2B Rescaled-FP8 MME MoE (`kWaveMmeOp9`) inside DirectDecode unbroken chain (`BANZ_QWEN4_DD_OP9_MOE=1`):
-    bool     op9_moe          = false;
-    uint32_t op9_moe_min_rows = 16u; // `BANZ_QWEN4_DD_OP9_MIN_ROWS` (default 16: TPC MoE for R<=8, 2-MME op9 for R>=16)
+    // Wave-2B/3 Rescaled-FP8 MME MoE (`kWaveMmeOp9`) inside DirectDecode unbroken chain (`BANZ_QWEN4_DD_OP9_MOE=1`):
+    bool     op9_moe            = false;
+    uint32_t op9_moe_min_rows   = 16u;  // `BANZ_QWEN4_DD_OP9_MIN_ROWS` (default 16; override 8/12 for A/B)
+    bool     op9_fused_epilogue = true; // `BANZ_QWEN4_DD_OP9_FUSED_EPI` (Wave-3: -79 TPC ops via op9_epilogue)
+    // Wave-4 Half-Tile Deduped Routed MoE (`BANZ_QWEN4_DD_MOE_HALFTILE_DEDUP=1`, default 0):
+    bool     moe_halftile_dedup = false;
 
     static Qwen4DirectConfig from_env() noexcept {
         Qwen4DirectConfig c{};
@@ -264,6 +273,8 @@ struct Qwen4DirectConfig {
         c.reg2_down     = flag(std::getenv("BANZ_QWEN4_DD_REG2_DOWN"), false);
         c.mme_b2b_no_eb = flag(std::getenv("BANZ_QWEN4_DD_MME_B2B_NO_EB"), false);
         c.op9_moe       = flag(std::getenv("BANZ_QWEN4_DD_OP9_MOE"), false);
+        c.op9_fused_epilogue = flag(std::getenv("BANZ_QWEN4_DD_OP9_FUSED_EPI"), true);
+        c.moe_halftile_dedup = flag(std::getenv("BANZ_QWEN4_DD_MOE_HALFTILE_DEDUP"), false);
         if (const char* mr = std::getenv("BANZ_QWEN4_DD_OP9_MIN_ROWS"); mr && mr[0] >= '0' && mr[0] <= '9') {
             char* ep = nullptr;
             const unsigned long parsed = std::strtoul(mr, &ep, 10);
@@ -637,6 +648,8 @@ struct Qwen4DirectSramLayout {
     uint64_t sh_out         = 0ULL; // [2048, R] BF16
     uint64_t routed_mid_f8[2] = {0ULL, 0ULL}; // 2 x [512, 8*R] FP8_143
     uint64_t routed_mid_sc[2] = {0ULL, 0ULL}; // 2 x [8*R]      FP32
+    uint64_t routed_mid_f32   = 0ULL;         // [512, 8*R]     FP32 (Wave-4 half-tile dedup GU -> Down)
+    uint64_t routed_mid_hmax  = 0ULL;         // [2, 8*R]       FP32 (Wave-4 per-half-tile absmax)
     uint64_t routed_dn_out  = 0ULL; // [2048, 8*R] BF16 (per-route down output)
     uint64_t moe_w13_bank[2] = {0ULL, 0ULL}; // 2 x (4 * 2 MiB = 8 MiB) FP8_143
     uint64_t moe_w2_bank[2]  = {0ULL, 0ULL}; // 2 x (4 * 1 MiB = 4 MiB) FP8_143
@@ -776,6 +789,8 @@ struct Qwen4DirectSramLayout {
         s.routed_mid_f8[1] = ab.alloc("routed_mid_f8_1", routes * d.moe_inter * 1ULL);
         s.routed_mid_sc[0] = ab.alloc("routed_mid_sc_0", routes * 4ULL);
         s.routed_mid_sc[1] = ab.alloc("routed_mid_sc_1", routes * 4ULL);
+        s.routed_mid_f32   = ab.alloc("routed_mid_f32",  routes * d.moe_inter * 4ULL);
+        s.routed_mid_hmax  = ab.alloc("routed_mid_hmax", routes * std::max<uint64_t>(1ULL, d.moe_inter / 256u) * 4ULL);
         s.routed_dn_out    = ab.alloc("routed_dn_out", routes * d.hidden_size * 2ULL);
 
         // Linear experts read HBM directly. Only staged weights need these banks.
@@ -982,12 +997,17 @@ struct Qwen4PatchTable {
                                size_t img_bytes,
                                const std::vector<Qwen4PatchSite>& sites,
                                const Qwen4PatchValues& vals,
-                               size_t* patched_count = nullptr) noexcept {
+                               size_t* patched_count = nullptr,
+                               const Qwen4PatchValues* prev = nullptr) noexcept {
         size_t cnt = 0u;
         for (const Qwen4PatchSite& site : sites) {
             if (site.is_srf) {
                 uint32_t w = 0u;
                 if (!vals.resolve_srf(site.tag, w)) continue;
+                if (prev != nullptr) {
+                    uint32_t pw = 0u;
+                    if (prev->resolve_srf(site.tag, pw) && pw == w) continue;
+                }
                 if (site.offset_lo == kQwen4DirectInvalidOffset ||
                     static_cast<size_t>(site.offset_lo) + 4u > img_bytes) {
                     return false;
@@ -997,6 +1017,10 @@ struct Qwen4PatchTable {
             } else {
                 uint64_t base_va = 0ULL;
                 if (!vals.resolve_va(site.tag, site.layer_idx, base_va)) continue;
+                if (prev != nullptr) {
+                    uint64_t pva = 0ULL;
+                    if (prev->resolve_va(site.tag, site.layer_idx, pva) && pva == base_va) continue;
+                }
                 if (site.offset_lo == kQwen4DirectInvalidOffset ||
                     site.offset_hi == kQwen4DirectInvalidOffset ||
                     static_cast<size_t>(site.offset_lo) + 4u > img_bytes ||
@@ -1020,14 +1044,19 @@ struct Qwen4PatchTable {
                uint8_t* mme_img,
                size_t mme_bytes,
                const Qwen4PatchValues& vals,
-               size_t* patched_count = nullptr) const noexcept {
+               size_t* patched_count = nullptr,
+               const Qwen4PatchValues* prev = nullptr) const noexcept {
+        size_t local_cnt = 0u;
         if (tpc_img != nullptr && !tpc_sites.empty()) {
-            if (!apply_to_image(tpc_img, tpc_bytes, tpc_sites, vals, patched_count)) return false;
+            if (!apply_to_image(tpc_img, tpc_bytes, tpc_sites, vals, &local_cnt, prev)) return false;
         }
         if (mme_img != nullptr && !mme_sites.empty()) {
-            if (!apply_to_image(mme_img, mme_bytes, mme_sites, vals, patched_count)) return false;
+            if (!apply_to_image(mme_img, mme_bytes, mme_sites, vals, &local_cnt, prev)) return false;
         }
-        std::atomic_thread_fence(std::memory_order_release);
+        if (patched_count != nullptr) *patched_count += local_cnt;
+        if (local_cnt > 0u) {
+            std::atomic_thread_fence(std::memory_order_release);
+        }
         return true;
     }
 };
@@ -1471,13 +1500,22 @@ struct PatchedHostEcbChain {
     uint32_t            draft_op_count         = 0u;
     bool                fused_spec             = false;
     bool                valid         = false;
+    Qwen4PatchValues    last_applied{};
+    bool                has_last_applied = false;
 
     size_t tpc_bytes() const noexcept { return prepared.tpc_image_bytes; }
     size_t mme_bytes() const noexcept { return prepared.mme_image_bytes; }
 
     bool patch(const Qwen4PatchValues& vals, size_t* patched_count = nullptr) noexcept {
         if (!valid) return false;
-        return patches.apply(tpc_host_ptr, tpc_bytes(), mme_host_ptr, mme_bytes(), vals, patched_count);
+        if (has_last_applied && last_applied == vals) return true;
+        const Qwen4PatchValues* prev = has_last_applied ? &last_applied : nullptr;
+        if (!patches.apply(tpc_host_ptr, tpc_bytes(), mme_host_ptr, mme_bytes(), vals, patched_count, prev)) {
+            return false;
+        }
+        last_applied     = vals;
+        has_last_applied = true;
+        return true;
     }
 };
 
@@ -1768,6 +1806,9 @@ struct Qwen4KernelBank {
     Qwen4KernelEntry hc_mean_tap;         // banz_qwen4_hc_mean_tap_bf16.o (fused hc_mean + tap dual-store, -5 ops)
     Qwen4KernelEntry gdn_tile4_cow_w2;    // banz_qwen4_gdn_tile4_cow_w2.o (hoisted tile_k/tile_q K<=8 GDN)
     Qwen4KernelEntry hc_pre_fused;        // qwen4_hc_pre_fused_bf16.o (mode=1 GDN norm+sig for SPLIT_V2)
+    // Wave-4 Half-Tile Deduped MoE TPC kernels
+    Qwen4KernelEntry prmoe_gu_htdedup;    // banz_qwen4_prmoe_gu_htdedup_f32.o (1 MiB half-tile deduped GU)
+    Qwen4KernelEntry prmoe_dn_htdedup;    // banz_qwen4_prmoe_dn_htdedup_bf16.o (256 KiB paired 512-col deduped Down + VLM quant)
 
     bool core_complete(bool has_head_norm = false) const noexcept {
         return embedding_lookup.valid() && hc_ops.valid() && mega_post_f8.valid() &&
@@ -2003,16 +2044,27 @@ struct Qwen4ChainSectionCounts {
     uint32_t draft_ops         = 0u;
 };
 
-// Wave-2B per-bucket `kWaveMmeOp9` Rescaled-FP8 MME MoE session injected by the runner.
+// Wave-2B/3 per-bucket `kWaveMmeOp9` Rescaled-FP8 MME MoE session injected by the runner.
 // Keeps all WaveOp9OwnedArena/spec ownership cleanly encapsulated inside `Qwen4DirectBucketState`.
+struct Qwen4DirectOp9EpilogueInfo {
+    uint64_t sh_gate_w_va   = 0ULL;
+    uint64_t next_gamma_va  = 0ULL;
+    uint32_t wait_sh_done   = 0u;
+    uint32_t wait_mlp_inj   = 0u;
+    bool     fuse_next_norm = true;
+    bool     combined_inj   = false;
+};
+
 struct Qwen4DirectOp9Session {
-    bool is_dedup = true;
+    bool is_dedup       = true;
+    bool fused_epilogue = false; // Wave-3: `emit_layer` fuses dn_scale_scatter + sh_gate + hc_post + norm (-79 ops)
     std::function<uint64_t(uint32_t /*layer_idx*/)> layer_topk_ids_va;
     std::function<uint32_t(uint32_t /*layer_idx*/,
                            std::vector<::ge::ChainOpSpec>& /*ops*/,
                            Qwen4SobTracker& /*sob*/,
                            uint32_t /*wait_routed_in*/,
-                           const Qwen4DirectSramLayout& /*S*/)> emit_layer;
+                           const Qwen4DirectSramLayout& /*S*/,
+                           const Qwen4DirectOp9EpilogueInfo& /*epi*/)> emit_layer;
     std::function<bool(std::string* /*err*/)> upload_after_compile;
     std::shared_ptr<void> owner;
 
@@ -2173,6 +2225,7 @@ struct Qwen4StepRequest {
 struct Qwen4StepStats {
     uint32_t layers_executed     = 0u;
     uint64_t hidden_va = 0ULL;
+    uint64_t topk_ids_va = 0ULL;
     bool first_launch = false;
     uint32_t gdn_layers_executed = 0u;
     uint32_t qsa_layers_executed = 0u;
@@ -3634,15 +3687,91 @@ inline std::vector<::ge::ChainOpSpec> build_full_decode_chain_ops(uint32_t rows,
             wait_sh_done = SobTracker::mme_bit(m_shdn);
         }
 
-        // Routed MoE: Wave-2B Rescaled-FP8 2-MME (`kWaveMmeOp9`) OR native TPC FP8-MAC
+        // Routed MoE: Wave-2B/3 Rescaled-FP8 2-MME (`kWaveMmeOp9`) OR native TPC FP8-MAC
+        const bool     fuse_next  = Qwen4Topology::can_fuse_next_norm(li);
+        const uint64_t next_gamma = (li + 1u < d.num_layers)
+                                        ? layers[li + 1u].attn_hc.hc_norm
+                                        : ws.final_hc.hc_norm;
         uint32_t wait_moe_routed = 0u;
         bool     fuse_epi        = false;
+        bool     op9_did_post    = false;
         if (use_op9_layer) {
-            wait_moe_routed = op9_sess->emit_layer(li, ops, sob, wait_routed_in, S);
+            Qwen4DirectOp9EpilogueInfo epi{};
+            epi.sh_gate_w_va   = lw.sh_expert_gate_va;
+            epi.next_gamma_va  = next_gamma;
+            epi.wait_sh_done   = wait_sh_done;
+            epi.wait_mlp_inj   = wait_mlp_inj;
+            epi.fuse_next_norm = fuse_next;
+            epi.combined_inj   = combined(lw.mlp_hc);
+            wait_moe_routed = op9_sess->emit_layer(li, ops, sob, wait_routed_in, S, epi);
             if (wait_moe_routed == 0u) return {};
-            fuse_epi = false; // `dn_scale_scatter` wrote the final weighted routed sum into `S.sub_out`.
+            op9_did_post = op9_sess->fused_epilogue;
+            fuse_epi = false; // `dn_scale_scatter` wrote `S.sub_out` (or `op9_epilogue` finished full post+norm).
         } else {
         const uint32_t num_routes = rows * d.moe_topk;
+        const bool use_ht_dedup = cfg.moe_halftile_dedup &&
+                                  kb.prmoe_gu_htdedup.valid() && kb.prmoe_dn_htdedup.valid() &&
+                                  rows >= 2u && num_routes <= 256u &&
+                                  d.moe_num_experts <= 512u &&
+                                  d.moe_inter == 512u && d.hidden_size == 2048u;
+        if (use_ht_dedup) {
+            // Wave-4: Half-Tile Deduped GU (1 MiB/item, 2*U across 24 TPCs) +
+            // Paired 512-Col Deduped Down with Inline Bit-Exact VLM FP8 Quant (256 KiB/item, 4*U across 24 TPCs).
+            // ZERO extra ops and ZERO extra barriers vs baseline!
+            const uint32_t ht_flags =
+                ((d.moe_topk == 8u) ? 0x01u : 0x00u) | (kQwen4DirectDefaultTpcCores << 8u);
+            const int32_t t_rgu = sob.alloc_tpc();
+            ops.push_back(make_tpc_op_1d(
+                kb.prmoe_gu_htdedup,
+                {q4_make_tpc_tensor_2d(S.mixed_f8, ::ge::kTpcDtUint8, d.hidden_size, rows),
+                 q4_make_tpc_tensor_3d(lw.w_gate_up_f8_va, ::ge::kTpcDtUint8,
+                                       2u * d.moe_inter, d.hidden_size, d.moe_num_experts),
+                 q4_make_tpc_tensor_3d(lw.s_gate_up_f32_va, ::ge::kTpcDtFp32,
+                                       (2u * d.moe_inter) / 128u, d.hidden_size / 128u, d.moe_num_experts),
+                 q4_make_tpc_tensor_1d(S.topk_ids, ::ge::kTpcDtInt32, num_routes),
+                 q4_make_tpc_tensor_1d(ws.route_tok_const_va, ::ge::kTpcDtInt32, num_routes),
+                 q4_make_tpc_tensor_1d(S.mixed_sc, ::ge::kTpcDtFp32, rows),
+                 q4_make_tpc_tensor_2d(S.routed_mid_f32, ::ge::kTpcDtFp32, d.moe_inter, num_routes),
+                 q4_make_tpc_tensor_2d(S.routed_mid_hmax, ::ge::kTpcDtFp32, d.moe_inter / 256u, num_routes)},
+                {num_routes, ht_flags, q4_f32_bits(1.0f), 1u /*use_dyn_xscale*/,
+                 q4_f32_bits(d.swiglu_limit)},
+                kQwen4DirectDefaultTpcCores, kQwen4DirectDefaultTpcCores,
+                wait_routed_in, t_rgu));
+            ops.back().tpc.small_vlm = false;
+
+            const int32_t t_rdn = sob.alloc_tpc();
+            ops.push_back(make_tpc_op_1d(
+                kb.prmoe_dn_htdedup,
+                {q4_make_tpc_tensor_2d(S.routed_mid_f32, ::ge::kTpcDtFp32, d.moe_inter, num_routes),
+                 q4_make_tpc_tensor_2d(S.routed_mid_hmax, ::ge::kTpcDtFp32, d.moe_inter / 256u, num_routes),
+                 q4_make_tpc_tensor_3d(lw.w_down_f8_va, ::ge::kTpcDtUint8,
+                                       d.hidden_size, d.moe_inter, d.moe_num_experts),
+                 q4_make_tpc_tensor_3d(lw.s_down_f32_va, ::ge::kTpcDtFp32,
+                                       d.hidden_size / 128u, d.moe_inter / 128u, d.moe_num_experts),
+                 q4_make_tpc_tensor_1d(S.topk_ids, ::ge::kTpcDtInt32, num_routes),
+                 q4_make_tpc_tensor_1d(ws.route_tok_const_va, ::ge::kTpcDtInt32, num_routes),
+                 q4_make_tpc_tensor_2d(S.routed_dn_out, ::ge::kTpcDtBf16, d.hidden_size, num_routes)},
+                {num_routes, rows, ht_flags},
+                kQwen4DirectDefaultTpcCores, kQwen4DirectDefaultTpcCores,
+                SobTracker::tpc_bit(t_rgu), t_rdn));
+            ops.back().tpc.small_vlm = false;
+            wait_moe_routed = SobTracker::tpc_bit(t_rdn);
+            fuse_epi = kb.moe_epilogue.valid();
+            if (!fuse_epi) {
+                const int32_t t_msum = sob.alloc_tpc();
+                ops.push_back(make_tpc_op_nd(
+                    kb.hc_ops,
+                    {q4_make_tpc_tensor_3d(S.routed_dn_out, ::ge::kTpcDtBf16, d.hidden_size, d.moe_topk, rows),
+                     q4_make_tpc_tensor_2d(S.topk_weights, ::ge::kTpcDtFp32, d.moe_topk, rows),
+                     dum,
+                     q4_make_tpc_tensor_2d(S.sub_out, ::ge::kTpcDtBf16, d.hidden_size, rows)},
+                    {6u /*moe_weighted_sum*/, d.moe_topk, q4_f32_bits(1.0f)},
+                    {d.hidden_size / 128u, rows, 1u},
+                    {std::max(1u, q4_ceil_div((d.hidden_size / 128u) * rows, kQwen4DirectDefaultTpcCores)), 1u, 1u},
+                    wait_moe_routed, t_msum));
+                wait_moe_routed = SobTracker::tpc_bit(t_msum);
+            }
+        } else {
         const uint32_t rbank      = li & 1u;
         const Qwen4KernelEntry& p3_gu_cand =
             (cfg.p3_grp_moe_max_grp == 2u && kb.prmoe_gu_grp2_c2.valid())
@@ -3734,16 +3863,17 @@ inline std::vector<::ge::ChainOpSpec> build_full_decode_chain_ops(uint32_t rows,
             wait_moe_routed = SobTracker::tpc_bit(t_msum);
         }
         }
+        }
 
         // ---- F. Fused Gated Shared Add + MLP HC Post + Next-Layer Grouped RMSNorm ----
-        const bool     fuse_next  = Qwen4Topology::can_fuse_next_norm(li);
-        const uint64_t next_gamma = (li + 1u < d.num_layers)
-                                        ? layers[li + 1u].attn_hc.hc_norm
-                                        : ws.final_hc.hc_norm;
-        wait_layer_ready = emit_mega_post_norm(
-            ops, sob, rows, /*sh_mode=*/1u /*gated shared add*/, lw.sh_expert_gate_va, next_gamma,
-            fuse_next, wait_moe_routed | wait_sh_done | wait_mlp_inj, d, S, kb, ws,
-            combined(lw.mlp_hc), fuse_epi);
+        if (op9_did_post) {
+            wait_layer_ready = wait_moe_routed;
+        } else {
+            wait_layer_ready = emit_mega_post_norm(
+                ops, sob, rows, /*sh_mode=*/1u /*gated shared add*/, lw.sh_expert_gate_va, next_gamma,
+                fuse_next, wait_moe_routed | wait_sh_done | wait_mlp_inj, d, S, kb, ws,
+                combined(lw.mlp_hc), fuse_epi);
+        }
 
         // The fifth tap completes the context input. All following projections
         // use disjoint persistent scratch. Consume each MME pair before SOB reuse.
@@ -3839,9 +3969,11 @@ inline std::vector<::ge::ChainOpSpec> build_full_decode_chain_ops(uint32_t rows,
                 !ws.fused_spec_ctrl_va || !ws.fused_spec_out_va || !ws.fused_spec_cow_out_va ||
                 !ws.df2_meta_va || !ws.df2_blk_pos_va || !ws.df2_blk_ids_va ||
                 !ws.df2_bonus_va || !ws.df2_cur_pos_va || !ws.df2_next_ids_va ||
-                batch != 1u || tokens != kQwen4FusedSpecMaxBlk) {
+                batch != 1u || !is_qwen4_fused_spec_blk(tokens)) {
                 return {};
             }
+            const uint32_t ctrl_words =
+                (tokens > kQwen4FusedSpecMaxBlk) ? kQwen4FusedSpecCtrlWordsV2 : kQwen4FusedSpecCtrlWords;
             // Stage 2: Pinned 1-TPC on-device greedy accept + CoW slot selector + DF2 metadata writer.
             const int32_t t_accept = sob.alloc_tpc();
             {
@@ -3849,7 +3981,7 @@ inline std::vector<::ge::ChainOpSpec> build_full_decode_chain_ops(uint32_t rows,
                     kb.spec_accept_i32,
                     {q4_make_tpc_tensor_1d(tok_ids_sent, ::ge::kTpcDtInt32, tokens),
                      q4_make_tpc_tensor_1d(ws.samp_tok_va, ::ge::kTpcDtInt32, tokens),
-                     q4_make_tpc_tensor_1d(ws.fused_spec_ctrl_va, ::ge::kTpcDtInt32, kQwen4FusedSpecCtrlWords),
+                     q4_make_tpc_tensor_1d(ws.fused_spec_ctrl_va, ::ge::kTpcDtInt32, ctrl_words),
                      q4_make_tpc_tensor_1d(ws.fused_spec_out_va, ::ge::kTpcDtInt32, kQwen4FusedSpecOutWords),
                      q4_make_tpc_tensor_2d(ws.df2_meta_va, ::ge::kTpcDtInt32, 4u, tokens),
                      q4_make_tpc_tensor_1d(ws.df2_blk_pos_va, ::ge::kTpcDtInt32, tokens),
@@ -4185,11 +4317,15 @@ public:
     bool uses_op9_moe() const noexcept {
         return ready() && cfg_.op9_moe && !cfg_.dense_fp8_mme && static_cast<bool>(ws_.create_op9_session);
     }
+    bool uses_moe_halftile_dedup() const noexcept {
+        return ready() && cfg_.moe_halftile_dedup &&
+               kernels_.prmoe_gu_htdedup.valid() && kernels_.prmoe_dn_htdedup.valid();
+    }
 
     bool fused_spec_enabled() const noexcept { return ready() && cfg_.fused_spec; }
 
     bool supports_fused_spec(uint32_t rows) const noexcept {
-        return ready() && cfg_.fused_spec && rows == kQwen4FusedSpecMaxBlk &&
+        return ready() && cfg_.fused_spec && is_qwen4_fused_spec_blk(rows) &&
                supports_ingest(rows) &&
                kernels_.spec_accept_i32.valid() && kernels_.ple_commit_bf16.valid() &&
                static_cast<bool>(ws_.fused_df2_draft_emitter) &&
@@ -4254,8 +4390,8 @@ public:
         if (!req.is_spec_verify) return !req.fused_spec && !req.capture_taps && !req.unified_conv && supports_bucket(req.bucket_rows);
         if (req.fused_spec) {
             if (!req.greedy || !req.capture_taps || !req.ingest_taps || !req.unified_conv ||
-                req.first_slot != 0u || block.sequences != 1u || block.tokens != kQwen4FusedSpecMaxBlk ||
-                req.bucket_rows != kQwen4FusedSpecMaxBlk || req.active_rows != kQwen4FusedSpecMaxBlk ||
+                req.first_slot != 0u || block.sequences != 1u || !is_qwen4_fused_spec_blk(block.tokens) ||
+                req.bucket_rows != block.tokens || req.active_rows != block.tokens ||
                 !supports_fused_spec(req.bucket_rows)) {
                 return false;
             }
@@ -4396,6 +4532,7 @@ private:
         if (out_stats != nullptr) {
             Qwen4StepStats st{};
             st.hidden_va           = bs.sram.h_res;
+            st.topk_ids_va         = bs.sram.topk_ids;
             st.first_launch        = !bs.launched;
             st.layers_executed     = dims_.num_layers;
             st.gdn_layers_executed = kQwen4DirectNumGdnLayers;

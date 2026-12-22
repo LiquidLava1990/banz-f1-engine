@@ -4340,6 +4340,10 @@ struct CompactMoeCache {
 
     bool is_fp8_a2_active(RankDriver& d) const noexcept {
         if (fp8_scales.unpack_va == 0ULL) return false;
+        // Fast linear (`BANZ_DSV41_A2_SRAM_UNPACK=1`) and fast SWZ (`BANZ_DSV41_FAST5_SWZ=1`)
+        // unpackers are fully compatible with CompactB8OnDev. Only legacy A2-permuted VMoE A2
+        // (`unpack_sram_f8_a2`) must fail-closed out of CompactB8OnDev.
+        if (fp8_scales.unpack_is_fast_linear || fp8_scales.unpack_is_fast_swz) return false;
         if (!fp8_scales.unpack_borrowed) {
             if (fp8_scales.unpack_kernel.dev_va() != 0ULL &&
                 fp8_scales.unpack_va != fp8_scales.unpack_kernel.dev_va()) {
@@ -5552,10 +5556,12 @@ struct CompactMoeCache {
                     if (use_fp8) {
                         const auto& ple = parsed_fp8.at(lid);
                         bool all_swz = (ple.up.size() >= 2u * n_local);
-                        for (uint32_t e = 0u; all_swz && e < n_local; ++e) {
+                        bool all_lin = (ple.up.size() >= 2u * n_local);
+                        for (uint32_t e = 0u; e < n_local && (all_swz || all_lin); ++e) {
                             if (!ple.up[2u * e].is_swz || !ple.up[2u * e + 1u].is_swz) all_swz = false;
+                            if (ple.up[2u * e].is_swz || ple.up[2u * e + 1u].is_swz) all_lin = false;
                         }
-                        if (all_swz) {
+                        if (all_swz || (fp8_scales.unpack_is_fast_linear && all_lin)) {
                             lp.has_up_dual_slot0 = true;
                             lp.up_dual_fast_slot0.reserve(n_local);
                             for (uint32_t e = 0u; e < n_local; ++e) {
@@ -5654,16 +5660,16 @@ struct CompactMoeCache {
                         const auto& ple = parsed_fp8.at(lid);
                         if (ple.down.size() >= n_local) {
                             lp.dn_pair_src.resize(n_local);
-                            bool any_dn_swz = false;
+                            bool any_dn_dual = false;
                             for (uint32_t e = 0u; e < n_local; ++e) {
-                                if (ple.down[e].is_swz) {
+                                if (ple.down[e].is_swz || fp8_scales.unpack_is_fast_linear) {
                                     lp.dn_pair_src[e] = CompactMoeLayerPlan::PairUnpackSrc{
                                         ple.down[e].packed_va, ple.down[e].scale_va,
                                         fp8_scales.w2_code_va(lid, e), fp8_scales.w2_scale_va(lid, e), true};
-                                    any_dn_swz = true;
+                                    any_dn_dual = true;
                                 }
                             }
-                            if (any_dn_swz && n_local > 0u) {
+                            if (any_dn_dual && n_local > 0u) {
                                 lp.dn_pair_tmpl = make_fp8_unpack_sram_dual_w13_params(
                                     fp8_scales.unpack_va, fp8_scales.unpack_hash, fp8_scales.unpack_small_vlm,
                                     ple.down[0].packed_va, ple.down[0].scale_va, b0, fp8_scales.w2_code_va(lid, 0u),
@@ -6092,10 +6098,13 @@ struct CompactMoeCache {
             logged_active = true;
             std::fprintf(stderr,
                          "[INFO] dsv41 compact_moe_mme: enabled (rows=%u, M_exp=%u, L=%u, cap=%u vs dense=%u, "
-                         "layers=%zu, dtype=%s, dual_mme=%s/%s, quad_sram=%u/%u, tight_m=%s[mask=0x%x,dual=0x%x/0x%x], "
+                         "layers=%zu, dtype=%s, unpack=%s, dual_mme=%s/%s, quad_sram=%u/%u, tight_m=%s[mask=0x%x,dual=0x%x/0x%x], "
                          "fixed_chain=%s, tail_scr=%u, fused_mid=%u, fused_gat=%u, pair_unpack=%u/%u, rmw3op=%u(max_m=%u), hot_fp8=%u/%u%s, small_m8=%u, arc_wave=%u, eplb=%s)\n",
                          rows, m_exp, n_local, cap, rows * n_local, pi.layers.size(),
                          pi.use_fp8 ? "FP8_143" : "BF16",
+                         fp8_scales.unpack_is_fast_linear
+                             ? "fast5_lin"
+                             : (fp8_scales.unpack_is_fast_swz ? "fast5_swz" : "swz_pc"),
                          pi.dual_up ? "on" : "off", pi.dual_down ? "on" : "off",
                          pi.quad_up ? 1u : 0u, pi.quad_down ? 1u : 0u,
                          pi.tight_m_ready ? "on" : "off",

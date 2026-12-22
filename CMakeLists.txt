@@ -271,6 +271,10 @@ if(BANZ_BUILD_DECODE_ELFS)
             banz_dsv4_compact_b8_route_i32
             banz_dsv4_mxfp4_repack_a2
             banz_dsv4_mxfp4_unpack_sram_f8_a2
+            banz_dsv4_mxfp4_deq_ep4_fast_f8
+            banz_dsv4_mxfp4_unpack_sram_f8_fast
+            banz_dsv4_mxfp4_deq_ep4_fast_swz_f8
+            banz_dsv4_mxfp4_unpack_sram_f8_fast_swz
             banz_dsv4_mxfp4_vmoe_a2_m0
             banz_dsv4_mxfp4_vmoe_a2_m1
             banz_dsv4_slice_shared_tp4
@@ -281,8 +285,10 @@ if(BANZ_BUILD_DECODE_ELFS)
             banz_qwen4_hc_gmean_f8sc_bf16
             banz_qwen4_hc_mean_tap_bf16
             banz_qwen4_moe_prep_bf16
+            banz_qwen4_op9_epilogue_bf16
             banz_qwen4_ple_fuse_bf16
             banz_qwen4_qsa_prep_kv_bf16
+            banz_qwen4_spec_accept_i32
             banz_qwen4_splitkv_int4_gated_bf16)
         banz_decode_object(${dsv41_kernel} -I${CMAKE_CURRENT_SOURCE_DIR}/kernels/common)
         list(APPEND dsv41_elf_outputs ${decode_dir}/${dsv41_kernel}.o)
@@ -1122,4 +1128,20 @@ if(BANZ_BUILD_TESTS)
     )
     target_link_libraries(banz_ar_world_bench PRIVATE banz_f1 pthread)
     target_compile_options(banz_ar_world_bench PRIVATE -Wall -Wextra -Werror -O2 -march=native)
+
+    add_executable(test_dsv41_a2_sram_unpack
+        tests/test_dsv41_a2_sram_unpack.cpp
+    )
+    target_include_directories(test_dsv41_a2_sram_unpack PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_dsv41_a2_sram_unpack PRIVATE banz_f1)
+    target_compile_options(test_dsv41_a2_sram_unpack PRIVATE -Wall -Wextra -Werror -O2)
+    add_test(NAME dsv41_a2_sram_unpack COMMAND test_dsv41_a2_sram_unpack)
+
+    add_executable(test_qwen4_roof_w1
+        tests/test_qwen4_roof_w1.cpp
+    )
+    target_include_directories(test_qwen4_roof_w1 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/tools)
+    target_link_libraries(test_qwen4_roof_w1 PRIVATE banz_f1)
+    target_compile_options(test_qwen4_roof_w1 PRIVATE -Wall -Wextra -Werror -O2)
+    add_test(NAME qwen4_roof_w1 COMMAND test_qwen4_roof_w1)
 endif()

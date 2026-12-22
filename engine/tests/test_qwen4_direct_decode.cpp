@@ -316,11 +316,11 @@ void test_env_buckets_and_topology() {
     const Qwen4DirectConfig cfg = Qwen4DirectConfig::from_env();
     CHECK(cfg.enabled && cfg.max_rows == 32u, "from_env must match active env vars");
 
-    // Verify exact supported bucket set {1, 2, 4, 5, 6, 8, 16, 24, 32}
+    // Verify exact supported bucket set {1, 2, 4, 5, 6, 8, 12, 16, 24, 32}
     for (uint32_t b : kQwen4DirectSupportedBuckets) {
         CHECK(is_qwen4_direct_bucket(b, 32u), "Supported bucket must pass");
     }
-    for (uint32_t bad : {0u, 3u, 7u, 9u, 10u, 12u, 15u, 20u, 31u, 33u, 48u, 64u}) {
+    for (uint32_t bad : {0u, 3u, 7u, 9u, 10u, 11u, 13u, 15u, 20u, 31u, 33u, 48u, 64u}) {
         CHECK(!is_qwen4_direct_bucket(bad, 32u), "Unsupported bucket must fail closed");
     }
     CHECK(is_qwen4_direct_bucket(8u, 8u) && !is_qwen4_direct_bucket(16u, 8u), "max_rows cap must bound buckets");
@@ -445,8 +445,13 @@ void test_host_ecb_patching_parity_and_speed() {
 
             Qwen4StepStats stats{};
             CHECK(engine.try_step(req, &stats, &err), ("try_step failed: " + err).c_str());
-            CHECK(stats.total_patches == bs->full_chain.patches.total_sites(),
-                  "Every recorded patch site must be patched on step");
+            if (parity == 0u) {
+                CHECK(stats.total_patches == bs->full_chain.patches.total_sites(),
+                      "Every recorded patch site must be patched on initial step");
+            } else {
+                CHECK(stats.total_patches > 0u && stats.total_patches <= bs->full_chain.patches.total_sites(),
+                      "Delta-ECB patch must update changed sites on subsequent step");
+            }
 
             // Freshly build & compile reference ops with concrete VAs + SRFs substituted pre-compile
             auto ref_ops = detail_dag::build_full_decode_chain_ops(
